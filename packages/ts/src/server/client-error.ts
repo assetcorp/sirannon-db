@@ -10,7 +10,8 @@ export const UNEXPECTED_ERROR_MESSAGE = 'An unexpected error occurred'
 
 const OPTIONAL_PACKAGE_MISSING = 'The server is missing an optional package that this request needs'
 
-const SERVER_FAULT_MESSAGES: ReadonlyMap<string, string> = new Map([
+const FIXED_CLIENT_MESSAGES: ReadonlyMap<string, string> = new Map([
+  ['EXECUTION_TIMEOUT', 'The statement ran past its execution time limit, and its transaction rolled back'],
   ['DATABASE_OPEN_FAILED', 'The server could not open this database'],
   ['EXTENSION_ERROR', 'The server could not load a SQLite extension that this database needs'],
   [
@@ -39,7 +40,8 @@ const SERVER_FAULT_MESSAGES: ReadonlyMap<string, string> = new Map([
  * Returns the message that the server sends a client for an error. An error that reports how the server itself is
  * set up, such as a database file that fails to open, a missing package, or a SQLite build that cannot count rows,
  * includes server file paths in its message, so the client receives a fixed message for its code, and the operator
- * keeps the full message on the error.
+ * keeps the full message on the error. A statement that runs past its execution time limit also gets a fixed
+ * message, because the driver's message for it varies with where SQLite stopped the statement.
  *
  * @param err - The error that the request raised.
  * @returns The message to send.
@@ -58,17 +60,17 @@ export function clientErrorMessage(err: SirannonError): string {
  * @internal
  */
 export function clientMessageFor(error: { code: string; message: string }): string {
-  return SERVER_FAULT_MESSAGES.get(error.code) ?? error.message
+  return FIXED_CLIENT_MESSAGES.get(error.code) ?? error.message
 }
 
 /**
  * Returns whether the server can send a client the details of an error, which holds for every error except one that
- * reports how the server itself is set up.
+ * the client receives a fixed message for.
  *
  * @param err - The error that the request raised.
  * @returns `true` when the error's details can reach the client.
  * @internal
  */
 export function sharesErrorDetails(err: SirannonError): boolean {
-  return !SERVER_FAULT_MESSAGES.has(err.code)
+  return !FIXED_CLIENT_MESSAGES.has(err.code)
 }

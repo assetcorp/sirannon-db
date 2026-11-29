@@ -41,6 +41,7 @@ DriverCapabilities {
   rowCounts: boolean
   encryption: boolean
   columnDetails: boolean
+  executionTimeouts: boolean
 }
 ```
 
@@ -52,6 +53,7 @@ DriverCapabilities {
 | `rowCounts` | A driver reporting `true` must expose the counted statement calls, set `rowsRead` and `rowsWritten` by the rules in [Row Counts](02-core.md#row-counts) on every `RunResult`, `BatchSummary`, and statement error, and fail `open` with `ROW_COUNTS_UNSUPPORTED` when its engine has no row counters. |
 | `encryption` | The engine encrypts every page of the database file and its log under a 32-byte key. A driver reporting `true` must accept `OpenOptions.encryption`, and a driver reporting `false` must fail an open that carries a key with `ENCRYPTION_UNSUPPORTED`. |
 | `columnDetails` | The engine reports at least the name of each result column of a statement. A driver reporting `true` must return statements that expose `allWithColumns`. |
+| `executionTimeouts` | The engine can interrupt a statement once its time limit passes. A driver reporting `true` must return statements and connections that expose `withTimeLimit`, must interrupt only the statement of the call that set the limit, and must fail `open` with `EXECUTION_TIMEOUT_UNSUPPORTED` when its engine cannot interrupt a statement. |
 
 ### OpenOptions
 
@@ -106,6 +108,7 @@ SQLiteConnection {
   runBatch?(sql: string, paramsBatch: List<List<any>>): async -> List<RunResult>
   runBatchSummary?(sql: string, paramsBatch: List<List<any>>): async -> BatchSummary
   runGroup?(units: List<{ statements: List<{ sql, params?, trusted? }> }>): async -> List<GroupRunOutcome>
+  withTimeLimit?(timeLimitMs: number): { runBatch, runBatchSummary }
 }
 ```
 
@@ -136,6 +139,7 @@ The optional methods let a driver accelerate bulk work:
 |--------|----------|
 | `runBatch` | Runs `sql` once per parameter set, returning one `RunResult` each. |
 | `runBatchSummary` | Runs `sql` once per parameter set, returning a `BatchSummary` rather than per-row results, to bound memory. |
+| `withTimeLimit` | Returns `runBatch` and `runBatchSummary` calls that stop at `timeLimitMs`, as `SQLiteStatement.withTimeLimit` defines. |
 | `runGroup` | Runs several independent units in one transaction, returning one outcome per unit in order. A unit that fails must not disturb the others. A unit statement marked `trusted` bypasses the statement guard of [02-core.md](02-core.md#reserved-identifiers), including its transaction and temporary object rules, so that the savepoints and change-capture triggers that Sirannon creates run. |
 
 ```text
@@ -162,6 +166,7 @@ SQLiteStatement {
   getCounted?<T>(...params: any): async -> Counted<T or null>
   allRawCounted?<T>(...params: any): async -> Counted<List<T>>
   allWithColumns?(limits: ColumnReadLimits, ...params: any): async -> ColumnRead
+  withTimeLimit?(timeLimitMs: number): SQLiteStatement
 }
 
 Counted<V> { value: V, rowsRead: number, rowsWritten: number }
@@ -178,6 +183,7 @@ Parameters are passed as trailing arguments, not a single list.
 - **allRaw** behaves like `all` but skips safe-range bigint narrowing, leaving every integer as a bigint. A driver may omit it; callers then fall back to `all`.
 - **allCounted**, **getCounted**, and **allRawCounted** must return the value of `all`, `get`, or `allRaw` together with the row counts of that call alone; a driver must expose `allRawCounted` whenever it exposes `allRaw`.
 - **allWithColumns** must return one `ColumnDetail` for each result column in result order, and each row as a list of its values in that order. It must apply `limits` and set `truncated` as [Column Reads](02-core.md#column-reads) defines. It must set to null each detail that the engine leaves unreported, and it must narrow integers as `all` does unless `rawIntegers` is `true`. A driver reporting `rowCounts` must set `rowsRead` and `rowsWritten` for the call. A driver whose engine steps through rows only as objects keyed by column name must fail with `COLUMN_DETAILS_UNSUPPORTED` a call that sets a limit on a result whose column names repeat.
+- **withTimeLimit** must return this statement with every call limited to `timeLimitMs`, an integer from 1 to 2,147,483,647. When a call runs past its limit, the driver must interrupt it through the engine, which rolls back any write that the call made, and fail the call with `EXECUTION_TIMEOUT`.
 
 ---
 

@@ -31,6 +31,9 @@ An implementation provides a base error type carrying a `code` string. When an e
 | `INVALID_READ_LIMIT` | A caller passed `queryWithColumns` a `maxRows` or `maxBytes` other than an integer from 0 to 2^53 - 1. |
 | `COLUMN_DETAILS_UNSUPPORTED` | A caller called `queryWithColumns` on a driver that reports no column details, or set a limit on a driver that steps through rows only by column name, for a result whose column names repeat. |
 | `FORBIDDEN_SQL` | A statement reached a reserved `_sirannon` table, modified the `sqlite_` catalogue, used `ATTACH`, `DETACH`, or `VACUUM INTO`, named the `writable_schema`, `temp_store_directory`, `data_store_directory`, or `wal_checkpoint` pragma, opened, ended, or marked a transaction with `BEGIN`, `COMMIT`, `END`, `ROLLBACK`, `SAVEPOINT`, or `RELEASE`, or created or dropped a temporary table, view, index, or trigger. |
+| `INVALID_EXECUTION_TIMEOUT` | A caller set `executionTimeoutMs` to a value other than an integer from 1 to 2,147,483,647. |
+| `EXECUTION_TIMEOUT` | A call ran past its `executionTimeoutMs`, so SQLite stopped its statement or the implementation refused its next statement or its commit, and the implementation rolled back the call's transaction. The outcome is definite: the call wrote nothing. |
+| `EXECUTION_TIMEOUT_UNSUPPORTED` | A caller set `executionTimeoutMs` on a driver that does not report `executionTimeouts`, or a driver that reports it found at `open` that its engine cannot interrupt a statement. |
 | `TRANSACTION_ERROR` | SQLite refuses to commit a transaction whose statements all succeed. |
 | `TRANSACTION_CLOSED` | A call reached a `Transaction` after its callback returned or threw. |
 | `WRITER_HELD_BY_CALLBACK` | A call through the database needed the writer while a `transaction` callback held it, on a runtime that cannot tell the calls that the callback makes apart from other callers. |

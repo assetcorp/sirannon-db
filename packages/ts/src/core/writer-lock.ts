@@ -71,14 +71,14 @@ export class WriterLock {
   }
 
   /**
-   * Returns the deadline of the application callback that holds the writer, or `null` when no callback holds it.
-   * The answer is about the caller only when {@link WriterLock.isHeld} returns `true` for it, because the caller
-   * then runs inside the hold.
+   * Returns the deadline of the application callback that holds the writer, for a caller that runs inside that
+   * callback, and `null` for every other caller.
    *
-   * @returns The deadline that a write joining the callback's transaction stops at, or `null`.
+   * @returns The deadline that a call joining the callback's transaction stops at, or `null`.
    */
   callbackDeadline(): ExecutionDeadline | null {
-    return this.heldCallbackDeadline
+    const deadline = this.heldCallbackDeadline
+    return deadline !== null && this.context.isActive() ? deadline : null
   }
 
   private async joinCallback<T>(

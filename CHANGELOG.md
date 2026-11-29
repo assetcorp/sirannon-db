@@ -1,3 +1,13 @@
+## 0.4.9 (2026-11-29)
+
+### 🩹 Fixes
+
+- **replication:** replicate triggers, views, renames, and column drops without running triggers twice ([5f512d2](https://github.com/assetcorp/sirannon-db/commit/5f512d2))
+
+### ❤️ Thank You
+
+- assetcorp @assetcorp
+
 ## 0.4.8 (2026-11-29)
 
 ### 🚀 Features

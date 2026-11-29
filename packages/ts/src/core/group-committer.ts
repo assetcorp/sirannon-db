@@ -190,14 +190,18 @@ export class GroupCommitter {
     const write = isGroupable(statement.sql) ? run : () => this.hooks.runUngroupable(writer, statement.sql, run)
     const stamped = !joinsOpenTransaction && this.hooks.stamps() && runsInsideTransaction(statement.sql)
     const opening = stamped ? this.hooks.stampOpening() : null
-    const result = opening !== null ? await this.runStampedAlone(writer, opening, write, deadline) : await write()
+    const timedTransaction = deadline !== undefined && !joinsOpenTransaction && runsInsideTransaction(statement.sql)
+    const result =
+      opening !== null || timedTransaction
+        ? await this.runStampedAlone(writer, opening, write, deadline)
+        : await write()
     await this.hooks.afterCommit(writer, statement.sql)
     return result
   }
 
   private async runStampedAlone(
     writer: SQLiteConnection,
-    opening: GroupStatement,
+    opening: GroupStatement | null,
     write: () => Promise<ExecuteResult>,
     deadline: ExecutionDeadline | undefined,
   ): Promise<ExecuteResult> {
@@ -205,7 +209,7 @@ export class GroupCommitter {
     let result: ExecuteResult | undefined
     let writing = false
     try {
-      await execute(writer, opening.sql, opening.params, true)
+      if (opening !== null) await execute(writer, opening.sql, opening.params, true)
       writing = true
       result = await write()
       writing = false

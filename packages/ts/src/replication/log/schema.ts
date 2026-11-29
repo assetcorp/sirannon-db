@@ -5,9 +5,13 @@ import { dumpSchema, tablesInFkOrder } from '../../core/sync/schema-dump.js'
 import { IDENTIFIER_RE } from '../../core/sync/validators.js'
 import {
   deleteSyncTableStates,
+  deleteTriggerSilence,
   ensureChangesTable,
   ensureMetaTable,
   ensureReplicationStateTables,
+  ensureTriggerSilenceTable,
+  insertTriggerSilence,
+  selectUserViewsAndTriggers,
   setForeignKeysEnabled,
 } from '../../core/system-catalog/index.js'
 import { ReplicationError } from '../errors.js'
@@ -28,6 +32,10 @@ export class SchemaOps {
     return dumpSchema(conn, excludePrefix)
   }
 
+  async dumpViewsAndTriggers(conn: SQLiteConnection): Promise<string[]> {
+    return (await selectUserViewsAndTriggers(conn)).map(routine => routine.sql)
+  }
+
   async getTablesInFkOrder(conn: SQLiteConnection): Promise<string[]> {
     return tablesInFkOrder(conn)
   }
@@ -43,12 +51,15 @@ export class SchemaOps {
     try {
       await conn.transaction(async tx => {
         for (const table of tables) {
-          await tracker.unwatch(tx, table)
+          await tracker.stopCapturing(tx, table)
         }
+        await ensureTriggerSilenceTable(tx)
+        const silenced = await insertTriggerSilence(tx)
         const reversed = [...tables].reverse()
         for (const table of reversed) {
           await tx.exec(`DELETE FROM "${table}"`)
         }
+        if (silenced) await deleteTriggerSilence(tx)
         await deleteSyncTableStates(tx)
       })
     } finally {

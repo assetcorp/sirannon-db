@@ -4,12 +4,13 @@ import { prepareInsertAppliedChange, setForeignKeysEnabled } from '../../core/sy
 import { SyncError } from '../errors.js'
 import { canonicaliseForChecksum } from '../log.js'
 import type { SyncAck, SyncBatch, SyncComplete } from '../types.js'
-import { IDENTIFIER_RE, isSyncSafeDdl } from './constants.js'
+import { IDENTIFIER_RE } from './constants.js'
 import type { ReplicationEngine } from './engine.js'
 import { handleHistoryAnswer, handleHistoryCopyBatch, recordCopiedHistory } from './history-anchor.js'
 import { isLocalNodeMember, markRepairingBeforeCopy } from './local-membership.js'
 import { reportEngineError } from './report-error.js'
 import { reportSnapshotPosition, SyncRecovery } from './sync-recovery.js'
+import { applySyncSchema, createSyncedTriggers } from './sync-schema.js'
 import { advanceStreamDigest, copiedTables, copyMatchesManifests } from './sync-verification.js'
 
 /**
@@ -21,6 +22,7 @@ import { advanceStreamDigest, copiedTables, copyMatchesManifests } from './sync-
 export class SyncJoiner {
   private catchUpCheckTimer: ReturnType<typeof setInterval> | null = null
   private readonly recovery: SyncRecovery
+  private heldTriggers: string[] = []
 
   constructor(private readonly engine: ReplicationEngine) {
     this.recovery = new SyncRecovery(engine, () => {
@@ -140,17 +142,7 @@ export class SyncJoiner {
           engine.syncState.totalTables = batch.totalTables
         }
         if (batch.schema) {
-          for (const ddl of batch.schema) {
-            if (!isSyncSafeDdl(ddl)) {
-              throw new SyncError(`Unsafe DDL in schema batch: ${ddl}`)
-            }
-          }
-          await setForeignKeysEnabled(engine.writerConn, false)
-          for (const ddl of batch.schema) {
-            let saferDdl = ddl.replace(/^\s*CREATE\s+TABLE\b/i, 'CREATE TABLE IF NOT EXISTS')
-            saferDdl = saferDdl.replace(/^\s*CREATE\s+(UNIQUE\s+)?INDEX\b/i, 'CREATE $1INDEX IF NOT EXISTS')
-            await engine.writerConn.exec(saferDdl)
-          }
+          this.heldTriggers = await applySyncSchema(engine, batch.schema)
         }
 
         await this.sendSyncAck(fromPeerId, {
@@ -174,7 +166,7 @@ export class SyncJoiner {
 
       if (batch.batchIndex === 0 && !engine.syncState.completedTables.includes(batch.table)) {
         engine.syncTableDigests.delete(batch.table)
-        await engine.tracker.unwatch(engine.writerConn, batch.table)
+        await engine.tracker.stopCapturing(engine.writerConn, batch.table)
         await engine.writerConn.exec(`DELETE FROM "${batch.table}"`)
       }
 
@@ -274,6 +266,8 @@ export class SyncJoiner {
         return
       }
       engine.syncTableDigests.clear()
+      await createSyncedTriggers(engine.writerConn, this.heldTriggers)
+      this.heldTriggers = []
 
       await recordCopiedHistory(engine, complete, fromPeerId)
       await engine.log.setLastAppliedSeq(fromPeerId, complete.snapshotSeq)

@@ -2,26 +2,18 @@ import type { SQLiteConnection } from '../../core/driver/types.js'
 import { Transaction } from '../../core/transaction.js'
 import type { ExecuteResult, Params } from '../../core/types.js'
 import { ReplicationError } from '../errors.js'
-import { replicatedSchemaChangeOf } from './schema-statement.js'
+import { type ReplicatedSchemaChange, replicatedSchemaChangeOf } from './schema-statement.js'
 
 /**
- * Holds the DDL callback and the DDL record that {@link ReplicationTransaction} shares with `LocalExecutor` for one
- * transaction.
- *
- * After each DDL statement succeeds, `execute` sets `sawDdl` and awaits
- * `onDdl`, which writes a synthetic `__ddl__` CDC row on the transaction's
- * connection. `onDdl` writes that row inside the open transaction, so that
- * `stampChanges` and `updateColumnVersions` include it and SQLite rolls it back
- * if the caller's callback throws.
- *
- * `droppedTables` lists every table that a `DROP TABLE` statement in the
- * transaction removes. The executor prunes those tables from the change
- * tracker only after the transaction commits.
+ * Holds the call through which {@link ReplicationTransaction} hands each schema change to `LocalExecutor`, which runs
+ * the change and logs it for replicas inside the same transaction, so that SQLite rolls both back if the caller's
+ * callback throws.
  */
 export interface ReplicationTransactionHooks {
-  sawDdl: boolean
-  droppedTables: string[]
-  onDdl(sql: string): Promise<void>
+  runSchemaChange(
+    planned: ReplicatedSchemaChange,
+    execute: (statement: string) => Promise<ExecuteResult>,
+  ): Promise<ExecuteResult>
 }
 
 /**
@@ -29,10 +21,9 @@ export interface ReplicationTransactionHooks {
  *
  * `query` behaves as it does on the base class. `execute` throws a
  * `ReplicationError` for a schema change that replicas cannot replay, before
- * SQLite runs it, and after a schema change on the replication allowlist
- * succeeds it awaits the `onDdl` hook, so that the executor writes the
- * synthetic `__ddl__` CDC row inside the same transaction. `executeBatch`
- * throws a `ReplicationError` for any schema change.
+ * SQLite runs it, and hands every schema change on the replication allowlist to
+ * the `runSchemaChange` hook, which runs it and logs it inside the same
+ * transaction. `executeBatch` throws a `ReplicationError` for any schema change.
  *
  * Because the class extends `Transaction`, it keeps the private
  * `_lastInsertRowId` field that TypeScript compares structurally, so a
@@ -47,16 +38,9 @@ export class ReplicationTransaction extends Transaction {
   }
 
   async execute(sql: string, params?: Params): Promise<ExecuteResult> {
-    const schemaChange = replicatedSchemaChangeOf(sql)
-
-    const result = await super.execute(sql, params)
-
-    if (schemaChange !== null) {
-      this.hooks.sawDdl = true
-      await this.hooks.onDdl(schemaChange)
-    }
-
-    return result
+    const planned = replicatedSchemaChangeOf(sql)
+    if (planned === null) return super.execute(sql, params)
+    return this.hooks.runSchemaChange(planned, statement => super.execute(statement, params))
   }
 
   async executeBatch(sql: string, paramsBatch: Params[]): Promise<ExecuteResult[]> {

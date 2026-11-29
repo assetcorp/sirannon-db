@@ -131,3 +131,60 @@ export function prepareDeleteRowColumnVersions(conn: SQLiteConnection): Promise<
 export function prepareDeleteRowColumnVersionsUpToHlc(conn: SQLiteConnection): Promise<PreparedStatement> {
   return conn.prepare(`DELETE FROM ${COLUMN_VERSIONS_TABLE} WHERE table_name = ? AND row_id = ? AND hlc <= ?`)
 }
+
+/**
+ * Moves every column version of one table to the table's new name, after `ALTER TABLE ... RENAME TO`.
+ *
+ * @param conn - The writer connection, inside the transaction that renames the table.
+ * @param from - The table's name before the rename.
+ * @param to - The table's name after the rename.
+ * @returns A promise that settles once SQLite has moved the rows.
+ * @internal
+ */
+export async function updateColumnVersionsTableName(conn: SQLiteConnection, from: string, to: string): Promise<void> {
+  const stmt = await conn.prepare(`UPDATE ${COLUMN_VERSIONS_TABLE} SET table_name = ? WHERE table_name = ?`)
+  await stmt.run(to, from)
+}
+
+/**
+ * Moves every version of one column to the column's new name, after `ALTER TABLE ... RENAME COLUMN`.
+ *
+ * @param conn - The writer connection, inside the transaction that renames the column.
+ * @param table - The column's table.
+ * @param from - The column's name before the rename.
+ * @param to - The column's name after the rename.
+ * @returns A promise that settles once SQLite has moved the rows.
+ * @internal
+ */
+export async function updateColumnVersionsColumnName(
+  conn: SQLiteConnection,
+  table: string,
+  from: string,
+  to: string,
+): Promise<void> {
+  const stmt = await conn.prepare(
+    `UPDATE ${COLUMN_VERSIONS_TABLE} SET column_name = ? WHERE table_name = ? AND column_name = ? COLLATE NOCASE`,
+  )
+  await stmt.run(to, table, from)
+}
+
+/**
+ * Deletes every version of one column, after `ALTER TABLE ... DROP COLUMN`, so that a later column of the same name
+ * starts without versions.
+ *
+ * @param conn - The writer connection, inside the transaction that drops the column.
+ * @param table - The column's table.
+ * @param column - The dropped column.
+ * @returns A promise that settles once SQLite has deleted the rows.
+ * @internal
+ */
+export async function deleteColumnVersionsOfColumn(
+  conn: SQLiteConnection,
+  table: string,
+  column: string,
+): Promise<void> {
+  const stmt = await conn.prepare(
+    `DELETE FROM ${COLUMN_VERSIONS_TABLE} WHERE table_name = ? AND column_name = ? COLLATE NOCASE`,
+  )
+  await stmt.run(table, column)
+}

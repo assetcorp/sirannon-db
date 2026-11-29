@@ -1,6 +1,7 @@
 import type { SQLiteConnection } from '../driver/types.js'
 import { CHANGES_TABLE, isReservedIdentifier } from '../internal-tables.js'
 import { insertDdlChange, selectMaxChangeSeq, updateChangeStampsAfterSeqSql } from '../system-catalog/index.js'
+import { ApplyScope } from './apply-scope.js'
 import type { BatchApplierOptions } from './batch-applier-options.js'
 import { assertTablesExist, type PlannedGroup, planBatch } from './batch-plan.js'
 import { attributeChangeSeqs } from './change-seqs.js'
@@ -13,8 +14,14 @@ import { REMOTE_ORIGIN_NODE_ID } from './origins.js'
 import type { PkResolver } from './pk.js'
 import { completeStagedPush, recordAppliedSeqs, StagedPushSource, stagePushedChanges } from './push-staging.js'
 import { RowWriter } from './row-writer.js'
+import {
+  receivedSchemaChange,
+  runSchemaChange,
+  type SchemaChangeEffects,
+  undoSchemaChangeEffects,
+} from './schema-change-run.js'
 import type { ApplyResult, ConflictResolver, ReplicationBatch, ReplicationChange } from './types.js'
-import { extractDroppedTable, IDENTIFIER_RE, validateDdlSafety } from './validators.js'
+import { IDENTIFIER_RE } from './validators.js'
 
 interface ApplyTally {
   applied: number
@@ -54,6 +61,7 @@ export interface StagedGroupResult extends ApplyResult {
 export class BatchApplier {
   private readonly rows: RowWriter
   private readonly changesTable: string
+  private readonly scope: ApplyScope
 
   constructor(
     private readonly conn: SQLiteConnection,
@@ -65,6 +73,7 @@ export class BatchApplier {
   ) {
     this.changesTable = options.changesTable ?? CHANGES_TABLE
     this.rows = new RowWriter(pkResolver, this.changesTable)
+    this.scope = new ApplyScope(this.changesTable, options.triggerGuards ?? 'local')
   }
 
   async applyBatch(
@@ -135,62 +144,54 @@ export class BatchApplier {
 
   async applyGroup(options: ApplyGroupOptions): Promise<ApplyResult> {
     const { sourceNodeId, txId, changes, resolver, withinTx } = options
-    const droppedTables: string[] = []
+    const effects: SchemaChangeEffects = { undo: [], droppedTables: [] }
 
-    const result = await this.conn.transaction(async tx => {
-      const seqBefore = await this.selectMaxChangeSeq(tx)
-      if (this.options.beforeApply) {
-        await this.options.beforeApply(tx)
-      }
-      let applied = 0
-      let skipped = 0
-      let conflicts = 0
-
-      const ddlChanges = changes.filter(c => c.operation === 'ddl')
-      const dataChanges = changes.filter(c => c.operation !== 'ddl')
-
-      for (const ddl of ddlChanges) {
-        const ddlSql = ddl.ddlStatement
-        if (!ddlSql || !validateDdlSafety(ddlSql)) {
-          throw new BatchValidationError(`Unsafe or missing DDL statement: ${ddlSql ?? 'none'}`)
+    try {
+      const result = await this.scope.run(this.conn, async tx => {
+        const seqBefore = await this.selectMaxChangeSeq(tx)
+        if (this.options.beforeApply) {
+          await this.options.beforeApply(tx)
         }
-        await tx.exec(ddlSql)
-        if (this.options.appliedSchemaChanges === 'logged') {
-          await insertDdlChange(tx, this.changesTable, {
-            ddlStatement: ddlSql,
-            nodeId: sourceNodeId,
-            txId: ddl.txId,
-            hlc: ddl.hlc,
-          })
+        const tally: ApplyTally = { applied: 0, skipped: 0, conflicts: 0, writtenRows: new Set() }
+        for (const change of changes) {
+          if (change.operation === 'ddl') await this.applySchemaChange(tx, sourceNodeId, change, effects, tally)
+          else await this.applyDataChange(tx, change, resolver, tally)
         }
-        const droppedTable = extractDroppedTable(ddlSql)
-        if (droppedTable !== null) {
-          droppedTables.push(droppedTable)
+
+        await this.stampAppliedEcho(tx, seqBefore, sourceNodeId, txId, changes)
+
+        if (withinTx) {
+          await withinTx(tx)
         }
-        if (this.options.tracker) {
-          await this.options.tracker.refreshAllTriggersUsingConnection(tx)
-        }
-        applied += 1
-      }
 
-      const tally: ApplyTally = { applied, skipped, conflicts, writtenRows: new Set() }
-      for (const change of dataChanges) {
-        await this.applyDataChange(tx, change, resolver, tally)
-      }
-      applied = tally.applied
-      skipped = tally.skipped
-      conflicts = tally.conflicts
+        return { applied: tally.applied, skipped: tally.skipped, conflicts: tally.conflicts }
+      })
+      return { ...result, droppedTables: effects.droppedTables }
+    } catch (err) {
+      undoSchemaChangeEffects(effects)
+      throw err
+    }
+  }
 
-      await this.stampAppliedEcho(tx, seqBefore, sourceNodeId, txId, changes)
-
-      if (withinTx) {
-        await withinTx(tx)
-      }
-
-      return { applied, skipped, conflicts }
-    })
-
-    return { ...result, droppedTables }
+  private async applySchemaChange(
+    tx: SQLiteConnection,
+    sourceNodeId: string,
+    ddl: ReplicationChange,
+    effects: SchemaChangeEffects,
+    tally: ApplyTally,
+  ): Promise<void> {
+    if (!ddl.ddlStatement) throw new BatchValidationError('Unsafe or missing DDL statement: none')
+    const planned = receivedSchemaChange(ddl.ddlStatement)
+    await runSchemaChange(tx, planned, this.options.tracker ?? null, effects, statement => tx.exec(statement))
+    if (this.options.appliedSchemaChanges === 'logged') {
+      await insertDdlChange(tx, this.changesTable, {
+        ddlStatement: ddl.ddlStatement,
+        nodeId: sourceNodeId,
+        txId: ddl.txId,
+        hlc: ddl.hlc,
+      })
+    }
+    tally.applied += 1
   }
 
   /**
@@ -202,7 +203,7 @@ export class BatchApplier {
   async applyStagedGroup(options: ApplyStagedGroupOptions): Promise<StagedGroupResult> {
     const { source, resolver, withinTx } = options
 
-    return this.conn.transaction(async tx => {
+    return this.scope.run(this.conn, async tx => {
       const seqBefore = await this.selectMaxChangeSeq(tx)
       if (this.options.beforeApply) {
         await this.options.beforeApply(tx)

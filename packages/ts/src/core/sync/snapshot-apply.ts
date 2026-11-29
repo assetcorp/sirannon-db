@@ -43,7 +43,7 @@ export async function beginSnapshotLoad(
   await conn.transaction(async tx => {
     await deleteAllStagedChanges(tx)
     for (const table of tables) {
-      await tracker?.unwatch(tx, table)
+      await tracker?.stopCapturing(tx, table)
     }
     const reversed = [...tables].reverse()
     for (const table of reversed) {

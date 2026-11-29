@@ -15,14 +15,14 @@ export const COORDINATOR_SESSION_RENEWAL_FLOOR_MS = 1_000
 export const DEFAULT_WRITE_CONCERN_TIMEOUT_MS = 5_000
 export const DEFAULT_MAX_REPLICA_LAG_MS = 1_000
 export const REPLICA_LAG_CHECK_INTERVAL_MS = 100
-export const SUPPORTED_FEATURE_LEVEL = 2
+export const SUPPORTED_FEATURE_LEVEL = 3
 export const FIRST_PRIMARY_TERM = 1n
 
 export const COORDINATOR_ENDPOINTS_REFUSAL =
   'Coordinator mode takes every member address from the coordinator sessions, so it refuses configured endpoints; set replicationEndpoint and endpoint in the coordinator config instead'
 
 export const SAFE_SQL_PREFIX_RE =
-  /^\s*(INSERT|UPDATE|DELETE|SELECT|CREATE\s+TABLE|ALTER\s+TABLE|DROP\s+TABLE|CREATE\s+(?:UNIQUE\s+)?INDEX|DROP\s+INDEX)\b/i
+  /^\s*(INSERT|UPDATE|DELETE|SELECT|CREATE\s+TABLE|ALTER\s+TABLE|DROP\s+TABLE|CREATE\s+(?:UNIQUE\s+)?INDEX|DROP\s+INDEX|CREATE\s+TRIGGER|DROP\s+TRIGGER|CREATE\s+VIEW|DROP\s+VIEW)\b/i
 
 export const IDENTIFIER_RE = /^[a-zA-Z_][a-zA-Z0-9_]*$/
 

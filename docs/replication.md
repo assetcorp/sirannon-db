@@ -385,11 +385,17 @@ In coordinator mode, Sirannon counts the configured voting data-bearing nodes in
 
 ### Does it replicate schema changes?
 
-Yes, Sirannon replicates the schema changes on its safety allowlist, which holds `CREATE TABLE`, `ALTER TABLE ... ADD COLUMN`, `DROP TABLE`, `CREATE INDEX`, `CREATE UNIQUE INDEX`, and `DROP INDEX`. It rejects a DDL statement that contains several statements, `AS SELECT`, `ATTACH`, extension loading, or another unsafe pattern. The primary refuses every other schema change, such as a view, a trigger, or a rename, with `REPLICATION_ERROR` before it runs the statement, so every replica keeps the same schema as the primary.
+Yes. Sirannon replicates `CREATE TABLE`, `DROP TABLE`, `ALTER TABLE` with `ADD COLUMN`, `RENAME TO`, `RENAME COLUMN`, or `DROP COLUMN`, `CREATE INDEX`, `CREATE UNIQUE INDEX`, `DROP INDEX`, `CREATE TRIGGER`, `DROP TRIGGER`, `CREATE VIEW`, and `DROP VIEW`. Before it runs the statement, the primary refuses a string that holds a second statement, `CREATE TABLE ... AS SELECT`, extension loading, and the file and blob functions with `REPLICATION_ERROR`. It refuses a temporary object or a reserved `_sirannon` or `sqlite_` name with `FORBIDDEN_SQL`, so that every replica keeps the same schema as the primary. Change capture follows a renamed table, a renamed column, and a dropped column, so the writes after the change keep replicating.
+
+In a coordinator group, the primary accepts triggers, views, renames, and column drops only once an operator raises the group's feature level to 3, and the coordinator raises it only when every member runs a release that replays them. A static-mode group has no feature level, so upgrade the replicas before the primary: a replica on an older release refuses the batch that carries such a change and applies nothing more from that primary until you upgrade it.
+
+### Does a trigger run twice when its rows replicate?
+
+No. A trigger runs on the node that takes the write. When every table that a trigger writes to is watched, the rows that it writes reach each replica as changes, so a replica silences the trigger while it applies changes and while it loads a first copy. Sirannon stores such a trigger with an extra `WHEN` condition that reads `_sirannon_trigger_silence`, and every node stores the same statement. When every table that a trigger writes to is unwatched, such as a search index that the trigger keeps in step, its rows never travel, so every node runs the trigger on each change that it applies. The primary refuses a trigger that writes to both kinds with `REPLICATION_ERROR`, and the change tracker refuses, with `CDC_ERROR`, a watch or an unwatch that would leave a trigger writing to both kinds. After a failover, the new primary runs its triggers for every write that it takes.
 
 ### What happens with foreign keys and unique constraints?
 
-SQLite enforces the constraints on each node, so every replicated change must satisfy them there. Because one primary serialises the writes, two concurrent writes can't conflict on a unique key in normal operation. During first sync, the source sends the tables in foreign-key order. A joining node turns foreign keys off while it wipes its tables and copies the new data, and it turns them back on once the copy completes.
+SQLite enforces the constraints on each node, so every replicated change must satisfy them there. Because one primary serialises the writes, two concurrent writes can't conflict on a unique key in normal operation. A replica checks foreign keys when each applied transaction commits, because the row that a trigger writes into a child table can come before its parent row within one transaction. During first sync, the source sends the tables in foreign-key order. A joining node turns foreign keys off while it wipes its tables and copies the new data, and it turns them back on once the copy completes.
 
 ### Is Sirannon local-first or multi-writer today?
 

@@ -7,6 +7,7 @@ import { IDENTIFIER_RE } from './constants.js'
 import { encryptionRequired, refusePlaintextPeer, withholdsDataFrom } from './encryption-refusal.js'
 import type { ReplicationEngine } from './engine.js'
 import type { ActiveSyncSession, SyncAckWaiter } from './internal-types.js'
+import { groupReplaysSchemaObjects } from './schema-statement.js'
 import { advanceStreamDigest } from './sync-verification.js'
 import { answerSyncFromHistory, ensurePrimaryTermStart, selectCopyHistoryPoint } from './term-history.js'
 
@@ -266,6 +267,7 @@ export class SyncServer {
   private async serveSyncSession(session: ActiveSyncSession): Promise<void> {
     const engine = this.engine
     const schemaDdl = await engine.log.dumpSchema(session.readConn)
+    if (groupReplaysSchemaObjects(engine)) schemaDdl.push(...(await engine.log.dumpViewsAndTriggers(session.readConn)))
     const schemaChecksum = createHash('sha256').update(canonicaliseForChecksum(schemaDdl)).digest('hex')
 
     const schemaAck = await this.sendSyncBatchAndWaitForAck(session.joinerNodeId, {

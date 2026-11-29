@@ -41,6 +41,7 @@ export {
 export {
   deleteColumnVersions,
   deleteColumnVersionsAfterHlc,
+  deleteColumnVersionsOfColumn,
   ensureColumnVersionsTable,
   prepareDeleteRowColumnVersions,
   prepareDeleteRowColumnVersionsUpToHlc,
@@ -48,6 +49,8 @@ export {
   prepareUpsertNewerColumnVersion,
   selectMaxColumnVersionHlc,
   selectMaxColumnVersionHlcForRow,
+  updateColumnVersionsColumnName,
+  updateColumnVersionsTableName,
 } from './column-versions-table.js'
 export { assertSafeIdentifier, ensureColumn, tableColumns } from './columns.js'
 export {
@@ -121,6 +124,12 @@ export {
   selectRolledBackChanges,
 } from './rolled-back-changes-table.js'
 export {
+  type SchemaRoutineRow,
+  selectSchemaVersion,
+  selectUserTriggers,
+  selectUserViewsAndTriggers,
+} from './schema-objects.js'
+export {
   type ForeignKeyViolationRow,
   foreignKeysEnabled,
   foreignKeyViolations,
@@ -178,3 +187,4 @@ export {
   upsertSyncMeta,
   upsertSyncTableStatus,
 } from './sync-state-table.js'
+export { deleteTriggerSilence, ensureTriggerSilenceTable, insertTriggerSilence } from './trigger-silence-table.js'

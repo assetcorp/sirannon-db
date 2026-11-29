@@ -185,6 +185,7 @@ export class ReplicationEngine extends EventEmitter {
     this.log = new ReplicationLog(writerConn, this.nodeId, this.hlc, {
       tracker: this.tracker,
       appliedSchemaChanges: config.coordinator ? 'logged' : 'unlogged',
+      triggerGuards: 'received',
     })
     this.defaultResolver = config.defaultConflictResolver ?? new LWWResolver()
     const settings = engineSettings(config)

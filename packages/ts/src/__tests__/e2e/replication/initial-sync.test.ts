@@ -396,9 +396,12 @@ describe('the first copy that a joining replica takes from a peer that holds the
       /^Unsafe DDL in schema batch: CREATE TABLE stolen AS SELECT/,
     ],
     [
-      'a schema statement that creates a trigger',
+      'a schema statement that hides a second statement after a trigger body',
       requestId => [
-        schemaBatch(requestId, [ORDERS_SCHEMA, 'CREATE TRIGGER planted AFTER INSERT ON orders BEGIN SELECT 1; END']),
+        schemaBatch(requestId, [
+          ORDERS_SCHEMA,
+          'CREATE TRIGGER planted AFTER INSERT ON orders BEGIN SELECT 1; END; DROP TABLE orders',
+        ]),
       ],
       /^Unsafe DDL in schema batch: CREATE TRIGGER/,
     ],

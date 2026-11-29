@@ -1,15 +1,6 @@
 import { describe, expect, it } from 'vitest'
 import type { ChangeEvent } from '../../../core/query-types.js'
-import {
-  caughtUp,
-  columnNames,
-  errorsOf,
-  eventually,
-  indexNames,
-  readRows,
-  tableNames,
-  tableRows,
-} from '../lib/replication-scene.js'
+import { caughtUp, columnNames, errorsOf, eventually, indexNames, tableRows } from '../lib/replication-scene.js'
 import { converged, PRIMARY, REPLICA, ready, sceneForEachTest } from './harness.js'
 
 const handle = sceneForEachTest()
@@ -158,34 +149,5 @@ describe('schema changes on a replicating primary', () => {
     expect(columnNames(replica.dbPath, 'notes')).toEqual(['id', 'body', 'mood'])
     expect(tableRows(replica.dbPath, 'notes')).toEqual([])
     expect(errorsOf(replica)).toEqual([])
-  })
-
-  it('refuse on the primary, before it commits, every schema change that replicas cannot replay, and keep the replica level', async () => {
-    const { primary, replica } = await inventoryPair()
-    await primary.engine.execute("INSERT INTO inventory (id, sku) VALUES (1, 'sku-001')")
-
-    const statements = [
-      'CREATE VIEW cheap AS SELECT * FROM inventory',
-      'CREATE TRIGGER audit AFTER INSERT ON inventory BEGIN SELECT 1; END',
-      'CREATE TABLE inventory_copy AS SELECT * FROM inventory',
-      'ALTER TABLE inventory RENAME COLUMN sku TO code',
-      'ALTER TABLE inventory RENAME TO stock',
-    ]
-    const outcomes = []
-    for (const sql of statements) outcomes.push(await primary.engine.execute(sql).catch((error: unknown) => error))
-    await primary.engine.execute("INSERT INTO inventory (id, sku) VALUES (2, 'sku-002')")
-
-    for (const outcome of outcomes) expect(outcome).toBeInstanceOf(Error)
-    expect(tableNames(primary.dbPath)).toEqual(['inventory'])
-    await converged(primary, [replica], 'inventory', [
-      { id: 1, sku: 'sku-001' },
-      { id: 2, sku: 'sku-002' },
-    ])
-    expect(
-      readRows(
-        replica.dbPath,
-        "SELECT count(*) AS n FROM sqlite_master WHERE type IN ('view', 'trigger') AND name IN ('cheap', 'audit')",
-      ),
-    ).toEqual([{ n: 0 }])
   })
 })

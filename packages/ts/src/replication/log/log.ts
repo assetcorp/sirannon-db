@@ -131,6 +131,10 @@ export class ReplicationLog {
     return this.schema.dumpSchema(conn, excludePrefix)
   }
 
+  dumpViewsAndTriggers(conn: SQLiteConnection): Promise<string[]> {
+    return this.schema.dumpViewsAndTriggers(conn)
+  }
+
   getTablesInFkOrder(conn: SQLiteConnection): Promise<string[]> {
     return this.schema.getTablesInFkOrder(conn)
   }

@@ -12,6 +12,7 @@ export const STAGED_CHANGES_TABLE = '_sirannon_staged_changes'
 export const STAGED_PUSH_CHANGES_TABLE = '_sirannon_staged_push_changes'
 export const REPLACED_ROWS_TABLE = '_sirannon_replaced_rows'
 export const ROLLED_BACK_CHANGES_TABLE = '_sirannon_rolled_back_changes'
+export const TRIGGER_SILENCE_TABLE = '_sirannon_trigger_silence'
 
 export const CDC_TRIGGER_PREFIX = '_sirannon_trg_'
 export const LIVE_PROBE_TABLE_PREFIX = '_sirannon_live_probe_'

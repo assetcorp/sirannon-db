@@ -1,5 +1,6 @@
 import type { ChangeTracker } from '../cdc/change-tracker.js'
 import type { SQLiteConnection } from '../driver/types.js'
+import type { TriggerGuardSource } from './apply-scope.js'
 
 /**
  * States whether a node records each schema change that it applies from a peer in its change log. A node in a
@@ -24,4 +25,6 @@ export interface BatchApplierOptions {
   beforeApply?: (tx: SQLiteConnection) => Promise<void>
   /** Names whether the applier records each applied schema change in the change log, which defaults to `'unlogged'`. */
   appliedSchemaChanges?: AppliedSchemaChanges
+  /** Says who decides each trigger's guard, which defaults to `'local'`; a replication replica uses `'received'`. */
+  triggerGuards?: TriggerGuardSource
 }

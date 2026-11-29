@@ -13,17 +13,17 @@ import {
   selectTableExists,
 } from '../system-catalog/index.js'
 import type { ChangeEvent } from '../types.js'
-import { type CaptureShape, readCaptureShape, sameCaptureShape } from './capture-shape.js'
+import { assertCaptureIdentifier, type CaptureShape, readCaptureShape, sameCaptureShape } from './capture-shape.js'
 import { pollChanges, readSinceTables } from './change-log-reader.js'
 import { PruneBoundaries, type PruneBoundarySource, seqBoundFor } from './prune-boundaries.js'
 import { StatementCache } from './statement-cache.js'
+import { triggerMixedByWatchChange } from './trigger-guards.js'
 import { cdcTriggersMatch, dropCdcTriggers, installCdcTriggers } from './trigger-sql.js'
 import type { ChangeTrackerOptions, WatchedTableInfo } from './types.js'
 
 /** How long the change log keeps a change when the tracker's options set no retention, which is one hour. @internal */
 export const DEFAULT_CHANGE_LOG_RETENTION_MS = 3_600_000
 const DEFAULT_POLL_BATCH_SIZE = 1000
-const IDENTIFIER_RE = /^[a-zA-Z_][a-zA-Z0-9_]*$/
 
 /**
  * Records every insert, update, and delete on each table that you watch as a row in the change log, so that subscribers and replication can consume the changes in order.
@@ -52,7 +52,7 @@ export class ChangeTracker {
     this.changesTable = options?.changesTable ?? CHANGES_TABLE
     this.pollBatchSize = options?.pollBatchSize ?? DEFAULT_POLL_BATCH_SIZE
 
-    this.assertIdentifier(this.changesTable, 'changes table name')
+    assertCaptureIdentifier(this.changesTable, 'changes table name')
   }
 
   /**
@@ -70,7 +70,7 @@ export class ChangeTracker {
   }
 
   private async watchNow(conn: SQLiteConnection, requested: string): Promise<void> {
-    this.assertIdentifier(requested, 'table name')
+    assertCaptureIdentifier(requested, 'table name')
     if (isReservedIdentifier(requested)) {
       throw new ForbiddenSqlError(`Table '${requested}' is reserved for Sirannon and cannot be watched`)
     }
@@ -80,12 +80,14 @@ export class ChangeTracker {
     if (table === null) {
       throw new CDCError(`Table '${requested}' does not exist or is not an ordinary table`)
     }
-    this.assertIdentifier(table, 'table name')
+    assertCaptureIdentifier(table, 'table name')
 
     const shape = await this.readShape(conn, table)
     if (shape.columns.length === 0) {
       throw new CDCError(`Table '${table}' does not exist or has no columns`)
     }
+    const mixed = await triggerMixedByWatchChange(conn, this.changesTable, table, true)
+    if (mixed !== null) throw new CDCError(mixed)
 
     const existing = this.watched.get(table)
     if (existing && sameCaptureShape(existing.shape, shape)) {
@@ -108,13 +110,55 @@ export class ChangeTracker {
    */
   async unwatch(conn: SQLiteConnection, table: string): Promise<void> {
     const watched = this.watchedTableNamed(table)
-    if (watched === undefined) {
-      return
-    }
+    if (watched === undefined) return
+    const mixed = await triggerMixedByWatchChange(conn, this.changesTable, watched, false)
+    if (mixed !== null) throw new CDCError(mixed)
+    await this.stopCapturing(conn, watched)
+  }
 
+  /**
+   * Drops a table's change-capture triggers and removes it from the watched set, as {@link ChangeTracker.unwatch} does,
+   * for a caller that reloads the table's rows and watches it again afterwards.
+   *
+   * @param conn - The writer connection on which the tracker drops the triggers.
+   * @param table - The name of the table, in any letter case.
+   * @internal
+   */
+  async stopCapturing(conn: SQLiteConnection, table: string): Promise<void> {
+    const watched = this.watchedTableNamed(table)
+    if (watched === undefined) return
     await dropCdcTriggers(conn, watched)
     await deleteReplacedRowsOfTable(conn, watched)
     this.markUnwatched(watched)
+  }
+
+  /**
+   * Moves a watched table's change capture to its new name after `ALTER TABLE ... RENAME TO`, inside the transaction
+   * that renamed it, so that every later write to the table records the new name.
+   *
+   * @param conn - The writer connection, inside the transaction that renamed the table.
+   * @param from - The table's name before the rename, in any letter case.
+   * @param to - The table's name after the rename.
+   * @returns The call that restores the tracker's record of the old name, which the caller makes when the transaction
+   * rolls back, or `null` when the tracker watched no table of the old name.
+   * @internal
+   */
+  async followRename(conn: SQLiteConnection, from: string, to: string): Promise<(() => void) | null> {
+    const watched = this.watchedTableNamed(from)
+    const previous = watched === undefined ? undefined : this.watched.get(watched)
+    if (watched === undefined || previous === undefined) return null
+    await dropCdcTriggers(conn, watched)
+    await deleteReplacedRowsOfTable(conn, watched)
+    const stored = (await selectOrdinaryTableName(conn, to)) ?? to
+    assertCaptureIdentifier(stored, 'table name')
+    const shape = await this.readShape(conn, stored)
+    await installCdcTriggers(conn, this.changesTable, stored, shape)
+    this.markUnwatched(watched)
+    this.markWatched(stored, shape)
+    return () => {
+      this.markUnwatched(stored)
+      this.markWatched(watched, previous.shape)
+    }
   }
 
   /**
@@ -140,7 +184,7 @@ export class ChangeTracker {
    * @internal
    */
   async adoptTable(conn: SQLiteConnection, table: string): Promise<CaptureShape> {
-    this.assertIdentifier(table, 'table name')
+    assertCaptureIdentifier(table, 'table name')
     const shape = await this.readShape(conn, table)
     if (shape.columns.length > 0) this.markWatched(table, shape)
     return shape
@@ -206,15 +250,8 @@ export class ChangeTracker {
 
   /** @internal */
   async poll(conn: SQLiteConnection): Promise<ChangeEvent[]> {
-    if (!this.changesTableReady) {
-      await this.detectChangesTable(conn)
-      if (!this.changesTableReady) {
-        return []
-      }
-    }
-
+    if (!(await this.changeLogReady(conn))) return []
     const result = await pollChanges(conn, this.stmtCache, this.changesTable, this.lastSeq, this.pollBatchSize)
-
     if (result === null) {
       this.lastPollAtTxBoundary = true
       return []
@@ -249,12 +286,7 @@ export class ChangeTracker {
     limit: number,
   ): Promise<ChangeEvent[]> {
     if (tables.length === 0) return []
-    if (!this.changesTableReady) {
-      await this.detectChangesTable(conn)
-      if (!this.changesTableReady) {
-        return []
-      }
-    }
+    if (!(await this.changeLogReady(conn))) return []
 
     const stored = tables.map(table => this.watchedTableNamed(table) ?? table)
     return readSinceTables(conn, this.stmtCache, this.changesTable, stored, afterSeq, upToSeq, limit)
@@ -266,45 +298,26 @@ export class ChangeTracker {
    * @internal
    */
   async getMinSeq(conn: SQLiteConnection): Promise<bigint | null> {
-    if (!this.changesTableReady) {
-      await this.detectChangesTable(conn)
-      if (!this.changesTableReady) {
-        return null
-      }
-    }
+    if (!(await this.changeLogReady(conn))) return null
 
     const stmt = await this.stmtCache.get(conn, 'min_seq', selectMinChangeSeqSql(this.changesTable))
     const row = (await stmt.get()) as { seq?: unknown } | undefined
     const seq = row?.seq
-    if (seq === undefined || seq === null) {
-      return null
-    }
+    if (seq === undefined || seq === null) return null
     return typeof seq === 'bigint' ? seq : BigInt(String(seq))
   }
 
   /** @internal */
   async advanceToLatest(conn: SQLiteConnection): Promise<void> {
-    if (!this.changesTableReady) {
-      await this.detectChangesTable(conn)
-      if (!this.changesTableReady) {
-        return
-      }
-    }
+    if (!(await this.changeLogReady(conn))) return
 
     const latestSeq = await selectMaxChangeSeq(conn, this.changesTable)
-    if (latestSeq > this.lastSeq) {
-      this.lastSeq = latestSeq
-    }
+    if (latestSeq > this.lastSeq) this.lastSeq = latestSeq
   }
 
   /** @internal */
   async cleanup(conn: SQLiteConnection): Promise<number> {
-    if (!this.changesTableReady) {
-      await this.detectChangesTable(conn)
-      if (!this.changesTableReady) {
-        return 0
-      }
-    }
+    if (!(await this.changeLogReady(conn))) return 0
 
     const cutoff = Date.now() / 1000 - this.retentionMs / 1000
     const seqBound = this.computeSeqBound()
@@ -340,9 +353,7 @@ export class ChangeTracker {
 
   /** @internal */
   get watchedTables(): ReadonlySet<string> {
-    if (!this.watchedTablesCache) {
-      this.watchedTablesCache = new Set(this.watched.keys())
-    }
+    this.watchedTablesCache ??= new Set(this.watched.keys())
     return this.watchedTablesCache
   }
 
@@ -350,25 +361,15 @@ export class ChangeTracker {
     return seqBoundFor(this.pruneBoundaries.lowest(), this.lastSeq)
   }
 
-  private assertIdentifier(name: string, label: string): void {
-    if (!IDENTIFIER_RE.test(name)) {
-      throw new CDCError(
-        `Invalid ${label} '${name}': must contain only letters, digits, and underscores, and start with a letter or underscore`,
-      )
-    }
-  }
-
-  private async detectChangesTable(conn: SQLiteConnection): Promise<void> {
-    if (await selectTableExists(conn, this.changesTable)) {
+  private async changeLogReady(conn: SQLiteConnection): Promise<boolean> {
+    if (!this.changesTableReady && (await selectTableExists(conn, this.changesTable))) {
       this.changesTableReady = true
     }
+    return this.changesTableReady
   }
 
   private async ensureChangesTable(conn: SQLiteConnection): Promise<void> {
-    if (this.changesTableEnsured) {
-      return
-    }
-
+    if (this.changesTableEnsured) return
     await ensureChangesTable(conn, this.changesTable)
     await ensureReplacedRowsTable(conn)
     this.changesTableEnsured = true
@@ -378,7 +379,7 @@ export class ChangeTracker {
   private async readShape(conn: SQLiteConnection, table: string): Promise<CaptureShape> {
     const shape = await readCaptureShape(conn, table)
     for (const col of shape.columns) {
-      this.assertIdentifier(col, `column name in table '${table}'`)
+      assertCaptureIdentifier(col, `column name in table '${table}'`)
     }
     return shape
   }

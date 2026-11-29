@@ -1,21 +1,20 @@
 import { randomUUID } from 'node:crypto'
 import { type RowCounts, rowCountsOf } from '../../core/driver/row-counts.js'
-import { CHANGES_TABLE } from '../../core/internal-tables.js'
 import { batchWriteOutcome, failedStatementOutcome, writeOutcome } from '../../core/metrics/outcomes.js'
 import { StatementRecorder } from '../../core/metrics/statement-recorder.js'
 import { execute, withoutRowCounts } from '../../core/query-executor.js'
-import { insertDdlChange } from '../../core/system-catalog/index.js'
 import type { StatementMeter, Transaction } from '../../core/transaction.js'
 import type { ExecuteResult, Params, QueryOptions, WriteConcern } from '../../core/types.js'
 import { runWriterTransaction } from '../../core/writer-transaction.js'
 import { ReplicationError } from '../errors.js'
 import type { ForwardedTransactionResult } from '../types.js'
-import { extractDroppedTable, SAFE_SQL_PREFIX_RE } from './constants.js'
+import { SAFE_SQL_PREFIX_RE } from './constants.js'
 import { resolveWriteConcern } from './coordinator-authority.js'
 import type { ReplicationEngine } from './engine.js'
 import { noteAssignedSeq } from './in-sync-lag.js'
+import { PrimarySchemaWrite, PrimaryTriggerGuards } from './primary-schema.js'
 import { ReplicationTransaction, type ReplicationTransactionHooks } from './replication-transaction.js'
-import { replicatedSchemaChangeOf } from './schema-statement.js'
+import { assertGroupReplaysSchemaChange, replicatedSchemaChangeOf } from './schema-statement.js'
 import { refreshTriggersAfterDdl } from './trigger-refresh.js'
 import { waitForWriteConcern } from './write-concern.js'
 
@@ -38,6 +37,7 @@ export class LocalExecutor {
    * the caller that started the failed transaction still receives its error.
    */
   private transactionQueue: Promise<unknown> = Promise.resolve()
+  private readonly triggerGuards = new PrimaryTriggerGuards()
 
   constructor(private readonly engine: ReplicationEngine) {}
 
@@ -49,48 +49,39 @@ export class LocalExecutor {
 
   private async executeOneLocally(sql: string, params?: Params, options?: QueryOptions): Promise<ExecuteResult> {
     const engine = this.engine
-    const schemaChange = replicatedSchemaChangeOf(sql)
-    const isDdl = schemaChange !== null
+    const planned = replicatedSchemaChangeOf(sql)
+    if (planned !== null) assertGroupReplaysSchemaChange(engine, planned.change)
     const txId = randomUUID()
-    const droppedTable = isDdl ? extractDroppedTable(schemaChange) : null
+    const write = new PrimarySchemaWrite(engine, this.triggerGuards, txId)
 
     let countsBeforeCommit: RowCounts | undefined
-    const result = await engine.database.observer.track(
-      sql,
-      () =>
-        runWriterTransaction(engine.writerConn, async tx => {
-          const seqBefore = await engine.log.getLocalSeq()
+    const result = await this.committing(write, () =>
+      engine.database.observer.track(
+        sql,
+        () =>
+          runWriterTransaction(engine.writerConn, async tx => {
+            const seqBefore = await engine.log.getLocalSeq()
+            await write.begin(tx)
 
-          const r = await execute(tx, sql, params)
-          countsBeforeCommit = rowCountsOf(r)
+            const r =
+              planned === null
+                ? await execute(tx, sql, params)
+                : await write.run(tx, planned, (statement, trusted) => execute(tx, statement, params, trusted))
+            countsBeforeCommit = rowCountsOf(r)
 
-          if (isDdl) {
-            await insertDdlChange(tx, CHANGES_TABLE, {
-              ddlStatement: schemaChange,
-              nodeId: engine.nodeId,
-              txId,
-              hlc: engine.hlc.now(),
-            })
-          } else {
             await engine.log.stampChanges(tx, seqBefore, txId)
             await engine.log.updateColumnVersions(tx, seqBefore)
-          }
-
-          return r
-        }),
-      writeOutcome,
-      error => countsBeforeCommit ?? failedStatementOutcome(error),
+            await write.end(tx)
+            return r
+          }),
+        writeOutcome,
+        error => countsBeforeCommit ?? failedStatementOutcome(error),
+      ),
     )
 
     const newSeq = await engine.log.getLocalSeq()
     noteAssignedSeq(engine, newSeq)
-
-    if (isDdl) {
-      if (droppedTable !== null && engine.tracker) {
-        await engine.tracker.pruneDroppedTables(engine.writerConn, [droppedTable])
-      }
-      await refreshTriggersAfterDdl(engine)
-    }
+    await this.afterSchemaChanges(write)
 
     const writeConcern = resolveWriteConcern(engine, options?.writeConcern)
     if (writeConcern) {
@@ -180,50 +171,54 @@ export class LocalExecutor {
     const engine = this.engine
     const results: ExecuteResult[] = []
     const txId = randomUUID()
-    let sawDdl = false
-    const droppedTables: string[] = []
+    const write = new PrimarySchemaWrite(engine, this.triggerGuards, txId)
 
-    await runWriterTransaction(engine.writerConn, async tx => {
-      const seqBefore = await engine.log.getLocalSeq()
+    await this.committing(write, () =>
+      runWriterTransaction(engine.writerConn, async tx => {
+        const seqBefore = await engine.log.getLocalSeq()
+        await write.begin(tx)
 
-      for (const { sql, params } of statements) {
-        const schemaChange = replicatedSchemaChangeOf(sql)
-
-        results.push(await meter.track(sql, () => execute(tx, sql, params), writeOutcome, failedStatementOutcome))
-
-        if (schemaChange !== null) {
-          sawDdl = true
-          const droppedTable = extractDroppedTable(schemaChange)
-          if (droppedTable !== null) {
-            droppedTables.push(droppedTable)
-          }
-          await insertDdlChange(tx, CHANGES_TABLE, {
-            ddlStatement: schemaChange,
-            nodeId: engine.nodeId,
-            txId,
-            hlc: engine.hlc.now(),
-          })
-          if (engine.tracker) {
-            await engine.tracker.refreshAllTriggersUsingConnection(tx)
-          }
+        for (const { sql, params } of statements) {
+          const planned = replicatedSchemaChangeOf(sql)
+          const run =
+            planned === null
+              ? () => execute(tx, sql, params)
+              : () => write.run(tx, planned, (statement, trusted) => execute(tx, statement, params, trusted))
+          results.push(await meter.track(sql, run, writeOutcome, failedStatementOutcome))
         }
-      }
 
-      await engine.log.stampChanges(tx, seqBefore, txId)
-      await engine.log.updateColumnVersions(tx, seqBefore)
-    })
+        await engine.log.stampChanges(tx, seqBefore, txId)
+        await engine.log.updateColumnVersions(tx, seqBefore)
+        await write.end(tx)
+      }),
+    )
 
     const newSeq = await engine.log.getLocalSeq()
     noteAssignedSeq(engine, newSeq)
-
-    if (sawDdl) {
-      if (droppedTables.length > 0 && engine.tracker) {
-        await engine.tracker.pruneDroppedTables(engine.writerConn, droppedTables)
-      }
-      await refreshTriggersAfterDdl(engine)
-    }
+    await this.afterSchemaChanges(write)
 
     return { results, newSeq }
+  }
+
+  private async committing<T>(write: PrimarySchemaWrite, transaction: () => Promise<T>): Promise<T> {
+    let result: T
+    try {
+      result = await transaction()
+    } catch (err) {
+      write.rolledBack()
+      throw err
+    }
+    write.committed()
+    return result
+  }
+
+  private async afterSchemaChanges(write: PrimarySchemaWrite): Promise<void> {
+    if (!write.sawSchemaChange) return
+    const tracker = this.engine.tracker
+    if (write.effects.droppedTables.length > 0 && tracker) {
+      await tracker.pruneDroppedTables(this.engine.writerConn, write.effects.droppedTables)
+    }
+    await refreshTriggersAfterDdl(this.engine)
   }
 
   async executeTransactionLocally<T>(fn: (tx: Transaction) => Promise<T>, options?: QueryOptions): Promise<T> {
@@ -238,57 +233,37 @@ export class LocalExecutor {
   private async runTransaction<T>(fn: (tx: Transaction) => Promise<T>, options?: QueryOptions): Promise<T> {
     const engine = this.engine
     const txId = randomUUID()
+    const write = new PrimarySchemaWrite(engine, this.triggerGuards, txId)
 
-    const hooks: ReplicationTransactionHooks = {
-      sawDdl: false,
-      droppedTables: [],
-      onDdl: () => {
-        throw new ReplicationError('Internal error: DDL hook invoked outside an active transaction')
-      },
-    }
+    const userResult = await this.committing(write, () =>
+      runWriterTransaction(engine.writerConn, async tx => {
+        const seqBefore = await engine.log.getLocalSeq()
+        await write.begin(tx)
 
-    const userResult = await runWriterTransaction(engine.writerConn, async tx => {
-      const seqBefore = await engine.log.getLocalSeq()
-
-      hooks.onDdl = async (sql: string) => {
-        const droppedTable = extractDroppedTable(sql)
-        if (droppedTable !== null) {
-          hooks.droppedTables.push(droppedTable)
+        const hooks: ReplicationTransactionHooks = {
+          runSchemaChange: (planned, executeStatement) =>
+            write.run(tx, planned, (statement, trusted) =>
+              trusted ? execute(tx, statement, undefined, true).then(withoutRowCounts) : executeStatement(statement),
+            ),
         }
-        await insertDdlChange(tx, CHANGES_TABLE, {
-          ddlStatement: sql,
-          nodeId: engine.nodeId,
-          txId,
-          hlc: engine.hlc.now(),
-        })
-        if (engine.tracker) {
-          await engine.tracker.refreshAllTriggersUsingConnection(tx)
+        const replicationTx = new ReplicationTransaction(tx, hooks).withMeter(engine.database.observer.meter)
+        let result: T
+        try {
+          result = await fn(replicationTx)
+        } finally {
+          replicationTx.end()
         }
-      }
 
-      const replicationTx = new ReplicationTransaction(tx, hooks).withMeter(engine.database.observer.meter)
-      let result: T
-      try {
-        result = await fn(replicationTx)
-      } finally {
-        replicationTx.end()
-      }
-
-      await engine.log.stampChanges(tx, seqBefore, txId)
-      await engine.log.updateColumnVersions(tx, seqBefore)
-
-      return result
-    })
+        await engine.log.stampChanges(tx, seqBefore, txId)
+        await engine.log.updateColumnVersions(tx, seqBefore)
+        await write.end(tx)
+        return result
+      }),
+    )
 
     const newSeq = await engine.log.getLocalSeq()
     noteAssignedSeq(engine, newSeq)
-
-    if (hooks.sawDdl) {
-      if (hooks.droppedTables.length > 0 && engine.tracker) {
-        await engine.tracker.pruneDroppedTables(engine.writerConn, hooks.droppedTables)
-      }
-      await refreshTriggersAfterDdl(engine)
-    }
+    await this.afterSchemaChanges(write)
 
     const writeConcern = resolveWriteConcern(engine, options?.writeConcern)
     if (writeConcern) {

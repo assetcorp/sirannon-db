@@ -657,6 +657,8 @@ export class ReplicationLog {
         isLast: boolean;
     }>;
     // (undocumented)
+    dumpViewsAndTriggers(conn: SQLiteConnection): Promise<string[]>;
+    // (undocumented)
     ensureReplicationTables(): Promise<void>;
     // (undocumented)
     generateManifest(conn: SQLiteConnection, table: string): Promise<SyncTableManifest>;

@@ -18,6 +18,24 @@ import { parseIndexDefinition } from './index-definition.js'
 
 const ROWID_COLUMN = -1
 const EXPRESSION_COLUMN = -2
+const CAPTURE_IDENTIFIER_RE = /^[a-zA-Z_][a-zA-Z0-9_]*$/
+
+/**
+ * Checks that a name can appear in change-capture trigger SQL, which holds table and column names without escaping.
+ *
+ * @param name - The table or column name.
+ * @param label - What the name is, as the error message states it.
+ * @throws {@link CDCError} when the name holds anything other than ASCII letters, digits, and underscores, or starts
+ * with a digit.
+ * @internal
+ */
+export function assertCaptureIdentifier(name: string, label: string): void {
+  if (!CAPTURE_IDENTIFIER_RE.test(name)) {
+    throw new CDCError(
+      `Invalid ${label} '${name}': must contain only letters, digits, and underscores, and start with a letter or underscore`,
+    )
+  }
+}
 
 /**
  * Names one part of a unique key: a column, or an expression over the columns of the row, with the collation that the key compares it with.

@@ -1,7 +1,7 @@
 import type { SQLiteConnection } from '../driver/types.js'
 import { CDC_TRIGGER_PREFIX, REPLACED_ROWS_TABLE } from '../internal-tables.js'
 import { escId } from '../sql-identifiers.js'
-import { selectTriggerSql } from '../system-catalog/index.js'
+import { selectTriggerSql, selectUserViewsAndTriggers } from '../system-catalog/index.js'
 import type { CaptureShape } from './capture-shape.js'
 import {
   type ConflictSql,
@@ -305,6 +305,21 @@ export async function dropMainSchemaTriggers(conn: SQLiteConnection): Promise<st
   ).all()) as { name: string; sql: string }[]
   for (const trigger of triggers) await conn.exec(`DROP TRIGGER main."${escId(trigger.name)}"`)
   return triggers.map(trigger => trigger.sql)
+}
+
+/**
+ * Drops every view and trigger of the main schema that the application created, so that a full copy loads its rows
+ * with no trigger of the database in place and then creates the source's views and triggers.
+ *
+ * @param conn - The joining node's writer connection.
+ * @returns A promise that settles once every such view and trigger is gone.
+ * @internal
+ */
+export async function dropUserViewsAndTriggers(conn: SQLiteConnection): Promise<void> {
+  for (const routine of await selectUserViewsAndTriggers(conn)) {
+    const kind = routine.type === 'view' ? 'VIEW' : 'TRIGGER'
+    await conn.exec(`DROP ${kind} IF EXISTS main."${escId(routine.name)}"`)
+  }
 }
 
 /**

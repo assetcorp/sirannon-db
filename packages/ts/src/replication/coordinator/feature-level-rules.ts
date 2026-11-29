@@ -1,5 +1,25 @@
-import { assertFeatureLevel, assertNonEmpty, FIRST_FEATURE_LEVEL, groupMemberIds } from './group-rules.js'
+import {
+  assertFeatureLevel,
+  assertNonEmpty,
+  FIRST_FEATURE_LEVEL,
+  groupMemberIds,
+  REPLICATED_SCHEMA_OBJECTS_FEATURE_LEVEL,
+} from './group-rules.js'
 import type { CoordinatorNodeSession, RaiseFeatureLevelInput, ReplicationGroupState } from './types.js'
+
+/**
+ * Returns whether every member of a group replays triggers, views, renames, and column drops, together with the guard
+ * that silences a trigger while its node applies changes, which the group's feature level states once an operator
+ * raises it.
+ *
+ * @param state - The group state that the node holds, or `null` before it has read one.
+ * @returns `true` from feature level 3, and `false` below it and without a state.
+ *
+ * @internal
+ */
+export function replicatesSchemaObjects(state: ReplicationGroupState | null): boolean {
+  return state !== null && state.featureLevel >= REPLICATED_SCHEMA_OBJECTS_FEATURE_LEVEL
+}
 
 /**
  * Checks the fields of a feature level raise before a coordinator reads the group.

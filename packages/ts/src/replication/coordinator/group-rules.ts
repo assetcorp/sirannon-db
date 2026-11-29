@@ -13,6 +13,7 @@ export const MIN_AUTOMATIC_FAILOVER_VOTERS = 3
 export const MAX_GROUP_VOTERS = 7
 export const FIRST_FEATURE_LEVEL = 1
 export const IN_SYNC_ACKNOWLEDGEMENT_FEATURE_LEVEL = 2
+export const REPLICATED_SCHEMA_OBJECTS_FEATURE_LEVEL = 3
 const UNSTORED_GROUP_STATE_STAMP = { version: 0n, storeId: '' }
 
 /**

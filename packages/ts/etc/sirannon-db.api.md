@@ -409,6 +409,8 @@ export class ChangeTracker {
     // @internal
     get cursor(): bigint;
     // @internal
+    followRename(conn: SQLiteConnection, from: string, to: string): Promise<(() => void) | null>;
+    // @internal
     getMinSeq(conn: SQLiteConnection): Promise<bigint | null>;
     // @internal
     onPruneBoundaryChange(listener: () => void): () => void;
@@ -424,6 +426,8 @@ export class ChangeTracker {
     refreshAllTriggersUsingConnection(conn: SQLiteConnection, rebuilt?: ReadonlySet<string>): Promise<void>;
     // @internal (undocumented)
     setPruneBoundary(source: PruneBoundarySource, seq: bigint): void;
+    // @internal
+    stopCapturing(conn: SQLiteConnection, table: string): Promise<void>;
     unwatch(conn: SQLiteConnection, table: string): Promise<void>;
     watch(conn: SQLiteConnection, table: string): Promise<void>;
     // @internal

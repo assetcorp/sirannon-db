@@ -132,8 +132,9 @@ describe('a replica receiving batches from a peer that holds a valid certificate
       'CREATE INDEX planted_index ON _sirannon_changes (seq)',
       'CREATE TABLE sqlite_planted (id INTEGER)',
       "ATTACH DATABASE '/tmp/planted.db' AS planted",
-      'ALTER TABLE orders RENAME TO planted',
-      'CREATE TRIGGER planted AFTER INSERT ON orders BEGIN DELETE FROM orders; END',
+      'ALTER TABLE orders RENAME TO _sirannon_planted',
+      'CREATE TRIGGER planted AFTER INSERT ON orders BEGIN SELECT 1; END; DROP TABLE orders',
+      'CREATE TEMP TRIGGER planted AFTER INSERT ON orders BEGIN DELETE FROM orders; END',
     ]
     for (const statement of statements) {
       const outcome = await deliver(

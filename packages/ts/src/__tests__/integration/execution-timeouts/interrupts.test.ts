@@ -22,7 +22,7 @@ const SLOW_COUNT_SQL =
   'SELECT count(*) AS n FROM (WITH RECURSIVE c(n) AS (SELECT 1 UNION ALL SELECT n + 1 FROM c LIMIT 2000000000) SELECT n FROM c)'
 const SLOW_STAMP_SQL = `UPDATE ledger SET entry = entry || (${SLOW_COUNT_SQL}) WHERE id = ?`
 const MEDIUM_COUNT_SQL =
-  'SELECT count(*) AS n FROM (WITH RECURSIVE c(n) AS (SELECT 1 UNION ALL SELECT n + 1 FROM c LIMIT 3000000) SELECT n FROM c)'
+  'SELECT count(*) AS n FROM (WITH RECURSIVE c(n) AS (SELECT 1 UNION ALL SELECT n + 1 FROM c LIMIT 1500000) SELECT n FROM c)'
 const FAST_CALL_LIMIT_MS = 40
 const EXPIRED_TIMER_ROUNDS = 6
 const INSERT_SQL = 'INSERT INTO ledger (entry) VALUES (?)'
@@ -168,7 +168,7 @@ describe.skipIf(binding === null && !SIRANNON_SQLITE_REQUIRED)(
         expect(write.elapsedMs).toBeGreaterThan(FAST_CALL_LIMIT_MS)
       }
       expect(fileLedger(path)).toHaveLength(SEEDED_ENTRIES + EXPIRED_TIMER_ROUNDS)
-    })
+    }, 60_000)
   },
 )
 

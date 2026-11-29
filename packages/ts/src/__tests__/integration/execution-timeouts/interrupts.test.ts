@@ -169,6 +169,47 @@ describe.skipIf(binding === null && !SIRANNON_SQLITE_REQUIRED)(
       }
       expect(fileLedger(path)).toHaveLength(SEEDED_ENTRIES + EXPIRED_TIMER_ROUNDS)
     })
+
+    it('interrupts database reads at the enclosing transaction deadline', async () => {
+      const { db, path } = await openLedger()
+      const changesBefore = fileChangeCount(path)
+      const reads: (() => Promise<unknown>)[] = [
+        () => db.query(MEDIUM_COUNT_SQL),
+        () => db.queryOne(MEDIUM_COUNT_SQL),
+        () => db.queryWithColumns(MEDIUM_COUNT_SQL),
+      ]
+      for (const read of reads) {
+        let readError: unknown
+        await expect(
+          db.transaction(
+            async tx => {
+              await tx.execute(INSERT_SQL, ['before-read'])
+              readError = (await timed(read)).error
+            },
+            { executionTimeoutMs: LIMIT_MS },
+          ),
+        ).rejects.toMatchObject({ code: 'EXECUTION_TIMEOUT' })
+        expect(readError).toMatchObject({ code: 'EXECUTION_TIMEOUT' })
+      }
+      expect(fileLedger(path)).toEqual(seededEntries())
+      expect(fileChangeCount(path)).toBe(changesBefore)
+    })
+
+    it('rolls back an enclosing transaction when its callback catches a database read timeout', async () => {
+      const { db, path } = await openLedger()
+      const changesBefore = fileChangeCount(path)
+      await expect(
+        db.transaction(async tx => {
+          await tx.execute(INSERT_SQL, ['before-read'])
+          await expect(db.query(SLOW_COUNT_SQL, [], { executionTimeoutMs: LIMIT_MS })).rejects.toMatchObject({
+            code: 'EXECUTION_TIMEOUT',
+          })
+          await expect(tx.execute(INSERT_SQL, ['after-read'])).rejects.toMatchObject({ code: 'EXECUTION_TIMEOUT' })
+        }),
+      ).rejects.toMatchObject({ code: 'EXECUTION_TIMEOUT' })
+      expect(fileLedger(path)).toEqual(seededEntries())
+      expect(fileChangeCount(path)).toBe(changesBefore)
+    })
   },
 )
 

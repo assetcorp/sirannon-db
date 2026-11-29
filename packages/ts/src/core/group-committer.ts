@@ -13,6 +13,7 @@ import { bindParams, execute } from './query-executor.js'
 import { runsInsideTransaction } from './sql-statement-start.js'
 import type { ExecuteResult, Params } from './types.js'
 import type { WriterLock } from './writer-lock.js'
+import { commitFailure } from './writer-transaction.js'
 
 export const DEFAULT_MAX_GROUP_SIZE = 1000
 
@@ -217,7 +218,11 @@ export class GroupCommitter {
         await execute(writer, stamp.sql, stamp.params, stamp.trusted === true)
       }
       deadline?.remainingMs()
-      await writer.exec(`RELEASE ${STAMPED_WRITE_SAVEPOINT}`)
+      try {
+        await writer.exec(`RELEASE ${STAMPED_WRITE_SAVEPOINT}`)
+      } catch (err) {
+        throw commitFailure(err)
+      }
       return result
     } catch (err) {
       try {

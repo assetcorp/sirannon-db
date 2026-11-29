@@ -3,6 +3,7 @@ import type { ColumnReadLimits } from './driver/column-reads.js'
 import { type Metered, rowCountsOf } from './driver/row-counts.js'
 import type { SQLiteConnection } from './driver/types.js'
 import { SirannonError } from './errors.js'
+import { timeLimitedStatement } from './execution-deadline.js'
 import { guardedStatement } from './prepared-statements.js'
 import { asQueryError, bindParams } from './query-executor.js'
 import type { Params, QueryWithColumnsOptions, QueryWithColumnsResult } from './types.js'
@@ -55,6 +56,7 @@ export function readLimitsFrom(options: QueryWithColumnsOptions | undefined, raw
  * @param limits - The row and byte limits that the driver applies.
  * @param leasedFrom - The pool that leased `conn` through {@link ConnectionPool.leaseReader}, which gets the lease
  * back once the read settles.
+ * @param timeLimitMs - The milliseconds that the read can take, or `undefined` for no limit.
  * @returns The columns, the rows, and the limit that stopped the read, with `rowsRead` and `rowsWritten` from a
  * driver that reports `rowCounts`.
  * @throws A `SirannonError` with `COLUMN_DETAILS_UNSUPPORTED` when the driver's statements report no column details.
@@ -66,10 +68,15 @@ export async function queryWithColumnsMetered(
   params: Params | undefined,
   limits: ColumnReadLimits,
   leasedFrom?: ConnectionPool,
+  timeLimitMs?: number,
 ): Promise<Metered<QueryWithColumnsResult>> {
   try {
     const handle = guardedStatement(conn, sql)
-    const stmt = handle instanceof Promise ? await handle : handle
+    const prepared = handle instanceof Promise ? await handle : handle
+    if (!prepared.allWithColumns) {
+      throw new SirannonError(COLUMN_DETAILS_UNSUPPORTED_MESSAGE, 'COLUMN_DETAILS_UNSUPPORTED')
+    }
+    const stmt = timeLimitedStatement(prepared, timeLimitMs)
     if (!stmt.allWithColumns) throw new SirannonError(COLUMN_DETAILS_UNSUPPORTED_MESSAGE, 'COLUMN_DETAILS_UNSUPPORTED')
     const read = await stmt.allWithColumns(limits, ...bindParams(params))
     const value: QueryWithColumnsResult = { columns: read.columns, rows: read.rows, truncated: read.truncated }

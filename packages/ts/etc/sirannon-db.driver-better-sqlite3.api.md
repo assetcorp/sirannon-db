@@ -11,6 +11,7 @@ export function betterSqlite3(driverOptions?: BetterSqlite3Options): SQLiteDrive
 export interface BetterSqlite3Options {
     busyTimeout?: number;
     encryption?: boolean;
+    executionTimeouts?: boolean;
     rowCounts?: boolean;
     sqliteBindingPath?: string;
     vfsExtensionPath?: string;

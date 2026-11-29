@@ -170,8 +170,11 @@ export function httpStatusForError(err: SirannonError): number {
     case 'INVALID_DURABILITY':
     case 'INVALID_SYNCHRONOUS':
     case 'INVALID_READ_LIMIT':
+    case 'INVALID_EXECUTION_TIMEOUT':
     case 'BATCH_VALIDATION_ERROR':
       return 400
+    case 'EXECUTION_TIMEOUT':
+      return 422
     case 'STALE_PRIMARY':
     case 'PROTOCOL_VERSION_MISMATCH':
       return 409
@@ -185,6 +188,7 @@ export function httpStatusForError(err: SirannonError): number {
     case 'BACKUP_UNSUPPORTED':
     case 'ENCRYPTION_UNSUPPORTED':
     case 'COLUMN_DETAILS_UNSUPPORTED':
+    case 'EXECUTION_TIMEOUT_UNSUPPORTED':
       return 501
     case 'BACKUP_DESTINATION_ERROR':
       return 502

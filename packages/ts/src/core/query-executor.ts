@@ -8,8 +8,9 @@ import {
   rowCountsOf,
   withRowCounts,
 } from './driver/row-counts.js'
-import type { BatchSummary, SQLiteConnection } from './driver/types.js'
+import type { BatchSummary, SQLiteConnection, SQLiteStatement } from './driver/types.js'
 import { QueryError, SirannonError } from './errors.js'
+import { ExecutionDeadline, timeLimitedBatches, timeLimitedStatement } from './execution-deadline.js'
 import { guardedStatement, trustedStatement } from './prepared-statements.js'
 import { assertSqlAllowed } from './sql-guard.js'
 import type { BulkLoadResult, ExecuteResult, Params } from './types.js'
@@ -49,6 +50,13 @@ function metered<V>(value: V, counts: RowCounts | undefined): Metered<V> {
   return counts === undefined ? { value } : { value, rowsRead: counts.rowsRead, rowsWritten: counts.rowsWritten }
 }
 
+function preparedStatement(handle: SQLiteStatement | Promise<SQLiteStatement>, timeLimitMs: number | undefined) {
+  if (timeLimitMs === undefined) return handle
+  return handle instanceof Promise
+    ? handle.then(stmt => timeLimitedStatement(stmt, timeLimitMs))
+    : timeLimitedStatement(handle, timeLimitMs)
+}
+
 /**
  * Executes a read on one connection and returns the rows with their values decoded.
  *
@@ -57,6 +65,7 @@ function metered<V>(value: V, counts: RowCounts | undefined): Metered<V> {
  * @param params - The values to bind to the statement, named or positional.
  * @param leasedFrom - The pool that leased `conn` through {@link ConnectionPool.leaseReader}, which gets the lease
  * back once the read settles.
+ * @param timeLimitMs - The milliseconds that the read can take, or `undefined` for no limit.
  * @returns The rows with their values decoded.
  * @internal
  */
@@ -65,9 +74,10 @@ export async function query<T = Record<string, unknown>>(
   sql: string,
   params?: Params,
   leasedFrom?: ConnectionPool,
+  timeLimitMs?: number,
 ): Promise<T[]> {
   try {
-    const handle = guardedStatement(conn, sql)
+    const handle = preparedStatement(guardedStatement(conn, sql), timeLimitMs)
     const stmt = handle instanceof Promise ? await handle : handle
     return await stmt.all<T>(...bindParams(params))
   } catch (err) {
@@ -85,6 +95,7 @@ export async function query<T = Record<string, unknown>>(
  * @param params - The values to bind to the statement, named or positional.
  * @param leasedFrom - The pool that leased `conn` through {@link ConnectionPool.leaseReader}, which gets the lease
  * back once the read settles.
+ * @param timeLimitMs - The milliseconds that the read can take, or `undefined` for no limit.
  * @returns The rows, with `rowsRead` and `rowsWritten` from a driver that reports `rowCounts`.
  * @internal
  */
@@ -93,9 +104,10 @@ export async function queryMetered<T = Record<string, unknown>>(
   sql: string,
   params?: Params,
   leasedFrom?: ConnectionPool,
+  timeLimitMs?: number,
 ): Promise<Metered<T[]>> {
   try {
-    return await allMetered<T>(await guardedStatement(conn, sql), bindParams(params))
+    return await allMetered<T>(await preparedStatement(guardedStatement(conn, sql), timeLimitMs), bindParams(params))
   } catch (err) {
     throw asQueryError(err, sql)
   } finally {
@@ -111,6 +123,7 @@ export async function queryMetered<T = Record<string, unknown>>(
  * @param params - The values to bind to the statement, named or positional.
  * @param leasedFrom - The pool that leased `conn` through {@link ConnectionPool.leaseReader}, which gets the lease
  * back once the read settles.
+ * @param timeLimitMs - The milliseconds that the read can take, or `undefined` for no limit.
  * @returns The encoded rows, with `rowsRead` and `rowsWritten` from a driver that reports `rowCounts`.
  * @internal
  */
@@ -119,9 +132,10 @@ export async function queryForWire(
   sql: string,
   params?: Params,
   leasedFrom?: ConnectionPool,
+  timeLimitMs?: number,
 ): Promise<Metered<unknown[]>> {
   try {
-    const stmt = await guardedStatement(conn, sql)
+    const stmt = await preparedStatement(guardedStatement(conn, sql), timeLimitMs)
     const bound = bindParams(params)
     const counted = stmt.allRaw ? stmt.allRawCounted : stmt.allCounted
     if (counted) {
@@ -146,6 +160,7 @@ export async function queryForWire(
  * @param params - The values to bind to the statement, named or positional.
  * @param leasedFrom - The pool that leased `conn` through {@link ConnectionPool.leaseReader}, which gets the lease
  * back once the read settles.
+ * @param timeLimitMs - The milliseconds that the read can take, or `undefined` for no limit.
  * @returns The encoded rows.
  * @internal
  */
@@ -154,9 +169,10 @@ export async function queryRowsForWire(
   sql: string,
   params?: Params,
   leasedFrom?: ConnectionPool,
+  timeLimitMs?: number,
 ): Promise<unknown[]> {
   try {
-    const handle = guardedStatement(conn, sql)
+    const handle = preparedStatement(guardedStatement(conn, sql), timeLimitMs)
     const stmt = handle instanceof Promise ? await handle : handle
     const bound = bindParams(params)
     const rows = (stmt.allRaw ? await stmt.allRaw(...bound) : await stmt.all(...bound)) as unknown[]
@@ -176,6 +192,7 @@ export async function queryRowsForWire(
  * @param params - The values to bind to the statement, named or positional.
  * @param leasedFrom - The pool that leased `conn` through {@link ConnectionPool.leaseReader}, which gets the lease
  * back once the read settles.
+ * @param timeLimitMs - The milliseconds that the read can take, or `undefined` for no limit.
  * @returns The first row, or undefined when the read returns none.
  * @internal
  */
@@ -184,9 +201,10 @@ export async function queryOne<T = Record<string, unknown>>(
   sql: string,
   params?: Params,
   leasedFrom?: ConnectionPool,
+  timeLimitMs?: number,
 ): Promise<T | undefined> {
   try {
-    const handle = guardedStatement(conn, sql)
+    const handle = preparedStatement(guardedStatement(conn, sql), timeLimitMs)
     const stmt = handle instanceof Promise ? await handle : handle
     return await stmt.get<T>(...bindParams(params))
   } catch (err) {
@@ -204,6 +222,7 @@ export async function queryOne<T = Record<string, unknown>>(
  * @param params - The values to bind to the statement, named or positional.
  * @param leasedFrom - The pool that leased `conn` through {@link ConnectionPool.leaseReader}, which gets the lease
  * back once the read settles.
+ * @param timeLimitMs - The milliseconds that the read can take, or `undefined` for no limit.
  * @returns The first row, or undefined when the read finds none, with `rowsRead` and `rowsWritten` from a driver that reports `rowCounts`.
  * @internal
  */
@@ -212,9 +231,10 @@ export async function queryOneMetered<T = Record<string, unknown>>(
   sql: string,
   params?: Params,
   leasedFrom?: ConnectionPool,
+  timeLimitMs?: number,
 ): Promise<Metered<T | undefined>> {
   try {
-    const stmt = await guardedStatement(conn, sql)
+    const stmt = await preparedStatement(guardedStatement(conn, sql), timeLimitMs)
     const bound = bindParams(params)
     if (stmt.getCounted) return await stmt.getCounted<T>(...bound)
     return { value: await stmt.get<T>(...bound) }
@@ -230,6 +250,12 @@ export async function queryOneMetered<T = Record<string, unknown>>(
  *
  * When the driver counts rows, the result and any error also hold `rowsRead` and `rowsWritten`.
  *
+ * @param conn - The connection that executes the write.
+ * @param sql - The statement to execute.
+ * @param params - The values to bind to the statement, named or positional.
+ * @param trusted - `true` for a statement that Sirannon writes, which skips the reserved identifier check.
+ * @param timeLimitMs - The milliseconds that the write can take, or `undefined` for no limit.
+ * @returns The number of rows that the statement changed, and the row id of the last inserted row.
  * @internal
  */
 export async function execute(
@@ -237,9 +263,10 @@ export async function execute(
   sql: string,
   params?: Params,
   trusted = false,
+  timeLimitMs?: number,
 ): Promise<ExecuteResult> {
   try {
-    const handle = trusted ? trustedStatement(conn, sql) : guardedStatement(conn, sql)
+    const handle = preparedStatement(trusted ? trustedStatement(conn, sql) : guardedStatement(conn, sql), timeLimitMs)
     const stmt = handle instanceof Promise ? await handle : handle
     const result = await stmt.run(...bindParams(params))
     return withRowCounts({ changes: result.changes, lastInsertRowId: result.lastInsertRowId }, rowCountsOf(result))
@@ -253,12 +280,15 @@ async function forEachBatchRow(
   sql: string,
   paramsBatch: Params[],
   sink: (result: ExecuteResult) => void,
+  timeLimitMs: number | undefined,
 ): Promise<void> {
   let counts: RowCounts | undefined
+  const deadline = timeLimitMs === undefined ? undefined : new ExecutionDeadline(timeLimitMs)
   try {
     const stmt = await guardedStatement(conn, sql)
     for (const params of paramsBatch) {
-      const result = await stmt.run(...bindParams(params))
+      const target = deadline === undefined ? stmt : timeLimitedStatement(stmt, deadline.remainingMs())
+      const result = await target.run(...bindParams(params))
       counts = addRowCounts(counts, rowCountsOf(result))
       sink(withRowCounts({ changes: result.changes, lastInsertRowId: result.lastInsertRowId }, rowCountsOf(result)))
     }
@@ -270,25 +300,39 @@ async function forEachBatchRow(
 /**
  * Executes one statement on a connection once for each parameter set, and returns one result per set.
  *
+ * @param conn - The connection that executes the statement.
+ * @param sql - The statement to execute for each parameter set.
+ * @param paramsBatch - One parameter set for each execution.
+ * @param timeLimitMs - The milliseconds that the whole batch can take, or `undefined` for no limit.
+ * @returns One result per parameter set, in order.
  * @internal
  */
 export async function executeBatch(
   conn: SQLiteConnection,
   sql: string,
   paramsBatch: Params[],
+  timeLimitMs?: number,
 ): Promise<ExecuteResult[]> {
   if (conn.runBatch) {
     assertSqlAllowed(sql)
     try {
-      return await conn.runBatch(sql, paramsBatch.map(bindParams))
+      const bound = paramsBatch.map(bindParams)
+      if (timeLimitMs === undefined) return await conn.runBatch(sql, bound)
+      return await timeLimitedBatches(conn, timeLimitMs).runBatch(sql, bound)
     } catch (err) {
       throw asQueryError(err, sql)
     }
   }
   const results: ExecuteResult[] = []
-  await forEachBatchRow(conn, sql, paramsBatch, result => {
-    results.push(result)
-  })
+  await forEachBatchRow(
+    conn,
+    sql,
+    paramsBatch,
+    result => {
+      results.push(result)
+    },
+    timeLimitMs,
+  )
   return results
 }
 
@@ -298,6 +342,7 @@ export async function executeBatch(
  * @param conn - The connection that executes the statement.
  * @param sql - The statement to execute for each parameter set.
  * @param paramsBatch - One parameter set for each execution.
+ * @param timeLimitMs - The milliseconds that the whole batch can take, or `undefined` for no limit.
  * @returns The parameter sets applied and the rows changed, with the total `rowsRead` and `rowsWritten` from a driver that reports `rowCounts`.
  * @internal
  */
@@ -305,21 +350,30 @@ export async function executeBatchSummary(
   conn: SQLiteConnection,
   sql: string,
   paramsBatch: Params[],
+  timeLimitMs?: number,
 ): Promise<BulkLoadResult & Partial<RowCounts>> {
   if (conn.runBatchSummary) {
     assertSqlAllowed(sql)
     try {
-      return await conn.runBatchSummary(sql, paramsBatch.map(bindParams))
+      const bound = paramsBatch.map(bindParams)
+      if (timeLimitMs === undefined) return await conn.runBatchSummary(sql, bound)
+      return await timeLimitedBatches(conn, timeLimitMs).runBatchSummary(sql, bound)
     } catch (err) {
       throw asQueryError(err, sql)
     }
   }
   let changes = 0
   let counts: RowCounts | undefined
-  await forEachBatchRow(conn, sql, paramsBatch, result => {
-    changes += result.changes
-    counts = addRowCounts(counts, rowCountsOf(result))
-  })
+  await forEachBatchRow(
+    conn,
+    sql,
+    paramsBatch,
+    result => {
+      changes += result.changes
+      counts = addRowCounts(counts, rowCountsOf(result))
+    },
+    timeLimitMs,
+  )
   const summary: BatchSummary = { rowsLoaded: paramsBatch.length, changes }
   return withRowCounts(summary, counts)
 }

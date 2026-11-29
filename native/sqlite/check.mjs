@@ -24,6 +24,8 @@ const ENGINE_VERSION = /^SQLite3 Multiple Ciphers 2\./
 const CIPHER = 'aegis'
 const LEDGER_ROW_COUNT = 40
 const LEDGER_DELETED_ROWIDS = [3, 4, 5, 17, 18, 40]
+const TIME_LIMIT_MS = 25
+const ENDLESS_COUNT = 'WITH RECURSIVE c(n) AS (SELECT 1 UNION ALL SELECT n + 1 FROM c) SELECT count(*) FROM c'
 
 const counts = new Float64Array(2)
 
@@ -148,6 +150,40 @@ function checkTriggers(db) {
   assert.equal(takeCounts(removeCustomer).rowsWritten, 3)
 }
 
+function checkTimeLimits(Database, cppdb) {
+  const db = new Database(':memory:', { nativeBinding: binding })
+  const endless = db.prepare(ENDLESS_COUNT)
+  const started = performance.now()
+  assert.throws(() => db[cppdb].runWithTimeLimit(TIME_LIMIT_MS, () => endless.get()), { code: 'SQLITE_INTERRUPT' })
+  assert.ok(performance.now() - started < TIME_LIMIT_MS * 20)
+  assert.equal(
+    db[cppdb].runWithTimeLimit(TIME_LIMIT_MS * 20, () => db.prepare('SELECT 7 AS n').get().n),
+    7,
+  )
+  const spinUntil = Date.now() + TIME_LIMIT_MS * 3
+  db[cppdb].runWithTimeLimit(TIME_LIMIT_MS, () => {
+    while (Date.now() < spinUntil) {}
+  })
+  assert.equal(db.prepare('SELECT 8 AS n').get().n, 8)
+  for (const refused of [0, -1, Number.NaN, Number.POSITIVE_INFINITY, 2 ** 31]) {
+    assert.throws(() => db[cppdb].runWithTimeLimit(refused, () => 1), RangeError)
+  }
+  assert.throws(
+    () => db[cppdb].runWithTimeLimit(TIME_LIMIT_MS, () => db[cppdb].runWithTimeLimit(1, () => 1)),
+    TypeError,
+  )
+  db.exec('CREATE TABLE ledger (entry INTEGER NOT NULL)')
+  db.exec('BEGIN')
+  db.prepare('INSERT INTO ledger (entry) VALUES (1)').run()
+  const flood = db.prepare(`INSERT INTO ledger (entry) SELECT n FROM (${ENDLESS_COUNT.replace('count(*)', 'n')})`)
+  assert.throws(() => db[cppdb].runWithTimeLimit(TIME_LIMIT_MS, () => flood.run()), { code: 'SQLITE_INTERRUPT' })
+  assert.equal(db.inTransaction, false)
+  assert.equal(db.prepare('SELECT count(*) AS n FROM ledger').get().n, 0)
+  const closing = new Database(':memory:', { nativeBinding: binding })
+  closing[cppdb].runWithTimeLimit(TIME_LIMIT_MS, () => closing.close())
+  db.close()
+}
+
 function openKeyed(Database, cppdb, path, key) {
   const db = new Database(path, { nativeBinding: binding })
   db[cppdb].key(key)
@@ -247,4 +283,7 @@ assert.throws(() => scan.takeRowCounts(new Float64Array(1)), TypeError)
 db.close()
 assert.throws(() => scan.takeRowCounts(counts), TypeError)
 await checkEncryption(Database, cppdb)
-console.log(`Row counts match and encryption holds on ${hostTarget()} with Node ${process.version}, using ${binding}`)
+checkTimeLimits(Database, cppdb)
+console.log(
+  `Row counts match, encryption holds, and time limits interrupt on ${hostTarget()} with Node ${process.version}, using ${binding}`,
+)

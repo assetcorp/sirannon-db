@@ -33,6 +33,7 @@ export function defineDriver(config: SQLiteDriver): SQLiteDriver {
       ...config.capabilities,
       encryption: config.capabilities.encryption === true,
       columnDetails: config.capabilities.columnDetails === true,
+      executionTimeouts: config.capabilities.executionTimeouts === true,
     }),
     open: config.open.bind(config),
     ...(config.worker ? { worker: Object.freeze({ ...config.worker }) } : {}),

@@ -63,6 +63,35 @@ Sirannon counts 8 bytes towards `maxBytes` for every value, so a result of many 
 
 Without limits, Sirannon fetches every row in one driver call, as `query` does, while the stepped read keeps in memory only the rows that the answer returns. On better-sqlite3 and Bun, each step of that read can take longer than one row of the single call. On Bun, `queryWithColumns` fails with `COLUMN_DETAILS_UNSUPPORTED` when a read with a limit returns two columns of the same name, because bun:sqlite steps through rows only as objects keyed by column name, where one key holds only one of the two values. Give each column a distinct name with `AS`, or read without limits.
 
+## Execution time limits
+
+Without a limit, a statement keeps its connection until SQLite finishes it, while every caller that needs that connection waits. Set `executionTimeoutMs` on a call to cap how long it can execute. Once the limit passes, SQLite stops the statement that is executing, after which Sirannon rolls back the call's transaction and fails the call with an `ExecutionTimeoutError` whose code is `EXECUTION_TIMEOUT`. Because the call writes nothing, you can retry it. Set the limit to a whole number of milliseconds from 1 to 2147483647, because Sirannon refuses any other value with `INVALID_EXECUTION_TIMEOUT` before it executes a statement.
+
+```ts
+const sirannon = new Sirannon({ driver: betterSqlite3({ executionTimeouts: true }) })
+const db = await sirannon.open('reports', './reports.db')
+
+const totals = await db.query('SELECT region, sum(total) AS total FROM orders GROUP BY region', [], {
+  executionTimeoutMs: 2000,
+})
+
+await db.transaction(
+  async tx => {
+    await tx.execute('UPDATE accounts SET balance = balance - ? WHERE id = ?', [25, 'acct-1'])
+    await tx.execute('UPDATE accounts SET balance = balance + ? WHERE id = ?', [25, 'acct-2'])
+  },
+  { executionTimeoutMs: 500 },
+)
+```
+
+You can pass the option to `query`, `queryOne`, `queryWithColumns`, `execute`, `executeBatch`, `executeTransaction`, `transaction`, and `bulkLoad`. Sirannon measures the limit from the moment that the call starts to execute on its connection, and in a transaction the one limit covers every statement as well as the time that your callback spends between them. Sirannon checks the time left before each statement and again before `COMMIT`, but it never stops a `COMMIT`, so a call that fails with `EXECUTION_TIMEOUT` commits nothing. After one statement of a transaction times out, Sirannon refuses every later statement of that transaction with `EXECUTION_TIMEOUT` and rolls the transaction back, even when your callback catches the error and returns.
+
+Inside a `transaction` callback that has a limit, Sirannon stops a read or a write that you make through `db` at the callback's deadline too. A write through `db` joins the callback's transaction, so when that write times out, Sirannon rolls back the whole transaction, including the writes that the callback made through `tx` before it.
+
+Sirannon commits a write that carries a limit alone, outside group commit, because SQLite rolls back the whole transaction when it stops a write, so a timeout inside a shared commit can undo the writes of other callers. With `writerWorker` on, the worker thread applies the call's limit to each statement that it executes for the call.
+
+Only the better-sqlite3 driver can stop a statement at a time limit. Install `@delali/sirannon-sqlite`, the package that row counts need, and create the driver with `betterSqlite3({ executionTimeouts: true })`. Before each call that carries a limit, that package's build of better-sqlite3 arms a timer on a watchdog thread that the whole process shares, and it disarms the timer as the call returns, so the watchdog never interrupts a later statement on the same connection. The driver fails `open` with `EXECUTION_TIMEOUT_UNSUPPORTED` when `@delali/sirannon-sqlite` is missing or has no build for your platform. The other drivers report no `executionTimeouts` capability, so Sirannon refuses a call that sets a limit on them with `EXECUTION_TIMEOUT_UNSUPPORTED` before it executes a statement.
+
 ## Live queries
 
 `db.live` returns a query result that Sirannon updates from change events, so a view re-renders without polling or re-reading the table:

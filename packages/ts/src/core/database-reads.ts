@@ -2,6 +2,7 @@ import type { ConnectionPool } from './connection-pool.js'
 import type { DatabaseObserver } from './database-observability.js'
 import type { Metered } from './driver/row-counts.js'
 import type { SQLiteConnection } from './driver/types.js'
+import { ExecutionDeadline, executionTimeoutOf } from './execution-deadline.js'
 import type { QueryOutcomeMeasure } from './metrics/collector.js'
 import { columnReadOutcome, readOneOutcome, readOutcome } from './metrics/outcomes.js'
 import { queryWithColumnsMetered, readLimitsFrom } from './query-columns.js'
@@ -13,6 +14,7 @@ export interface DatabaseReadDeps {
   pool: ConnectionPool
   writerLock: WriterLock
   observer: DatabaseObserver
+  executionTimeouts: boolean
 }
 
 /**
@@ -22,8 +24,10 @@ export interface DatabaseReadDeps {
  * @param deps - The connection pool, writer lock, and observer of the database.
  * @param sql - The statement to execute.
  * @param params - The values to bind to the statement, named or positional.
- * @param options - The read concern that the query hooks receive.
+ * @param options - The read concern that the query hooks receive, and the execution time limit.
  * @returns The rows with their values decoded.
+ * @throws A `SirannonError` with `INVALID_EXECUTION_TIMEOUT` or `EXECUTION_TIMEOUT_UNSUPPORTED` before any work when
+ * the driver cannot apply the execution time limit.
  * @internal
  */
 export function readRows<T>(
@@ -32,9 +36,18 @@ export function readRows<T>(
   params?: Params,
   options?: QueryOptions,
 ): Promise<T[]> {
-  if (readsUnobserved(deps)) return onLeasedReader(deps.pool, conn => query<T>(conn, sql, params, deps.pool))
+  const limit = executionTimeoutOf(options, deps.executionTimeouts)
+  if (readsUnobserved(deps)) {
+    return onLeasedReader(deps, limit, (conn, remaining) => query<T>(conn, sql, params, deps.pool, remaining))
+  }
   return deps.observer.withQueryHooks(sql, params, options, () =>
-    onReadConnection(deps, sql, (conn, leasedFrom) => queryMetered<T>(conn, sql, params, leasedFrom), readOutcome),
+    onReadConnection(
+      deps,
+      sql,
+      (conn, leasedFrom, remaining) => queryMetered<T>(conn, sql, params, leasedFrom, remaining),
+      readOutcome,
+      limit,
+    ),
   )
 }
 
@@ -45,8 +58,10 @@ export function readRows<T>(
  * @param deps - The connection pool, writer lock, and observer of the database.
  * @param sql - The statement to execute.
  * @param params - The values to bind to the statement, named or positional.
- * @param options - The read concern that the query hooks receive.
+ * @param options - The read concern that the query hooks receive, and the execution time limit.
  * @returns The rows with every value encoded for the wire.
+ * @throws A `SirannonError` with `INVALID_EXECUTION_TIMEOUT` or `EXECUTION_TIMEOUT_UNSUPPORTED` before any work when
+ * the driver cannot apply the execution time limit.
  * @internal
  */
 export function readWireRows(
@@ -55,11 +70,18 @@ export function readWireRows(
   params?: Params,
   options?: QueryOptions,
 ): Promise<unknown[]> {
+  const limit = executionTimeoutOf(options, deps.executionTimeouts)
   if (readsUnobserved(deps)) {
-    return onLeasedReader(deps.pool, conn => queryRowsForWire(conn, sql, params, deps.pool))
+    return onLeasedReader(deps, limit, (conn, remaining) => queryRowsForWire(conn, sql, params, deps.pool, remaining))
   }
   return deps.observer.withQueryHooks(sql, params, options, () =>
-    onReadConnection(deps, sql, (conn, leasedFrom) => queryForWire(conn, sql, params, leasedFrom), readOutcome),
+    onReadConnection(
+      deps,
+      sql,
+      (conn, leasedFrom, remaining) => queryForWire(conn, sql, params, leasedFrom, remaining),
+      readOutcome,
+      limit,
+    ),
   )
 }
 
@@ -70,8 +92,10 @@ export function readWireRows(
  * @param deps - The connection pool, writer lock, and observer of the database.
  * @param sql - The statement to execute.
  * @param params - The values to bind to the statement, named or positional.
- * @param options - The read concern that the query hooks receive.
+ * @param options - The read concern that the query hooks receive, and the execution time limit.
  * @returns The first row, or undefined when the statement returns none.
+ * @throws A `SirannonError` with `INVALID_EXECUTION_TIMEOUT` or `EXECUTION_TIMEOUT_UNSUPPORTED` before any work when
+ * the driver cannot apply the execution time limit.
  * @internal
  */
 export function readOneRow<T>(
@@ -80,13 +104,17 @@ export function readOneRow<T>(
   params?: Params,
   options?: QueryOptions,
 ): Promise<T | undefined> {
-  if (readsUnobserved(deps)) return onLeasedReader(deps.pool, conn => queryOne<T>(conn, sql, params, deps.pool))
+  const limit = executionTimeoutOf(options, deps.executionTimeouts)
+  if (readsUnobserved(deps)) {
+    return onLeasedReader(deps, limit, (conn, remaining) => queryOne<T>(conn, sql, params, deps.pool, remaining))
+  }
   return deps.observer.withQueryHooks(sql, params, options, () =>
     onReadConnection(
       deps,
       sql,
-      (conn, leasedFrom) => queryOneMetered<T>(conn, sql, params, leasedFrom),
+      (conn, leasedFrom, remaining) => queryOneMetered<T>(conn, sql, params, leasedFrom, remaining),
       readOneOutcome,
+      limit,
     ),
   )
 }
@@ -113,17 +141,19 @@ export function readColumnRows(
   rawIntegers: boolean,
 ): Promise<QueryWithColumnsResult> {
   const limits = readLimitsFrom(options, rawIntegers)
+  const limit = executionTimeoutOf(options, deps.executionTimeouts)
   if (readsUnobserved(deps)) {
-    return onLeasedReader(deps.pool, conn => queryWithColumnsMetered(conn, sql, params, limits, deps.pool)).then(
-      read => read.value,
-    )
+    return onLeasedReader(deps, limit, (conn, remaining) =>
+      queryWithColumnsMetered(conn, sql, params, limits, deps.pool, remaining),
+    ).then(read => read.value)
   }
   return deps.observer.withQueryHooks(sql, params, options, () =>
     onReadConnection(
       deps,
       sql,
-      (conn, leasedFrom) => queryWithColumnsMetered(conn, sql, params, limits, leasedFrom),
+      (conn, leasedFrom, remaining) => queryWithColumnsMetered(conn, sql, params, limits, leasedFrom, remaining),
       columnReadOutcome,
+      limit,
     ),
   )
 }
@@ -135,25 +165,47 @@ function readsUnobserved(deps: DatabaseReadDeps): boolean {
 async function onReadConnection<T>(
   deps: DatabaseReadDeps,
   sql: string,
-  op: (conn: SQLiteConnection, leasedFrom?: ConnectionPool) => Promise<Metered<T>>,
+  op: (conn: SQLiteConnection, leasedFrom?: ConnectionPool, timeLimitMs?: number) => Promise<Metered<T>>,
   measure: QueryOutcomeMeasure<Metered<T>>,
+  limit: number | undefined,
 ): Promise<T> {
   const refusal = deps.pool.readerCount === 0 ? deps.writerLock.callerRefusal() : null
   if (refusal !== null) throw refusal
   if (deps.pool.readerCount === 0) {
     const metered = await deps.writerLock.run(() =>
-      deps.observer.track(sql, () => op(deps.pool.acquireWriter()), measure),
+      deps.observer.track(
+        sql,
+        () => withReadDeadline(deps, limit, remaining => op(deps.pool.acquireWriter(), undefined, remaining)),
+        measure,
+      ),
     )
     return metered.value
   }
   const opening = deps.pool.readerReady()
   if (opening !== null) await opening
-  const metered = await deps.observer.track(sql, () => op(deps.pool.leaseReader(), deps.pool), measure)
+  const metered = await deps.observer.track(
+    sql,
+    () => withReadDeadline(deps, limit, remaining => op(deps.pool.leaseReader(), deps.pool, remaining)),
+    measure,
+  )
   return metered.value
 }
 
-function onLeasedReader<T>(pool: ConnectionPool, read: (conn: SQLiteConnection) => Promise<T>): Promise<T> {
-  const opening = pool.readerReady()
-  if (opening === null) return read(pool.leaseReader())
-  return opening.then(() => read(pool.leaseReader()))
+function onLeasedReader<T>(
+  deps: DatabaseReadDeps,
+  limit: number | undefined,
+  read: (conn: SQLiteConnection, timeLimitMs: number | undefined) => Promise<T>,
+): Promise<T> {
+  const call = () => withReadDeadline(deps, limit, remaining => read(deps.pool.leaseReader(), remaining))
+  const opening = deps.pool.readerReady()
+  return opening === null ? call() : opening.then(call)
+}
+
+function withReadDeadline<T>(
+  deps: DatabaseReadDeps,
+  limit: number | undefined,
+  read: (timeLimitMs: number | undefined) => Promise<T>,
+): Promise<T> {
+  const enclosing = deps.writerLock.callbackDeadline()
+  return enclosing === null ? read(limit) : new ExecutionDeadline(limit, enclosing).run(read)
 }

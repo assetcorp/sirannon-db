@@ -72,7 +72,7 @@ Database {
   execute(sql, params?, options?): async -> ExecuteResult
   executeBatch(sql, paramsBatch, options?): async -> List<ExecuteResult>
   executeTransaction(statements, options?): async -> List<ExecuteResult>
-  transaction<T>(fn: (tx: Transaction) -> async T): async -> T
+  transaction<T>(fn: (tx: Transaction) -> async T, options?): async -> T
   bulkLoad(sql, paramsBatch, options?): async -> BulkLoadResult
   checkpoint(): async -> CheckpointResult
 
@@ -127,7 +127,7 @@ DatabaseOptions {
 ExecuteResult { changes: number, lastInsertRowId: number or bigint }
 Params        = Map<string, any> or List<any>
 
-QueryWithColumnsOptions { readConcern?, maxRows?: number, maxBytes?: number }
+QueryWithColumnsOptions { readConcern?, executionTimeoutMs?: number, maxRows?: number, maxBytes?: number }
 QueryWithColumnsResult  { columns: List<ColumnDetail>, rows: List<List<any>>, truncated: 'rows' or 'bytes' or null }   -- ColumnDetail: see 01-driver.md
 ```
 
@@ -144,6 +144,7 @@ QueryWithColumnsResult  { columns: List<ColumnDetail>, rows: List<List<any>>, tr
 - **live** returns a query result that change events keep current; see [Live Queries](#live-queries).
 - **encryptionStatus** and **changeEncryption** report and change how the file is encrypted; see [Encryption](#encryption).
 - **query options** carry `writeConcern` and `readConcern`. The core layer passes them to hooks and, for a replication execution target, to the replication engine, which enforces their meaning (see [03-replication.md](03-replication.md)). Plain core execution does not otherwise act on them.
+- **executionTimeoutMs** in the options of `query`, `queryOne`, `queryWithColumns`, `execute`, `executeBatch`, `executeTransaction`, `transaction`, and `bulkLoad` limits how long the call executes; see [Execution Time Limits](#execution-time-limits).
 - **close** stops CDC polling, cancels scheduled backups, drains pending grouped writes, captures the change log a final time, closes the pool, and runs close listeners. Afterwards every method fails with `DATABASE_CLOSED`. While a device-sync snapshot load is in progress, reads and writes fail with `SNAPSHOT_IN_PROGRESS` (see [08-device-sync.md](08-device-sync.md)).
 
 ---
@@ -193,7 +194,7 @@ WriterWorkerOptions {
 `maxPendingWrites` must be at least 1, `writeTimeoutMs` at least 0, `maxRestarts` at least 0; a value that fails validation fails with `INVALID_WRITER_WORKER`. Enabling the worker with a driver that cannot run the writer this way fails at open with `WRITER_WORKER_UNSUPPORTED`.
 
 - **Queue bound.** A write that arrives while `maxPendingWrites` writes are in flight fails with `WRITE_OVERLOADED` before it reaches the worker. The rejection is definite (the write never started, so a retry is safe) and carries a retry-after hint (recommended 1000 ms).
-- **Deadline.** A synchronous native call cannot be interrupted, so the deadline never terminates the worker. When it expires, exactly one outcome follows: the work had not started, so an implementation skips it and the call fails with `WRITE_OVERLOADED` (definite, retryable); or the result arrives within one further deadline (within twice `writeTimeoutMs`) and an implementation delivers it as a normal completion; or the work is still unresolved and the call fails with `WRITER_WORKER_TIMEOUT` (indeterminate, so a non-idempotent write must be reconciled before retry). A deadline on open or close rejects with `WRITER_WORKER_TIMEOUT`.
+- **Deadline.** An implementation must never terminate the worker or interrupt a statement when the `writeTimeoutMs` deadline expires. It interrupts a statement only when the call's `executionTimeoutMs` passes, so the worker must apply that limit to each statement that it executes for the call. When the deadline expires, exactly one outcome follows: the work had not started, so an implementation skips it and the call fails with `WRITE_OVERLOADED` (definite, retryable); or the result arrives within one further deadline (within twice `writeTimeoutMs`) and an implementation delivers it as a normal completion; or the work is still unresolved and the call fails with `WRITER_WORKER_TIMEOUT` (indeterminate, so a non-idempotent write must be reconciled before retry). A deadline on open or close rejects with `WRITER_WORKER_TIMEOUT`.
 - **Crash and restart.** A crash or exit rejects every in-flight write with `WRITER_WORKER_EXIT` and respawns the worker; a completed write resets the fault count; past `maxRestarts` faults, writes fail with `WRITER_WORKER_FATAL`. A crash inside a `transaction` callback rolls that transaction back, and every later statement of the callback and its commit fail with `WRITER_WORKER_EXIT`, so nothing from that transaction commits. A write with no worker available fails with `WRITER_WORKER_UNAVAILABLE`, after close with `WRITER_WORKER_CLOSED`, and a failed handoff with `WRITER_WORKER_POST_FAILED`.
 
 ---
@@ -211,6 +212,10 @@ Before binding, omitted parameters become an empty list, a list passes through, 
 ### Column Reads
 
 `queryWithColumns` must run its read on the connection that `query` uses, under the same read concern, query hooks, statement guard, and metrics. It must fail with `INVALID_READ_LIMIT`, before it reads any row, when `maxRows` or `maxBytes` is anything other than an integer from 0 to 2^53 - 1. It must fail with `COLUMN_DETAILS_UNSUPPORTED` when the driver's `columnDetails` capability is `false`. It must count 8 bytes towards `maxBytes` for every value, and it must add the length of the UTF-8 encoding of each TEXT value and the length of each BLOB. It must stop with `truncated` set to `rows` when its answer has `maxRows` rows and the result has another row. It must leave out the first row that would take the count past `maxBytes`, and stop there with `truncated` set to `bytes`. When both limits stop the read at the same row, `truncated` must be `rows`, and when the read returns every row, `truncated` must be null. [column-reads.json](test-vectors/column-reads.json) holds the byte counts and the stopping points.
+
+### Execution Time Limits
+
+`executionTimeoutMs` sets the most milliseconds that a call can take on its connection, across every statement of the call's transaction and the time between them. An implementation must fail a call with `INVALID_EXECUTION_TIMEOUT` when `executionTimeoutMs` is anything other than an integer from 1 to 2,147,483,647, and with `EXECUTION_TIMEOUT_UNSUPPORTED` when the call sets a limit on a driver whose `executionTimeouts` capability is `false`, in both cases before it executes any statement. When the limit passes, an implementation must interrupt the statement that is executing, roll back the call's transaction, refuse every later statement and the commit of that transaction, and fail the call with `EXECUTION_TIMEOUT`. A statement that a limited `transaction` callback executes through the database, a read included, must take its limit from the time that the callback has left, and when a write that joined the callback times out, an implementation must roll back the whole transaction of the callback. An implementation must check the time left before each statement and before `COMMIT`, and it must not interrupt `COMMIT`, so that a call that fails with `EXECUTION_TIMEOUT` writes nothing. An implementation must commit a write with a limit alone, outside [group commit](#group-commit).
 
 ### Reserved Identifiers
 
@@ -513,6 +518,7 @@ An implementation should provide `migrationsFromFiles(files)`, a pure function t
 BulkLoadOptions {
   durability?: 'off' | 'normal'  (default: 'off')
   checkpoint?: boolean           (default: true)
+  executionTimeoutMs?: number    (default: no limit)
 }
 
 BulkLoadResult { rowsLoaded: number, changes: number }

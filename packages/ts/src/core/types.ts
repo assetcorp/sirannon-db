@@ -305,6 +305,7 @@ export type {
   ChangeEvent,
   ChangeOperation,
   ExecuteResult,
+  ExecutionTimeoutOptions,
   Params,
   QueryOptions,
   QueryWithColumnsOptions,

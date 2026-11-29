@@ -218,6 +218,7 @@ export async function createDatabaseRuntime(
     synchronous: options?.synchronous ?? DEFAULT_SYNCHRONOUS,
     walMode: options?.walMode ?? true,
     capturesChangeLog: options?.backups !== undefined && !readOnly,
+    executionTimeouts: driver.capabilities.executionTimeouts === true,
   })
 
   const migrations = new DatabaseMigrationController({
@@ -259,7 +260,7 @@ export async function createDatabaseRuntime(
     sync,
     groupCommitter,
     writes,
-    reads: { pool, writerLock, observer },
+    reads: { pool, writerLock, observer, executionTimeouts: driver.capabilities.executionTimeouts === true },
     migrations,
     loadExtension: extensionPath =>
       writerLock.run(() => pool.whileConnectionsOpen(() => extensions.load(() => pool.connections(), extensionPath))),

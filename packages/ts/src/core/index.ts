@@ -57,6 +57,7 @@ export type {
   SQLiteDriver,
   SQLiteStatement,
   SynchronousLevel,
+  TimeLimitedBatches,
 } from './driver/types.js'
 export type { EncryptionErrorCode } from './encryption/errors.js'
 export { EncryptionError } from './encryption/errors.js'

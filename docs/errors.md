@@ -20,7 +20,7 @@ Over the network, an HTTP response and a WebSocket error message use the same sh
 { "error": { "code": "ERROR_CODE", "message": "Human-readable description", "details": {} } }
 ```
 
-The server leaves its file paths out of every reply. For `DATABASE_OPEN_FAILED`, `EXTENSION_ERROR`, `ROW_COUNTS_UNSUPPORTED`, the `*_DEPENDENCY_MISSING` codes, and every code in the encryption table below, a client receives a fixed message for the code and no `details`, while the error that Sirannon raises on the server keeps the full message, including the path of the database file, the extension, or the SQLite build.
+The server leaves its file paths out of every reply. For `DATABASE_OPEN_FAILED`, `EXTENSION_ERROR`, `ROW_COUNTS_UNSUPPORTED`, `EXECUTION_TIMEOUT_UNSUPPORTED`, the `*_DEPENDENCY_MISSING` codes, and every code in the encryption table below, a client receives a fixed message for the code and no `details`, while the error that Sirannon raises on the server keeps the full message, including the path of the database file, the extension, or the SQLite build. A client also receives a fixed message and no `details` for `EXECUTION_TIMEOUT`, because SQLite words that error differently depending on where it stopped the statement.
 
 ## Core engine
 
@@ -56,6 +56,9 @@ The server leaves its file paths out of every reply. For `DATABASE_OPEN_FAILED`,
 | - | `INVALID_DRIVER` | The driver configuration fails validation |
 | - | `INVALID_SYNCHRONOUS` | The caller supplies an unknown `synchronous` level |
 | - | `ROW_COUNTS_UNSUPPORTED` | The better-sqlite3 driver opens a database with `rowCounts: true` while `@delali/sirannon-sqlite` is missing, has no build for this platform, holds a build that fails to load, or loads a build that counts no rows. A glibc build fails to load on a musl host, for example |
+| `ExecutionTimeoutError` | `EXECUTION_TIMEOUT` | A call runs past its `executionTimeoutMs`. SQLite stops the statement, after which Sirannon rolls back the call's transaction so that the call writes nothing. Every later statement of that transaction fails with this code too |
+| - | `INVALID_EXECUTION_TIMEOUT` | A caller passes an `executionTimeoutMs` other than a whole number from 1 to 2147483647 |
+| - | `EXECUTION_TIMEOUT_UNSUPPORTED` | A caller passes `executionTimeoutMs` on a driver whose `executionTimeouts` capability is `false`, or the better-sqlite3 driver opens a database with `executionTimeouts: true` while `@delali/sirannon-sqlite` is missing, has no build for this platform, or loads a build that cannot interrupt a statement |
 | - | `INVALID_DURABILITY` | A load names a `durability` other than `'off'` or `'normal'` |
 | - | `DURABILITY_RESTORE_FAILED` | Sirannon fails to restore the configured durability after a load commits. After any failed restore, Sirannon tries the restore again before each later write. Whenever that try fails, the write fails with this code without running |
 | - | `BULK_LOAD_IN_TRANSACTION` | A caller calls `bulkLoad` inside a `transaction` callback, where `Transaction.executeBatch` writes the rows instead |
@@ -228,14 +231,15 @@ A validation code such as `INVALID_WRITER_WORKER`, `INVALID_MAX_BODY_BYTES`, or 
 
 | Status | Codes |
 | --- | --- |
-| 400 | `INVALID_REQUEST`, `INVALID_JSON`, `EMPTY_BODY`, `INVALID_READ_LIMIT`, `QUERY_ERROR`, `TRANSACTION_ERROR`, `INVALID_DURABILITY`, `INVALID_SYNCHRONOUS`, `BATCH_VALIDATION_ERROR`, `MISSING_ARGUMENT`, `ARGUMENT_NOT_ALLOWED`, `UNSUPPORTED_SUBPROTOCOL`, `DEVICE_CLOCK_AHEAD` |
+| 400 | `INVALID_REQUEST`, `INVALID_JSON`, `EMPTY_BODY`, `INVALID_READ_LIMIT`, `INVALID_EXECUTION_TIMEOUT`, `QUERY_ERROR`, `TRANSACTION_ERROR`, `INVALID_DURABILITY`, `INVALID_SYNCHRONOUS`, `BATCH_VALIDATION_ERROR`, `MISSING_ARGUMENT`, `ARGUMENT_NOT_ALLOWED`, `UNSUPPORTED_SUBPROTOCOL`, `DEVICE_CLOCK_AHEAD` |
 | 401 | `IDENTITY_REQUIRED` |
 | 403 | `READ_ONLY`, `FORBIDDEN_SQL`, `HOOK_DENIED`, `SQL_NOT_ACCEPTED`, `BACKUP_RESTORE_NOT_ACCEPTED`, `DEVICE_SYNC_NOT_ACCEPTED`, `ENCRYPTION_CHANGE_NOT_ACCEPTED` |
 | 404 | `DATABASE_NOT_FOUND`, `NOT_FOUND`, `UNKNOWN_QUERY` |
 | 409 | `STALE_PRIMARY`, `PROTOCOL_VERSION_MISMATCH`, `MIGRATION_REQUIRED`, `SCHEMA_AHEAD`, `REGISTRY_MISMATCH`, `BACKUP_CHAIN_BROKEN`, `BACKUP_RESTORE_IN_PROGRESS`, `ENCRYPTION_CHANGE_IN_PROGRESS`, `ENCRYPTION_REQUIRED`, `REPLICATION_ACTIVE` |
 | 413 | `PAYLOAD_TOO_LARGE` |
+| 422 | `EXECUTION_TIMEOUT` |
 | 500 | `INTERNAL_ERROR`, `HOOK_ERROR`, `WRITER_WORKER_TIMEOUT`, `INVALID_ENCRYPTION_KEY`, `ENCRYPTION_KEY_MISSING`, `ENCRYPTION_KEY_REJECTED`, `DATABASE_NOT_ENCRYPTED`, `ENCRYPTED_PAGE_CORRUPT`, `ENCRYPTION_CHANGE_ABORTED` |
-| 501 | `BULK_LOAD_UNSUPPORTED`, `SYNC_UNSUPPORTED`, `BACKUP_UNSUPPORTED`, `ENCRYPTION_UNSUPPORTED`, `COLUMN_DETAILS_UNSUPPORTED` |
+| 501 | `BULK_LOAD_UNSUPPORTED`, `SYNC_UNSUPPORTED`, `BACKUP_UNSUPPORTED`, `ENCRYPTION_UNSUPPORTED`, `COLUMN_DETAILS_UNSUPPORTED`, `EXECUTION_TIMEOUT_UNSUPPORTED` |
 | 502 | `BACKUP_DESTINATION_ERROR` |
 | 503 | `DATABASE_CLOSED`, `SHUTDOWN`, `READ_CONCERN_ERROR`, `COORDINATOR_UNAVAILABLE`, `AUTHORITY_LOST`, `NO_SAFE_PRIMARY`, `NODE_NOT_IN_SYNC`, `NODE_DRAINING`, `UNSAFE_RECOVERY_REQUIRED`, `WRITE_OVERLOADED`, `ENCRYPTION_KEY_UNAVAILABLE` |
 

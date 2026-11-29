@@ -6,6 +6,7 @@ import type { Transaction } from './transaction.js'
 import type {
   ClusterStatusInfo,
   ExecuteResult,
+  ExecutionTimeoutOptions,
   NodeHealth,
   Params,
   QueryOptions,
@@ -60,7 +61,7 @@ export type BulkLoadDurability = 'off' | 'normal'
 /** The settings for one bulk load.
  * @public
  */
-export interface BulkLoadOptions {
+export interface BulkLoadOptions extends ExecutionTimeoutOptions {
   /** The synchronous level during the load; the default is 'off'. */
   durability?: BulkLoadDurability
   /**

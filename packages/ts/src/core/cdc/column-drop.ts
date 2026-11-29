@@ -98,6 +98,18 @@ export function columnDropAwareConnection(tracker: ChangeTracker, conn: SQLiteCo
     wrapped.runBatchSummary = (sql, paramsBatch) =>
       executeAllowingColumnDrop(tracker, conn, sql, () => runBatchSummary.call(conn, sql, paramsBatch))
   }
+  const { withTimeLimit } = conn
+  if (withTimeLimit) {
+    wrapped.withTimeLimit = timeLimitMs => {
+      const batches = withTimeLimit.call(conn, timeLimitMs)
+      return {
+        runBatch: (sql, paramsBatch) =>
+          executeAllowingColumnDrop(tracker, conn, sql, () => batches.runBatch(sql, paramsBatch)),
+        runBatchSummary: (sql, paramsBatch) =>
+          executeAllowingColumnDrop(tracker, conn, sql, () => batches.runBatchSummary(sql, paramsBatch)),
+      }
+    }
+  }
   return wrapped
 }
 
@@ -108,7 +120,7 @@ function columnDropAwareStatement(
   stmt: SQLiteStatement,
 ): SQLiteStatement {
   const lifted = <T>(call: () => Promise<T>): Promise<T> => executeAllowingColumnDrop(tracker, conn, sql, call)
-  const { allRaw, allCounted, getCounted, allRawCounted } = stmt
+  const { allRaw, allCounted, getCounted, allRawCounted, withTimeLimit } = stmt
   const wrapped: SQLiteStatement = {
     ...stmt,
     run: (...params) => lifted(() => stmt.run(...params)),
@@ -130,6 +142,10 @@ function columnDropAwareStatement(
   if (allRawCounted) {
     wrapped.allRawCounted = <T>(...params: unknown[]) =>
       lifted(() => allRawCounted.call<SQLiteStatement, unknown[], Promise<Counted<T[]>>>(stmt, ...params))
+  }
+  if (withTimeLimit) {
+    wrapped.withTimeLimit = timeLimitMs =>
+      columnDropAwareStatement(tracker, conn, sql, withTimeLimit.call(stmt, timeLimitMs))
   }
   return wrapped
 }

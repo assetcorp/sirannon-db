@@ -1,0 +1,220 @@
+Do not delete: this patch changes source from better-sqlite3
+(https://github.com/WiseLibs/better-sqlite3), Copyright (c) 2017 Joshua Wise,
+MIT licence. NOTICE at the repository root contains the licence text.
+The patch adds a call that runs a function under a time limit. It arms a timer
+on one watchdog thread that the process shares, calls the function, and disarms
+the timer before it returns. When the limit passes first, the watchdog calls
+sqlite3_interrupt on the connection. Closing the connection disarms its timer
+first, so the watchdog never touches a closed connection.
+
+--- a/src/objects/database.cpp
++++ b/src/objects/database.cpp
+@@ -42,6 +42,7 @@ void Database::CloseHandles() {
+ 		stmts.clear();
+ 		backups.clear();
+ 		DeleteChangeCapture();
++		if (time_limit.armed) InterruptWatchdog::Shared().Disarm(&time_limit);
+ 		int status = sqlite3_close(db_handle);
+ 		assert(status == SQLITE_OK); ((void)status);
+ 	}
+@@ -141,6 +142,7 @@ INIT(Database::Init) {
+ 		PrototypeMethod<Database, &Database::JS_takeCapturedChanges>("takeCapturedChanges", addon),
+ 		PrototypeMethod<Database, &Database::JS_stopChangeCapture>("stopChangeCapture", addon),
+ 		PrototypeMethod<Database, &Database::JS_applyChanges>("applyChanges", addon),
++		PrototypeMethod<Database, &Database::JS_runWithTimeLimit>("runWithTimeLimit", addon),
+ 	}, addon);
+ }
+
+@@ -624,6 +626,108 @@ NODE_METHOD(Database::JS_applyChanges) {
+ 	return info.Env().Undefined();
+ }
+
++static const double MAX_TIME_LIMIT_MS = 2147483647.0;
++static const int INTERRUPT_RETRY_INTERVAL_MS = 1;
++
++InterruptWatchdog& InterruptWatchdog::Shared() {
++	static InterruptWatchdog* shared = new InterruptWatchdog();
++	return *shared;
++}
++
++void InterruptWatchdog::Retain() {
++	std::lock_guard<std::mutex> lock(lifecycle_mutex);
++	++clients;
++}
++
++void InterruptWatchdog::Release() {
++	std::lock_guard<std::mutex> lifecycle_lock(lifecycle_mutex);
++	if (--clients != 0) return;
++	{
++		std::lock_guard<std::mutex> lock(mutex);
++		if (!watching) return;
++		stopping = true;
++		wake.notify_one();
++	}
++	thread.join();
++	watching = false;
++	stopping = false;
++}
++
++bool InterruptWatchdog::Arm(InterruptTimer* timer, sqlite3* handle, std::chrono::steady_clock::time_point deadline) {
++	std::lock_guard<std::mutex> lock(mutex);
++	try {
++		armed.reserve(armed.size() + 1);
++		if (!watching) {
++			thread = std::thread(&InterruptWatchdog::Watch, this);
++			watching = true;
++		}
++	} catch (...) {
++		return false;
++	}
++	timer->handle = handle;
++	timer->deadline = deadline;
++	timer->armed = true;
++	armed.push_back(timer);
++	wake.notify_one();
++	return true;
++}
++
++void InterruptWatchdog::Disarm(InterruptTimer* timer) {
++	std::lock_guard<std::mutex> lock(mutex);
++	if (!timer->armed) return;
++	timer->armed = false;
++	timer->handle = NULL;
++	armed.erase(std::remove(armed.begin(), armed.end(), timer), armed.end());
++}
++
++void InterruptWatchdog::Watch() {
++	std::unique_lock<std::mutex> lock(mutex);
++	while (!stopping) {
++		std::chrono::steady_clock::time_point now = std::chrono::steady_clock::now();
++		std::chrono::steady_clock::time_point earliest = std::chrono::steady_clock::time_point::max();
++		for (InterruptTimer* timer : armed) {
++			if (timer->deadline <= now) {
++				sqlite3_interrupt(timer->handle);
++				earliest = std::min(earliest, now + std::chrono::milliseconds(INTERRUPT_RETRY_INTERVAL_MS));
++			} else if (timer->deadline < earliest) {
++				earliest = timer->deadline;
++			}
++		}
++		if (earliest == std::chrono::steady_clock::time_point::max()) wake.wait(lock);
++		else wake.wait_until(lock, earliest);
++	}
++}
++
++NODE_METHOD(Database::JS_runWithTimeLimit) {
++	UNWRAP_OR_RETURN(Database, db, info.This());
++	REQUIRE_DATABASE_OPEN(db);
++	REQUIRE_DATABASE_NOT_BUSY(db);
++	if (info.Length() < 2 || !info[0].IsNumber() || !info[1].IsFunction()) {
++		return ThrowTypeError(info.Env(), "Expected a time limit in milliseconds and a function to call under it");
++	}
++	double limit_ms = info[0].As<Napi::Number>().DoubleValue();
++	if (!(limit_ms > 0) || limit_ms > MAX_TIME_LIMIT_MS) {
++		return ThrowRangeError(info.Env(), "Expected a time limit above 0 and at most 2147483647 milliseconds");
++	}
++	if (db->time_limit.armed) {
++		return ThrowTypeError(info.Env(), "This connection already runs a call under a time limit");
++	}
++	std::chrono::steady_clock::time_point deadline = std::chrono::steady_clock::now()
++		+ std::chrono::duration_cast<std::chrono::steady_clock::duration>(std::chrono::duration<double, std::milli>(limit_ms));
++	if (!InterruptWatchdog::Shared().Arm(&db->time_limit, db->db_handle, deadline)) {
++		return ThrowError(info.Env(), "The thread that interrupts statements past their time limit could not start");
++	}
++	Napi::Value result = info[1].As<Napi::Function>().Call(info.Env().Undefined(), {});
++	InterruptWatchdog::Shared().Disarm(&db->time_limit);
++	return result;
++}
++
++bool Database::CheckTimeLimit(Napi::Env env) {
++	if (!time_limit.armed || std::chrono::steady_clock::now() < time_limit.deadline) return false;
++	ThrowSqliteError(env, addon, "interrupted", SQLITE_INTERRUPT);
++	return true;
++}
++
+ NODE_GETTER(Database::JS_open) {
+ 	UNWRAP_OR_RETURN(Database, db, info.This());
+ 	return Napi::Boolean::New(info.Env(), db->open);
+--- a/src/objects/database.hpp
++++ b/src/objects/database.hpp
+@@ -1,3 +1,33 @@
++#include <chrono>
++#include <condition_variable>
++#include <thread>
++
++struct InterruptTimer {
++	sqlite3* handle = NULL;
++	std::chrono::steady_clock::time_point deadline;
++	bool armed = false;
++};
++
++class InterruptWatchdog {
++public:
++	static InterruptWatchdog& Shared();
++	void Retain();
++	void Release();
++	bool Arm(InterruptTimer* timer, sqlite3* handle, std::chrono::steady_clock::time_point deadline);
++	void Disarm(InterruptTimer* timer);
++
++private:
++	void Watch();
++	std::mutex lifecycle_mutex;
++	size_t clients = 0;
++	std::mutex mutex;
++	std::condition_variable wake;
++	std::thread thread;
++	std::vector<InterruptTimer*> armed;
++	bool watching = false;
++	bool stopping = false;
++};
++
+ class Database : public Napi::ObjectWrap<Database> {
+ public:
+
+@@ -29,3 +60,4 @@ public:
+ 	void ThrowDatabaseError(Napi::Env env);
++	bool CheckTimeLimit(Napi::Env env);
+ 	static void ThrowSqliteError(Napi::Env env, Addon* addon, sqlite3* db_handle);
+ 	static void ThrowSqliteError(Napi::Env env, Addon* addon, const char* message, int code);
+@@ -82,6 +107,7 @@ private:
+ 	static NODE_METHOD(JS_takeCapturedChanges);
+ 	static NODE_METHOD(JS_stopChangeCapture);
+ 	static NODE_METHOD(JS_applyChanges);
++	static NODE_METHOD(JS_runWithTimeLimit);
+ 	static NODE_GETTER(JS_open);
+ 	static NODE_GETTER(JS_inTransaction);
+
+@@ -106,4 +132,5 @@ private:
+ 	std::set<Statement*, CompareStatement> stmts;
+ 	std::set<Backup*, CompareBackup> backups;
+ 	sqlite3_session* change_capture;
++	InterruptTimer time_limit;
+ };
+--- a/src/addon.cpp
++++ b/src/addon.cpp
+@@ -3,9 +3,12 @@ struct Addon {
+ 		privileged_info(NULL),
+ 		next_id(0),
+-		cs(env) {}
++		cs(env) {
++		InterruptWatchdog::Shared().Retain();
++	}
+ 
+ 	static void Cleanup(Addon* addon) {
+ 		for (Database* db : addon->dbs) db->CloseHandles();
+ 		addon->dbs.clear();
+ 		delete addon;
++		InterruptWatchdog::Shared().Release();
+ 	}
+--- a/src/util/query-macros.cpp
++++ b/src/util/query-macros.cpp
+@@ -27,6 +27,10 @@
+ 	} else if (info.Length() > 0) {                                            \
+ 		return ThrowTypeError(info.Env(), "This statement already has bound parameters"); \
++	}                                                                         \
++	if (db->CheckTimeLimit(info.Env())) {                                       \
++		if (!bound) sqlite3_clear_bindings(handle);                             \
++		return info.Env().Undefined();                                         \
+ 	} ((void)0)
+ 
+ 
+ #define STATEMENT_THROW() db->GetState()->busy = false; STATEMENT_THROW_LOGIC()

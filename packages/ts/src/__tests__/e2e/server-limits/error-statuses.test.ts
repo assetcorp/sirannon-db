@@ -1,6 +1,6 @@
 import { join } from 'node:path'
 import { afterEach, beforeEach, describe, expect, it } from 'vitest'
-import { HookDeniedError, RequestDeniedError, SirannonError } from '../../../core/errors.js'
+import { ExecutionTimeoutError, HookDeniedError, RequestDeniedError, SirannonError } from '../../../core/errors.js'
 import type { Migration } from '../../../core/migrations/types.js'
 import {
   armControlStatementFault,
@@ -23,6 +23,8 @@ import {
 
 const HIDDEN_DETAIL = 'the ledger password is hunter2'
 const GENERIC_MESSAGE = 'An unexpected error occurred'
+const TIMEOUT_MESSAGE = 'The statement ran past its execution time limit, and its transaction rolled back'
+const FIXED_MESSAGES: Record<string, string> = { INTERNAL_ERROR: GENERIC_MESSAGE, EXECUTION_TIMEOUT: TIMEOUT_MESSAGE }
 
 let dir: string
 
@@ -40,6 +42,7 @@ describe('the status of each error', () => {
       if (ctx.sql.includes('/* teapot */')) throw new RequestDeniedError(418, 'TEAPOT', 'The ledger brews tea')
       if (ctx.sql.includes('/* locked */')) throw new SirannonError('The ledger is locked for audit', 'LEDGER_LOCKED')
       if (ctx.sql.includes('/* broken */')) throw new Error(HIDDEN_DETAIL)
+      if (ctx.sql.includes('/* overtime */')) throw new ExecutionTimeoutError(`interrupted: ${HIDDEN_DETAIL}`)
     })
     const orders = await sirannon.open('orders', join(dir, 'orders.db'))
     await orders.execute('CREATE TABLE orders (id INTEGER PRIMARY KEY, total INTEGER NOT NULL)')
@@ -86,6 +89,14 @@ describe('the status of each error', () => {
         'INTERNAL_ERROR',
       ],
       [
+        'a statement that runs past its execution time limit',
+        'orders',
+        'execute',
+        '{"sql":"SELECT 1 /* overtime */"}',
+        422,
+        'EXECUTION_TIMEOUT',
+      ],
+      [
         'a constraint that fails',
         'orders',
         'execute',
@@ -119,8 +130,9 @@ describe('the status of each error', () => {
       expect([answer.status, errorCodeOf(answer.body)], label).toEqual([status, code])
       expect(answer.headers.get('content-type'), label).toBe('application/json')
       expect(Object.keys((answer.body as { error: object }).error).sort(), label).toEqual(['code', 'message'])
-      if (code === 'INTERNAL_ERROR') {
-        expect((answer.body as { error: { message: string } }).error.message, label).toBe(GENERIC_MESSAGE)
+      const fixedMessage = FIXED_MESSAGES[code]
+      if (fixedMessage !== undefined) {
+        expect((answer.body as { error: { message: string } }).error.message, label).toBe(fixedMessage)
         expect(answer.text, label).not.toContain('hunter2')
       }
 
@@ -134,7 +146,7 @@ describe('the status of each error', () => {
         continue
       const reply = await socket.request({ id: label, type: route, ...JSON.parse(body) })
       expect([reply.type, reply.error?.code], `${label} over WebSocket`).toEqual(['error', code])
-      if (code === 'INTERNAL_ERROR') expect(reply.error?.message, label).toBe(GENERIC_MESSAGE)
+      if (fixedMessage !== undefined) expect(reply.error?.message, label).toBe(fixedMessage)
     }
 
     const success = await postJson(served.base, '/db/orders/query', { sql: 'SELECT count(*) AS n FROM orders' })

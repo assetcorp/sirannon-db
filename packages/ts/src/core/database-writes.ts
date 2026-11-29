@@ -52,6 +52,10 @@ function groupedOutcomes(failed: FailedWriteRowCounts): TransactionOutcomes {
   }
 }
 
+function transactionRunnerFor(held: boolean): WriterTransactionRunner {
+  return held ? runInSavepoint : runWriterTransaction
+}
+
 function deadlineFor(limitMs: number | undefined, enclosing: ExecutionDeadline | null): ExecutionDeadline | null {
   return limitMs === undefined && enclosing === null ? null : new ExecutionDeadline(limitMs, enclosing)
 }
@@ -99,8 +103,9 @@ export class DatabaseWriteController {
     } catch (err) {
       return Promise.reject(err)
     }
-    const runInTransaction = this.transactionRunnerForCaller()
-    const enclosing = this.enclosingDeadline()
+    const held = writerLock.isHeld()
+    const runInTransaction = transactionRunnerFor(held)
+    const enclosing = held ? writerLock.callbackDeadline() : null
     return observer
       .withQueryHooks(
         sql,
@@ -223,10 +228,6 @@ export class DatabaseWriteController {
     return executionTimeoutOf(options, this.deps.executionTimeouts)
   }
 
-  private enclosingDeadline(): ExecutionDeadline | null {
-    return this.deps.writerLock.callbackDeadline()
-  }
-
   private submitWrite(
     sql: string,
     params: Params | undefined,
@@ -234,11 +235,13 @@ export class DatabaseWriteController {
     failed?: FailedWriteRowCounts,
   ): Promise<ExecuteResult> {
     const { writerLock, groupCommitter } = this.deps
-    const enclosing = this.enclosingDeadline()
-    if (limit !== undefined || enclosing !== null) {
-      return groupCommitter.runTimed(sql, params, () => new ExecutionDeadline(limit, enclosing))
+    if (!writerLock.isHeld()) {
+      if (limit === undefined) return groupCommitter.submit(sql, params, failed)
+      return groupCommitter.runTimed(sql, params, () => new ExecutionDeadline(limit))
     }
-    return writerLock.isHeld() ? groupCommitter.runUngrouped(sql, params) : groupCommitter.submit(sql, params, failed)
+    const enclosing = writerLock.callbackDeadline()
+    if (limit === undefined && enclosing === null) return groupCommitter.runUngrouped(sql, params)
+    return groupCommitter.runTimed(sql, params, () => new ExecutionDeadline(limit, enclosing))
   }
 
   private refusedCaller(): Promise<never> | null {
@@ -253,16 +256,13 @@ export class DatabaseWriteController {
     limit: number | undefined,
   ): Promise<T> {
     const { writeGate, writerLock, pool, cdc } = this.deps
-    const runInTransaction = this.transactionRunnerForCaller()
-    const enclosing = this.enclosingDeadline()
+    const held = writerLock.isHeld()
+    const runInTransaction = transactionRunnerFor(held)
+    const enclosing = held ? writerLock.callbackDeadline() : null
     const hold = (deadline: ExecutionDeadline | null) =>
       cdc.runTransaction(pool.acquireWriter(), fn, meter, runInTransaction, deadline)
     if (!callsApplication) return writeGate.run(() => writerLock.run(() => hold(deadlineFor(limit, enclosing))))
     return writeGate.run(() => writerLock.runCallback(hold, () => new ExecutionDeadline(limit, enclosing)))
-  }
-
-  private transactionRunnerForCaller(): WriterTransactionRunner {
-    return this.deps.writerLock.isHeld() ? runInSavepoint : runWriterTransaction
   }
 
   private runStatementsAlone(

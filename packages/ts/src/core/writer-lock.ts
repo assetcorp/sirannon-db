@@ -53,35 +53,51 @@ export class WriterLock {
     operation: (deadline: ExecutionDeadline) => Promise<T>,
     startDeadline: () => ExecutionDeadline = unlimitedDeadline,
   ): Promise<T> {
-    const hold = async () => {
+    if (this.context.isActive()) return this.joinCallback(operation, startDeadline)
+    const start = () => {
       const deadline = startDeadline()
-      const enclosing = this.heldCallbackDeadline
       this.heldCallbackDeadline = deadline
-      try {
-        return await operation(deadline)
-      } finally {
-        this.heldCallbackDeadline = enclosing
-      }
+      return operation(deadline)
     }
-    if (this.tracksCallers) return this.run(hold)
-    return this.run(async () => {
+    if (this.tracksCallers) return this.enqueue(start, this.endCallback)
+    return this.enqueue(async () => {
       this.callbacksHolding++
       try {
-        return await hold()
+        return await start()
       } finally {
         this.callbacksHolding--
       }
-    })
+    }, this.endCallback)
   }
 
   /**
-   * Returns the deadline of the application callback that holds the writer, for a caller that runs inside that
-   * callback, and `null` for every other caller.
+   * Returns the deadline of the application callback that holds the writer, or `null` when no callback holds it.
+   * The answer is about the caller only when {@link WriterLock.isHeld} returns `true` for it, because the caller
+   * then runs inside the hold.
    *
    * @returns The deadline that a write joining the callback's transaction stops at, or `null`.
    */
   callbackDeadline(): ExecutionDeadline | null {
-    return this.context.isActive() ? this.heldCallbackDeadline : null
+    return this.heldCallbackDeadline
+  }
+
+  private async joinCallback<T>(
+    operation: (deadline: ExecutionDeadline) => Promise<T>,
+    startDeadline: () => ExecutionDeadline,
+  ): Promise<T> {
+    const enclosing = this.heldCallbackDeadline
+    const deadline = startDeadline()
+    this.heldCallbackDeadline = deadline
+    try {
+      return await operation(deadline)
+    } finally {
+      this.heldCallbackDeadline = enclosing
+    }
+  }
+
+  private readonly endCallback = (): void => {
+    this.heldCallbackDeadline = null
+    this.notifyReleased()
   }
 
   /**
@@ -140,6 +156,10 @@ export class WriterLock {
     if (this.context.isActive()) {
       return operation()
     }
+    return this.enqueue(operation, released)
+  }
+
+  private enqueue<T>(operation: () => Promise<T>, released: () => void): Promise<T> {
     const enter = () => this.context.run(() => this.enter(operation))
     const ticket = this.tail.then(enter, enter)
     this.tail = ticket.then(released, released)

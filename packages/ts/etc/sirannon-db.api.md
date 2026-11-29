@@ -1110,9 +1110,9 @@ export interface MigrationResult {
 // @internal
 export class MigrationRunner {
     // (undocumented)
-    static rollback(conn: SQLiteConnection, migrations: Migration[], version?: number, afterRollback?: (txConn: SQLiteConnection) => Promise<void>): Promise<RollbackResult>;
+    static rollback(conn: SQLiteConnection, migrations: Migration[], version?: number, afterRollback?: (txConn: SQLiteConnection) => Promise<void>, deadline?: ExecutionDeadline | null): Promise<RollbackResult>;
     // (undocumented)
-    static run(conn: SQLiteConnection, migrations: Migration[], afterEachMigration?: (txConn: SQLiteConnection) => Promise<void>): Promise<MigrationResult>;
+    static run(conn: SQLiteConnection, migrations: Migration[], afterEachMigration?: (txConn: SQLiteConnection) => Promise<void>, deadline?: ExecutionDeadline | null): Promise<MigrationResult>;
 }
 
 // @public

@@ -1,5 +1,6 @@
 import type { WriterContext } from './driver/types.js'
 import { SirannonError } from './errors.js'
+import { ExecutionDeadline } from './execution-deadline.js'
 
 const UNTRACKED: WriterContext = {
   run: operation => operation(),
@@ -20,6 +21,7 @@ export class WriterLock {
   private readonly context: WriterContext
   private readonly tracksCallers: boolean
   private callbacksHolding = 0
+  private heldCallbackDeadline: ExecutionDeadline | null = null
   private repair: (() => Promise<void>) | null = null
   private readonly releaseListeners = new Set<() => void>()
 
@@ -42,19 +44,44 @@ export class WriterLock {
    * Holds the writer for a callback that the application supplies, such as a transaction callback, and returns what
    * the callback returns.
    *
-   * @param operation - The work that calls the application's callback.
+   * @param operation - The work that calls the application's callback, which receives the deadline of the hold.
+   * @param startDeadline - Returns the deadline of the hold once the hold starts, so that every write that the
+   * callback makes through the database stops at it, and a timeout in any of them ends the callback's transaction.
    * @returns What `operation` returns.
    */
-  runCallback<T>(operation: () => Promise<T>): Promise<T> {
-    if (this.tracksCallers) return this.run(operation)
+  runCallback<T>(
+    operation: (deadline: ExecutionDeadline) => Promise<T>,
+    startDeadline: () => ExecutionDeadline = unlimitedDeadline,
+  ): Promise<T> {
+    const hold = async () => {
+      const deadline = startDeadline()
+      const enclosing = this.heldCallbackDeadline
+      this.heldCallbackDeadline = deadline
+      try {
+        return await operation(deadline)
+      } finally {
+        this.heldCallbackDeadline = enclosing
+      }
+    }
+    if (this.tracksCallers) return this.run(hold)
     return this.run(async () => {
       this.callbacksHolding++
       try {
-        return await operation()
+        return await hold()
       } finally {
         this.callbacksHolding--
       }
     })
+  }
+
+  /**
+   * Returns the deadline of the application callback that holds the writer, for a caller that runs inside that
+   * callback, and `null` for every other caller.
+   *
+   * @returns The deadline that a write joining the callback's transaction stops at, or `null`.
+   */
+  callbackDeadline(): ExecutionDeadline | null {
+    return this.context.isActive() ? this.heldCallbackDeadline : null
   }
 
   /**
@@ -169,4 +196,8 @@ function swallow(): void {}
 
 function noPreparation(): null {
   return null
+}
+
+function unlimitedDeadline(): ExecutionDeadline {
+  return new ExecutionDeadline(undefined)
 }

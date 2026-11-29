@@ -63,6 +63,33 @@ Sirannon counts 8 bytes towards `maxBytes` for every value, so a result of many 
 
 Without limits, Sirannon fetches every row in one driver call, as `query` does, while the stepped read keeps in memory only the rows that the answer returns. On better-sqlite3 and Bun, each step of that read can take longer than one row of the single call. On Bun, `queryWithColumns` fails with `COLUMN_DETAILS_UNSUPPORTED` when a read with a limit returns two columns of the same name, because bun:sqlite steps through rows only as objects keyed by column name, where one key holds only one of the two values. Give each column a distinct name with `AS`, or read without limits.
 
+## Execution time limits
+
+A slow statement can hold its connection for as long as SQLite takes to finish it, so set `executionTimeoutMs` on any call whose run time you need to cap. When the limit passes, SQLite stops the statement that is executing, Sirannon rolls back the transaction that the call runs in, and the call fails with an `ExecutionTimeoutError` whose code is `EXECUTION_TIMEOUT`. A call that fails this way has written nothing, so you can retry it. The limit is a whole number of milliseconds from 1 to 2147483647, and Sirannon refuses any other value with `INVALID_EXECUTION_TIMEOUT` before it executes anything.
+
+```ts
+const sirannon = new Sirannon({ driver: betterSqlite3({ executionTimeouts: true }) })
+const db = await sirannon.open('reports', './reports.db')
+
+const totals = await db.query('SELECT region, sum(total) AS total FROM orders GROUP BY region', [], {
+  executionTimeoutMs: 2000,
+})
+
+await db.transaction(
+  async tx => {
+    await tx.execute('UPDATE accounts SET balance = balance - ? WHERE id = ?', [25, 'acct-1'])
+    await tx.execute('UPDATE accounts SET balance = balance + ? WHERE id = ?', [25, 'acct-2'])
+  },
+  { executionTimeoutMs: 500 },
+)
+```
+
+`query`, `queryOne`, `queryWithColumns`, `execute`, `executeBatch`, `executeTransaction`, `transaction`, and `bulkLoad` each accept the option. The clock starts when the call begins to execute on its connection, and in a transaction one limit covers every statement and the time that your callback spends between them. Sirannon checks the time left before each statement and once more before `COMMIT`, and it never stops a `COMMIT`, so a timeout always means that the write rolled back. Once a statement of a transaction times out, every later statement of that transaction fails with `EXECUTION_TIMEOUT`, and Sirannon rolls the transaction back even when your callback catches the error and returns. A write that you make through the database inside a `transaction` callback joins the callback's transaction, so when that write times out under its own limit, the whole transaction rolls back with it.
+
+A write with a limit commits alone, outside group commit, because SQLite rolls back the whole transaction when it stops a write, and a shared commit would lose the writes of the other callers in the group. The writer worker passes the limit to the statement that it executes, so the limit works with `writerWorker` too.
+
+The better-sqlite3 driver interrupts statements when you install `@delali/sirannon-sqlite`, as for row counts, and pass `executionTimeouts: true`. Its build of better-sqlite3 arms a timer on one watchdog thread that the process shares before each call that carries a limit, and disarms it before the call returns, so a timer never stops a later statement on the same connection. A call without a limit takes the same path that it takes without the option. Every other driver reports no `executionTimeouts` capability, and Sirannon fails a call with a limit on it with `EXECUTION_TIMEOUT_UNSUPPORTED` before it executes anything.
+
 ## Live queries
 
 `db.live` returns a query result that Sirannon updates from change events, so a view re-renders without polling or re-reading the table:

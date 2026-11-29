@@ -4,9 +4,11 @@ import type { BackupFileCopy, BackupRunReport, BackupRunRequest } from '../backu
 import type { BackupScheduleRequest } from '../backup/schedule-request.js'
 import type { WorkerHostOptions } from '../worker/host.js'
 import type { ColumnRead, ColumnReadLimits } from './column-reads.js'
+import type { DatabaseCopyRequest, DatabaseCopyStep } from './database-copy.js'
 import type { DatabaseFileSystem } from './file-system.js'
 import type { GroupRunOutcome, GroupRunStatement } from './group-run.js'
 
+export type { DatabaseCopyRequest, DatabaseCopyStep } from './database-copy.js'
 export type { GroupRunError, GroupRunOutcome, GroupRunStatement } from './group-run.js'
 
 /** Describes the result of one write through the driver.
@@ -70,40 +72,6 @@ export interface BackupEngine {
   schedule(conn: SQLiteConnection, request: BackupScheduleRequest): () => void
 }
 
-/** Describes the progress after one step of a stepped database copy.
- * @public
- */
-export interface DatabaseCopyStep {
-  /** The total number of pages to copy. */
-  totalPages: number
-  /** The number of pages left to copy. */
-  remainingPages: number
-}
-
-/** Describes the copy that Sirannon requests from a driver, and the number of pages in each step.
- * @public
- */
-export interface DatabaseCopyRequest {
-  /** The path of the copy's destination file. */
-  destPath: string
-  /** The number of pages that the driver copies in one step. */
-  pagesPerStep: number
-  /**
-   * The driver calls this function after every step with that step's page
-   * counts. The function returns the number of pages for the next step, which
-   * a driver passes on when its runtime accepts a new count for each step. A
-   * return of zero pauses the copy until the caller catches up.
-   */
-  onStep?: (step: DatabaseCopyStep) => number
-  /**
-   * The number of milliseconds without a step after which the caller stops
-   * waiting for the copy. A driver that steps the copy on another thread waits
-   * this long for that thread, so a longer timeout keeps a slow copy running.
-   * Zero removes the limit.
-   */
-  stallTimeoutMs?: number
-}
-
 /** Holds the totals for one statement that the driver applies over many parameter sets.
  * @public
  */
@@ -155,7 +123,21 @@ export interface SQLiteStatement {
    * implements it, and a driver reporting `rowCounts` also sets the rows that SQLite read and wrote during the call.
    */
   allWithColumns?(limits: ColumnReadLimits, ...params: unknown[]): Promise<ColumnRead>
+  /**
+   * Returns this statement with a time limit on each of its calls. When a call runs past the limit, the driver
+   * interrupts SQLite, which rolls back the write, and the call fails with an `ExecutionTimeoutError` whose code is
+   * `EXECUTION_TIMEOUT`. A driver reporting `executionTimeouts` implements it.
+   *
+   * @param timeLimitMs - The milliseconds that each call can take, above 0 and at most 2147483647.
+   * @returns The statement whose calls stop at the time limit.
+   */
+  withTimeLimit?(timeLimitMs: number): SQLiteStatement
 }
+
+/** The batch calls of a connection, each of which stops at a time limit.
+ * @public
+ */
+export type TimeLimitedBatches = Pick<Required<SQLiteConnection>, 'runBatch' | 'runBatchSummary'>
 
 /** One open connection to a SQLite database.
  * @public
@@ -213,6 +195,14 @@ export interface SQLiteConnection {
     units: readonly { statements: readonly GroupRunStatement[] }[],
     opening?: GroupRunStatement,
   ): Promise<GroupRunOutcome[]>
+  /**
+   * Returns this connection's batch calls with a time limit on each call, which the driver enforces as
+   * {@link SQLiteStatement.withTimeLimit} does. A driver reporting `executionTimeouts` implements it.
+   *
+   * @param timeLimitMs - The milliseconds that each call can take, above 0 and at most 2147483647.
+   * @returns The batch calls that stop at the time limit.
+   */
+  withTimeLimit?(timeLimitMs: number): TimeLimitedBatches
   /**
    * Starts recording every row that later writes on this connection insert,
    * update, or delete in the main database, through SQLite's session extension.
@@ -306,6 +296,12 @@ export interface DriverCapabilities {
    * {@link SQLiteStatement.allWithColumns}. A driver that leaves it unset reports `false`.
    */
   columnDetails?: boolean
+  /**
+   * `true` when the driver can interrupt a statement that runs past a time limit, through
+   * {@link SQLiteStatement.withTimeLimit} and {@link SQLiteConnection.withTimeLimit}. A driver that leaves it unset
+   * reports `false`, and Sirannon refuses every call that sets `executionTimeoutMs` on it.
+   */
+  executionTimeouts?: boolean
 }
 
 /**

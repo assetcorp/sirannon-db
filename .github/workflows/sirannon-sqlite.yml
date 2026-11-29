@@ -214,6 +214,7 @@ jobs:
           src/__tests__/integration/encryption/key-change.test.ts
           src/__tests__/integration/encryption/key-secrecy.test.ts
           src/__tests__/integration/encryption/key-change-continuity.test.ts
+          src/__tests__/integration/execution-timeouts
         env:
           SIRANNON_REQUIRE_SIRANNON_SQLITE: '1'
 
@@ -297,5 +298,6 @@ jobs:
           src/__tests__/integration/encryption/key-change.test.ts
           src/__tests__/integration/encryption/key-secrecy.test.ts
           src/__tests__/integration/encryption/key-change-continuity.test.ts
+          src/__tests__/integration/execution-timeouts
         env:
           SIRANNON_REQUIRE_SIRANNON_SQLITE: '1'

@@ -85,6 +85,10 @@ Database.prototype.applyChanges = function applyChanges(changes) {
   return this
 }
 
+Database.prototype.runWithTimeLimit = function runWithTimeLimit(timeLimitMs, call) {
+  return this[cppdb].runWithTimeLimit(timeLimitMs, call)
+}
+
 module.exports = Database
 module.exports.SqliteError = SqliteError
 module.exports.bindingPath = bindingPath

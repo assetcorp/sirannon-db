@@ -75,6 +75,26 @@ describe('errors that name server files', () => {
     expect(namesNoServerPath(overSocket.text)).toBe(true)
   })
 
+  it('keeps the binding path of a missing interrupting build on the server and sends clients a fixed message', async () => {
+    const missingBinding = join(secretDir, 'better_sqlite3.node')
+    const sirannon = autoOpening(betterSqlite3({ executionTimeouts: true, sqliteBindingPath: missingBinding }), id =>
+      join(dir, `${id}.db`),
+    )
+    const served = await serveRegistry(sirannon, { acceptSql: true })
+
+    const local = await operatorError(sirannon, 'tenant-local')
+    const overHttp = await postJson(served.base, '/db/tenant-http/query', { sql: 'SELECT 1' })
+    const overSocket = await socketFailure(served, 'tenant-socket')
+
+    expect(local.code).toBe('EXECUTION_TIMEOUT_UNSUPPORTED')
+    expect(local.message).toContain(missingBinding)
+    expect([overHttp.status, errorCodeOf(overHttp.body)]).toEqual([501, 'EXECUTION_TIMEOUT_UNSUPPORTED'])
+    expect((overHttp.body as { error: { details?: unknown } }).error.details).toBeUndefined()
+    expect(namesNoServerPath(overHttp.text)).toBe(true)
+    expect(overSocket.code).toBe('EXECUTION_TIMEOUT_UNSUPPORTED')
+    expect(namesNoServerPath(overSocket.text)).toBe(true)
+  })
+
   it('keeps the path of a database file that fails to open on the server and sends clients a fixed message', async () => {
     const sirannon = autoOpening(betterSqlite3(), id => join(secretDir, 'missing-directory', `${id}.db`))
     const served = await serveRegistry(sirannon, { acceptSql: true })

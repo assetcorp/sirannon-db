@@ -10,4 +10,5 @@ export type {
   SQLiteConnection,
   SQLiteDriver,
   SQLiteStatement,
+  TimeLimitedBatches,
 } from './types.js'

@@ -351,7 +351,7 @@ export type BeforeSubscribeHook = (ctx: {
 export type BulkLoadDurability = 'off' | 'normal';
 
 // @public
-export interface BulkLoadOptions {
+export interface BulkLoadOptions extends ExecutionTimeoutOptions {
     checkpoint?: boolean;
     durability?: BulkLoadDurability;
 }
@@ -615,7 +615,7 @@ export class Database extends DatabaseColumnQueries {
     executeTransaction(statements: readonly {
         sql: string;
         params?: Params;
-    }[]): Promise<ExecuteResult[]>;
+    }[], options?: QueryOptions): Promise<ExecuteResult[]>;
     live<T = Record<string, unknown>>(sql: string, params?: Params, options?: LiveQueryOptions): Promise<LiveQuery<T>>;
     loadExtension(extensionPath: string): Promise<void>;
     migrate(migrations: Migration[]): Promise<MigrationResult>;
@@ -629,7 +629,7 @@ export class Database extends DatabaseColumnQueries {
     queryForWire(sql: string, params?: Params, options?: QueryOptions): Promise<unknown[]>;
     queryOne<T = Record<string, unknown>>(sql: string, params?: Params, options?: QueryOptions): Promise<T | undefined>;
     rollback(migrations: Migration[], version?: number): Promise<RollbackResult>;
-    transaction<T>(fn: (tx: Transaction) => Promise<T>): Promise<T>;
+    transaction<T>(fn: (tx: Transaction) => Promise<T>, options?: QueryOptions): Promise<T>;
     unwatch(table: string): Promise<void>;
     watch(table: string): Promise<void>;
 }
@@ -787,6 +787,7 @@ export function defineDriver(config: SQLiteDriver): SQLiteDriver;
 export interface DriverCapabilities {
     columnDetails?: boolean;
     encryption: boolean;
+    executionTimeouts?: boolean;
     extensions: boolean;
     multipleConnections: boolean;
     rowCounts: boolean;
@@ -853,15 +854,25 @@ export interface EncryptionStatus {
 }
 
 // @internal
-export function execute(conn: SQLiteConnection, sql: string, params?: Params, trusted?: boolean): Promise<ExecuteResult>;
+export function execute(conn: SQLiteConnection, sql: string, params?: Params, trusted?: boolean, timeLimitMs?: number): Promise<ExecuteResult>;
 
 // @internal
-export function executeBatch(conn: SQLiteConnection, sql: string, paramsBatch: Params[]): Promise<ExecuteResult[]>;
+export function executeBatch(conn: SQLiteConnection, sql: string, paramsBatch: Params[], timeLimitMs?: number): Promise<ExecuteResult[]>;
 
 // @public
 export interface ExecuteResult {
     changes: number;
     lastInsertRowId: number | bigint;
+}
+
+// @public
+export class ExecutionTimeoutError extends SirannonError {
+    constructor(message: string);
+}
+
+// @public
+export interface ExecutionTimeoutOptions {
+    executionTimeoutMs?: number;
 }
 
 // @public
@@ -1193,7 +1204,7 @@ export function planBackupRestore(chains: readonly BackupChain[], moment: number
 export type PushHookContext = Parameters<BeforePushHook>[0];
 
 // @internal
-export function query<T = Record<string, unknown>>(conn: SQLiteConnection, sql: string, params?: Params, leasedFrom?: ConnectionPool): Promise<T[]>;
+export function query<T = Record<string, unknown>>(conn: SQLiteConnection, sql: string, params?: Params, leasedFrom?: ConnectionPool, timeLimitMs?: number): Promise<T[]>;
 
 // @public
 export class QueryError extends SirannonError {
@@ -1226,10 +1237,10 @@ export interface QueryMetrics {
 }
 
 // @internal
-export function queryOne<T = Record<string, unknown>>(conn: SQLiteConnection, sql: string, params?: Params, leasedFrom?: ConnectionPool): Promise<T | undefined>;
+export function queryOne<T = Record<string, unknown>>(conn: SQLiteConnection, sql: string, params?: Params, leasedFrom?: ConnectionPool, timeLimitMs?: number): Promise<T | undefined>;
 
 // @public
-export interface QueryOptions {
+export interface QueryOptions extends ExecutionTimeoutOptions {
     readConcern?: ReadConcern;
     writeConcern?: WriteConcern;
 }
@@ -1466,6 +1477,7 @@ export interface SQLiteConnection {
     stopChangeCapture?(): Promise<void>;
     takeCapturedChanges?(): Promise<Uint8Array>;
     transaction<T>(fn: (conn: SQLiteConnection) => Promise<T>): Promise<T>;
+    withTimeLimit?(timeLimitMs: number): TimeLimitedBatches;
 }
 
 // @public
@@ -1491,6 +1503,7 @@ export interface SQLiteStatement {
     get<T = unknown>(...params: unknown[]): Promise<T | undefined>;
     getCounted?<T = unknown>(...params: unknown[]): Promise<Counted<T | undefined>>;
     run(...params: unknown[]): Promise<RunResult>;
+    withTimeLimit?(timeLimitMs: number): SQLiteStatement;
 }
 
 // @internal
@@ -1529,6 +1542,9 @@ export interface TenantResolverOptions {
 }
 
 // @public
+export type TimeLimitedBatches = Pick<Required<SQLiteConnection>, 'runBatch' | 'runBatchSummary'>;
+
+// @public
 export function toSubprotocolCredential(prefix: string, credential: string): string;
 
 // @public
@@ -1543,7 +1559,9 @@ export class Transaction {
     get lastInsertRowId(): number | bigint;
     query<T = Record<string, unknown>>(sql: string, params?: Params): Promise<T[]>;
     // @internal (undocumented)
-    static run<T>(conn: SQLiteConnection, fn: (tx: Transaction) => Promise<T>, meter?: StatementMeter | null, runInTransaction?: WriterTransactionRunner): Promise<T>;
+    static run<T>(conn: SQLiteConnection, fn: (tx: Transaction) => Promise<T>, meter?: StatementMeter | null, runInTransaction?: WriterTransactionRunner, deadline?: ExecutionDeadline | null): Promise<T>;
+    // @internal
+    withDeadline(deadline: ExecutionDeadline | null): this;
     // @internal
     withMeter(meter: StatementMeter | null): this;
 }

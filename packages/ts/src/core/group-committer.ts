@@ -1,6 +1,7 @@
 import { type RowCounts, rowCountsOf, withRowCounts } from './driver/row-counts.js'
 import type { GroupRunError, GroupRunOutcome, SQLiteConnection } from './driver/types.js'
 import { QueryError, SirannonError, TransactionError } from './errors.js'
+import type { ExecutionDeadline } from './execution-deadline.js'
 import { executeGroup, type GroupOutcome, type GroupStatement } from './group-executor.js'
 import {
   type LateGroupOutcomes,
@@ -100,6 +101,11 @@ export class GroupCommitter {
     return this.writerLock.run(() => this.runSingle({ sql, params }, true))
   }
 
+  runTimed(sql: string, params: Params | undefined, deadline: () => ExecutionDeadline): Promise<ExecuteResult> {
+    const joinsOpenTransaction = this.writerLock.isHeld()
+    return this.writerLock.run(() => this.runSingle({ sql, params }, joinsOpenTransaction, deadline()))
+  }
+
   private schedule(): void {
     if (this.running || this.scheduled) return
     this.scheduled = true
@@ -171,13 +177,20 @@ export class GroupCommitter {
     return isGroupable(sql) && this.hooks.stamps()
   }
 
-  private async runSingle(statement: GroupStatement, joinsOpenTransaction: boolean): Promise<ExecuteResult> {
+  private async runSingle(
+    statement: GroupStatement,
+    joinsOpenTransaction: boolean,
+    deadline?: ExecutionDeadline,
+  ): Promise<ExecuteResult> {
     const writer = this.hooks.acquireWriter()
-    const run = () => execute(writer, statement.sql, statement.params)
+    const run =
+      deadline === undefined
+        ? () => execute(writer, statement.sql, statement.params)
+        : () => deadline.run(timeLimitMs => execute(writer, statement.sql, statement.params, false, timeLimitMs))
     const write = isGroupable(statement.sql) ? run : () => this.hooks.runUngroupable(writer, statement.sql, run)
     const stamped = !joinsOpenTransaction && this.hooks.stamps() && runsInsideTransaction(statement.sql)
     const opening = stamped ? this.hooks.stampOpening() : null
-    const result = opening !== null ? await this.runStampedAlone(writer, opening, write) : await write()
+    const result = opening !== null ? await this.runStampedAlone(writer, opening, write, deadline) : await write()
     await this.hooks.afterCommit(writer, statement.sql)
     return result
   }
@@ -186,6 +199,7 @@ export class GroupCommitter {
     writer: SQLiteConnection,
     opening: GroupStatement,
     write: () => Promise<ExecuteResult>,
+    deadline: ExecutionDeadline | undefined,
   ): Promise<ExecuteResult> {
     await writer.exec(`SAVEPOINT ${STAMPED_WRITE_SAVEPOINT}`)
     let result: ExecuteResult | undefined
@@ -198,6 +212,7 @@ export class GroupCommitter {
       for (const stamp of this.hooks.stampStatements() ?? []) {
         await execute(writer, stamp.sql, stamp.params, stamp.trusted === true)
       }
+      deadline?.remainingMs()
       await writer.exec(`RELEASE ${STAMPED_WRITE_SAVEPOINT}`)
       return result
     } catch (err) {

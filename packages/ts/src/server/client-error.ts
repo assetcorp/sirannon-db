@@ -17,6 +17,7 @@ const SERVER_FAULT_MESSAGES: ReadonlyMap<string, string> = new Map([
     'ROW_COUNTS_UNSUPPORTED',
     "The server's SQLite build cannot count rows, so it opens no database that needs row counts",
   ],
+  ['EXECUTION_TIMEOUT_UNSUPPORTED', "The server's SQLite driver cannot stop a statement at a time limit"],
   ['SERVER_DEPENDENCY_MISSING', OPTIONAL_PACKAGE_MISSING],
   ['TRANSPORT_DEPENDENCY_MISSING', OPTIONAL_PACKAGE_MISSING],
   ['COORDINATOR_DEPENDENCY_MISSING', OPTIONAL_PACKAGE_MISSING],

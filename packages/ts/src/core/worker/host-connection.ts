@@ -6,6 +6,7 @@ import type {
   RunResult,
   SQLiteConnection,
   SQLiteStatement,
+  TimeLimitedBatches,
 } from '../driver/types.js'
 import { toWorkerGroupStatement, type WorkerRequestBody } from './protocol.js'
 
@@ -26,17 +27,66 @@ export type WorkerHostRequest = (
  */
 export type WorkerHostOwnCalls = Pick<SQLiteConnection, 'transaction' | 'close' | 'loadExtension'>
 
+/**
+ * What the driver inside the writer worker supports, which decides the calls that the host's statements carry.
+ *
+ * @internal
+ */
+export interface WorkerHostFeatures {
+  /** `true` when the worker's driver reports row counts, so that statements carry the counted calls. */
+  countsRows: boolean
+  /** `true` when the worker's driver interrupts a statement past a time limit, so that statements carry `withTimeLimit`. */
+  limitsTime: boolean
+}
+
+type TimeLimit = { timeLimitMs?: number }
+
 function countedCalls(
   request: WorkerHostRequest,
   sql: string,
+  limit: TimeLimit,
 ): Pick<SQLiteStatement, 'allCounted' | 'getCounted' | 'allRawCounted'> {
   return {
     allCounted: <T = unknown>(...params: unknown[]) =>
-      request({ kind: 'allCounted', sql, params }) as Promise<Counted<T[]>>,
+      request({ kind: 'allCounted', sql, params, ...limit }) as Promise<Counted<T[]>>,
     getCounted: <T = unknown>(...params: unknown[]) =>
-      request({ kind: 'getCounted', sql, params }) as Promise<Counted<T | undefined>>,
+      request({ kind: 'getCounted', sql, params, ...limit }) as Promise<Counted<T | undefined>>,
     allRawCounted: <T = unknown>(...params: unknown[]) =>
-      request({ kind: 'allRawCounted', sql, params }) as Promise<Counted<T[]>>,
+      request({ kind: 'allRawCounted', sql, params, ...limit }) as Promise<Counted<T[]>>,
+  }
+}
+
+function hostStatement(
+  request: WorkerHostRequest,
+  features: WorkerHostFeatures,
+  sql: string,
+  limit: TimeLimit,
+): SQLiteStatement {
+  const statement: SQLiteStatement = {
+    all: <T = unknown>(...params: unknown[]) => request({ kind: 'all', sql, params, ...limit }) as Promise<T[]>,
+    get: <T = unknown>(...params: unknown[]) =>
+      request({ kind: 'get', sql, params, ...limit }) as Promise<T | undefined>,
+    run: (...params: unknown[]) => request({ kind: 'run', sql, params, ...limit }) as Promise<RunResult>,
+    allRaw: <T = unknown>(...params: unknown[]) => request({ kind: 'allRaw', sql, params, ...limit }) as Promise<T[]>,
+    ...(features.countsRows ? countedCalls(request, sql, limit) : {}),
+  }
+  if (features.limitsTime && limit.timeLimitMs === undefined) {
+    statement.withTimeLimit = timeLimitMs => hostStatement(request, features, sql, { timeLimitMs })
+  }
+  return statement
+}
+
+function hostBatches(request: WorkerHostRequest, limit: TimeLimit): TimeLimitedBatches {
+  return {
+    runBatch: (sql, paramsBatch) =>
+      request({ kind: 'runBatch', sql, paramsBatch: paramsBatch as unknown[][], ...limit }) as Promise<RunResult[]>,
+    runBatchSummary: (sql, paramsBatch) =>
+      request({
+        kind: 'runBatchSummary',
+        sql,
+        paramsBatch: paramsBatch as unknown[][],
+        ...limit,
+      }) as Promise<BatchSummary>,
   }
 }
 
@@ -44,29 +94,22 @@ function countedCalls(
  * Returns the connection whose calls the writer worker host sends to the worker thread.
  *
  * @param request - Sends one request to the worker.
- * @param countsRows - `true` when the worker's driver reports row counts, so that statements carry the counted calls.
+ * @param features - What the worker's driver supports.
  * @param ownCalls - The transaction, close, and extension calls that the host implements.
  * @returns The connection that Sirannon writes through.
  * @internal
  */
 export function workerHostConnection(
   request: WorkerHostRequest,
-  countsRows: boolean,
+  features: WorkerHostFeatures,
   ownCalls: WorkerHostOwnCalls,
 ): SQLiteConnection {
+  const unlimited: TimeLimit = {}
   return {
     exec: sql => request({ kind: 'exec', sql }) as Promise<void>,
-    prepare: async sql => ({
-      all: <T = unknown>(...params: unknown[]) => request({ kind: 'all', sql, params }) as Promise<T[]>,
-      get: <T = unknown>(...params: unknown[]) => request({ kind: 'get', sql, params }) as Promise<T | undefined>,
-      run: (...params: unknown[]) => request({ kind: 'run', sql, params }) as Promise<RunResult>,
-      allRaw: <T = unknown>(...params: unknown[]) => request({ kind: 'allRaw', sql, params }) as Promise<T[]>,
-      ...(countsRows ? countedCalls(request, sql) : {}),
-    }),
-    runBatch: (sql, paramsBatch) =>
-      request({ kind: 'runBatch', sql, paramsBatch: paramsBatch as unknown[][] }) as Promise<RunResult[]>,
-    runBatchSummary: (sql, paramsBatch) =>
-      request({ kind: 'runBatchSummary', sql, paramsBatch: paramsBatch as unknown[][] }) as Promise<BatchSummary>,
+    prepare: async sql => hostStatement(request, features, sql, unlimited),
+    ...hostBatches(request, unlimited),
+    ...(features.limitsTime ? { withTimeLimit: (timeLimitMs: number) => hostBatches(request, { timeLimitMs }) } : {}),
     runGroup: (units, opening) =>
       request({
         kind: 'runGroup',

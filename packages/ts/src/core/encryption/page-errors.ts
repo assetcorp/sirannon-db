@@ -1,5 +1,6 @@
 import { rowCountsOf, withRowCounts } from '../driver/row-counts.js'
-import type { Counted, GroupRunOutcome, SQLiteConnection, SQLiteStatement } from '../driver/types.js'
+import { wrapStatementCalls } from '../driver/statement-calls.js'
+import type { GroupRunOutcome, SQLiteConnection, SQLiteStatement, TimeLimitedBatches } from '../driver/types.js'
 import { SirannonError } from '../errors.js'
 import { EncryptionError } from './errors.js'
 
@@ -29,31 +30,19 @@ async function guarded<T>(call: () => Promise<T>): Promise<T> {
 }
 
 function guardedStatement(statement: SQLiteStatement): SQLiteStatement {
-  const { allRaw, allCounted, getCounted, allRawCounted, allWithColumns } = statement
-  const result: SQLiteStatement = {
-    all: <T>(...params: unknown[]) => guarded(() => statement.all<T>(...params)),
-    get: <T>(...params: unknown[]) => guarded(() => statement.get<T>(...params)),
-    run: (...params) => guarded(() => statement.run(...params)),
-  }
-  if (allRaw)
-    result.allRaw = <T>(...params: unknown[]) =>
-      guarded(() => allRaw.call<SQLiteStatement, unknown[], Promise<T[]>>(statement, ...params))
-  if (allCounted) {
-    result.allCounted = <T>(...params: unknown[]) =>
-      guarded(() => allCounted.call<SQLiteStatement, unknown[], Promise<Counted<T[]>>>(statement, ...params))
-  }
-  if (getCounted) {
-    result.getCounted = <T>(...params: unknown[]) =>
-      guarded(() => getCounted.call<SQLiteStatement, unknown[], Promise<Counted<T | undefined>>>(statement, ...params))
-  }
-  if (allRawCounted) {
-    result.allRawCounted = <T>(...params: unknown[]) =>
-      guarded(() => allRawCounted.call<SQLiteStatement, unknown[], Promise<Counted<T[]>>>(statement, ...params))
-  }
-  if (allWithColumns) {
-    result.allWithColumns = (limits, ...params) => guarded(() => allWithColumns.call(statement, limits, ...params))
+  const result = wrapStatementCalls(statement, guarded)
+  const { withTimeLimit } = statement
+  if (withTimeLimit) {
+    result.withTimeLimit = timeLimitMs => guardedStatement(withTimeLimit.call(statement, timeLimitMs))
   }
   return result
+}
+
+function guardedBatches(batches: TimeLimitedBatches): TimeLimitedBatches {
+  return {
+    runBatch: (sql, batch) => guarded(() => batches.runBatch(sql, batch)),
+    runBatchSummary: (sql, batch) => guarded(() => batches.runBatchSummary(sql, batch)),
+  }
 }
 
 function guardedOutcomes(outcomes: GroupRunOutcome[]): GroupRunOutcome[] {
@@ -100,7 +89,11 @@ export function reportEncryptedPageFailures(connection: SQLiteConnection): SQLit
     takeCapturedChanges,
     stopChangeCapture,
     applyCapturedChanges,
+    withTimeLimit,
   } = connection
+  if (withTimeLimit) {
+    guardedConnection.withTimeLimit = timeLimitMs => guardedBatches(withTimeLimit.call(connection, timeLimitMs))
+  }
   if (loadExtension) guardedConnection.loadExtension = path => loadExtension.call(connection, path)
   if (copyDatabase) guardedConnection.copyDatabase = request => guarded(() => copyDatabase.call(connection, request))
   if (runBatch) guardedConnection.runBatch = (sql, batch) => guarded(() => runBatch.call(connection, sql, batch))

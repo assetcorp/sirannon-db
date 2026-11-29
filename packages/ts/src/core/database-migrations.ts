@@ -7,6 +7,7 @@ import {
 } from './cdc/migration-capture.js'
 import type { ConnectionPool } from './connection-pool.js'
 import type { SQLiteConnection } from './driver/types.js'
+import type { ExecutionDeadline } from './execution-deadline.js'
 import { MIGRATIONS_TABLE } from './internal-tables.js'
 import { MigrationRunner } from './migrations/runner.js'
 import type { Migration, MigrationResult, RollbackResult } from './migrations/types.js'
@@ -41,6 +42,8 @@ async function refreshTriggersAfterSchemaChange(
  * @param tracker - The change tracker, or `null` when the database watches nothing.
  * @param migrations - The registry's migrations.
  * @param stamper - The stamper, or `null` when the database stamps nothing.
+ * @param deadline - The deadline of the hold that runs the migrations' functions, which a write that a function makes
+ * through the database can end, or `null` when no migration is a function.
  * @returns The migrations that the runner applied.
  * @internal
  */
@@ -49,9 +52,10 @@ export async function migrateWithTriggerRefresh(
   tracker: ChangeTracker | null,
   migrations: Migration[],
   stamper: SyncStamper | null = null,
+  deadline: ExecutionDeadline | null = null,
 ): Promise<MigrationResult> {
   const migration = migrationConnection(conn, tracker, stamper)
-  return MigrationRunner.run(migration.conn, migrations, migration.refresh)
+  return MigrationRunner.run(migration.conn, migrations, migration.refresh, deadline)
 }
 
 function migrationConnection(
@@ -95,6 +99,8 @@ function migrationConnection(
  * @param migrations - The registry's migrations.
  * @param version - The version to roll back to, or `undefined` for the newest migration alone.
  * @param stamper - The stamper, or `null` when the database stamps nothing.
+ * @param deadline - The deadline of the hold that runs the migrations' functions, which a write that a function makes
+ * through the database can end, or `null` when no migration is a function.
  * @returns The migrations that the runner rolled back.
  * @internal
  */
@@ -104,9 +110,10 @@ export async function rollbackWithTriggerRefresh(
   migrations: Migration[],
   version?: number,
   stamper: SyncStamper | null = null,
+  deadline: ExecutionDeadline | null = null,
 ): Promise<RollbackResult> {
   const migration = migrationConnection(conn, tracker, stamper)
-  return MigrationRunner.rollback(migration.conn, migrations, version, migration.refresh)
+  return MigrationRunner.rollback(migration.conn, migrations, version, migration.refresh, deadline)
 }
 
 export async function readAppliedMigrations(conn: SQLiteConnection): Promise<AppliedMigrationRow[]> {
@@ -126,23 +133,27 @@ export class DatabaseMigrationController {
 
   migrate(migrations: Migration[]): Promise<MigrationResult> {
     const { pool, changeTracker, stamper } = this.deps
-    return this.holdWriter(migrations, 'up', () =>
-      migrateWithTriggerRefresh(pool.acquireWriter(), changeTracker(), migrations, stamper()),
+    return this.holdWriter(migrations, 'up', deadline =>
+      migrateWithTriggerRefresh(pool.acquireWriter(), changeTracker(), migrations, stamper(), deadline),
     )
   }
 
   rollback(migrations: Migration[], version?: number): Promise<RollbackResult> {
     const { pool, changeTracker, stamper } = this.deps
-    return this.holdWriter(migrations, 'down', () =>
-      rollbackWithTriggerRefresh(pool.acquireWriter(), changeTracker(), migrations, version, stamper()),
+    return this.holdWriter(migrations, 'down', deadline =>
+      rollbackWithTriggerRefresh(pool.acquireWriter(), changeTracker(), migrations, version, stamper(), deadline),
     )
   }
 
-  private holdWriter<T>(migrations: Migration[], step: 'up' | 'down', operation: () => Promise<T>): Promise<T> {
+  private holdWriter<T>(
+    migrations: Migration[],
+    step: 'up' | 'down',
+    operation: (deadline: ExecutionDeadline | null) => Promise<T>,
+  ): Promise<T> {
     const { writerLock } = this.deps
     const callsApplication =
       Array.isArray(migrations) && migrations.some(migration => typeof migration?.[step] === 'function')
-    return callsApplication ? writerLock.runCallback(operation) : writerLock.run(operation)
+    return callsApplication ? writerLock.runCallback(operation) : writerLock.run(() => operation(null))
   }
 
   applied(): Promise<AppliedMigrationRow[]> {

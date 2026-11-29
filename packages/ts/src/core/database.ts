@@ -72,7 +72,7 @@ export class Database extends DatabaseColumnQueries {
    *
    * @param sql - The statement to execute.
    * @param params - The values to bind to the statement, named or positional.
-   * @param options - The read concern for this statement.
+   * @param options - The read concern and the execution time limit for this statement.
    * @returns The rows that the statement returns.
    */
   async query<T = Record<string, unknown>>(sql: string, params?: Params, options?: QueryOptions): Promise<T[]> {
@@ -86,7 +86,7 @@ export class Database extends DatabaseColumnQueries {
    *
    * @param sql - The statement to execute.
    * @param params - The values to bind to the statement, named or positional.
-   * @param options - The read concern for this statement.
+   * @param options - The read concern and the execution time limit for this statement.
    * @returns The rows with every value encoded for the wire.
    * @internal
    */
@@ -104,7 +104,7 @@ export class Database extends DatabaseColumnQueries {
    *
    * @param sql - The statement to execute.
    * @param params - The values to bind to the statement, named or positional.
-   * @param options - The read concern for this statement.
+   * @param options - The read concern and the execution time limit for this statement.
    * @returns The first row, or undefined when the statement returns none.
    */
   async queryOne<T = Record<string, unknown>>(
@@ -121,7 +121,7 @@ export class Database extends DatabaseColumnQueries {
    *
    * @param sql - The statement to execute.
    * @param params - The values to bind to the statement, named or positional.
-   * @param options - The write concern for this statement.
+   * @param options - The write concern and the execution time limit for this statement.
    * @returns The number of rows that the statement changed, and the row id of the last inserted row.
    */
   async execute(sql: string, params?: Params, options?: QueryOptions): Promise<ExecuteResult> {
@@ -134,7 +134,7 @@ export class Database extends DatabaseColumnQueries {
    *
    * @param sql - The statement to execute for each parameter set.
    * @param paramsBatch - One parameter set for each execution.
-   * @param options - The write concern for the transaction.
+   * @param options - The write concern, and the execution time limit that covers the whole batch.
    * @returns One result per parameter set, in order.
    */
   async executeBatch(sql: string, paramsBatch: Params[], options?: QueryOptions): Promise<ExecuteResult[]> {
@@ -162,7 +162,8 @@ export class Database extends DatabaseColumnQueries {
    *
    * @param sql - The statement to execute for each parameter set.
    * @param paramsBatch - One parameter set per row.
-   * @param options - The synchronous level during the load, and whether the load ends with a checkpoint.
+   * @param options - The synchronous level during the load, whether the load ends with a checkpoint, and the
+   * execution time limit of the load.
    * @returns The number of parameter sets that the load applied, and the number of rows that changed.
    */
   async bulkLoad(sql: string, paramsBatch: Params[], options?: BulkLoadOptions): Promise<BulkLoadResult> {
@@ -179,13 +180,19 @@ export class Database extends DatabaseColumnQueries {
    * front, because a group commit that waited on a caller's callback would delay
    * every other transaction in the group.
    *
+   * A transaction with `executionTimeoutMs` commits alone.
+   *
    * @param statements - The statements to execute, in order, each with its parameters.
+   * @param options - The execution time limit, which covers every statement of the transaction.
    * @returns One result per statement, in order.
    */
-  async executeTransaction(statements: readonly { sql: string; params?: Params }[]): Promise<ExecuteResult[]> {
+  async executeTransaction(
+    statements: readonly { sql: string; params?: Params }[],
+    options?: QueryOptions,
+  ): Promise<ExecuteResult[]> {
     this.ensureWritable()
     if (statements.length === 0) return []
-    return this.runtime.writes.executeTransaction(statements)
+    return this.runtime.writes.executeTransaction(statements, options)
   }
 
   /**
@@ -209,12 +216,18 @@ export class Database extends DatabaseColumnQueries {
    * or throws, the transaction refuses every further call with
    * `TRANSACTION_CLOSED`.
    *
+   * With `executionTimeoutMs`, the limit covers the whole function, every statement that it executes through `tx` or
+   * through this database, and the time between them. Once a statement times out, every later statement of the
+   * transaction fails with `EXECUTION_TIMEOUT`, and Sirannon rolls the transaction back even when the function
+   * catches the error and returns.
+   *
    * @param fn - The function to call with the transaction, which executes its statements through it.
+   * @param options - The execution time limit of the transaction.
    * @returns The value that the function returns.
    */
-  async transaction<T>(fn: (tx: Transaction) => Promise<T>): Promise<T> {
+  async transaction<T>(fn: (tx: Transaction) => Promise<T>, options?: QueryOptions): Promise<T> {
     this.ensureWritable()
-    return this.runtime.writes.transaction(fn)
+    return this.runtime.writes.transaction(fn, options)
   }
 
   /**

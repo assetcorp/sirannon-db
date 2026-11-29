@@ -242,6 +242,19 @@ export class WriteOverloadError extends SirannonError {
 }
 
 /**
+ * Thrown when a call runs past its `executionTimeoutMs`. SQLite stopped the statement and Sirannon rolled back the
+ * transaction that the call ran in, so the call wrote nothing and you can retry it.
+ *
+ * @public
+ */
+export class ExecutionTimeoutError extends SirannonError {
+  constructor(message: string) {
+    super(message, 'EXECUTION_TIMEOUT')
+    this.name = 'ExecutionTimeoutError'
+  }
+}
+
+/**
  * Thrown when Sirannon cannot load a compiled SQLite extension. The message
  * names the extension path, and the optional `cause` gives the reason that
  * SQLite or Sirannon reported.

@@ -9,6 +9,7 @@ import { ensureCdcEpoch } from './cdc/epoch.js'
 import { readAtPosition } from './cdc/read-position.js'
 import { type ChangeDispatchObserver, SubscriptionBuilderImpl, SubscriptionManager } from './cdc/subscription.js'
 import type { SQLiteConnection } from './driver/types.js'
+import type { ExecutionDeadline } from './execution-deadline.js'
 import type { StampStatement } from './sync/stamper.js'
 import { SyncStamper } from './sync/stamper.js'
 import { type StatementMeter, Transaction } from './transaction.js'
@@ -236,15 +237,16 @@ export class DatabaseCdcController {
     fn: (tx: Transaction) => Promise<T>,
     meter: StatementMeter | null = null,
     runInTransaction: WriterTransactionRunner = runWriterTransaction,
+    deadline: ExecutionDeadline | null = null,
   ): Promise<T> {
     const tracker = this.tracker
     if (!tracker && !this.stamper) {
-      return Transaction.run(writer, fn, meter, runInTransaction)
+      return Transaction.run(writer, fn, meter, runInTransaction, deadline)
     }
     if (!tracker) {
       return runInTransaction(writer, async txConn => {
         await this.openStamps(txConn, runInTransaction)
-        const tx = new Transaction(txConn).withMeter(meter)
+        const tx = new Transaction(txConn).withMeter(meter).withDeadline(deadline)
         let value: T
         try {
           value = await fn(tx)
@@ -252,6 +254,7 @@ export class DatabaseCdcController {
           tx.end()
         }
         await this.applyStamps(txConn, runInTransaction)
+        deadline?.remainingMs()
         return value
       })
     }
@@ -259,7 +262,7 @@ export class DatabaseCdcController {
     const state: CdcTransactionState = { sawDdl: false, droppedTables: [] }
     const result = await runInTransaction(writer, async txConn => {
       await this.openStamps(txConn, runInTransaction)
-      const tx = new CdcAwareTransaction(txConn, tracker, state).withMeter(meter)
+      const tx = new CdcAwareTransaction(txConn, tracker, state).withMeter(meter).withDeadline(deadline)
       let value: T
       try {
         value = await fn(tx)
@@ -267,6 +270,7 @@ export class DatabaseCdcController {
         tx.end()
       }
       await this.applyStamps(txConn, runInTransaction)
+      deadline?.remainingMs()
       return value
     })
 

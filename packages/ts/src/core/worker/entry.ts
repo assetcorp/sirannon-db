@@ -1,7 +1,14 @@
 import { parentPort } from 'node:worker_threads'
 import { addRowCounts, type RowCounts, rowCountsOf, withRowCounts } from '../driver/row-counts.js'
-import type { GroupRunOutcome, SQLiteConnection, SQLiteDriver, SQLiteStatement } from '../driver/types.js'
+import type {
+  GroupRunOutcome,
+  SQLiteConnection,
+  SQLiteDriver,
+  SQLiteStatement,
+  TimeLimitedBatches,
+} from '../driver/types.js'
 import { SirannonError } from '../errors.js'
+import { timeLimitedBatches, timeLimitedStatement } from '../execution-deadline.js'
 import { executeGroup } from '../group-executor.js'
 import {
   serializeError,
@@ -57,23 +64,31 @@ function missingCountedCall(call: string): SirannonError {
   )
 }
 
-async function allCounted(sql: string, params: unknown[]): Promise<WorkerResult> {
-  const stmt = await statementFor(sql)
+async function limitedStatementFor(sql: string, timeLimitMs: number | undefined): Promise<SQLiteStatement> {
+  return timeLimitedStatement(await statementFor(sql), timeLimitMs)
+}
+
+async function allCounted(sql: string, params: unknown[], timeLimitMs: number | undefined): Promise<WorkerResult> {
+  const stmt = await limitedStatementFor(sql, timeLimitMs)
   if (!stmt.allCounted) throw missingCountedCall('allCounted')
   return stmt.allCounted(...params)
 }
 
-async function getCounted(sql: string, params: unknown[]): Promise<WorkerResult> {
-  const stmt = await statementFor(sql)
+async function getCounted(sql: string, params: unknown[], timeLimitMs: number | undefined): Promise<WorkerResult> {
+  const stmt = await limitedStatementFor(sql, timeLimitMs)
   if (!stmt.getCounted) throw missingCountedCall('getCounted')
   return stmt.getCounted(...params)
 }
 
-async function allRawCounted(sql: string, params: unknown[]): Promise<WorkerResult> {
-  const stmt = await statementFor(sql)
-  if (!stmt.allRaw) return allCounted(sql, params)
+async function allRawCounted(sql: string, params: unknown[], timeLimitMs: number | undefined): Promise<WorkerResult> {
+  const stmt = await limitedStatementFor(sql, timeLimitMs)
+  if (!stmt.allRaw) return allCounted(sql, params, timeLimitMs)
   if (!stmt.allRawCounted) throw missingCountedCall('allRawCounted')
   return stmt.allRawCounted(...params)
+}
+
+function batchesFor(conn: SQLiteConnection, timeLimitMs: number | undefined): Partial<TimeLimitedBatches> {
+  return timeLimitMs === undefined ? conn : timeLimitedBatches(conn, timeLimitMs)
 }
 
 async function open(
@@ -123,30 +138,30 @@ async function dispatch(req: WorkerRequest): Promise<WorkerResult> {
       await requireConnection().exec(req.sql)
       return undefined
     case 'run':
-      return (await statementFor(req.sql)).run(...req.params)
+      return (await limitedStatementFor(req.sql, req.timeLimitMs)).run(...req.params)
     case 'get':
-      return (await statementFor(req.sql)).get(...req.params)
+      return (await limitedStatementFor(req.sql, req.timeLimitMs)).get(...req.params)
     case 'all':
-      return (await statementFor(req.sql)).all(...req.params)
+      return (await limitedStatementFor(req.sql, req.timeLimitMs)).all(...req.params)
     case 'allRaw': {
-      const stmt = await statementFor(req.sql)
+      const stmt = await limitedStatementFor(req.sql, req.timeLimitMs)
       return stmt.allRaw ? stmt.allRaw(...req.params) : stmt.all(...req.params)
     }
     case 'allCounted':
-      return allCounted(req.sql, req.params)
+      return allCounted(req.sql, req.params, req.timeLimitMs)
     case 'getCounted':
-      return getCounted(req.sql, req.params)
+      return getCounted(req.sql, req.params, req.timeLimitMs)
     case 'allRawCounted':
-      return allRawCounted(req.sql, req.params)
+      return allRawCounted(req.sql, req.params, req.timeLimitMs)
     case 'runBatch': {
-      const conn = requireConnection()
-      if (conn.runBatch) return conn.runBatch(req.sql, req.paramsBatch)
+      const batches = batchesFor(requireConnection(), req.timeLimitMs)
+      if (batches.runBatch) return batches.runBatch(req.sql, req.paramsBatch)
       const stmt = await statementFor(req.sql)
       return Promise.all(req.paramsBatch.map(params => stmt.run(...params)))
     }
     case 'runBatchSummary': {
-      const conn = requireConnection()
-      if (conn.runBatchSummary) return conn.runBatchSummary(req.sql, req.paramsBatch)
+      const batches = batchesFor(requireConnection(), req.timeLimitMs)
+      if (batches.runBatchSummary) return batches.runBatchSummary(req.sql, req.paramsBatch)
       const stmt = await statementFor(req.sql)
       let changes = 0
       let counts: RowCounts | undefined

@@ -33,10 +33,28 @@ export interface ReadConcern {
   level: ReadConcernLevel
 }
 
+/**
+ * The time limit of a call that executes SQL.
+ *
+ * @public
+ */
+export interface ExecutionTimeoutOptions {
+  /**
+   * The most milliseconds that the call can take once it starts executing on its connection, as an integer from 1 to
+   * 2147483647, which covers every statement of a transaction and the time between them. When the limit passes,
+   * SQLite stops the statement that is executing, Sirannon rolls back the call's transaction, and the call fails with
+   * an `ExecutionTimeoutError` whose code is `EXECUTION_TIMEOUT`, so the call writes nothing. Sirannon never stops a
+   * `COMMIT`, and it checks the time once more before it commits. A write with a limit commits alone, outside
+   * Sirannon's group commit. Only a driver that reports `executionTimeouts` accepts the limit, and any other driver
+   * fails the call with `EXECUTION_TIMEOUT_UNSUPPORTED` before it executes anything.
+   */
+  executionTimeoutMs?: number
+}
+
 /** Per-statement settings that you pass with the SQL and its parameters.
  * @public
  */
-export interface QueryOptions {
+export interface QueryOptions extends ExecutionTimeoutOptions {
   /** The acknowledgements that a write waits for; in coordinator mode, the replication engine applies 'majority' when you omit it. */
   writeConcern?: WriteConcern
   /** How current the data must be for a read; in coordinator mode, the replication engine enforces it and applies 'majority' when you omit it, while in static mode the engine ignores the setting. */

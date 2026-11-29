@@ -2,6 +2,7 @@ import type { ConnectionPool } from './connection-pool.js'
 import type { DatabaseObserver } from './database-observability.js'
 import type { Metered } from './driver/row-counts.js'
 import type { SQLiteConnection } from './driver/types.js'
+import { executionTimeoutOf } from './execution-deadline.js'
 import type { QueryOutcomeMeasure } from './metrics/collector.js'
 import { columnReadOutcome, readOneOutcome, readOutcome } from './metrics/outcomes.js'
 import { queryWithColumnsMetered, readLimitsFrom } from './query-columns.js'
@@ -13,6 +14,7 @@ export interface DatabaseReadDeps {
   pool: ConnectionPool
   writerLock: WriterLock
   observer: DatabaseObserver
+  executionTimeouts: boolean
 }
 
 /**
@@ -22,8 +24,10 @@ export interface DatabaseReadDeps {
  * @param deps - The connection pool, writer lock, and observer of the database.
  * @param sql - The statement to execute.
  * @param params - The values to bind to the statement, named or positional.
- * @param options - The read concern that the query hooks receive.
+ * @param options - The read concern that the query hooks receive, and the execution time limit.
  * @returns The rows with their values decoded.
+ * @throws A `SirannonError` with `INVALID_EXECUTION_TIMEOUT` or `EXECUTION_TIMEOUT_UNSUPPORTED` before any work when
+ * the driver cannot apply the execution time limit.
  * @internal
  */
 export function readRows<T>(
@@ -32,9 +36,15 @@ export function readRows<T>(
   params?: Params,
   options?: QueryOptions,
 ): Promise<T[]> {
-  if (readsUnobserved(deps)) return onLeasedReader(deps.pool, conn => query<T>(conn, sql, params, deps.pool))
+  const limit = executionTimeoutOf(options, deps.executionTimeouts)
+  if (readsUnobserved(deps)) return onLeasedReader(deps.pool, conn => query<T>(conn, sql, params, deps.pool, limit))
   return deps.observer.withQueryHooks(sql, params, options, () =>
-    onReadConnection(deps, sql, (conn, leasedFrom) => queryMetered<T>(conn, sql, params, leasedFrom), readOutcome),
+    onReadConnection(
+      deps,
+      sql,
+      (conn, leasedFrom) => queryMetered<T>(conn, sql, params, leasedFrom, limit),
+      readOutcome,
+    ),
   )
 }
 
@@ -45,8 +55,10 @@ export function readRows<T>(
  * @param deps - The connection pool, writer lock, and observer of the database.
  * @param sql - The statement to execute.
  * @param params - The values to bind to the statement, named or positional.
- * @param options - The read concern that the query hooks receive.
+ * @param options - The read concern that the query hooks receive, and the execution time limit.
  * @returns The rows with every value encoded for the wire.
+ * @throws A `SirannonError` with `INVALID_EXECUTION_TIMEOUT` or `EXECUTION_TIMEOUT_UNSUPPORTED` before any work when
+ * the driver cannot apply the execution time limit.
  * @internal
  */
 export function readWireRows(
@@ -55,11 +67,12 @@ export function readWireRows(
   params?: Params,
   options?: QueryOptions,
 ): Promise<unknown[]> {
+  const limit = executionTimeoutOf(options, deps.executionTimeouts)
   if (readsUnobserved(deps)) {
-    return onLeasedReader(deps.pool, conn => queryRowsForWire(conn, sql, params, deps.pool))
+    return onLeasedReader(deps.pool, conn => queryRowsForWire(conn, sql, params, deps.pool, limit))
   }
   return deps.observer.withQueryHooks(sql, params, options, () =>
-    onReadConnection(deps, sql, (conn, leasedFrom) => queryForWire(conn, sql, params, leasedFrom), readOutcome),
+    onReadConnection(deps, sql, (conn, leasedFrom) => queryForWire(conn, sql, params, leasedFrom, limit), readOutcome),
   )
 }
 
@@ -70,8 +83,10 @@ export function readWireRows(
  * @param deps - The connection pool, writer lock, and observer of the database.
  * @param sql - The statement to execute.
  * @param params - The values to bind to the statement, named or positional.
- * @param options - The read concern that the query hooks receive.
+ * @param options - The read concern that the query hooks receive, and the execution time limit.
  * @returns The first row, or undefined when the statement returns none.
+ * @throws A `SirannonError` with `INVALID_EXECUTION_TIMEOUT` or `EXECUTION_TIMEOUT_UNSUPPORTED` before any work when
+ * the driver cannot apply the execution time limit.
  * @internal
  */
 export function readOneRow<T>(
@@ -80,12 +95,13 @@ export function readOneRow<T>(
   params?: Params,
   options?: QueryOptions,
 ): Promise<T | undefined> {
-  if (readsUnobserved(deps)) return onLeasedReader(deps.pool, conn => queryOne<T>(conn, sql, params, deps.pool))
+  const limit = executionTimeoutOf(options, deps.executionTimeouts)
+  if (readsUnobserved(deps)) return onLeasedReader(deps.pool, conn => queryOne<T>(conn, sql, params, deps.pool, limit))
   return deps.observer.withQueryHooks(sql, params, options, () =>
     onReadConnection(
       deps,
       sql,
-      (conn, leasedFrom) => queryOneMetered<T>(conn, sql, params, leasedFrom),
+      (conn, leasedFrom) => queryOneMetered<T>(conn, sql, params, leasedFrom, limit),
       readOneOutcome,
     ),
   )
@@ -113,8 +129,9 @@ export function readColumnRows(
   rawIntegers: boolean,
 ): Promise<QueryWithColumnsResult> {
   const limits = readLimitsFrom(options, rawIntegers)
+  const limit = executionTimeoutOf(options, deps.executionTimeouts)
   if (readsUnobserved(deps)) {
-    return onLeasedReader(deps.pool, conn => queryWithColumnsMetered(conn, sql, params, limits, deps.pool)).then(
+    return onLeasedReader(deps.pool, conn => queryWithColumnsMetered(conn, sql, params, limits, deps.pool, limit)).then(
       read => read.value,
     )
   }
@@ -122,7 +139,7 @@ export function readColumnRows(
     onReadConnection(
       deps,
       sql,
-      (conn, leasedFrom) => queryWithColumnsMetered(conn, sql, params, limits, leasedFrom),
+      (conn, leasedFrom) => queryWithColumnsMetered(conn, sql, params, limits, leasedFrom, limit),
       columnReadOutcome,
     ),
   )

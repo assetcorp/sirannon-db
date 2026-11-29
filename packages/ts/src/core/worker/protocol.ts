@@ -34,15 +34,15 @@ export function toWorkerGroupStatement(statement: GroupRunStatement): WorkerGrou
 type WorkerRequestKinds =
   | { id: number; kind: 'open'; entry: DriverWorkerEntry; path: string; options: OpenOptions }
   | { id: number; kind: 'exec'; sql: string }
-  | { id: number; kind: 'run'; sql: string; params: unknown[] }
-  | { id: number; kind: 'get'; sql: string; params: unknown[] }
-  | { id: number; kind: 'all'; sql: string; params: unknown[] }
-  | { id: number; kind: 'allRaw'; sql: string; params: unknown[] }
-  | { id: number; kind: 'allCounted'; sql: string; params: unknown[] }
-  | { id: number; kind: 'getCounted'; sql: string; params: unknown[] }
-  | { id: number; kind: 'allRawCounted'; sql: string; params: unknown[] }
-  | { id: number; kind: 'runBatch'; sql: string; paramsBatch: unknown[][] }
-  | { id: number; kind: 'runBatchSummary'; sql: string; paramsBatch: unknown[][] }
+  | { id: number; kind: 'run'; sql: string; params: unknown[]; timeLimitMs?: number }
+  | { id: number; kind: 'get'; sql: string; params: unknown[]; timeLimitMs?: number }
+  | { id: number; kind: 'all'; sql: string; params: unknown[]; timeLimitMs?: number }
+  | { id: number; kind: 'allRaw'; sql: string; params: unknown[]; timeLimitMs?: number }
+  | { id: number; kind: 'allCounted'; sql: string; params: unknown[]; timeLimitMs?: number }
+  | { id: number; kind: 'getCounted'; sql: string; params: unknown[]; timeLimitMs?: number }
+  | { id: number; kind: 'allRawCounted'; sql: string; params: unknown[]; timeLimitMs?: number }
+  | { id: number; kind: 'runBatch'; sql: string; paramsBatch: unknown[][]; timeLimitMs?: number }
+  | { id: number; kind: 'runBatchSummary'; sql: string; paramsBatch: unknown[][]; timeLimitMs?: number }
   | {
       id: number
       kind: 'runGroup'

@@ -27,6 +27,7 @@ export interface WorkerHostOptions {
   writeTimeoutMs?: number
   maxRestarts?: number
   countsRows?: boolean
+  limitsTime?: boolean
   encryptionKey?: () => Promise<Uint8Array>
 }
 
@@ -54,6 +55,7 @@ export class WriterWorker {
     private readonly timeoutMs: number,
     private readonly maxRestarts: number,
     private readonly countsRows: boolean,
+    private readonly limitsTime: boolean,
     private readonly encryptionKey: (() => Promise<Uint8Array>) | undefined,
   ) {
     this.connection = this.makeConnection()
@@ -70,6 +72,7 @@ export class WriterWorker {
       workerOptions?.writeTimeoutMs ?? DEFAULT_WRITE_TIMEOUT_MS,
       workerOptions?.maxRestarts ?? DEFAULT_MAX_RESTARTS,
       workerOptions?.countsRows === true,
+      workerOptions?.limitsTime === true,
       workerOptions?.encryptionKey,
     )
     worker.spawn()
@@ -310,7 +313,7 @@ export class WriterWorker {
   private makeConnection(): SQLiteConnection {
     const conn: SQLiteConnection = workerHostConnection(
       (request, onStep) => this.request(request, onStep),
-      this.countsRows,
+      { countsRows: this.countsRows, limitsTime: this.limitsTime },
       {
         loadExtension: async (extensionPath: string) => {
           await this.request({ kind: 'loadExtension', path: extensionPath })

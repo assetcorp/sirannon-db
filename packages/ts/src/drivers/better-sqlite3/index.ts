@@ -30,6 +30,12 @@ import {
   runCountedBatchSummary,
 } from './row-counting.js'
 import { loadSirannonSqlite, type SirannonSqliteFeature } from './sirannon-sqlite.js'
+import {
+  EXECUTION_TIMEOUTS_FEATURE,
+  type InterruptingDatabase,
+  timeLimitedBatches,
+  timeLimitedStatement,
+} from './time-limits.js'
 
 /**
  * Settings for the better-sqlite3 driver.
@@ -77,6 +83,13 @@ export interface BetterSqlite3Options {
    * with `ENCRYPTION_UNSUPPORTED`.
    */
   encryption?: boolean
+  /**
+   * Set it to `true` so that a call can carry `executionTimeoutMs`. The driver then opens every database through
+   * `@delali/sirannon-sqlite`, whose build of better-sqlite3 interrupts a statement once its time limit passes, from
+   * one watchdog thread that the process shares. A call without a limit runs as it does without this option. `open`
+   * throws `EXECUTION_TIMEOUT_UNSUPPORTED` when that package or this platform's build is missing.
+   */
+  executionTimeouts?: boolean
 }
 
 type BetterSqlite3Database = import('better-sqlite3').Database
@@ -105,11 +118,8 @@ function plainStatement(stmt: import('better-sqlite3').Statement): SQLiteStateme
   }
 }
 
-function createConnection(
-  db: BetterSqlite3Database,
-  taker: RowCountTaker | null,
-  encrypting: EncryptingDatabase | null,
-): SQLiteConnection {
+function createConnection(opened: OpenedDatabase): SQLiteConnection {
+  const { db, taker, encrypting, interrupting } = opened
   const batchStatementFor = createStatementCache(sql => db.prepare(sql))
   const conn: SQLiteConnection = {
     async exec(sql: string): Promise<void> {
@@ -118,7 +128,11 @@ function createConnection(
 
     async prepare(sql: string): Promise<SQLiteStatement> {
       const stmt = db.prepare(sql)
-      return taker ? countingStatement(stmt, taker) : plainStatement(stmt)
+      const statement = taker ? countingStatement(stmt, taker) : plainStatement(stmt)
+      if (interrupting) {
+        statement.withTimeLimit = timeLimitMs => timeLimitedStatement(statement, interrupting, timeLimitMs)
+      }
+      return statement
     },
 
     async runBatch(sql: string, paramsBatch: readonly unknown[][]) {
@@ -172,6 +186,11 @@ function createConnection(
     },
   }
 
+  const { runBatch, runBatchSummary } = conn
+  if (interrupting && runBatch && runBatchSummary) {
+    conn.withTimeLimit = timeLimitMs => timeLimitedBatches({ runBatch, runBatchSummary }, interrupting, timeLimitMs)
+  }
+
   if (encrypting) {
     conn.startChangeCapture = async () => {
       encrypting.startChangeCapture()
@@ -192,12 +211,14 @@ interface OpenedDatabase {
   db: BetterSqlite3Database
   taker: RowCountTaker | null
   encrypting: EncryptingDatabase | null
+  interrupting: InterruptingDatabase | null
 }
 
 function sirannonSqliteFeatures(driverOptions: BetterSqlite3Options | undefined): SirannonSqliteFeature[] {
   const features: SirannonSqliteFeature[] = []
   if (driverOptions?.encryption === true) features.push(ENCRYPTION_FEATURE)
   if (driverOptions?.rowCounts === true) features.push(ROW_COUNTS_FEATURE)
+  if (driverOptions?.executionTimeouts === true) features.push(EXECUTION_TIMEOUTS_FEATURE)
   return features
 }
 
@@ -210,7 +231,7 @@ async function openDatabase(
   const [first, ...rest] = sirannonSqliteFeatures(driverOptions)
   if (first === undefined) {
     const Database = (await import('better-sqlite3')).default
-    return { db: new Database(path, { readonly }), taker: null, encrypting: null }
+    return { db: new Database(path, { readonly }), taker: null, encrypting: null, interrupting: null }
   }
   const sqlite = await loadSirannonSqlite([first, ...rest], driverOptions?.sqliteBindingPath)
   const openConnection = () => new sqlite.Database(path, { readonly, nativeBinding: sqlite.bindingPath })
@@ -232,7 +253,12 @@ async function openDatabase(
     db.close()
     throw err
   }
-  return { db, taker: driverOptions?.rowCounts === true ? new RowCountTaker() : null, encrypting }
+  return {
+    db,
+    taker: driverOptions?.rowCounts === true ? new RowCountTaker() : null,
+    encrypting,
+    interrupting: driverOptions?.executionTimeouts === true ? (db as unknown as InterruptingDatabase) : null,
+  }
 }
 
 /**
@@ -247,6 +273,7 @@ export function betterSqlite3(driverOptions?: BetterSqlite3Options): SQLiteDrive
   const workerEntry = { specifier: import.meta.url, exportName: 'betterSqlite3', config: driverOptions }
   const rowCounts = driverOptions?.rowCounts === true
   const encryption = driverOptions?.encryption === true
+  const executionTimeouts = driverOptions?.executionTimeouts === true
   return defineDriver({
     capabilities: {
       multipleConnections: true,
@@ -255,12 +282,17 @@ export function betterSqlite3(driverOptions?: BetterSqlite3Options): SQLiteDrive
       rowCounts,
       encryption,
       columnDetails: true,
+      executionTimeouts,
     },
     worker: workerEntry,
     files: nodeDatabaseFiles,
     watchDatabaseFile: watchNodeDatabaseFile,
     startWriterHost: async (path, options, hostOptions) => {
-      const host = await WriterWorker.start(workerEntry, path, options, { ...hostOptions, countsRows: rowCounts })
+      const host = await WriterWorker.start(workerEntry, path, options, {
+        ...hostOptions,
+        countsRows: rowCounts,
+        limitsTime: executionTimeouts,
+      })
       return host.connection
     },
     createWriterContext: asyncLocalWriterContext,
@@ -281,7 +313,8 @@ export function betterSqlite3(driverOptions?: BetterSqlite3Options): SQLiteDrive
           'ENCRYPTION_UNSUPPORTED',
         )
       }
-      const { db, taker, encrypting } = await openDatabase(path, options?.readonly ?? false, driverOptions, rawKey)
+      const opened = await openDatabase(path, options?.readonly ?? false, driverOptions, rawKey)
+      const { db } = opened
       try {
         db.defaultSafeIntegers(true)
         if (options?.walMode !== false) db.pragma('journal_mode = WAL')
@@ -295,7 +328,7 @@ export function betterSqlite3(driverOptions?: BetterSqlite3Options): SQLiteDrive
         db.close()
         throw err
       }
-      const connection = createConnection(db, taker, encrypting)
+      const connection = createConnection(opened)
       return rawKey === undefined ? connection : reportEncryptedPageFailures(connection)
     },
   })

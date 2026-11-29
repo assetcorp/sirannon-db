@@ -13,6 +13,15 @@ declare namespace Database {
     takeCapturedChanges(): Buffer
     stopChangeCapture(): this
     applyChanges(changes: Uint8Array): this
+    /**
+     * Calls a function and returns what it returns, interrupting the statement that runs on this connection once the
+     * time limit passes, so that the statement fails with `SQLITE_INTERRUPT`.
+     *
+     * @param timeLimitMs - The milliseconds that the call can take, above 0 and at most 2147483647.
+     * @param call - The function that executes statements on this connection.
+     * @returns What `call` returns.
+     */
+    runWithTimeLimit<T>(timeLimitMs: number, call: () => T): T
   }
 }
 

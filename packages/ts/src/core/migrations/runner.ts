@@ -1,5 +1,6 @@
 import type { SQLiteConnection } from '../driver/types.js'
 import { MigrationError, SirannonError } from '../errors.js'
+import { type ExecutionDeadline, isExecutionTimeout } from '../execution-deadline.js'
 import { MIGRATIONS_TABLE } from '../internal-tables.js'
 import { assertMigrationSqlAllowed } from '../sql-guard.js'
 import {
@@ -50,13 +51,14 @@ export class MigrationRunner {
     conn: SQLiteConnection,
     migrations: Migration[],
     afterEachMigration?: (txConn: SQLiteConnection) => Promise<void>,
+    deadline: ExecutionDeadline | null = null,
   ): Promise<MigrationResult> {
     const validated = validateMigrations(migrations)
     const effectiveBaseline = resolveEffectiveBaseline(validated)
     const appliedEntries: AppliedMigrationEntry[] = []
 
     await MigrationRunner.retryOnConcurrentConflict(() =>
-      MigrationRunner.applyPending(conn, validated, effectiveBaseline, appliedEntries, afterEachMigration),
+      MigrationRunner.applyPending(conn, validated, effectiveBaseline, appliedEntries, afterEachMigration, deadline),
     )
     return { applied: appliedEntries, skipped: validated.length - appliedEntries.length }
   }
@@ -86,6 +88,7 @@ export class MigrationRunner {
     effectiveBaseline: Migration | undefined,
     appliedEntries: AppliedMigrationEntry[],
     afterEachMigration: ((txConn: SQLiteConnection) => Promise<void>) | undefined,
+    deadline: ExecutionDeadline | null,
   ): Promise<void> {
     const pending = await conn.transaction(async txConn => {
       await ensureMigrationsTable(txConn)
@@ -116,7 +119,7 @@ export class MigrationRunner {
       const apply = () =>
         committedOrMigrationError(`Migration ${label}`, migration.version, 'MIGRATION_ERROR', () =>
           conn.transaction(txConn =>
-            MigrationRunner.applyOne(txConn, migration, afterEachMigration, withoutForeignKeys),
+            MigrationRunner.applyOne(txConn, migration, afterEachMigration, withoutForeignKeys, deadline),
           ),
         )
       const appliedHere = withoutForeignKeys
@@ -131,6 +134,7 @@ export class MigrationRunner {
     migration: Migration,
     afterEachMigration: ((txConn: SQLiteConnection) => Promise<void>) | undefined,
     withoutForeignKeys: boolean,
+    deadline: ExecutionDeadline | null,
   ): Promise<boolean> {
     const applied = await MigrationRunner.getAppliedRows(txConn)
     if (applied.has(migration.version)) return false
@@ -139,7 +143,7 @@ export class MigrationRunner {
       if (typeof migration.up === 'string') {
         await txConn.exec(migration.up)
       } else {
-        const tx = new Transaction(txConn)
+        const tx = new Transaction(txConn).withDeadline(deadline)
         try {
           const result = migration.up(tx)
           if (result instanceof Promise) await result
@@ -148,13 +152,14 @@ export class MigrationRunner {
         }
       }
     } catch (err) {
-      if (err instanceof MigrationError) throw err
+      if (err instanceof MigrationError || isExecutionTimeout(err)) throw err
       if (isConcurrentMigrationConflict(err)) throw err
       throw new MigrationError(
         `Migration ${migration.version}_${migration.name} failed: ${err instanceof Error ? err.message : String(err)}`,
         migration.version,
       )
     }
+    deadline?.remainingMs()
     if (withoutForeignKeys) {
       await assertForeignKeysHold(
         txConn,
@@ -175,6 +180,7 @@ export class MigrationRunner {
     migrations: Migration[],
     version?: number,
     afterRollback?: (txConn: SQLiteConnection) => Promise<void>,
+    deadline: ExecutionDeadline | null = null,
   ): Promise<RollbackResult> {
     if (version !== undefined && (!Number.isSafeInteger(version) || version < 0)) {
       throw new MigrationError(
@@ -192,7 +198,14 @@ export class MigrationRunner {
       const run = () =>
         committedOrMigrationError('Rollback', version ?? 0, 'MIGRATION_ROLLBACK_ERROR', () =>
           conn.transaction(txConn =>
-            MigrationRunner.rollbackInTransaction(txConn, inputByVersion, version, withoutForeignKeys, afterRollback),
+            MigrationRunner.rollbackInTransaction(
+              txConn,
+              inputByVersion,
+              version,
+              withoutForeignKeys,
+              afterRollback,
+              deadline,
+            ),
           ),
         )
       return withoutForeignKeys ? withForeignKeysOff(conn, version ?? 0, 'MIGRATION_ROLLBACK_ERROR', run) : run()
@@ -237,6 +250,7 @@ export class MigrationRunner {
     version: number | undefined,
     withoutForeignKeys: boolean,
     afterRollback: ((txConn: SQLiteConnection) => Promise<void>) | undefined,
+    deadline: ExecutionDeadline | null,
   ): Promise<RollbackResult> {
     await ensureMigrationsTable(txConn)
     const appliedRows = await selectAppliedMigrationsNewestFirst(txConn)
@@ -277,7 +291,7 @@ export class MigrationRunner {
         if (typeof migration.down === 'string') {
           await txConn.exec(migration.down)
         } else {
-          const tx = new Transaction(txConn)
+          const tx = new Transaction(txConn).withDeadline(deadline)
           try {
             const result = migration.down?.(tx)
             if (result instanceof Promise) await result
@@ -286,7 +300,7 @@ export class MigrationRunner {
           }
         }
       } catch (err) {
-        if (err instanceof MigrationError) throw err
+        if (err instanceof MigrationError || isExecutionTimeout(err)) throw err
         if (isConcurrentMigrationConflict(err)) throw err
         throw new MigrationError(
           `Rollback of migration ${entry.version}_${entry.name} failed: ${err instanceof Error ? err.message : String(err)}`,
@@ -294,6 +308,7 @@ export class MigrationRunner {
           'MIGRATION_ROLLBACK_ERROR',
         )
       }
+      deadline?.remainingMs()
       await deleteStmt.run(entry.version)
       if (afterRollback) await afterRollback(txConn)
       rolledBackEntries.push({ version: entry.version, name: entry.name })

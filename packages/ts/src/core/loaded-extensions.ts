@@ -3,7 +3,7 @@ import { ExtensionError } from './errors.js'
 import { loadExtension } from './extension-loader.js'
 
 function forwardingConnection(connection: SQLiteConnection, onClose: () => void): SQLiteConnection {
-  const { loadExtension, runBatch, runBatchSummary, runGroup } = connection
+  const { loadExtension, runBatch, runBatchSummary, runGroup, withTimeLimit } = connection
   const forwarding: SQLiteConnection = {
     ...(connection.copyRunsOffCallerThread === undefined
       ? {}
@@ -22,6 +22,7 @@ function forwardingConnection(connection: SQLiteConnection, onClose: () => void)
     forwarding.runBatchSummary = (sql, paramsBatch) => runBatchSummary.call(connection, sql, paramsBatch)
   }
   if (runGroup) forwarding.runGroup = (units, opening) => runGroup.call(connection, units, opening)
+  if (withTimeLimit) forwarding.withTimeLimit = timeLimitMs => withTimeLimit.call(connection, timeLimitMs)
   return forwarding
 }
 

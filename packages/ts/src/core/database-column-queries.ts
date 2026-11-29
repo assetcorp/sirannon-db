@@ -24,7 +24,7 @@ export class DatabaseColumnQueries extends DatabaseEncryption {
    *
    * @param sql - The statement to execute.
    * @param params - The values to bind to the statement, named or positional.
-   * @param options - The read concern, and the `maxRows` and `maxBytes` limits.
+   * @param options - The read concern, the `maxRows` and `maxBytes` limits, and the execution time limit.
    * @returns The columns, the rows, and `truncated`, which names the limit that stopped the read or is `null` when the
    * read returned every row.
    * @throws A `SirannonError` with `INVALID_READ_LIMIT` when a limit is not a non-negative safe integer, and with
@@ -45,7 +45,7 @@ export class DatabaseColumnQueries extends DatabaseEncryption {
    *
    * @param sql - The statement to execute.
    * @param params - The values to bind to the statement, named or positional.
-   * @param options - The read concern, and the `maxRows` and `maxBytes` limits.
+   * @param options - The read concern, the `maxRows` and `maxBytes` limits, and the execution time limit.
    * @returns The columns, the encoded rows, and the limit that stopped the read.
    * @internal
    */

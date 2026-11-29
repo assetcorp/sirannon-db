@@ -25,15 +25,35 @@ first, so the watchdog never touches a closed connection.
  	}, addon);
  }
 
-@@ -624,6 +626,84 @@ NODE_METHOD(Database::JS_applyChanges) {
+@@ -624,6 +626,108 @@ NODE_METHOD(Database::JS_applyChanges) {
  	return info.Env().Undefined();
  }
 
 +static const double MAX_TIME_LIMIT_MS = 2147483647.0;
++static const int INTERRUPT_RETRY_INTERVAL_MS = 1;
 +
 +InterruptWatchdog& InterruptWatchdog::Shared() {
 +	static InterruptWatchdog* shared = new InterruptWatchdog();
 +	return *shared;
++}
++
++void InterruptWatchdog::Retain() {
++	std::lock_guard<std::mutex> lock(lifecycle_mutex);
++	++clients;
++}
++
++void InterruptWatchdog::Release() {
++	std::lock_guard<std::mutex> lifecycle_lock(lifecycle_mutex);
++	if (--clients != 0) return;
++	{
++		std::lock_guard<std::mutex> lock(mutex);
++		if (!watching) return;
++		stopping = true;
++		wake.notify_one();
++	}
++	thread.join();
++	watching = false;
++	stopping = false;
 +}
 +
 +bool InterruptWatchdog::Arm(InterruptTimer* timer, sqlite3* handle, std::chrono::steady_clock::time_point deadline) {
@@ -41,7 +61,7 @@ first, so the watchdog never touches a closed connection.
 +	try {
 +		armed.reserve(armed.size() + 1);
 +		if (!watching) {
-+			std::thread(&InterruptWatchdog::Watch, this).detach();
++			thread = std::thread(&InterruptWatchdog::Watch, this);
 +			watching = true;
 +		}
 +	} catch (...) {
@@ -49,7 +69,6 @@ first, so the watchdog never touches a closed connection.
 +	}
 +	timer->handle = handle;
 +	timer->deadline = deadline;
-+	timer->fired = false;
 +	timer->armed = true;
 +	armed.push_back(timer);
 +	wake.notify_one();
@@ -66,14 +85,13 @@ first, so the watchdog never touches a closed connection.
 +
 +void InterruptWatchdog::Watch() {
 +	std::unique_lock<std::mutex> lock(mutex);
-+	for (;;) {
++	while (!stopping) {
 +		std::chrono::steady_clock::time_point now = std::chrono::steady_clock::now();
 +		std::chrono::steady_clock::time_point earliest = std::chrono::steady_clock::time_point::max();
 +		for (InterruptTimer* timer : armed) {
-+			if (timer->fired) continue;
 +			if (timer->deadline <= now) {
 +				sqlite3_interrupt(timer->handle);
-+				timer->fired = true;
++				earliest = std::min(earliest, now + std::chrono::milliseconds(INTERRUPT_RETRY_INTERVAL_MS));
 +			} else if (timer->deadline < earliest) {
 +				earliest = timer->deadline;
 +			}
@@ -107,12 +125,18 @@ first, so the watchdog never touches a closed connection.
 +	return result;
 +}
 +
++bool Database::CheckTimeLimit(Napi::Env env) {
++	if (!time_limit.armed || std::chrono::steady_clock::now() < time_limit.deadline) return false;
++	ThrowSqliteError(env, addon, "interrupted", SQLITE_INTERRUPT);
++	return true;
++}
++
  NODE_GETTER(Database::JS_open) {
  	UNWRAP_OR_RETURN(Database, db, info.This());
  	return Napi::Boolean::New(info.Env(), db->open);
 --- a/src/objects/database.hpp
 +++ b/src/objects/database.hpp
-@@ -1,3 +1,28 @@
+@@ -1,3 +1,33 @@
 +#include <chrono>
 +#include <condition_variable>
 +#include <thread>
@@ -121,26 +145,36 @@ first, so the watchdog never touches a closed connection.
 +	sqlite3* handle = NULL;
 +	std::chrono::steady_clock::time_point deadline;
 +	bool armed = false;
-+	bool fired = false;
 +};
 +
 +class InterruptWatchdog {
 +public:
 +	static InterruptWatchdog& Shared();
++	void Retain();
++	void Release();
 +	bool Arm(InterruptTimer* timer, sqlite3* handle, std::chrono::steady_clock::time_point deadline);
 +	void Disarm(InterruptTimer* timer);
 +
 +private:
 +	void Watch();
++	std::mutex lifecycle_mutex;
++	size_t clients = 0;
 +	std::mutex mutex;
 +	std::condition_variable wake;
++	std::thread thread;
 +	std::vector<InterruptTimer*> armed;
 +	bool watching = false;
++	bool stopping = false;
 +};
 +
  class Database : public Napi::ObjectWrap<Database> {
  public:
 
+@@ -29,3 +60,4 @@ public:
+ 	void ThrowDatabaseError(Napi::Env env);
++	bool CheckTimeLimit(Napi::Env env);
+ 	static void ThrowSqliteError(Napi::Env env, Addon* addon, sqlite3* db_handle);
+ 	static void ThrowSqliteError(Napi::Env env, Addon* addon, const char* message, int code);
 @@ -82,6 +107,7 @@ private:
  	static NODE_METHOD(JS_takeCapturedChanges);
  	static NODE_METHOD(JS_stopChangeCapture);
@@ -155,3 +189,32 @@ first, so the watchdog never touches a closed connection.
  	sqlite3_session* change_capture;
 +	InterruptTimer time_limit;
  };
+--- a/src/addon.cpp
++++ b/src/addon.cpp
+@@ -3,9 +3,12 @@ struct Addon {
+ 		privileged_info(NULL),
+ 		next_id(0),
+-		cs(env) {}
++		cs(env) {
++		InterruptWatchdog::Shared().Retain();
++	}
+ 
+ 	static void Cleanup(Addon* addon) {
+ 		for (Database* db : addon->dbs) db->CloseHandles();
+ 		addon->dbs.clear();
+ 		delete addon;
++		InterruptWatchdog::Shared().Release();
+ 	}
+--- a/src/util/query-macros.cpp
++++ b/src/util/query-macros.cpp
+@@ -27,6 +27,10 @@
+ 	} else if (info.Length() > 0) {                                            \
+ 		return ThrowTypeError(info.Env(), "This statement already has bound parameters"); \
++	}                                                                         \
++	if (db->CheckTimeLimit(info.Env())) {                                       \
++		if (!bound) sqlite3_clear_bindings(handle);                             \
++		return info.Env().Undefined();                                         \
+ 	} ((void)0)
+ 
+ 
+ #define STATEMENT_THROW() db->GetState()->busy = false; STATEMENT_THROW_LOGIC()

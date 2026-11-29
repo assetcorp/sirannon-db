@@ -1,3 +1,26 @@
+## 0.4.8 (2026-11-29)
+
+### 🚀 Features
+
+- **core:** interrupt a statement that runs past its execution time limit and roll back its transaction ([a2cb12e](https://github.com/assetcorp/sirannon-db/commit/a2cb12e))
+- **server:** answer a statement past its execution time limit with 422 and a fixed message ([2893d57](https://github.com/assetcorp/sirannon-db/commit/2893d57))
+
+### 🩹 Fixes
+
+- **core:** apply transaction deadlines to database reads ([2a7979e](https://github.com/assetcorp/sirannon-db/commit/2a7979e))
+- **core:** commit limited standalone writes outside the timer ([0ce63a8](https://github.com/assetcorp/sirannon-db/commit/0ce63a8))
+- **core:** preserve transaction errors from limited write commits ([dc0a96e](https://github.com/assetcorp/sirannon-db/commit/dc0a96e))
+- **core:** give a call the callback deadline only when it runs inside the callback ([6c04fe9](https://github.com/assetcorp/sirannon-db/commit/6c04fe9))
+- **sqlite:** enforce expired deadlines and stop unused watchdogs ([701034a](https://github.com/assetcorp/sirannon-db/commit/701034a))
+
+### 🔥 Performance
+
+- **core:** keep calls without an execution time limit on main's writer lock path ([4ad2e4f](https://github.com/assetcorp/sirannon-db/commit/4ad2e4f))
+
+### ❤️ Thank You
+
+- assetcorp @assetcorp
+
 ## 0.4.7 (2026-11-25)
 
 ### 🩹 Fixes

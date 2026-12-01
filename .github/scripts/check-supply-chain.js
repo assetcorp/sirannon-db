@@ -211,7 +211,7 @@ const checkMinimumReleaseAgeExcludes = content => {
   const reader = `
 import json, sys, yaml
 
-document = yaml.compose(sys.stdin, Loader=yaml.SafeLoader)
+document = yaml.compose(sys.stdin, Loader=yaml.CSafeLoader)
 if not isinstance(document, yaml.MappingNode) or document.tag != 'tag:yaml.org,2002:map':
     sys.exit(1)
 entries = []
@@ -252,13 +252,13 @@ const isExactNpmRelease = entry => {
   const separator = entry.lastIndexOf('@')
   const name = entry.slice(0, separator)
   const version = entry.slice(separator + 1)
-  const packageName = /^(?:@[a-z0-9][a-z0-9._-]*\/[a-z0-9_-]|[a-z0-9])[a-z0-9._-]*$/
+  const packageName = /^(?:@[a-z0-9][a-z0-9._-]*\/[a-z0-9_-]|[a-z0-9])[a-z0-9._-]*$/i
   const numericVersion = /^(0|[1-9]\d*)\.(0|[1-9]\d*)\.(0|[1-9]\d*)$/
   return (
     separator > 0 &&
     name.length <= 214 &&
-    name !== 'node_modules' &&
-    name !== 'favicon.ico' &&
+    name.toLowerCase() !== 'node_modules' &&
+    name.toLowerCase() !== 'favicon.ico' &&
     packageName.test(name) &&
     numericVersion.test(version) &&
     version.split('.').every(part => Number.isSafeInteger(Number(part)))

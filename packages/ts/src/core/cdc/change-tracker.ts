@@ -7,7 +7,7 @@ import {
   deleteReplacedRowsOfTable,
   ensureChangesTable,
   ensureReplacedRowsTable,
-  selectMaxChangeSeq,
+  selectMaxAssignedChangeSeq,
   selectMinChangeSeqSql,
   selectOrdinaryTableName,
   selectTableExists,
@@ -304,7 +304,7 @@ export class ChangeTracker {
   async advanceToLatest(conn: SQLiteConnection): Promise<void> {
     if (!(await this.changeLogReady(conn))) return
 
-    const latestSeq = await selectMaxChangeSeq(conn, this.changesTable)
+    const latestSeq = await selectMaxAssignedChangeSeq(conn, this.changesTable)
     if (latestSeq > this.lastSeq) this.lastSeq = latestSeq
   }
 

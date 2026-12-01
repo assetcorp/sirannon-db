@@ -13,6 +13,10 @@ onlyBuiltDependencies:
 
 minimumReleaseAge: 5760
 
+overrides:
+  '@expo/fingerprint>minimatch@10': 11.0.8
+  '@microsoft/api-extractor>minimatch@10': 11.0.8
+
 hoistPattern:
   - '*'
   - '!@delali/sirannon-vfs-*'

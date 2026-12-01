@@ -1,19 +1,88 @@
 version: 2
 updates:
   - package-ecosystem: "npm"
-    directory: "/packages/ts"
+    directories:
+      - "/"
+      - "/benchmarks/server/driver"
     schedule:
       interval: "monthly"
     cooldown:
       default-days: 4
+    open-pull-requests-limit: 0
     groups:
-      production:
-        dependency-type: "production"
-      dev-dependencies:
-        dependency-type: "development"
+      security:
+        applies-to: security-updates
+        patterns:
+          - "*"
     commit-message:
       prefix: "deps"
       prefix-development: "deps(dev)"
+
+  - package-ecosystem: "gomod"
+    directories:
+      - "/packages/go"
+      - "/packages/go/tests"
+    schedule:
+      interval: "monthly"
+    cooldown:
+      default-days: 4
+    open-pull-requests-limit: 0
+    groups:
+      security:
+        applies-to: security-updates
+        patterns:
+          - "*"
+    commit-message:
+      prefix: "deps"
+
+  - package-ecosystem: "pip"
+    directories:
+      - "/packages/python"
+      - "/benchmarks/server"
+    schedule:
+      interval: "monthly"
+    cooldown:
+      default-days: 4
+    open-pull-requests-limit: 0
+    groups:
+      security:
+        applies-to: security-updates
+        patterns:
+          - "*"
+    commit-message:
+      prefix: "deps"
+
+  - package-ecosystem: "docker"
+    directories:
+      - "/loadtest"
+      - "/packages/ts/examples/distributed-entitlements"
+    schedule:
+      interval: "monthly"
+    cooldown:
+      default-days: 4
+    open-pull-requests-limit: 0
+    groups:
+      security:
+        applies-to: security-updates
+        patterns:
+          - "*"
+    commit-message:
+      prefix: "deps"
+
+  - package-ecosystem: "docker-compose"
+    directory: "/packages/ts/examples/distributed-entitlements"
+    schedule:
+      interval: "monthly"
+    cooldown:
+      default-days: 4
+    open-pull-requests-limit: 0
+    groups:
+      security:
+        applies-to: security-updates
+        patterns:
+          - "*"
+    commit-message:
+      prefix: "deps"
 
   - package-ecosystem: "github-actions"
     directory: "/"
@@ -21,5 +90,11 @@ updates:
       interval: "monthly"
     cooldown:
       default-days: 4
+    open-pull-requests-limit: 0
+    groups:
+      security:
+        applies-to: security-updates
+        patterns:
+          - "*"
     commit-message:
       prefix: "ci"

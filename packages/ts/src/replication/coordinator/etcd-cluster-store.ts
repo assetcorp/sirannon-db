@@ -31,11 +31,12 @@ export class EtcdClusterStore {
     this.ns = root.namespace(`clusters/${encodeURIComponent(clusterId)}/`)
   }
 
-  async list(): Promise<ClusterRecords> {
+  async list(prefix: '' | 'nodes/' = ''): Promise<ClusterRecords> {
+    const namespace = prefix ? this.ns.namespace(prefix) : this.ns
     let records: ClusterRecords | undefined
     let start = Buffer.from([0])
     for (;;) {
-      const read = this.ns
+      const read = namespace
         .getAll()
         .inRange({ start, end: Buffer.from([0]) })
         .limit(RECORDS_PER_PAGE)
@@ -45,7 +46,8 @@ export class EtcdClusterStore {
       records ??= new ClusterRecords(page.header.cluster_id, BigInt(page.header.revision))
       if (page.header.cluster_id !== records.storeId)
         throw new CoordinatorError('The etcd cluster changed during a range read')
-      for (const kv of page.kvs) records.update(kv.key.toString(), kv.value.toString(), BigInt(kv.mod_revision))
+      for (const kv of page.kvs)
+        records.update(prefix + kv.key.toString(), kv.value.toString(), BigInt(kv.mod_revision))
       const last = page.kvs.at(-1)
       if (!page.more || !last) return records
       start = Buffer.concat([last.key, Buffer.from([0])])

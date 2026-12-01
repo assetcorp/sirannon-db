@@ -6,11 +6,20 @@ export class ClusterRecords {
   readonly sessions = new Map<string, CoordinatorNodeSession>()
   readonly drains = new Set<string>()
   controller: CoordinatorLease | null = null
+  private listedSessionsAt = 0n
 
   constructor(
     readonly storeId: string,
     public revision: bigint,
   ) {}
+
+  refreshSessions(listed: ClusterRecords): void {
+    if (listed.storeId !== this.storeId || listed.revision < this.revision || listed.revision <= this.listedSessionsAt)
+      return
+    this.sessions.clear()
+    for (const [id, session] of listed.sessions) this.sessions.set(id, session)
+    this.listedSessionsAt = listed.revision
+  }
 
   update(key: string, raw: string | null, revision: bigint): string | undefined {
     if (revision > this.revision) this.revision = revision
@@ -27,6 +36,7 @@ export class ClusterRecords {
         else this.groups.set(id, parseGroupState(raw, { version: revision, storeId: this.storeId }))
         return id
       case 'nodes':
+        if (revision <= this.listedSessionsAt) break
         if (raw === null) this.sessions.delete(id)
         else this.sessions.set(id, parseNodeSession(raw))
         break

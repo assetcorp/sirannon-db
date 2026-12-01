@@ -6,6 +6,7 @@ import {
   selectAnchoredTerm,
   selectCopyRequestId,
   selectHistoryTransaction,
+  selectMaxAssignedChangeSeq,
   selectMaxHistoryChangeSeq,
   selectNewestHistoryChange,
   selectPrimaryTermStart,
@@ -213,7 +214,8 @@ async function recordPrimaryTermStart(engine: ReplicationEngine, state: Replicat
   engine.history.heldPrimaryInAnchoredTerm = true
   engine.history.termStartSeq = seq
   await engine.log.recoverReadBounds()
-  if (engine.lastLocalSeq < seq) engine.lastLocalSeq = seq
+  const localSeq = engine.host ? await selectMaxAssignedChangeSeq(conn) : seq
+  if (engine.lastLocalSeq < localSeq) engine.lastLocalSeq = localSeq
   engine.inSync.acknowledgedSeq = seq
   engine.inSync.pendingAdmissions.clear()
   restartLagClock(engine)

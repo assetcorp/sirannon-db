@@ -235,7 +235,7 @@ export class NodeTransport {
       }
     })
     const close = () => {
-      if (p.link !== link) return
+      if (p.link !== link || this.peers.get(id) !== p) return
       p.link = undefined
       link.close()
       for (const group of this.groups.values()) group.forget(id)

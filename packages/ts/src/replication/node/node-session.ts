@@ -25,6 +25,7 @@ export class NodeSession {
   private disposeContact: CoordinatorWatchDisposer | undefined
   private timer: ReturnType<typeof setInterval> | undefined
   private restoring: Promise<void> | null = null
+  private needsMembershipRead = false
   private stopped = false
   private checkingSession = false
   private readonly pendingProofs = new Set<string>()
@@ -60,26 +61,12 @@ export class NodeSession {
 
   async start(interval: number): Promise<void> {
     await this.register()
-    this.disposeWatch = await this.store.watch((view, id) => {
-      if (this.stopped) return
-      this.records = view
-      this.controller.changed(view, id)
-      if (id === undefined) {
-        this.checkOwnership()
-        this.resumeProofs()
-        this.updatePeers(view)
-        for (const [group, attached] of this.groups) this.refresh(group, attached, true)
-      } else {
-        const attached = this.groups.get(id)
-        if (attached) this.refresh(id, attached, false)
-      }
-      this.controller.tick()
-    })
+    this.disposeWatch = await this.store.watch((view, id) => this.changed(view, id))
     this.timer = setInterval(() => {
-      if (!this.lease && !this.restoring && !this.records?.sessions.has(this.registration.nodeId)) {
-        this.restoring = this.register()
-          .catch(this.report)
-          .finally(() => {
+      if (!this.restoring) {
+        const recovery = this.retryRegistration()
+        if (recovery)
+          this.restoring = recovery.catch(this.report).finally(() => {
             this.restoring = null
           })
       }
@@ -91,6 +78,36 @@ export class NodeSession {
       }
     }, interval)
     this.timer.unref()
+  }
+
+  private changed(view: ClusterRecords, id?: string): void {
+    if (this.stopped) return
+    this.records = view
+    this.controller.changed(view, id)
+    if (id === undefined) {
+      this.checkOwnership()
+      this.resumeProofs()
+      this.updatePeers(view)
+      for (const [group, attached] of this.groups) this.refresh(group, attached, true)
+    } else {
+      const attached = this.groups.get(id)
+      if (attached) this.refresh(id, attached, false)
+    }
+    this.controller.tick()
+  }
+
+  private retryRegistration(): Promise<void> | undefined {
+    if (this.lease) return this.needsMembershipRead ? this.readMembership(this.lease) : undefined
+    if (!this.records?.sessions.has(this.registration.nodeId)) return this.register()
+  }
+
+  private async readMembership(lease: string): Promise<void> {
+    const listed = await this.store.list('nodes/')
+    const view = this.records
+    if (this.stopped || this.lease !== lease || !view || view.storeId !== listed.storeId) return
+    view.refreshSessions(listed)
+    this.needsMembershipRead = false
+    this.changed(view)
   }
 
   private async register(): Promise<void> {
@@ -115,7 +132,10 @@ export class NodeSession {
       engine.nodeSessionLeaseId = id
       this.pendingProofs.add(group)
     }
-    this.resumeProofs()
+    if (this.records) {
+      this.needsMembershipRead = true
+      await this.readMembership(id)
+    }
   }
 
   private resumeProofs(): void {
@@ -151,6 +171,7 @@ export class NodeSession {
   private lose(id: string): void {
     if (this.lease !== id) return
     this.lease = null
+    this.needsMembershipRead = false
     this.pendingProofs.clear()
     this.retryProofs.clear()
     if (this.records) this.updatePeers(this.records)

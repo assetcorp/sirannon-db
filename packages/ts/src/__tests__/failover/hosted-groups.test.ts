@@ -22,10 +22,12 @@ import {
   waitForEtcdHealthy,
 } from './docker.js'
 import { EtcdOracle } from './etcd-oracle.js'
+import { SessionRegistrationOrder } from './session-registration-order.js'
 
 const ids = ['storage-east', 'storage-north', 'storage-west']
 const tenants = ['orders', 'catalogue', 'inventory', 'shipments', 'accounts', 'schedules']
 const namespace = 'hosted-groups-' + randomUUID()
+const registrationOrder = new SessionRegistrationOrder(namespace + '/clusters/warehouse/nodes/' + ids[2])
 const dockerPrefix = failoverRunPrefix()
 let directory = ''
 let endpoints: string[] = []
@@ -67,7 +69,12 @@ async function until(check: () => boolean, description: string, timeout = 24000)
   throw new Error(description + ' ' + JSON.stringify(nodes.map(n => n.status())))
 }
 async function open(index: number) {
-  const coordinator = createEtcdCoordinator({ hosts: endpoints, keyPrefix: namespace, allowInsecure: true })
+  const coordinator = createEtcdCoordinator({
+    hosts: endpoints,
+    keyPrefix: namespace,
+    allowInsecure: true,
+    grpcOptions: index === 2 ? { interceptors: [registrationOrder.intercept] } : undefined,
+  })
   coordinators[index] = coordinator
   const registry = new Sirannon({ driver: nodeSqlite(), migrations })
   registries[index] = registry
@@ -133,6 +140,117 @@ describe('databases on a shared replication node', () => {
     await Promise.allSettled(nodes.map((_, index) => stop(index)))
     if (dockerStarted) await cleanupRunResources(dockerPrefix)
     if (directory) await rm(directory, { force: true, recursive: true })
+  })
+  it('catches up every copy when the lease watch arrives before the registration reply', async () => {
+    const returning = 2
+    const group = tenants.find(id => primary(id, returning) >= 0)
+    if (!group) throw new Error('Expected a group with another primary')
+    const db = registries[primary(group)].get(group)
+    if (!db) throw new Error('Missing database')
+    await db.execute('CREATE TABLE deliveries(id INTEGER PRIMARY KEY, quantity INTEGER NOT NULL)', undefined, write)
+    await db.execute('INSERT INTO deliveries VALUES (1, 21)', undefined, write)
+    const oracle = new EtcdOracle(endpoints, namespace, 'warehouse', group)
+    const previous = await oracle.nodeSession(ids[returning])
+    if (!previous) throw new Error('Missing node session')
+    registrationOrder.hold(previous.leaseId)
+    try {
+      await coordinators[returning].deregisterNodeSession('warehouse', ids[returning])
+      await until(() => registrationOrder.watchPrecedesReply, 'The returning node must observe the replacement session')
+      await db.execute('INSERT INTO deliveries VALUES (2, 34)', undefined, write)
+    } finally {
+      registrationOrder.release()
+    }
+    await until(
+      () =>
+        tenants.every(id => synced(id) && nodes.every(node => node.database(id)?.status().health.state === 'healthy')),
+      'Every group must recover its three copies after the registration reply',
+      90000,
+    )
+    const replacement = await oracle.nodeSession(ids[returning])
+    expect(replacement).not.toBeNull()
+    expect(replacement?.leaseId).not.toBe(previous.leaseId)
+    for (const index of nodes.keys())
+      expect(rows(index, group, 'SELECT id, quantity FROM deliveries ORDER BY id')).toEqual([
+        { id: 1, quantity: 21 },
+        { id: 2, quantity: 34 },
+      ])
+  })
+  it('admits both replicas at the last assigned position after the primary reopens an empty change log', async () => {
+    const group = 'archived-stock'
+    const close = new Map<number, () => Promise<void>>()
+    async function openCopy(index: number) {
+      const coordinator = createEtcdCoordinator({ hosts: endpoints, keyPrefix: namespace, allowInsecure: true })
+      const registry = new Sirannon({ driver: nodeSqlite() })
+      const node = new ReplicationNode({
+        nodeId: ids[index],
+        clusterId: 'archive',
+        coordinator,
+        transport: { host: '127.0.0.1', insecure: true },
+        controller: { enabled: false },
+      })
+      close.set(index, async () => {
+        await node.stop()
+        await registry.shutdown()
+        await coordinator.close()
+      })
+      const db = await registry.open(group, join(directory, ids[index] + '-' + group + '.sqlite'), {
+        replicated: true,
+        cdcRetention: 150,
+        cdcPollInterval: 5,
+      })
+      const engine = await node.attach(db, {
+        groupId: group,
+        role: index === 0 ? 'primary' : 'replica',
+        votingDataBearingNodeIds: ids,
+      })
+      return { db, engine }
+    }
+
+    try {
+      const source = await openCopy(0)
+      const local = { writeConcern: { level: 'local' } } as const
+      await source.db.execute(
+        'CREATE TABLE parcels(id INTEGER PRIMARY KEY, quantity INTEGER NOT NULL)',
+        undefined,
+        local,
+      )
+      await source.db.watch('parcels')
+      const feed = source.db.on('parcels').subscribe(() => {})
+      const expected = [
+        { id: 14, quantity: 8 },
+        { id: 27, quantity: 13 },
+      ]
+      try {
+        await source.db.executeBatch(
+          'INSERT INTO parcels VALUES (?, ?)',
+          expected.map(row => [row.id, row.quantity]),
+          local,
+        )
+        await until(
+          () => rows(0, group, 'SELECT count(*) AS n FROM _sirannon_changes')[0].n === 0,
+          'Retention must empty the change log',
+        )
+      } finally {
+        feed.unsubscribe()
+      }
+      expect(rows(0, group, "SELECT seq FROM sqlite_sequence WHERE name = '_sirannon_changes'")).toEqual([{ seq: 3 }])
+      await close.get(0)?.()
+      close.delete(0)
+      const reopened = await openCopy(0)
+      const replicas = await Promise.all([openCopy(1), openCopy(2)])
+      await until(
+        () =>
+          reopened.engine.status().coordinator?.inSyncNodeIds.length === 3 &&
+          replicas.every(copy => copy.engine.status().health.state === 'healthy'),
+        'Both copies must join the reopened primary',
+      )
+      expect(reopened.engine.getCurrentSeq()).toBe(3n)
+      for (const copy of replicas) expect(copy.engine.getAppliedSeq(ids[0])).toBe(3n)
+      for (const index of close.keys())
+        expect(rows(index, group, 'SELECT id, quantity FROM parcels ORDER BY id')).toEqual(expected)
+    } finally {
+      await Promise.all([...close.values()].map(stopCopy => stopCopy()))
+    }
   })
   it('recovers the other primaries while one group holds its writer across a session change', async () => {
     const clusterId = 'receivables'

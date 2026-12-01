@@ -1,5 +1,9 @@
 import { loadPersistedHlc } from '../../core/sync/hlc-store.js'
-import { selectMaxAppliedSourceSeqByNode, setForeignKeysEnabled } from '../../core/system-catalog/index.js'
+import {
+  selectMaxAppliedSourceSeqByNode,
+  selectMaxAssignedChangeSeq,
+  setForeignKeysEnabled,
+} from '../../core/system-catalog/index.js'
 import { ReplicationError, SyncError } from '../errors.js'
 import { startCoordinatorMode, stopCoordinatorMode, stopCoordinatorTimers } from './coordinator-lifecycle.js'
 import { prepareCoordinatorRejoinIfNeeded } from './coordinator-membership.js'
@@ -58,7 +62,9 @@ async function startEngineSteps(engine: ReplicationEngine): Promise<void> {
   const tables = await validateExistingRows(engine)
   if (engine.host) for (const table of tables) await engine.tracker?.watch(engine.writerConn, table)
   await recoverHlcFromDurableState(engine)
-  engine.lastSentSeq = await engine.log.getLocalSeq()
+  engine.lastSentSeq = engine.host
+    ? await selectMaxAssignedChangeSeq(engine.writerConn)
+    : await engine.log.getLocalSeq()
   engine.lastLocalSeq = engine.lastSentSeq
   await loadAppliedSeqs(engine)
   await startCoordinatorMode(engine)

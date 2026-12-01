@@ -303,7 +303,7 @@ export async function closeDatabaseRuntime(
     }
   }
 
-  for (const fn of closeListeners) {
+  for (const fn of [...closeListeners]) {
     try {
       await fn()
     } catch {}

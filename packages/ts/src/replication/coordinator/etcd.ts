@@ -246,6 +246,16 @@ export class EtcdClusterCoordinator implements ClusterCoordinator {
     return groups.raiseFeatureLevel(input)
   }
 
+  /**
+   * Reads the group and verifies the caller's session in one coordinator transaction.
+   *
+   * @param clusterId - The cluster that holds the group.
+   * @param groupId - The group to read.
+   * @param nodeId - The node whose registration the lease must hold.
+   * @param leaseId - The caller's session lease.
+   * @returns The group state, or null when the group has no record.
+   * @public
+   */
   async getGroupForSession(
     clusterId: string,
     groupId: string,
@@ -316,11 +326,27 @@ export class EtcdClusterCoordinator implements ClusterCoordinator {
     return groups.promoteEligibleReplica(input)
   }
 
+  /**
+   * Opens the shared coordinator records for one cluster.
+   *
+   * @param clusterId - The cluster to open.
+   * @returns The cluster's coordinator store.
+   * @internal
+   */
   async clusterStore(clusterId: string): Promise<EtcdClusterStore> {
     const { namespace } = await this.connect()
     return new EtcdClusterStore(namespace, clusterId, this.watchers, this.onWatcherError)
   }
 
+  /**
+   * Subscribes to keepalive confirmations and lease loss.
+   *
+   * @param id - The lease to observe.
+   * @param contact - Receives a confirmation from the coordinator.
+   * @param lost - Receives notice that the lease expired.
+   * @returns A function that removes both listeners.
+   * @public
+   */
   observeLease(id: string, contact: () => void, lost: () => void): CoordinatorWatchDisposer {
     const entry = this.leases.get(id)
     if (!entry) throw new CoordinatorError('The coordinator has lost the lease')

@@ -3,12 +3,6 @@ import type { ChangeRow } from './internal-types.js'
 import type { PkResolver } from './pk.js'
 import type { ReplicationChange } from './types.js'
 
-/** Returns a change with its decoded SQLite values and primary key.
- * @param row - The entry in the change log.
- * @param pkResolver - The database's primary-key cache.
- * @returns The change that the sender encodes.
- * @internal
- */
 export async function loggedChange(row: ChangeRow, pkResolver: PkResolver): Promise<ReplicationChange> {
   const operation = row.operation.toLowerCase() as ReplicationChange['operation']
   const isDdl = operation === 'ddl'

@@ -56,14 +56,6 @@ export async function replaceMigrationHistory(
   })
 }
 
-/**
- * Reads the source's migration records in version order with a bound on each read.
- * @param conn - The connection holding the source snapshot.
- * @param rowsPerRead - The largest number of rows to read together.
- * @param byteLimit - The largest encoded row that the group accepts.
- * @returns The migration history without the local application times.
- * @internal
- */
 export async function* selectMigrationCopyRows(
   conn: SQLiteConnection,
   rowsPerRead: number,
@@ -92,12 +84,6 @@ export async function* selectMigrationCopyRows(
   }
 }
 
-/**
- * Replaces the applied history with the rows of the verified copy.
- * @param conn - The transaction that records the completed copy.
- * @returns A promise that settles once the transaction has the copied history.
- * @internal
- */
 export async function installCopiedMigrations(conn: SQLiteConnection): Promise<void> {
   await ensureMigrationsTable(conn)
   await conn.exec(`DELETE FROM ${MIGRATIONS_TABLE}`)

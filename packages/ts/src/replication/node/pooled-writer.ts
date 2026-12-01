@@ -1,18 +1,28 @@
 import { AsyncLocalStorage } from 'node:async_hooks'
 import type { Database } from '../../core/database.js'
 import type { SQLiteConnection, SQLiteStatement } from '../../core/driver/types.js'
+import { WriterLock } from '../../core/writer-lock.js'
 import { runInSavepoint } from '../../core/writer-transaction.js'
 
-/** Borrows the registry writer for each operation and holds it for a transaction's full lifetime.
- * @param db - The database that owns the connection pool.
- * @returns A connection that reacquires the writer after an idle close.
- * @internal
- */
+type WithConnection = <T>(work: (conn: SQLiteConnection) => Promise<T>) => Promise<T>
+
 export function pooledWriter(db: Database): SQLiteConnection {
+  return leasedWriter(work => db.withReplicationWriter(work))
+}
+
+export function privateWriter(conn: SQLiteConnection): SQLiteConnection {
+  const lock = new WriterLock()
+  return leasedWriter(
+    work => lock.runWithoutChangeSignal(() => work(conn)),
+    () => conn.close(),
+  )
+}
+
+function leasedWriter(withConnection: WithConnection, close: () => Promise<void> = async () => {}): SQLiteConnection {
   const context = new AsyncLocalStorage<{ conn: SQLiteConnection; active: boolean }>()
   function borrow<T>(op: (conn: SQLiteConnection) => Promise<T>): Promise<T> {
     const held = context.getStore()
-    return held?.active ? op(held.conn) : db.withReplicationWriter(op)
+    return held?.active ? op(held.conn) : withConnection(op)
   }
   return {
     exec: sql => borrow(conn => conn.exec(sql)),
@@ -50,6 +60,6 @@ export function pooledWriter(db: Database): SQLiteConnection {
         }),
       )
     },
-    close: async () => {},
+    close,
   }
 }

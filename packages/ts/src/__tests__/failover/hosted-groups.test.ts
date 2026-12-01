@@ -5,12 +5,22 @@ import { join } from 'node:path'
 import { DatabaseSync } from 'node:sqlite'
 import { setTimeout as delay } from 'node:timers/promises'
 import { afterAll, beforeAll, describe, expect, it } from 'vitest'
+import { ChangeTracker } from '../../core/cdc/change-tracker.js'
 import { Sirannon } from '../../core/sirannon.js'
 import { nodeSqlite } from '../../drivers/node/index.js'
 import { createEtcdCoordinator } from '../../replication/coordinator/etcd.js'
+import { ReplicationEngine } from '../../replication/engine.js'
 import { ReplicationNode } from '../../replication/node.js'
+import { PrimaryReplicaTopology } from '../../replication/topology/primary-replica.js'
 import { ReplicationChange } from '../../transport/grpc/generated/replication.js'
-import { cleanupRunResources, failoverRunPrefix, startEtcdCluster, waitForEtcdHealthy } from './docker.js'
+import { GrpcReplicationTransport } from '../../transport/grpc/index.js'
+import {
+  allocatePorts,
+  cleanupRunResources,
+  failoverRunPrefix,
+  startEtcdCluster,
+  waitForEtcdHealthy,
+} from './docker.js'
 
 const ids = ['storage-east', 'storage-north', 'storage-west']
 const tenants = ['orders', 'catalogue', 'inventory', 'shipments', 'accounts', 'schedules']
@@ -123,6 +133,79 @@ describe('databases on a shared replication node', () => {
     if (dockerStarted) await cleanupRunResources(dockerPrefix)
     if (directory) await rm(directory, { force: true, recursive: true })
   })
+  it('moves an existing private group without losing an acknowledged write', async () => {
+    const id = 'invoices'
+    const source = 'billing'
+    const ports = await allocatePorts(3)
+    const driver = nodeSqlite()
+    const privateNodes = ids.map(() => new Sirannon({ driver }))
+    const writers = []
+    const engines: ReplicationEngine[] = []
+    try {
+      for (let i = 0; i < ids.length; i++) {
+        const path = join(directory, `${ids[i]}-${id}.sqlite`)
+        const db = await privateNodes[i].open(id, path)
+        const writer = await driver.open(path)
+        writers.push(writer)
+        const tracker = new ChangeTracker()
+        if (i === 0) {
+          await db.execute('CREATE TABLE invoices(id INTEGER PRIMARY KEY, total INTEGER)')
+          await tracker.watch(writer, 'invoices')
+        }
+        const engine = new ReplicationEngine(db, writer, {
+          nodeId: ids[i],
+          topology: new PrimaryReplicaTopology(i === 0 ? 'primary' : 'replica'),
+          transport: new GrpcReplicationTransport({ host: '127.0.0.1', port: ports[i], insecure: true }),
+          changeTracker: tracker,
+          snapshotConnectionFactory: () => driver.open(path, { readonly: true }),
+          coordinator: {
+            coordinator: coordinators[i],
+            clusterId: source,
+            groupId: id,
+            replicationEndpoint: `127.0.0.1:${ports[i]}`,
+            votingDataBearingNodeIds: ids,
+          },
+        })
+        engines.push(engine)
+        await engine.start()
+      }
+      await until(
+        () => engines[0]?.status().coordinator?.inSyncNodeIds.length === 3,
+        'All private copies must be in sync',
+      )
+      await engines[0].execute('INSERT INTO invoices VALUES (1, 25)', undefined, write)
+      await until(
+        () => ids.every((_, i) => rows(i, id, 'SELECT id FROM invoices').length === 1),
+        'Every old copy must contain the receipt',
+      )
+      await Promise.all(engines.map(engine => engine.stop()))
+      expect(await nodes[0].moveGroup(source, id)).toBe(true)
+      expect(await nodes[0].moveGroup(source, id)).toBe(false)
+      for (const i of [1, 2, 0]) {
+        const db = privateNodes[i].get(id)
+        if (!db) throw new Error('Missing invoice database')
+        await nodes[i].attach(db, { groupId: id, role: i === 0 ? 'primary' : 'replica', votingDataBearingNodeIds: ids })
+      }
+      await until(() => synced(id) && primary(id) >= 0, 'All moved copies must prove their positions')
+      const moved = privateNodes[primary(id)].get(id)
+      if (!moved) throw new Error('Missing promoted invoice database')
+      await moved.execute('INSERT INTO invoices VALUES (2, 40)', undefined, write)
+      await until(
+        () => ids.every((_, i) => rows(i, id, 'SELECT id FROM invoices').length === 2),
+        'Every moved copy must receive the new write',
+      )
+      for (let i = 0; i < ids.length; i++)
+        expect(rows(i, id, 'SELECT id,total FROM invoices ORDER BY id')).toEqual([
+          { id: 1, total: 25 },
+          { id: 2, total: 40 },
+        ])
+    } finally {
+      await Promise.allSettled(engines.map(engine => engine.stop()))
+      await Promise.allSettled(nodes.map(node => node.detach(id)))
+      await Promise.allSettled(writers.map(conn => conn.close()))
+      await Promise.allSettled(privateNodes.map(registry => registry.shutdown()))
+    }
+  })
   it('replicates registry migrations, data backfills, and writes to new tables after a drain', async () => {
     for (const id of tenants)
       for (let i = 0; i < ids.length; i++)
@@ -144,6 +227,7 @@ describe('databases on a shared replication node', () => {
     const db = registries[first].get(id)
     if (!db) throw new Error('Missing primary database')
     await db.transaction(async tx => {
+      await expect(db.close()).rejects.toMatchObject({ code: 'WRITER_HELD_BY_CALLBACK' })
       await tx.execute('CREATE TABLE adjustments(id INTEGER PRIMARY KEY, quantity INTEGER)')
       await db.execute('INSERT INTO adjustments VALUES (1, 21)')
       expect(await db.queryOne('SELECT quantity FROM adjustments WHERE id = 1')).toEqual({ quantity: 21 })

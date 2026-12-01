@@ -120,6 +120,11 @@ export interface LifecycleConfig {
  * @public
  */
 export interface DatabaseOptions {
+  /**
+   * Defers the registry's migrations until the database attaches to a replication group as primary.
+   *
+   * @public
+   */
   replicated?: boolean
   /** Whether to open the database in read-only mode. */
   readOnly?: boolean

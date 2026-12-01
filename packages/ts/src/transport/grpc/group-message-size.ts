@@ -11,11 +11,6 @@ function decode(bytes: Buffer): ReplicationMessage {
   return message
 }
 
-/**
- * Creates the replication service and client that retain the byte length of incoming batches.
- * @returns The gRPC service and client constructor for a shared node.
- * @internal
- */
 export function groupService() {
   const service = {
     ...ReplicationService,
@@ -28,13 +23,6 @@ export function groupService() {
   return { service, Client }
 }
 
-/**
- * Checks the receiving group's message and change limits before decoding SQLite values for the engine.
- * @param message - The received message.
- * @param limit - The group's largest encoded change.
- * @throws ReplicationError when a change or the batch exceeds its limit.
- * @internal
- */
 export function checkGroupBatchSize(message: ReplicationMessage, limit: number): void {
   const bytes = sizes.get(message)
   if (bytes !== undefined && bytes <= limit) return

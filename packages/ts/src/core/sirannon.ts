@@ -60,7 +60,8 @@ export class Sirannon {
     this.lifecycleManager = options.lifecycle
       ? new LifecycleManager(options.lifecycle, {
           open: (id, path, opts) => this.open(id, path, opts),
-          close: id => (this.dbs.get(id)?.keepsIdleGroup ? Promise.resolve() : this.close(id)),
+          close: id => this.close(id),
+          canEvict: id => !this.dbs.get(id)?.keepsIdleGroup,
           count: () => this.dbs.size + this.opening.size,
           has: id => this.dbs.has(id),
         })
@@ -122,8 +123,7 @@ export class Sirannon {
     }
 
     try {
-      if (resolvedOptions?.replicated) db.deferRegistryMigrations(() => this.migrations.applyTo(db))
-      else await this.migrations.applyTo(db)
+      await this.migrations.onOpen(db, resolvedOptions?.replicated)
     } catch (err) {
       await db.close().catch(() => {})
       if (err instanceof SirannonError) throw err
@@ -183,9 +183,7 @@ export class Sirannon {
   async close(id: string): Promise<void> {
     this.ensureRunning()
     const db = this.dbs.get(id)
-    if (!db) {
-      throw new DatabaseNotFoundError(id)
-    }
+    if (!db) throw new DatabaseNotFoundError(id)
     await db.close()
   }
 

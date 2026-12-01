@@ -10,6 +10,7 @@ import type { DatabaseOptions, LifecycleConfig } from '../types.js'
 export interface LifecycleCallbacks {
   open: (id: string, path: string, options?: DatabaseOptions) => Promise<Database>
   close: (id: string) => Promise<void>
+  canEvict?: (id: string) => boolean
   count: () => number
   has: (id: string) => boolean
 }
@@ -91,7 +92,7 @@ export class LifecycleManager {
         toRemove.push(id)
         continue
       }
-      if (now - lastTime >= timeout) {
+      if (now - lastTime >= timeout && this.callbacks.canEvict?.(id) !== false) {
         toClose.push(id)
       }
     }
@@ -168,7 +169,8 @@ export class LifecycleManager {
   }
 
   async #closeLeastRecentlyUsed(): Promise<boolean> {
-    for (const id of [...this.lastAccess.keys()]) {
+    for (const id of this.lastAccess.keys()) {
+      if (this.callbacks.canEvict?.(id) === false) continue
       this.lastAccess.delete(id)
       if (!this.callbacks.has(id)) continue
       try {

@@ -292,25 +292,6 @@ async function rollBack(engine: ReplicationEngine, complete: SyncComplete, fromP
   return true
 }
 
-/**
- * Records, after a verified full copy in coordinator mode, that the replica's history now starts at the copy.
- *
- * In one transaction the replica keeps, in its table of rolled-back changes, every history change stamped after the
- * copy's newest history transaction, because the copy replaced the rows that those changes wrote. It then forgets the
- * change-log history and column versions from before the copy, which no longer describe its rows, and remembers the
- * copy's newest history transaction. In the same transaction it keeps only
- * the applied positions in the source's log up to the copy, takes the copy's term as its reconciled term, and deletes
- * its quarantine record, and it records the copy's request ID, which every acknowledgement that it sends afterwards
- * carries as proof of the copy. When the group shows the replica as repairing in the copy's term, the replica also notes
- * that it has finished the copy that rejoins it, so that it can ask for admission to the in-sync set.
- *
- * @param engine - The replica's engine.
- * @param complete - The source's completion message.
- * @param fromPeerId - The source's node ID.
- * @param finish - Records the verified copy and its position inside the same transaction.
- * @returns A promise that settles after the replica commits the copy.
- * @internal
- */
 export async function recordCopiedHistory(
   engine: ReplicationEngine,
   complete: SyncComplete,

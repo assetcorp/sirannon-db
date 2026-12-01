@@ -130,11 +130,6 @@ async function apply<T>(
   return run(conn, steps)
 }
 
-/** Routes database writes and migration history through the running group.
- * @param engine - The database's replication engine.
- * @returns The operations that the registry installs for the group's lifetime.
- * @internal
- */
 export function databaseWrites(engine: ReplicationEngine): ReplicatedWrites {
   const exclusive = <T>(fn: () => Promise<T>) => {
     if (activeTransaction(engine))
@@ -147,6 +142,7 @@ export function databaseWrites(engine: ReplicationEngine): ReplicatedWrites {
     executeTransaction: engine.executeTransaction.bind(engine),
     transaction: engine.transaction.bind(engine),
     stop: () => engine.stop(),
+    inTransaction: () => !!activeTransaction(engine),
     authorizeRead: engine.host
       ? async level => {
           const held = activeTransaction(engine)
@@ -164,11 +160,6 @@ export function databaseWrites(engine: ReplicationEngine): ReplicatedWrites {
 }
 
 const migrations = new WeakMap<ReplicationEngine, { term: bigint; done: Promise<void> }>()
-/** Applies the registry migrations that were deferred until this group acquired primary authority.
- * @param engine - The group that may have taken primary duty.
- * @returns When the migrations for this term have finished.
- * @internal
- */
 export async function applyRegistryMigrations(engine: ReplicationEngine): Promise<void> {
   const run = engine.database.registryMigrations
   const state = engine.coordinatorState

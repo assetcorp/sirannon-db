@@ -53,18 +53,6 @@ export function matchesStreamDigest(manifest: SyncTableManifest, local: TableStr
   return local.rowCount === manifest.rowCount && local.digest === manifest.batchDigest
 }
 
-/**
- * Returns true when a finished first copy matches the manifests that its source sent, so that the joiner keeps the
- * copy only when every table that it received has a manifest and every manifest matches.
- *
- * @param engine - The joining engine, which holds the digest of each table that it received in this copy.
- * @param complete - The completion message that closes the copy.
- * @param migrations - The staged history when the group copies applied migrations.
- * @returns True when every received table has a manifest and every manifest matches by chained digest, or by key hash
- * when it carries no digest.
- *
- * @internal
- */
 export async function copyMatchesManifests(
   engine: ReplicationEngine,
   complete: SyncComplete,
@@ -95,14 +83,6 @@ export async function copyMatchesManifests(
   return true
 }
 
-/**
- * Returns the tables that a first copy wrote to, which the joiner wipes when the copy fails verification.
- *
- * @param engine - The joining engine, which holds the digest of each table that it received in this copy.
- * @returns The user tables whose rows the joiner received.
- *
- * @internal
- */
 export function copiedTables(engine: ReplicationEngine): string[] {
   return [...engine.syncTableDigests.keys()].filter(table => IDENTIFIER_RE.test(table) && !isReservedIdentifier(table))
 }

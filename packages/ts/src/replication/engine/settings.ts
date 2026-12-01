@@ -43,7 +43,7 @@ export interface EngineSettings {
  * @internal
  */
 export function engineSettings(config: ReplicationConfig): EngineSettings {
-  return {
+  const settings = {
     batchSize: config.batchSize ?? DEFAULT_BATCH_SIZE,
     batchIntervalMs: config.batchIntervalMs ?? DEFAULT_BATCH_INTERVAL_MS,
     maxClockDriftMs: config.maxClockDriftMs ?? DEFAULT_MAX_CLOCK_DRIFT_MS,
@@ -58,4 +58,11 @@ export function engineSettings(config: ReplicationConfig): EngineSettings {
     syncAckTimeoutMs: config.syncAckTimeoutMs ?? DEFAULT_SYNC_ACK_TIMEOUT_MS,
     catchUpDeadlineMs: config.catchUpDeadlineMs ?? DEFAULT_CATCH_UP_DEADLINE_MS,
   }
+  for (const [key, value] of Object.entries(settings)) {
+    if (key === 'initialSync') continue
+    const minimum = key === 'maxSyncLagBeforeReady' || key === 'maxClockDriftMs' || key === 'catchUpDeadlineMs' ? 0 : 1
+    if (typeof value !== 'number' || !Number.isSafeInteger(value) || value < minimum || value > 2_147_483_647)
+      throw new RangeError(`${key} must be a whole number between ${minimum} and 2147483647`)
+  }
+  return settings
 }

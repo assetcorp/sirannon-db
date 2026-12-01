@@ -26,18 +26,6 @@ import { waitForWriteConcern } from './write-concern.js'
  * @internal
  */
 export class LocalExecutor {
-  /**
-   * Makes each `executeTransactionLocally` call wait until the previous one finishes.
-   *
-   * The engine writes through the single connection `engine.writerConn`,
-   * which SQLite limits to one open transaction. Without this queue, two
-   * concurrent `engine.transaction(fn)` calls would both send `BEGIN` on that
-   * connection, so SQLite would reject the second with 'cannot start a
-   * transaction within a transaction'. The queue catches each rejection so
-   * that a later transaction still starts after an earlier one fails, while
-   * the caller that started the failed transaction still receives its error.
-   */
-  private transactionQueue: Promise<unknown> = Promise.resolve()
   private readonly triggerGuards = new PrimaryTriggerGuards()
 
   constructor(private readonly engine: ReplicationEngine) {}
@@ -227,15 +215,6 @@ export class LocalExecutor {
   }
 
   async executeTransactionLocally<T>(fn: (tx: Transaction) => Promise<T>, options?: QueryOptions): Promise<T> {
-    const ticket = this.transactionQueue.then(
-      () => this.runTransaction(fn, options),
-      () => this.runTransaction(fn, options),
-    )
-    this.transactionQueue = ticket.catch(() => undefined)
-    return ticket
-  }
-
-  private async runTransaction<T>(fn: (tx: Transaction) => Promise<T>, options?: QueryOptions): Promise<T> {
     const engine = this.engine
     const txId = randomUUID()
     const write = new PrimarySchemaWrite(engine, this.triggerGuards, txId)

@@ -75,12 +75,6 @@ interface OpenTransaction {
 }
 const open = new WeakMap<ReplicationEngine, OpenTransaction>()
 
-/** Rolls back the transaction on a departed stream before another peer or term can use its rows.
- * @param engine - The receiving group.
- * @param peer - The disconnected peer, or undefined when the entire group closes.
- * @returns A promise that settles after SQLite has released the transaction.
- * @internal
- */
 export async function abortTransactionStream(engine: ReplicationEngine, peer?: string): Promise<void> {
   const pending = open.get(engine)
   if (!pending || (peer !== undefined && pending.source.peer !== peer)) return
@@ -111,12 +105,6 @@ function start(engine: ReplicationEngine, batch: ReplicationBatch, txId: string,
   return pending
 }
 
-/** Applies a replication batch and returns the highest committed sequence that the replica may acknowledge.
- * @param engine - The replica that owns the writer.
- * @param batch - The batch whose peer and term have passed admission.
- * @returns The committed position, schema effects, and whether a transaction remains open, or null for a stale term.
- * @internal
- */
 export async function applyReceivedBatch(engine: ReplicationEngine, batch: ReplicationBatch) {
   const peer = batch.sourceNodeId
   let pending = open.get(engine)

@@ -5,6 +5,9 @@
 ```ts
 
 import { EventEmitter } from 'node:events';
+import { IOptions } from 'etcd3';
+import { Namespace } from 'etcd3';
+import { Watcher } from 'etcd3';
 
 // @public
 export interface AcquireControllerLeaseInput {
@@ -32,7 +35,9 @@ export interface AdmitNodeToInSyncSetInput {
     groupId: string;
     nodeId: string;
     rejoinSyncCompleted?: boolean;
+    sessionLeaseId?: string;
     sourceNodeId: string;
+    sourceSessionLeaseId?: string;
 }
 
 // @public
@@ -64,8 +69,10 @@ export interface ClusterCoordinator {
     compareAndAdvancePrimaryTerm(input: CompareAndAdvancePrimaryTermInput): Promise<CompareAndAdvancePrimaryTermResult>;
     createReplicationGroupState(input: SetReplicationGroupStateInput): Promise<CreateReplicationGroupStateResult>;
     deregisterNodeSession(clusterId: string, nodeId: string): Promise<void>;
+    getGroupForSession?(clusterId: string, groupId: string, nodeId: string, leaseId: string): Promise<ReplicationGroupState | null>;
     getLiveNodeSession(clusterId: string, nodeId: string): Promise<CoordinatorNodeSession | null>;
     getReplicationGroupState(clusterId: string, groupId: string): Promise<ReplicationGroupState | null>;
+    observeLease?(id: string, contact: () => void, lost: () => void): CoordinatorWatchDisposer;
     promoteEligibleReplica(input: PromoteEligibleReplicaInput): Promise<ReplicationGroupState>;
     raiseFeatureLevel(input: RaiseFeatureLevelInput): Promise<ReplicationGroupState | null>;
     registerNodeSession(input: RegisterNodeSessionInput): Promise<CoordinatorNodeSession>;
@@ -93,6 +100,7 @@ export interface CompareAndAdvancePrimaryTermInput {
     expectedPrimaryTerm: bigint;
     groupId: string;
     nextPrimary: CoordinatorPrimary;
+    sessionLeaseId?: string;
 }
 
 // @public
@@ -271,6 +279,7 @@ export interface NodeInfo {
     primaryTerm?: bigint;
     protocolVersion?: string;
     role: 'primary' | 'replica';
+    sessionLeaseId?: string;
 }
 
 // @public
@@ -295,6 +304,8 @@ export interface PeerState {
     lastSentSeq: bigint;
     nodeId: string;
     pendingBatches: number;
+    stagedAtMs?: number;
+    stagedSeq?: bigint;
 }
 
 // @internal
@@ -314,7 +325,7 @@ export class PeerTracker {
     // (undocumented)
     getPeerState(nodeId: string): PeerState | undefined;
     // (undocumented)
-    onAckReceived(nodeId: string, ackedSeq: bigint, credited?: boolean): void;
+    onAckReceived(nodeId: string, ackedSeq: bigint, credited?: boolean, batchId?: string): void;
     // (undocumented)
     onBatchApplied(nodeId: string, highestHlc: string): void;
     recheckWaiters(): void;
@@ -421,7 +432,7 @@ export interface ReplicationChange {
     newData: Record<string, unknown> | null;
     nodeId: string;
     oldData: Record<string, unknown> | null;
-    operation: 'insert' | 'update' | 'delete' | 'ddl';
+    operation: 'insert' | 'update' | 'delete' | 'ddl' | 'migration';
     primaryKey: Record<string, unknown>;
     rowId: string;
     table: string;
@@ -444,6 +455,7 @@ export interface ReplicationConfig {
     };
     initialSync?: boolean;
     maxBatchChanges?: number;
+    maxChangeBytes?: number;
     maxClockDriftMs?: number;
     maxConcurrentSyncs?: number;
     maxPendingBatches?: number;
@@ -464,7 +476,7 @@ export interface ReplicationConfig {
 
 // @public
 export class ReplicationEngine extends EventEmitter {
-    constructor(database: Database, writerConn: SQLiteConnection, config: ReplicationConfig);
+    constructor(database: Database, writerConn: SQLiteConnection, config: ReplicationConfig, host?: NodeSession);
     // @internal (undocumented)
     readonly ackTimeoutMs: number;
     // @internal (undocumented)
@@ -527,6 +539,8 @@ export class ReplicationEngine extends EventEmitter {
     readonly history: TermHistory;
     // @internal (undocumented)
     readonly hlc: HLC;
+    // @internal
+    readonly host?: NodeSession;
     // @internal (undocumented)
     readonly initialSync: boolean;
     // @internal (undocumented)
@@ -620,6 +634,14 @@ export interface ReplicationErrorEvent {
 }
 
 // @public
+export interface ReplicationGroupConfig extends Omit<ReplicationConfig, 'nodeId' | 'coordinator' | 'topology' | 'transport' | 'transportConfig' | 'maxConcurrentSyncs'> {
+    groupId: string;
+    maxReplicaLagMs?: number;
+    role: TopologyRole;
+    votingDataBearingNodeIds?: string[];
+}
+
+// @public
 export interface ReplicationGroupState {
     clusterId: string;
     compatibility?: CoordinatorCompatibilityMetadata;
@@ -631,6 +653,8 @@ export interface ReplicationGroupState {
     groupId: string;
     inSyncMajorityTerm: bigint;
     inSyncNodeIds: string[];
+    inSyncSessionLeases?: Record<string, string>;
+    observedRevision?: bigint;
     pendingVoterNodeIds: string[];
     primaryTerm: bigint;
     repairingNodeIds: string[];
@@ -645,9 +669,11 @@ export type ReplicationGroupWatcher = (state: ReplicationGroupState) => void;
 
 // @internal
 export class ReplicationLog {
-    constructor(conn: SQLiteConnection, localNodeId: string, hlc: HLC, options?: Omit<BatchApplierOptions, 'beforeApply'>);
+    constructor(conn: SQLiteConnection, localNodeId: string, hlc: HLC, options?: Omit<BatchApplierOptions, 'beforeApply'>, maxChangeBytes?: number);
     // (undocumented)
     applyBatch(batch: ReplicationBatch, resolver: ConflictResolver | ((table: string) => ConflictResolver)): Promise<ApplyResult>;
+    // (undocumented)
+    applyStream(options: ApplyStagedGroupOptions): Promise<StagedGroupResult>;
     // (undocumented)
     dumpSchema(conn: SQLiteConnection, excludePrefix?: string): Promise<string[]>;
     // (undocumented)
@@ -684,9 +710,11 @@ export class ReplicationLog {
     // (undocumented)
     isSyncCompleted(): Promise<boolean>;
     // (undocumented)
-    readBatch(afterSeq: bigint, batchSize: number, origins?: readonly string[]): Promise<ReplicationBatch | null>;
+    readBatch(afterSeq: bigint, batchSize: number, origins?: readonly string[], describeTransactions?: boolean): Promise<ReplicationBatch | null>;
     // (undocumented)
     recoverMaxObservedHlc(): Promise<string | null>;
+    // (undocumented)
+    recoverReadBounds(): Promise<void>;
     // (undocumented)
     registerActiveSyncSeq(seq: bigint): void;
     // (undocumented)
@@ -700,11 +728,44 @@ export class ReplicationLog {
     // (undocumented)
     unregisterActiveSyncSeq(seq: bigint): void;
     // (undocumented)
-    updateColumnVersions(tx: SQLiteConnection, afterSeq: bigint): Promise<void>;
+    updateColumnVersions(tx: SQLiteConnection, afterSeq: bigint, through?: bigint): Promise<void>;
     // (undocumented)
     verifyManifest(manifest: SyncTableManifest): Promise<boolean>;
     // (undocumented)
     wipeTables(conn: SQLiteConnection, tables: string[], tracker: ChangeTracker): Promise<void>;
+}
+
+// @public
+export class ReplicationNode {
+    constructor(options: ReplicationNodeOptions);
+    attach(db: Database, config: ReplicationGroupConfig): Promise<ReplicationEngine>;
+    database(id: string): ReplicationEngine | undefined;
+    detach(groupId: string): Promise<void>;
+    getClusterStatus(id: string): ClusterStatusInfo | null;
+    getPort(): number;
+    moveGroup(sourceCluster: string, groupId: string): Promise<boolean>;
+    readonly options: ReplicationNodeOptions;
+    setDraining(draining: boolean): Promise<void>;
+    start(): Promise<void>;
+    status(): {
+        nodeId: string;
+        connected: boolean;
+        controller: "active" | "standby" | "disabled";
+        incompatibleController: boolean;
+        groups: Record<"healthy" | "degraded" | "failing_over" | "repairing" | "syncing" | "unavailable", number>;
+    };
+    stop(): Promise<void>;
+}
+
+// @public
+export interface ReplicationNodeOptions extends Pick<CoordinatorModeConfig, 'clusterId' | 'sessionTtlMs' | 'endpoint' | 'replicationEndpoint' | 'compatibility' | 'controller'> {
+    coordinator: EtcdClusterCoordinator;
+    maxChangeBytes?: number;
+    maxConcurrentBackups?: number;
+    maxConcurrentSyncs?: number;
+    nodeId: string;
+    onError?: (error: Error) => void;
+    transport: GrpcReplicationOptions;
 }
 
 // @public
@@ -776,6 +837,7 @@ export interface SetReplicationGroupStateInput {
     groupId: string;
     inSyncMajorityTerm?: bigint;
     inSyncNodeIds?: string[];
+    inSyncSessionLeases?: Record<string, string>;
     pendingVoterNodeIds?: string[];
     primaryTerm?: bigint;
     repairingNodeIds?: string[];
@@ -902,6 +964,7 @@ export interface TransportConfig {
     endpoints?: string[];
     groupId?: string;
     localRole?: TopologyRole;
+    maxChangeBytes?: number;
     metadata?: Record<string, unknown>;
     primaryTerm?: bigint;
     protocolVersion?: string;

@@ -45,6 +45,43 @@ function countOrders(path: string): number {
 }
 
 describe('writes sent to a replica', () => {
+  it('commits independent writes while a concurrent transaction rolls back', async () => {
+    const { primary, replica } = await forwardingPair()
+    let started = () => {}
+    let release = () => {}
+    const inside = new Promise<void>(resolve => {
+      started = resolve
+    })
+    const proceed = new Promise<void>(resolve => {
+      release = resolve
+    })
+    const rollback = primary.engine
+      .transaction(async tx => {
+        await tx.execute(INSERT_ORDER, [1, 'cancelled', 99])
+        started()
+        await proceed
+        throw new Error('Cancel this order')
+      })
+      .catch((error: Error) => error.message)
+    await inside
+    const accepted = Promise.allSettled(
+      Array.from({ length: 16 }, (_, i) => primary.engine.execute(INSERT_ORDER, [i + 2, 'confirmed', i + 1])),
+    )
+    try {
+      await new Promise<void>(resolve => setImmediate(resolve))
+      expect(tableRows(primary.dbPath, 'orders')).toEqual([])
+    } finally {
+      release()
+    }
+    expect(await rollback).toBe('Cancel this order')
+    expect((await accepted).filter(result => result.status === 'rejected')).toEqual([])
+    await converged(
+      primary,
+      [replica],
+      'orders',
+      Array.from({ length: 16 }, (_, i) => order(i + 2, 'confirmed', i + 1)),
+    )
+  })
   it('run on the primary, return its own results, and come back to the replica', async () => {
     const { primary, replica } = await forwardingPair()
 

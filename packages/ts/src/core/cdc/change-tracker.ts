@@ -76,6 +76,14 @@ export class ChangeTracker {
     this.markWatched(table, shape)
   }
 
+  /**
+   * Installs change tracking inside the transaction that creates a table.
+   *
+   * @param conn - The connection that created the table.
+   * @param requested - The table to watch.
+   * @returns A function that restores the tracking state after a rollback.
+   * @internal
+   */
   async watchCreatedTable(conn: SQLiteConnection, requested: string): Promise<() => void> {
     await ensureReplacedRowsTable(conn)
     const { table, shape } = await watchTableInTransaction(conn, this.changesTable, requested)

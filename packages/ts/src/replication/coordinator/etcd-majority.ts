@@ -3,14 +3,6 @@ import { nodeSessionKey } from './etcd-connection.js'
 import { majorityOf, recordInSyncMajority, SHARED_NODE_FEATURE_LEVEL } from './group-rules.js'
 import type { ReplicationGroupState } from './types.js'
 
-/** Records the first in-sync majority of a term under the leases that proved it.
- * @param namespace - The coordinator's etcd namespace.
- * @param compare - The transaction that will publish the group state.
- * @param state - The proposed group state.
- * @param proven - The last term whose majority the coordinator proved.
- * @returns The state to commit if the session comparisons succeed.
- * @internal
- */
 export async function proveInSyncMajority(
   namespace: Namespace,
   compare: ReturnType<Namespace['if']>,

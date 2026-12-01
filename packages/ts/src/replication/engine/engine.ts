@@ -15,6 +15,7 @@ import type {
 import type { CoordinatorWatchDisposer, ReplicationGroupState } from '../coordinator/types.js'
 import type { ReplicationLog } from '../log.js'
 import type { NodeSession } from '../node/node-session.js'
+import { privateWriter } from '../node/pooled-writer.js'
 import { generateNodeId } from '../node-id.js'
 import { PeerTracker } from '../peer-tracker.js'
 import type {
@@ -175,15 +176,18 @@ export class ReplicationEngine extends EventEmitter {
   /** @internal */
   readonly senderLoop: SenderLoop
 
-  constructor(
-    database: Database,
-    writerConn: SQLiteConnection,
-    config: ReplicationConfig,
-    readonly host?: NodeSession,
-  ) {
+  /**
+   * Holds the shared coordinator session when a replication node hosts this group.
+   *
+   * @internal
+   */
+  readonly host?: NodeSession
+
+  constructor(database: Database, writerConn: SQLiteConnection, config: ReplicationConfig, host?: NodeSession) {
     super()
+    this.host = host
     this.database = database
-    this.writerConn = writerConn
+    this.writerConn = host ? writerConn : privateWriter(writerConn)
     this.config = config
     assertCoordinatorModeConfig(config)
     this.nodeId = config.nodeId ?? generateNodeId()

@@ -36,12 +36,8 @@ export interface GrpcReplicationOptions {
 }
 
 // @public
-export class GrpcReplicationTransport implements ReplicationTransport {
+export class GrpcReplicationTransport extends MessageHandlers implements ReplicationTransport {
     constructor(options?: GrpcReplicationOptions);
-    // @internal (undocumented)
-    ackHandler: AckHandler | null;
-    // @internal (undocumented)
-    batchHandler: BatchHandler | null;
     // @internal (undocumented)
     boundPort: number;
     broadcast(batch: ReplicationBatch): Promise<void>;
@@ -54,8 +50,6 @@ export class GrpcReplicationTransport implements ReplicationTransport {
     readonly connectedPeers: Map<string, NodeInfo>;
     disconnect(): Promise<void>;
     forward(peerId: string, request: ForwardedTransaction): Promise<ForwardedTransactionResult>;
-    // @internal (undocumented)
-    forwardHandler: ForwardHandler | null;
     getPort(): number;
     // @internal (undocumented)
     healthImpl: HealthImplementation | null;
@@ -71,21 +65,10 @@ export class GrpcReplicationTransport implements ReplicationTransport {
     localProtocolVersion: string | undefined;
     // @internal (undocumented)
     localRole: TopologyRole;
-    onAckReceived(handler: AckHandler): void;
-    onBatchReceived(handler: BatchHandler): void;
-    onForwardReceived(handler: ForwardHandler): void;
-    onPeerConnected(handler: PeerConnectedHandler): void;
-    onPeerDisconnected(handler: PeerDisconnectedHandler): void;
-    onSyncAckReceived(handler: SyncAckHandler): void;
-    onSyncBatchReceived(handler: SyncBatchHandler): void;
-    onSyncCompleteReceived(handler: SyncCompleteHandler): void;
-    onSyncRequested(handler: SyncRequestHandler): void;
+    // @internal
+    maxChangeBytes?: number;
     // @internal (undocumented)
     readonly options: GrpcReplicationOptions;
-    // @internal (undocumented)
-    peerConnectedHandler: PeerConnectedHandler | null;
-    // @internal (undocumented)
-    peerDisconnectedHandler: PeerDisconnectedHandler | null;
     peers(): ReadonlyMap<string, NodeInfo>;
     refusePeer(peerId: string, error: SirannonError): Promise<void>;
     requestSync(peerId: string, request: SyncRequest): Promise<void>;
@@ -104,14 +87,6 @@ export class GrpcReplicationTransport implements ReplicationTransport {
     // @internal (undocumented)
     readonly serverPeerStreams: Map<string, PeerStreamEntry>;
     setPeerEndpoints(endpoints: ReadonlyMap<string, string>): void;
-    // @internal (undocumented)
-    syncAckHandler: SyncAckHandler | null;
-    // @internal (undocumented)
-    syncBatchHandler: SyncBatchHandler | null;
-    // @internal (undocumented)
-    syncCompleteHandler: SyncCompleteHandler | null;
-    // @internal (undocumented)
-    syncRequestHandler: SyncRequestHandler | null;
     // @internal (undocumented)
     readonly timing: ConnectionTiming;
     // @internal (undocumented)

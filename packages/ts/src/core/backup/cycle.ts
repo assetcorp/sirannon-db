@@ -191,7 +191,7 @@ export class BackupCycle {
    * that the turn recorded.
    */
   private runTurn<T>(op: () => Promise<T>): Promise<T> {
-    const turn = async () => {
+    return this.turns.run(async () => {
       this.busy = true
       this.captured = false
       this.sendRefused = false
@@ -206,8 +206,7 @@ export class BackupCycle {
         this.busy = false
         this.turnLog.turnFinished()
       }
-    }
-    return this.turns.run(() => (this.request.admitTurn ? this.request.admitTurn(turn) : turn()))
+    }, this.request.admitTurn)
   }
 
   /** The callbacks and paths that the stand-down code uses to release the chain of this cycle. */

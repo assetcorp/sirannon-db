@@ -77,6 +77,11 @@ export interface Topology {
  * @public
  */
 export interface TransportConfig {
+  /**
+   * Sets the largest encoded change in bytes. The transport reserves another 64 KiB for the message envelope.
+   *
+   * @public
+   */
   maxChangeBytes?: number
   /** Lists the addresses of the peers that this node dials. */
   endpoints?: string[]
@@ -220,6 +225,11 @@ export interface ReplicationConfig {
   defaultConflictResolver?: ConflictResolver
   /** Sets the most changes that one outgoing batch holds. */
   batchSize?: number
+  /**
+   * Limits the encoded size of a replicated change or a first-copy row in bytes. The default is 64 MiB.
+   *
+   * @public
+   */
   maxChangeBytes?: number
   /** Sets how many milliseconds the sender loop waits between passes. */
   batchIntervalMs?: number

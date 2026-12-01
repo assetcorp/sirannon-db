@@ -11,6 +11,7 @@ import { applyRegistryMigrations, databaseWrites } from './replicated-migrations
 import { reportEngineError } from './report-error.js'
 import { migrationCopyPages } from './sync-migrations.js'
 import { loadTermHistory } from './term-history.js'
+import { activeTransaction } from './transaction-context.js'
 import { abortTransactionStream } from './transaction-stream.js'
 import { wireTransportHandlers } from './transport-wiring.js'
 
@@ -44,6 +45,7 @@ export async function recoverHlcFromDurableState(engine: ReplicationEngine): Pro
 const databaseRegistrations = new WeakMap<ReplicationEngine, () => void>()
 
 export async function startEngine(engine: ReplicationEngine): Promise<void> {
+  await stopping.get(engine)
   if (engine.running) return
   databaseRegistrations.set(engine, engine.database.registerReplicationEngine(databaseWrites(engine), !!engine.host))
   engine.running = true
@@ -155,7 +157,22 @@ async function startEngineSteps(engine: ReplicationEngine): Promise<void> {
   engine.senderLoop.start()
 }
 
-export async function stopEngine(engine: ReplicationEngine): Promise<void> {
+const stopping = new WeakMap<ReplicationEngine, Promise<void>>()
+
+export function stopEngine(engine: ReplicationEngine): Promise<void> {
+  if (activeTransaction(engine))
+    return Promise.reject(
+      new ReplicationError('Stop the group after its write callback returns', 'WRITER_HELD_BY_CALLBACK'),
+    )
+  const pending = stopping.get(engine)
+  if (pending) return pending
+  if (!engine.running) return Promise.resolve()
+  const done = stopRegisteredEngine(engine).finally(() => stopping.delete(engine))
+  stopping.set(engine, done)
+  return done
+}
+
+async function stopRegisteredEngine(engine: ReplicationEngine): Promise<void> {
   if (!engine.running) return
   engine.running = false
   try {

@@ -6,7 +6,11 @@ import { ReplicationError } from './sync/errors.js'
 export type ReplicatedWrites = Pick<
   Database,
   'execute' | 'executeBatch' | 'executeTransaction' | 'transaction' | 'migrate' | 'rollback'
-> & { stop(): Promise<void>; authorizeRead?: (level?: string) => Promise<SQLiteConnection | undefined> }
+> & {
+  stop(): Promise<void>
+  inTransaction(): boolean
+  authorizeRead?: (level?: string) => Promise<SQLiteConnection | undefined>
+}
 
 /**
  * Counts the replication engines that write to one database through a separate writer connection, so that the

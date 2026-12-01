@@ -5,6 +5,8 @@
 ```ts
 
 import { IOptions } from 'etcd3';
+import { Namespace } from 'etcd3';
+import { Watcher } from 'etcd3';
 
 // @public
 export function createEtcdCoordinator(options: EtcdClusterCoordinatorOptions): EtcdClusterCoordinator;
@@ -15,11 +17,15 @@ export class EtcdClusterCoordinator implements ClusterCoordinator {
     addVoter(input: AddVoterInput): Promise<VoterChangeResult>;
     admitNodeToInSyncSet(input: AdmitNodeToInSyncSetInput): Promise<ReplicationGroupState | null>;
     close(): Promise<void>;
+    // @internal
+    clusterStore(clusterId: string): Promise<EtcdClusterStore>;
     compareAndAdvancePrimaryTerm(input: CompareAndAdvancePrimaryTermInput): Promise<CompareAndAdvancePrimaryTermResult>;
     createReplicationGroupState(input: SetReplicationGroupStateInput): Promise<CreateReplicationGroupStateResult>;
     deregisterNodeSession(clusterId: string, nodeId: string): Promise<void>;
+    getGroupForSession(clusterId: string, groupId: string, nodeId: string, leaseId: string): Promise<ReplicationGroupState | null>;
     getLiveNodeSession(clusterId: string, nodeId: string): Promise<CoordinatorNodeSession | null>;
     getReplicationGroupState(clusterId: string, groupId: string): Promise<ReplicationGroupState | null>;
+    observeLease(id: string, contact: () => void, lost: () => void): CoordinatorWatchDisposer;
     promoteEligibleReplica(input: PromoteEligibleReplicaInput): Promise<ReplicationGroupState>;
     raiseFeatureLevel(input: RaiseFeatureLevelInput): Promise<ReplicationGroupState | null>;
     registerNodeSession(input: RegisterNodeSessionInput): Promise<CoordinatorNodeSession>;

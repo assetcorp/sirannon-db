@@ -431,6 +431,8 @@ export class ChangeTracker {
     unwatch(conn: SQLiteConnection, table: string): Promise<void>;
     watch(conn: SQLiteConnection, table: string): Promise<void>;
     // @internal
+    watchCreatedTable(conn: SQLiteConnection, requested: string): Promise<() => void>;
+    // @internal
     watchedTableNamed(table: string): string | undefined;
     // @internal (undocumented)
     get watchedTables(): ReadonlySet<string>;
@@ -703,14 +705,26 @@ export class DatabaseEncryption extends DatabaseChangeFeeds {
     assertNoReplicationEngine(operation: string): void;
     changeEncryption(change: EncryptionChange): Promise<EncryptionStatus>;
     // @internal
+    deferRegistryMigrations(apply: () => Promise<void>): void;
+    // @internal
     get encryptedFile(): boolean;
     encryptionStatus(): Promise<EncryptionStatus>;
     // @internal
     holdFileConnection(holder: FileConnectionHolder): () => void;
     // @internal
+    get keepsIdleGroup(): boolean;
+    // @internal
     openFileConnection(options: OpenOptions): Promise<SQLiteConnection>;
     // @internal
-    registerReplicationEngine(): () => void;
+    registerReplicationEngine(writes?: ReplicatedWrites, pooled?: boolean): () => void;
+    // @internal
+    get registryMigrations(): (() => Promise<void>) | undefined;
+    // @internal
+    get replicationTracker(): ChangeTracker;
+    // @internal
+    shareBackupLimit(limit: <T>(work: () => Promise<T>) => Promise<T>, phase: number): void;
+    // @internal
+    withReplicationWriter<T>(operation: (writer: SQLiteConnection) => Promise<T>): Promise<T>;
 }
 
 // @public
@@ -773,6 +787,7 @@ export interface DatabaseOptions {
     maxChangesHeldForDevice?: number;
     readOnly?: boolean;
     readPoolSize?: number;
+    replicated?: boolean;
     synchronous?: SynchronousLevel;
     walMode?: boolean;
     writerWorker?: boolean | WriterWorkerOptions;
@@ -1114,9 +1129,9 @@ export interface MigrationResult {
 // @internal
 export class MigrationRunner {
     // (undocumented)
-    static rollback(conn: SQLiteConnection, migrations: Migration[], version?: number, afterRollback?: (txConn: SQLiteConnection) => Promise<void>, deadline?: ExecutionDeadline | null): Promise<RollbackResult>;
+    static rollback(conn: SQLiteConnection, migrations: Migration[], version?: number, afterRollback?: MigrationSteps | ((txConn: SQLiteConnection) => Promise<void>), deadline?: ExecutionDeadline | null): Promise<RollbackResult>;
     // (undocumented)
-    static run(conn: SQLiteConnection, migrations: Migration[], afterEachMigration?: (txConn: SQLiteConnection) => Promise<void>, deadline?: ExecutionDeadline | null): Promise<MigrationResult>;
+    static run(conn: SQLiteConnection, migrations: Migration[], afterEachMigration?: MigrationSteps | ((txConn: SQLiteConnection) => Promise<void>), deadline?: ExecutionDeadline | null): Promise<MigrationResult>;
 }
 
 // @public
@@ -1299,6 +1314,15 @@ export function readSubprotocolCredential(ctx: RequestContext, prefix: string): 
 export type ReadTruncation = 'rows' | 'bytes';
 
 // @public
+export interface ReplicationNodeStatus {
+    connected: boolean;
+    controller: 'active' | 'standby' | 'disabled' | 'lost';
+    groups: Record<NodeHealthState, number>;
+    incompatibleController: boolean;
+    nodeId: string;
+}
+
+// @public
 export interface ReplicationStatusInfo {
     controller?: {
         state: 'disabled' | 'standby' | 'active' | 'lost';
@@ -1409,6 +1433,11 @@ export interface ServerOptions<Identity = unknown> {
     maxWebSocketBackpressureBytes?: number;
     operations?: OperationRegistry<Identity>;
     port?: number;
+    replicationNode?: {
+        database: ServerExecutionTargetResolver;
+        getClusterStatus: (id: string) => ClusterStatusInfo | null;
+        status: () => ReplicationNodeStatus;
+    };
     resolveExecutionTarget?: ServerExecutionTargetResolver;
     sharedOperations?: DatabaseOperations<Identity>;
 }

@@ -20,13 +20,6 @@ const historyEntry = v.object({
   direction: v.picklist(['up', 'down']),
 })
 
-/** Records the same migration history and schema version as the primary inside the replica transaction.
- * @param tx - The writer inside the transaction.
- * @param table - The replica change log.
- * @param change - The migration record from the primary.
- * @param source - The primary's node ID.
- * @internal
- */
 export async function applyMigrationEntry(
   tx: SQLiteConnection,
   table: string,

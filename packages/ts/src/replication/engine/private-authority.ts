@@ -5,13 +5,6 @@ import type { ReplicationEngine } from './engine.js'
 
 const privateReads = new WeakMap<ReplicationEngine, AuthorityReads>()
 
-/**
- * Reads the group state under the single-group engine's current session.
- * @param engine - The local engine.
- * @param config - The group's coordinator and identity.
- * @returns The state at a revision that follows the caller's request.
- * @internal
- */
 export function readPrivateGroup(
   engine: ReplicationEngine,
   config: CoordinatorModeConfig,

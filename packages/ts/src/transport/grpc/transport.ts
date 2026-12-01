@@ -62,6 +62,11 @@ export class GrpcReplicationTransport extends MessageHandlers implements Replica
   localProtocolVersion: string | undefined
   /** @internal */
   localEncrypted = false
+  /**
+   * Holds the configured maximum change size for gRPC messages.
+   *
+   * @internal
+   */
   maxChangeBytes?: number
   /** @internal */
   connected = false

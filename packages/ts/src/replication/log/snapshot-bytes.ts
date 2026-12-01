@@ -6,14 +6,6 @@ function quote(name: string) {
   return '"' + name.replaceAll('"', '""') + '"'
 }
 
-/** Calculates a bounded page size and checks every snapshot row near the node's size limit.
- * @param conn - The snapshot connection.
- * @param table - The table to copy.
- * @param limit - The largest encoded row that the group permits.
- * @param pageRows - The configured row limit.
- * @returns A row count whose page will fit below the byte limit, including one large admitted row.
- * @internal
- */
 export async function snapshotPageRows(
   conn: SQLiteConnection,
   table: string,

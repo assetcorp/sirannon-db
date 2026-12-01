@@ -196,6 +196,11 @@ export interface CoordinatorPrimary {
  * @public
  */
 export interface ReplicationGroupState {
+  /**
+   * Identifies the coordinator revision at which the group, sessions, and machine drains were observed together.
+   *
+   * @public
+   */
   observedRevision?: bigint
   /** Identifies the cluster that contains the group. */
   clusterId: string
@@ -211,6 +216,11 @@ export interface ReplicationGroupState {
   durabilityPointSeq: bigint
   /** Lists the nodes that are in sync with the primary. */
   inSyncNodeIds: string[]
+  /**
+   * Maps each in-sync node to the lease that held its session at admission.
+   *
+   * @public
+   */
   inSyncSessionLeases?: Record<string, string>
   /** Lists the draining nodes, which are leaving service. */
   drainingNodeIds: string[]
@@ -273,6 +283,15 @@ export interface ClusterCoordinator {
   ): CoordinatorWatchDisposer | Promise<CoordinatorWatchDisposer>
   /** Extends a lease, and returns false for a lease that is expired or unknown to this coordinator. */
   renewLease(leaseId: string, ttlMs: number): Promise<boolean>
+  /**
+   * Subscribes to keepalive confirmations and lease loss.
+   *
+   * @param id - The lease to observe.
+   * @param contact - Receives a confirmation from the coordinator.
+   * @param lost - Receives notice that the lease expired.
+   * @returns A function that removes both listeners.
+   * @public
+   */
   observeLease?(id: string, contact: () => void, lost: () => void): CoordinatorWatchDisposer
   /** Releases a lease at once, and returns whether the release succeeded. */
   releaseLease(leaseId: string): Promise<boolean>
@@ -293,6 +312,16 @@ export interface ClusterCoordinator {
   createReplicationGroupState(input: SetReplicationGroupStateInput): Promise<CreateReplicationGroupStateResult>
   /** Returns the group's state, or null when the coordinator has no state for the group. */
   getReplicationGroupState(clusterId: string, groupId: string): Promise<ReplicationGroupState | null>
+  /**
+   * Reads the group and verifies the caller's session in one coordinator transaction.
+   *
+   * @param clusterId - The cluster that holds the group.
+   * @param groupId - The group to read.
+   * @param nodeId - The node whose registration the lease must hold.
+   * @param leaseId - The caller's session lease.
+   * @returns The group state, or null when the group has no record.
+   * @public
+   */
   getGroupForSession?(
     clusterId: string,
     groupId: string,

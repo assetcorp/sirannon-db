@@ -25,12 +25,6 @@ const entry = v.strictObject({
   checksum: v.nullable(v.pipe(v.string(), v.regex(/^[a-f0-9]{16}$/))),
 })
 
-/**
- * Returns the checksum of the values in one copy page.
- * @param values - The schema statements or the rows of the page.
- * @returns The SHA-256 checksum in hexadecimal.
- * @internal
- */
 export function copyPageChecksum(values: readonly unknown[]): string {
   return createHash('sha256').update(canonicaliseForChecksum(values)).digest('hex')
 }
@@ -46,14 +40,6 @@ function migrationRecord(row: Record<string, unknown>, after: number, limit: num
   return checked.output
 }
 
-/**
- * Pages the applied history from the same SQLite snapshot as the schema and user rows.
- * @param conn - The snapshot connection.
- * @param limit - The largest encoded row that the group accepts.
- * @param rowLimit - The largest number of rows in a page.
- * @returns Pages in version order, including a final empty page when the history is empty.
- * @internal
- */
 export async function* migrationCopyPages(
   conn: SQLiteConnection,
   limit: number,
@@ -78,14 +64,6 @@ export async function* migrationCopyPages(
   yield { rows, last: true }
 }
 
-/**
- * Sends the migration history after the schema when the group and the joiner support it.
- * @param engine - The source group.
- * @param session - The first copy and its pinned read connection.
- * @param send - Sends one page and waits for the joiner to store it.
- * @returns The migration manifest when both peers support the page.
- * @internal
- */
 export async function sendMigrationHistory(
   engine: ReplicationEngine,
   session: ActiveSyncSession,

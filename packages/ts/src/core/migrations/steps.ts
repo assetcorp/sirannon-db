@@ -9,13 +9,6 @@ export interface MigrationSteps {
   recorded?(conn: SQLiteConnection, migration: Migration, direction: 'up' | 'down'): Promise<void>
 }
 
-/** Executes the SQL or callback for one migration inside the caller's transaction.
- * @param conn - The writer inside the transaction.
- * @param step - The SQL or application callback.
- * @param deadline - The time limit of the writer hold.
- * @param steps - The database's replication hooks.
- * @internal
- */
 export async function executeMigrationStep(
   conn: SQLiteConnection,
   step: Migration['up'],

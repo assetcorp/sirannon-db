@@ -6,13 +6,6 @@ import { assertCaptureIdentifier, type CaptureShape, readCaptureShape } from './
 import { triggerMixedByWatchChange } from './trigger-guards.js'
 import { cdcTriggersMatch, dropCdcTriggers, installCdcTriggers } from './trigger-sql.js'
 
-/** Installs capture for one table inside the caller's transaction.
- * @param conn - The writer inside the transaction.
- * @param changes - The change log table.
- * @param requested - The table to capture.
- * @returns The stored table name and its columns.
- * @internal
- */
 export async function watchTableInTransaction(
   conn: SQLiteConnection,
   changes: string,

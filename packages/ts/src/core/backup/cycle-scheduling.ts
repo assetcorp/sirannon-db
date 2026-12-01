@@ -59,8 +59,9 @@ export class SerialTurns {
    * @param op - The turn to take.
    * @returns The result of that turn.
    */
-  run<T>(op: () => Promise<T>): Promise<T> {
-    const turn = this.inFlight.then(op, op)
+  run<T>(op: () => Promise<T>, admit?: (work: () => Promise<T>) => Promise<T>): Promise<T> {
+    const start = admit ? () => admit(op) : op
+    const turn = this.inFlight.then(start, start)
     this.inFlight = turn.then(
       () => {},
       () => {},

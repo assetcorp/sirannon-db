@@ -1,12 +1,6 @@
-import type { NodeHealthState } from './types.js'
+import type { ReplicationNodeStatus } from './replication-node-status.js'
 
-export interface ReplicationNodeStatus {
-  nodeId: string
-  connected: boolean
-  controller: 'active' | 'standby' | 'disabled' | 'lost'
-  incompatibleController: boolean
-  groups: Record<NodeHealthState, number>
-}
+export type { ReplicationNodeStatus } from './replication-node-status.js'
 
 import type { EncryptionKey } from './encryption/types.js'
 import type { DatabaseOperations, OperationRegistry } from './operation-registry.js'
@@ -259,6 +253,11 @@ export interface ServerOptions<Identity = unknown> {
   resolveExecutionTarget?: ServerExecutionTargetResolver
   /** Returns the replication figures that the readiness endpoint reports. */
   getReplicationStatus?: () => ReplicationStatusInfo | null
+  /**
+   * Supplies the execution target and cluster status for each hosted database and the group counts for readiness.
+   *
+   * @public
+   */
   replicationNode?: {
     database: ServerExecutionTargetResolver
     getClusterStatus: (id: string) => ClusterStatusInfo | null

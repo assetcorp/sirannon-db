@@ -7,13 +7,6 @@ import type { ReplicationEngine } from './engine.js'
 import { copyPageChecksum } from './sync-migrations.js'
 import { advanceStreamDigest } from './sync-verification.js'
 
-/**
- * Verifies one user-table page and writes it to the joining database.
- * @param engine - The replica applying the copy.
- * @param batch - The page from the current source.
- * @returns A promise that settles once the replica has stored the rows and their digest.
- * @internal
- */
 export async function receiveTablePage(engine: ReplicationEngine, batch: SyncBatch): Promise<void> {
   if (!engine.tracker) throw new SyncError('A table copy requires change capture')
   if (!IDENTIFIER_RE.test(batch.table) || isReservedIdentifier(batch.table)) {

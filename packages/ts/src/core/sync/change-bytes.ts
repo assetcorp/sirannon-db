@@ -39,11 +39,6 @@ function columnBytes(value: unknown): number {
   throw new ReplicationError('The change contains a value that the replication protocol cannot encode')
 }
 
-/** Returns the protobuf size of the row in a sync page.
- * @param row - The SQLite row.
- * @returns The number of bytes in RowData.
- * @internal
- */
 export function rowBytes(row: Record<string, unknown>): number {
   let size = 0
   for (const [key, value] of Object.entries(row)) {
@@ -52,11 +47,6 @@ export function rowBytes(row: Record<string, unknown>): number {
   return size
 }
 
-/** Measures the encoded change before the primary commits it.
- * @param change - The change that the sender will encode.
- * @returns The number of bytes in ReplicationChange.
- * @internal
- */
 export function changeBytes(change: ReplicationChange): number {
   let size = 0
   for (const value of [
@@ -76,11 +66,6 @@ export function changeBytes(change: ReplicationChange): number {
   return size
 }
 
-/** Bounds the encoded size from the text in the log so that small writes can skip a second decode.
- * @param row - The stamped change.
- * @returns An upper bound including the repeated primary-key values and all field headers.
- * @internal
- */
 export function changeSizeBound(row: ChangeRow): number {
   return (
     128 +
@@ -95,11 +80,6 @@ export function changeSizeBound(row: ChangeRow): number {
   )
 }
 
-/** Checks the configured limit against gRPC's signed message length.
- * @param configured - The largest change in bytes, or undefined for 64 MiB.
- * @returns The configured limit.
- * @internal
- */
 export function maxChangeBytes(configured: number | undefined): number {
   const size = configured === undefined ? DEFAULT_MAX_CHANGE_BYTES : configured
   if (!Number.isSafeInteger(size) || size < 1 || size > 2_147_483_647 - BATCH_ENVELOPE_BYTES)
@@ -107,12 +87,6 @@ export function maxChangeBytes(configured: number | undefined): number {
   return size
 }
 
-/** Refuses a change or snapshot row that a replica could not receive.
- * @param size - Its encoded size in bytes.
- * @param limit - The configured maximum.
- * @param table - The affected table.
- * @internal
- */
 export function checkChangeBytes(size: number, limit: number, table: string): void {
   if (size > limit)
     throw new ReplicationError(

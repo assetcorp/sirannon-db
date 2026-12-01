@@ -163,8 +163,20 @@ export function wireTransportHandlers(engine: ReplicationEngine): void {
       persistAckProgress(engine, ack.nodeId, ack.ackedSeq)
       return
     }
+    const stream = streams.get(fromPeerId)
     assertInboundCoordinatorMessage(engine, ack, fromPeerId, 'ack')
       .then(() => {
+        if (!engine.running || !stream || stream !== streams.get(fromPeerId)) return
+        if ((engine.coordinatorState?.featureLevel ?? 0) >= 4) {
+          const sent = engine.peerTracker
+            .getPeerState(fromPeerId)
+            ?.inFlightBatches.find(frame => frame.batchId === ack.batchId)
+          if (
+            ack.ackedSeq < 0n ||
+            (isPositionReport(ack) ? ack.ackedSeq > engine.lastLocalSeq : !sent || ack.ackedSeq > sent.toSeq)
+          )
+            return
+        }
         if (isPositionReport(ack)) engine.peerTracker.resumeFrom(ack.nodeId, ack.ackedSeq)
         const credited = creditsAcknowledgement(engine, ack)
         engine.peerTracker.onAckReceived(ack.nodeId, ack.ackedSeq, credited, ack.batchId)

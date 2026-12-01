@@ -25,6 +25,11 @@ export interface SetReplicationGroupStateInput {
   durabilityPointSeq?: bigint
   /** Lists the nodes to record as in sync. */
   inSyncNodeIds?: string[]
+  /**
+   * Maps each admitted node to the session lease under which it proved its position.
+   *
+   * @public
+   */
   inSyncSessionLeases?: Record<string, string>
   /** Lists the nodes to record as draining. */
   drainingNodeIds?: string[]
@@ -116,6 +121,11 @@ export interface CompareAndAdvancePrimaryTermInput {
   expectedPrimaryTerm: bigint
   /** Identifies the node to promote. */
   nextPrimary: CoordinatorPrimary
+  /**
+   * Identifies the session that must hold the proposed primary's node registration.
+   *
+   * @public
+   */
   sessionLeaseId?: string
 }
 
@@ -170,7 +180,17 @@ export interface AdmitNodeToInSyncSetInput {
   groupId: string
   /** Identifies the node to admit. */
   nodeId: string
+  /**
+   * Identifies the live session under which the replica proved its committed position.
+   *
+   * @public
+   */
   sessionLeaseId?: string
+  /**
+   * Identifies the primary's session when it admits the replica.
+   *
+   * @public
+   */
   sourceSessionLeaseId?: string
   /** Identifies the node whose changes the admitted node applied. */
   sourceNodeId: string

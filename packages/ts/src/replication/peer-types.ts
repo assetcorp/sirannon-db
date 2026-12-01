@@ -6,6 +6,11 @@ import type { WriteConcern } from '../core/query-types.js'
  * @public
  */
 export interface NodeInfo {
+  /**
+   * Identifies the session under which the peer opened this group.
+   *
+   * @public
+   */
   sessionLeaseId?: string
   /** Identifies the peer. */
   id: string
@@ -109,7 +114,17 @@ export interface PeerState {
   nodeId: string
   /** Holds the highest change-log position among the peer's acknowledgements. */
   lastAckedSeq: bigint
+  /**
+   * Holds the last sequence that the replica wrote into a transaction that has yet to commit.
+   *
+   * @public
+   */
   stagedSeq?: bigint
+  /**
+   * Records the local time of the last receipt for an open replica transaction, in milliseconds since the Unix epoch.
+   *
+   * @public
+   */
   stagedAtMs?: number
   /** Holds the change-log position up to which this node sends batches to the peer. A timeout or a failed send moves it back. */
   lastSentSeq: bigint

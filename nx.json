@@ -14,9 +14,12 @@
   "release": {
     "projects": ["sirannon-ts"],
     "projectsRelationship": "fixed",
-    "releaseTagPattern": "v{version}",
+    "releaseTag": {
+      "pattern": "v{version}"
+    },
     "version": {
-      "conventionalCommits": false
+      "conventionalCommits": false,
+      "adjustSemverBumpsForZeroMajorVersion": false
     },
     "changelog": {
       "automaticFromRef": true,

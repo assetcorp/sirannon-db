@@ -24,7 +24,7 @@
     "react": "19.2.6",
     "react-dom": "19.2.6",
     "uWebSockets.js": "github:uNetworking/uWebSockets.js#dddd8ffd1b2c28a66022160923ca92f064cdacb4",
-    "zod": "4.4.3"
+    "zod": "4.6.6"
   },
   "devDependencies": {
     "@types/better-sqlite3": "7.6.13",

@@ -146,6 +146,7 @@ export class InMemoryClusterCoordinator implements ClusterCoordinator {
     for (const [key, session] of this.nodeSessions) {
       if (session.lease.id === leaseId) {
         this.nodeSessions.delete(key)
+        this.notifyNodeSessionWatchers(session.clusterId)
         return true
       }
     }

@@ -21,6 +21,7 @@ import {
   startEtcdCluster,
   waitForEtcdHealthy,
 } from './docker.js'
+import { EtcdOracle } from './etcd-oracle.js'
 
 const ids = ['storage-east', 'storage-north', 'storage-west']
 const tenants = ['orders', 'catalogue', 'inventory', 'shipments', 'accounts', 'schedules']
@@ -209,6 +210,28 @@ describe('databases on a shared replication node', () => {
       await registry.shutdown()
       await coordinator.close()
     }
+  })
+  it('requires a restart proof for earlier writes when an operator upgrades a group with one in-sync voter', async () => {
+    const coordinator = coordinators[0]
+    const group = { clusterId: 'warehouse', groupId: 'deliveries' }
+    const oracle = new EtcdOracle(endpoints, namespace, group.clusterId, group.groupId)
+    await coordinator.createReplicationGroupState({
+      ...group,
+      featureLevel: 3,
+      votingDataBearingNodeIds: ids,
+      currentPrimary: { nodeId: ids[0] },
+      primaryTerm: 8n,
+      inSyncNodeIds: [ids[0]],
+    })
+    const previous = await oracle.groupRecord(group.groupId)
+    expect(previous).toMatchObject({ featureLevel: 3, primaryTerm: '8' })
+    expect(previous).not.toHaveProperty('inSyncMajorityTerm')
+    await coordinator.raiseFeatureLevel({ ...group, featureLevel: 4 })
+    expect(await oracle.groupRecord(group.groupId)).toMatchObject({
+      featureLevel: 4,
+      inSyncMajorityTerm: '8',
+      inSyncNodeIds: [ids[0]],
+    })
   })
   it('refuses a move until every destination member supports it and keeps earlier session bindings', async () => {
     const coordinator = coordinators[0]

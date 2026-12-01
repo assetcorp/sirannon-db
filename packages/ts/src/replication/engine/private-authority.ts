@@ -1,7 +1,28 @@
 import type { ReplicationGroupState } from '../coordinator/types.js'
 import { AuthorityError } from '../errors.js'
 import type { CoordinatorModeConfig } from '../types.js'
+import { SUPPORTED_FEATURE_LEVEL } from './constants.js'
 import type { ReplicationEngine } from './engine.js'
+
+export function registerPrivateSession(
+  engine: ReplicationEngine,
+  config: CoordinatorModeConfig,
+  state: ReplicationGroupState,
+  ttlMs: number,
+) {
+  return config.coordinator.registerNodeSession({
+    clusterId: config.clusterId,
+    nodeId: engine.nodeId,
+    ttlMs,
+    endpoint: config.endpoint,
+    replicationEndpoint: config.replicationEndpoint,
+    groupIds: [config.groupId],
+    dataBearing: true,
+    voting: state.votingDataBearingNodeIds.includes(engine.nodeId),
+    compatibility: config.compatibility,
+    featureLevel: SUPPORTED_FEATURE_LEVEL,
+  })
+}
 
 export async function readPrivateGroup(
   engine: ReplicationEngine,

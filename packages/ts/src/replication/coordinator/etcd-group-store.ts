@@ -360,12 +360,11 @@ export class EtcdGroupStore {
       const { state } = stored
       assertActiveGroup(state)
       const compare = this.namespace.if(key, 'Mod', '==', state.version.toString())
-      const next = await proveInSyncMajority(
-        this.namespace,
-        compare,
-        await mutate(state, compare),
-        state.inSyncMajorityTerm,
-      )
+      const changed = await mutate(state, compare)
+      const next =
+        changed.featureLevel > state.featureLevel
+          ? changed
+          : await proveInSyncMajority(this.namespace, compare, changed, state.inSyncMajorityTerm)
       if (next === state) {
         return { changed: false, state: cloneReplicationGroupState(state) }
       }

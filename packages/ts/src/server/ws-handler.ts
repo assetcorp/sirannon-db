@@ -80,6 +80,7 @@ export class WSHandler<Identity = unknown> {
     this.cdc = new CdcContextRegistry(sirannon, toChangeRetentionOptions(options))
     this.opening = new OpeningMessages(this.maxPayloadLength)
     this.stopObservingCloses = sirannon.onDatabaseClose(({ databaseId }) => {
+      if (this.closed) return
       this.cdc.closeDatabase(databaseId)
       for (const conn of this.databaseSockets.forDatabase(databaseId)) this.closeDatabaseSocket(conn)
     })

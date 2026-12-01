@@ -94,6 +94,36 @@ describe('connections that end early or never belonged', () => {
     expect(countSqlite(path, 'visits')).toBe(1)
   })
 
+  it('delivers the committed write reply when a database close hook starts server shutdown', async () => {
+    const registry = trackedRegistry()
+    const database = await registry.open('visits', path)
+    await database.execute('CREATE TABLE visits (id INTEGER PRIMARY KEY, visitor TEXT NOT NULL)')
+    let shuttingDown: Promise<void> | undefined
+    registry.onDatabaseClose(() => {
+      shuttingDown = served.server.close()
+    })
+    const served = await serveRegistry(registry, {
+      acceptSql: true,
+      resolveExecutionTarget: () => ({
+        query: database.query.bind(database),
+        transaction: database.transaction.bind(database),
+        execute: async (sql, params) => {
+          const result = await database.execute(sql, params)
+          await registry.close('visits')
+          return result
+        },
+      }),
+    })
+    const ws = await RawSocket.open(`${served.wsBase}/db/visits`)
+    ws.sendText(JSON.stringify({ type: 'execute', id: 'write', sql: INSERT_VISIT, params: ['visitor'] }))
+    const closed = await within(ws.closed, 'the writer socket closing after its reply')
+    await shuttingDown
+
+    expect(countSqlite(path, 'visits')).toBe(1)
+    expect(ws.messages).toMatchObject([{ type: 'result', id: 'write', data: { changes: 1 } }])
+    expect(closed.code).toBe(1001)
+  })
+
   it('keeps serving after clients drop a WebSocket upgrade halfway, with and without a slow authenticate hook', async () => {
     for (const slowHook of [false, true]) {
       const served = await serveVisits(slowHook)

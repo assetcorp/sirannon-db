@@ -105,6 +105,8 @@ message BatchPayload {
   string group_id       = 8;
   int64  primary_term   = 9;
   int64  after_seq      = 10;
+  repeated int64 change_seqs = 11;
+  optional bool  tx_continues = 12;
 }
 
 message AckPayload {
@@ -123,10 +125,33 @@ message Hello {
   int64  primary_term     = 4;
   string protocol_version = 5;
   bool   encrypted        = 6;
+  optional bool multiplexing = 7;
+}
+
+message GroupOpen {
+  string group_id         = 1;
+  string role             = 2;
+  int64  primary_term     = 3;
+  string protocol_version = 4;
+  bool   encrypted        = 5;
+  string open_id          = 6;
+}
+
+message GroupClose {
+  string group_id   = 1;
+  string open_id    = 2;
+  string error_code = 3;
+  string message    = 4;
 }
 
 message ReplicationMessage {
-  oneof payload { Hello hello = 1; BatchPayload batch = 2; AckPayload ack = 3; }
+  oneof payload {
+    Hello hello = 1;
+    BatchPayload batch = 2;
+    AckPayload ack = 3;
+    GroupOpen group_open = 4;
+    GroupClose group_close = 5;
+  }
 }
 
 message SyncRequestPayload {
@@ -224,7 +249,7 @@ message ForwardResponse {
 
 ### Value Encoding on the Wire
 
-A `ColumnValue` carries the native SQLite value with no tagged envelope: null, string, 64-bit integer, double, byte array, or boolean. Any integer decodes back as a 64-bit integer. An absent `group_id` or `primary_term` encodes as the empty string or 0 and decodes back to absent. An absent `historyTail` or `historyPoint` leaves its field unset, an absent `resumed` encodes as false, and an absent `copyRequestId` encodes as the empty string; a receiver that predates these fields ignores them. A `Statement` carries either `named_params` or `positional_params`; when both are populated, the receiver uses `named_params`. An absent write concern encodes as an empty `write_concern_level`, and an absent `timeoutMs` as 0; the receiver rejects any level other than `local`, `majority`, or `all`. A failed `Forward` sets `error` to the message and `error_code` to the error's code, and the forwarding node raises an error with that code, so that its caller receives `STALE_PRIMARY` or `WRITE_CONCERN_ERROR` as the primary raised it.
+A `ColumnValue` carries the native SQLite value with no tagged envelope: null, string, 64-bit integer, double, byte array, or boolean. Any integer decodes back as a 64-bit integer. An absent `group_id` or `primary_term` encodes as the empty string or 0 and decodes back to absent. An absent `historyTail` or `historyPoint` leaves its field unset, an absent `resumed` encodes as false, and an absent `copyRequestId` encodes as the empty string; a receiver that predates these fields ignores them. An absent `multiplexing` or `tx_continues` encodes as false, and an empty `change_seqs` states that the batch holds every sequence from `from_seq` to `to_seq`. A `Statement` carries either `named_params` or `positional_params`; when both are populated, the receiver uses `named_params`. An absent write concern encodes as an empty `write_concern_level`, and an absent `timeoutMs` as 0; the receiver rejects any level other than `local`, `majority`, or `all`. A failed `Forward` sets `error` to the message and `error_code` to the error's code, and the forwarding node raises an error with that code, so that its caller receives `STALE_PRIMARY` or `WRITE_CONCERN_ERROR` as the primary raised it.
 
 ### Term Fields
 
@@ -243,6 +268,16 @@ The first message on every `Replicate` or `Sync` stream must be a `Hello` carryi
 ### Stream Invariant
 
 At most one active `Replicate` stream per peer. When a new stream opens for a peer that already has one, the server ends the old stream before accepting messages on the new one.
+
+### Shared Streams
+
+A node that hosts groups through one shared session (see [09-failover.md](09-failover.md#shared-node-sessions)) sets `multiplexing` in every `Hello`. Between two such nodes, only the node with the lower node ID opens a `Replicate` stream, its `Hello` carries `node_id` and `multiplexing` alone, and that one stream carries the batches and acknowledgements of every group that the two nodes host. Each node sends a `GroupOpen` on that stream for every group that it hosts and that lists the other node as a member, with `open_id` set to its session lease ID, a `/`, and a random UUID, and it answers a `GroupOpen` with its own when it has sent none for that group. A node must accept a batch or an acknowledgement of a group from a peer only after it accepts that peer's `GroupOpen` for the group, and only while that peer's live session holds the lease that `open_id` starts with. A node must refuse a `GroupOpen` with a `GroupClose` that carries the `open_id` and `TOPOLOGY_ERROR` when it hosts no such group, when the peer is not a member, when `open_id` starts with a lease other than the peer's live session lease, or when `role` is neither `primary` nor `replica`, and with `ENCRYPTION_REQUIRED` when its database is encrypted and `encrypted` is false. A node also sends a `GroupClose` through `refusePeer` and when it stops hosting the group. A `GroupClose` ends that group between the two nodes and leaves every other group on the stream open.
+
+A receiver must refuse a peer's group through `GroupClose` when that peer sends a batch of the group while `maxPendingBatches` of its batches await processing, or a batch that exceeds the group's size limits (see [Message Size](#message-size)). A node that receives a `Hello` without `multiplexing` from a peer opens one `Replicate` stream per group with that peer, as a node without a shared session does. Each first sync uses a separate `Sync` stream, whose `Hello` carries the group's `group_id`, `role`, `primary_term`, `protocol_version`, and `encrypted`, together with `multiplexing`.
+
+### Message Size
+
+A node must accept a gRPC message of up to its `maxChangeBytes` (see [03-replication.md](03-replication.md#configuration-and-defaults)) plus 65,536 bytes and must send no larger message. A sender must close a batch before it passes 1,048,576 encoded bytes, or `maxChangeBytes` when that is smaller, and must send a single change that exceeds that target as a batch of its own.
 
 ---
 

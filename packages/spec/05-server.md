@@ -29,12 +29,15 @@ ServerOptions {
   getReplicationStatus?:          () -> ReplicationStatusInfo or null
   getClusterStatus?:              (databaseId) -> ClusterStatusInfo or null
   authorizeClusterStatus?:        ClusterStatusAuthorizer
+  replicationNode?:               ReplicationNode                     -- see 09-failover.md
 }
 
 CorsOptions { origin?: string or List<string>, methods?: List<string>, headers?: List<string> }
 ```
 
 `maxBodyBytes` must be a positive integer; a transport that stores the limit in a narrower type than the configured value must refuse to start with `INVALID_MAX_BODY_BYTES` rather than enforce a truncated limit (the reference caps the value at 4,294,967,295). `maxWebSocketBackpressureBytes` must be a positive integer of at least `maxBodyBytes`, so one reply frame always fits, and is subject to the same rule with `INVALID_WS_BACKPRESSURE`.
+
+A `replicationNode` supplies the execution target and the cluster status of each database that it hosts, and adds its status to `GET /health/ready`; a configured `resolveExecutionTarget` replaces only the node's execution targets, and a configured `getClusterStatus` replaces only its cluster status.
 
 `cdcRetentionMs`, `deviceCursorRetentionMs`, and `maxChangesHeldForDevice` govern the subscriptions this server serves, and the matching field in the options of one database overrides the server-wide value for that database. A database that an application also polls inside the application process takes those limits from the options of that database and from the registry default alone (see [02-core.md](02-core.md#database)).
 
@@ -399,6 +402,20 @@ The server must close a connection that sends a message over `maxBodyBytes` with
 ```
 
 `localSeq` and `primaryTerm` are stringified. `healthReason` is `NodeHealth.reason`, and `readAvailability` and `writeAvailability` are `available` when `NodeHealth` holds `canRead` and `canWrite` true. The readiness `status` is `NodeHealth.state`, with `healthy` reported as `ok`; a closed database reports `degraded` in place of `ok`.
+
+With a `replicationNode`, the response also holds that node's status:
+
+```text
+ReplicationNodeStatus {
+  nodeId:                 string
+  connected:              boolean
+  controller:             'active' | 'standby' | 'disabled'
+  incompatibleController: boolean
+  groups:                 Map<NodeHealth.state, number>   -- how many hosted groups report each state
+}
+```
+
+The readiness `status` is then `unavailable` when `connected` is false or `incompatibleController` is true, and otherwise the first of `unavailable`, `failing_over`, `repairing`, `syncing`, and `degraded` whose count in `groups` is above 0, or the status above when every count is 0.
 
 ---
 

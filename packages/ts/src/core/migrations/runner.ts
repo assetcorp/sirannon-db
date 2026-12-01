@@ -1,5 +1,5 @@
 import type { SQLiteConnection } from '../driver/types.js'
-import { MigrationError, SirannonError } from '../errors.js'
+import { MigrationError, QueryError, SirannonError } from '../errors.js'
 import { type ExecutionDeadline, isExecutionTimeout } from '../execution-deadline.js'
 import { MIGRATIONS_TABLE } from '../internal-tables.js'
 import { assertMigrationSqlAllowed } from '../sql-guard.js'
@@ -21,6 +21,14 @@ import { mirrorSchemaVersion, syncSchemaVersion } from './schema-version.js'
 import { executeMigrationStep, type MigrationSteps } from './steps.js'
 import type { AppliedMigrationEntry, Migration, MigrationResult, RollbackResult } from './types.js'
 import { validateMigrations } from './validation.js'
+
+function isMigrationStepError(error: unknown, steps: MigrationSteps): boolean {
+  return (
+    error instanceof MigrationError ||
+    isExecutionTimeout(error) ||
+    (steps.execute !== undefined && error instanceof SirannonError && !(error instanceof QueryError))
+  )
+}
 
 interface AppliedRow extends AppliedChecksumRow {
   name: string
@@ -106,6 +114,9 @@ export class MigrationRunner {
         const updateStmt = await prepareUpdateMigrationChecksum(txConn)
         for (const backfill of backfills) {
           await updateStmt.run(backfill.checksum, backfill.version)
+          const row = applied.get(backfill.version)
+          if (row && afterEachMigration.checksumFilled)
+            await afterEachMigration.checksumFilled(txConn, { ...backfill, name: row.name })
         }
       }
 
@@ -152,7 +163,7 @@ export class MigrationRunner {
     try {
       await executeMigrationStep(txConn, migration.up, deadline, afterEachMigration)
     } catch (err) {
-      if (err instanceof SirannonError || isExecutionTimeout(err)) throw err
+      if (isMigrationStepError(err, afterEachMigration)) throw err
       if (isConcurrentMigrationConflict(err)) throw err
       throw new MigrationError(
         `Migration ${migration.version}_${migration.name} failed: ${err instanceof Error ? err.message : String(err)}`,
@@ -169,9 +180,10 @@ export class MigrationRunner {
       )
     }
     const insertStmt = await prepareInsertMigration(txConn)
-    await insertStmt.run(migration.version, migration.name, migrationContentChecksum(migration))
+    const checksum = migrationContentChecksum(migration)
+    await insertStmt.run(migration.version, migration.name, checksum)
     await mirrorSchemaVersion(txConn, Math.max(MigrationRunner.highestVersion(applied.keys()), migration.version))
-    await afterEachMigration.recorded?.(txConn, migration, 'up')
+    await afterEachMigration.recorded?.(txConn, { version: migration.version, name: migration.name, checksum }, 'up')
     return true
   }
 
@@ -293,7 +305,7 @@ export class MigrationRunner {
       try {
         if (migration.down !== undefined) await executeMigrationStep(txConn, migration.down, deadline, afterRollback)
       } catch (err) {
-        if (err instanceof SirannonError || isExecutionTimeout(err)) throw err
+        if (isMigrationStepError(err, afterRollback)) throw err
         if (isConcurrentMigrationConflict(err)) throw err
         throw new MigrationError(
           `Rollback of migration ${entry.version}_${entry.name} failed: ${err instanceof Error ? err.message : String(err)}`,
@@ -303,7 +315,7 @@ export class MigrationRunner {
       }
       deadline?.remainingMs()
       await deleteStmt.run(entry.version)
-      await afterRollback.recorded?.(txConn, migration, 'down')
+      await afterRollback.recorded?.(txConn, { ...entry, checksum: migrationContentChecksum(migration) }, 'down')
       rolledBackEntries.push({ version: entry.version, name: entry.name })
     }
 

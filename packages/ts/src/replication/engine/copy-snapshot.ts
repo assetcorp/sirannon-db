@@ -22,8 +22,9 @@ export async function validateExistingRows(engine: ReplicationEngine): Promise<s
     }
     return tables
   }
-  if (!engine.host || engine.database.path === ':memory:') return engine.writerConn.transaction(check)
-  const reader = await engine.database.openFileConnection({ readonly: true })
+  const open = engine.host && engine.snapshotConnectionFactory
+  if (!open) return engine.writerConn.transaction(check)
+  const reader = await open()
   try {
     await reader.exec('BEGIN')
     return await check(reader)

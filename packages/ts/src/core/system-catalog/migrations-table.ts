@@ -101,6 +101,15 @@ export function prepareInsertMigration(conn: SQLiteConnection): Promise<Prepared
   return conn.prepare(`INSERT INTO ${MIGRATIONS_TABLE} (version, name, checksum) VALUES (?, ?, ?)`)
 }
 
+export async function upsertReplicatedMigration(conn: SQLiteConnection, row: AppliedMigrationRow): Promise<boolean> {
+  const write = await conn.prepare(
+    `INSERT INTO ${MIGRATIONS_TABLE} (version, name, checksum) VALUES (?, ?, ?)
+     ON CONFLICT(version) DO UPDATE SET checksum = excluded.checksum
+     WHERE name = excluded.name AND checksum IS NULL AND excluded.checksum IS NOT NULL`,
+  )
+  return (await write.run(row.version, row.name, row.checksum)).changes === 1
+}
+
 export function prepareUpdateMigrationChecksum(conn: SQLiteConnection): Promise<PreparedStatement> {
   return conn.prepare(`UPDATE ${MIGRATIONS_TABLE} SET checksum = ? WHERE version = ?`)
 }

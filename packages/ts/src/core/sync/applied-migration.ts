@@ -7,8 +7,8 @@ import { insertMigrationChange } from '../system-catalog/changes-table.js'
 import {
   ensureMigrationsTable,
   prepareDeleteMigration,
-  prepareInsertMigration,
   selectAppliedMigrationsNewestFirst,
+  upsertReplicatedMigration,
 } from '../system-catalog/migrations-table.js'
 import { BatchValidationError } from './errors.js'
 import type { ReplicationChange } from './types.js'
@@ -35,8 +35,10 @@ export async function applyMigrationEntry(
     throw new BatchValidationError('Invalid replicated migration record')
   const entry = parsed.output
   await ensureMigrationsTable(tx)
-  if (entry.direction === 'up') await (await prepareInsertMigration(tx)).run(entry.version, entry.name, entry.checksum)
-  else await (await prepareDeleteMigration(tx)).run(entry.version)
+  if (entry.direction === 'up') {
+    if (!(await upsertReplicatedMigration(tx, entry)))
+      throw new BatchValidationError('The replicated migration conflicts with the stored migration history')
+  } else await (await prepareDeleteMigration(tx)).run(entry.version)
   await mirrorSchemaVersion(tx, (await selectAppliedMigrationsNewestFirst(tx))[0]?.version ?? 0)
   await insertMigrationChange(tx, table, entry, { nodeId: source, txId: change.txId, hlc: change.hlc })
 }

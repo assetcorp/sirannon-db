@@ -181,7 +181,9 @@ export class ReplicationNode {
         transport,
         maxChangeBytes: size,
         changeTracker: group.changeTracker ?? db.replicationTracker,
-        snapshotConnectionFactory: group.snapshotConnectionFactory ?? (() => db.openFileConnection({ readonly: true })),
+        snapshotConnectionFactory:
+          group.snapshotConnectionFactory ??
+          (db.path === ':memory:' ? undefined : () => db.openFileConnection({ readonly: true })),
         coordinator: {
           coordinator: config.coordinator,
           clusterId: config.clusterId,

@@ -2,7 +2,6 @@ import { randomUUID } from 'node:crypto'
 import { splitMigrationScript } from '../../core/cdc/migration-statements.js'
 import type { SQLiteConnection } from '../../core/driver/types.js'
 import { CHANGES_TABLE, INTERNAL_TABLE_PREFIX } from '../../core/internal-tables.js'
-import { migrationContentChecksum } from '../../core/migrations/checksum.js'
 import { MigrationRunner } from '../../core/migrations/runner.js'
 import type { MigrationSteps } from '../../core/migrations/steps.js'
 import type { Migration, MigrationResult, RollbackResult } from '../../core/migrations/types.js'
@@ -66,6 +65,7 @@ async function apply<T>(
         const result = await writer.transaction(async tx => {
           const before = await engine.log.getLocalSeq()
           let begun = false
+          let historyWritten = false
           steps.execute = async (_conn, step) => {
             if (!begun) {
               begun = true
@@ -89,20 +89,19 @@ async function apply<T>(
               handle.end()
             }
           }
-          steps.recorded = (_conn, migration, direction) =>
-            insertMigrationChange(
+          const record: NonNullable<MigrationSteps['recorded']> = async (_conn, row, direction) => {
+            await insertMigrationChange(
               tx,
               CHANGES_TABLE,
-              {
-                direction,
-                version: migration.version,
-                name: migration.name,
-                checksum: migrationContentChecksum(migration),
-              },
+              { ...row, direction },
               { nodeId: engine.nodeId, txId, hlc: engine.hlc.now() },
             )
+            historyWritten = true
+          }
+          steps.recorded = record
+          steps.checksumFilled = (conn, row) => record(conn, row, 'up')
           const outcome = await fn(tx)
-          if (begun) {
+          if (begun || historyWritten) {
             await engine.log.stampChanges(tx, before, txId)
             seq = await engine.log.getLocalSeq()
             await engine.log.updateColumnVersions(tx, before, seq)

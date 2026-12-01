@@ -181,6 +181,7 @@ describe('databases on a shared replication node', () => {
           () => (statements.engine.status().coordinator?.primaryTerm ?? 0n) > previous,
           'The free group must renew its term',
         )
+        expect(billing.engine.status().health).toMatchObject({ state: 'failing_over', canWrite: false })
         await statements.db.execute('INSERT INTO receipts VALUES (2)', undefined, write)
       } finally {
         release()
@@ -335,6 +336,30 @@ describe('databases on a shared replication node', () => {
     await until(
       () => ids.every((_, i) => rows(i, id, 'PRAGMA user_version')[0].user_version === 2),
       'The migration must commit on every database',
+    )
+    const sql = 'UPDATE stock SET quantity = quantity WHERE id = 1'
+    await db.migrate([
+      ...migrations,
+      migration,
+      {
+        version: 3,
+        name: 'stock_count',
+        up: async tx => {
+          await tx.execute(sql)
+        },
+      },
+    ])
+    const stored = 'SELECT name,checksum FROM _sirannon_migrations WHERE version=3'
+    await until(
+      () => ids.every((_, i) => rows(i, id, stored)[0]?.checksum === null),
+      'Every copy must store the function migration',
+    )
+    await db.migrate([...migrations, migration, { version: 3, name: 'stock_count', up: sql }])
+    const checksum = rows(first, id, stored)[0]?.checksum
+    expect(checksum).toMatch(/^[a-f0-9]{16}$/)
+    await until(
+      () => ids.every((_, i) => rows(i, id, stored)[0]?.checksum === checksum),
+      'Every copy must fill the stored migration checksum',
     )
     const replica = registries[(first + 1) % 3].get(id)
     await expect(replica?.rollback([...migrations, migration])).rejects.toMatchObject({

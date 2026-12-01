@@ -30,5 +30,5 @@ export function handleUnsubscribeMessage(
   state.subscriptions.delete(id)
   const confirmed: WSUnsubscribedMessage = { type: 'unsubscribed', id }
   deps.sendText(conn, JSON.stringify(confirmed))
-  deps.cdc.maybeCleanup(state.databaseId)
+  deps.cdc.maybeCleanup(state.database)
 }

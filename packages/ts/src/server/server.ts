@@ -6,6 +6,7 @@ import type {
   us_listen_socket,
   us_socket,
 } from 'uWebSockets.js'
+import { setImmediate } from 'node:timers/promises'
 import type { Sirannon } from '../core/sirannon.js'
 import type {
   AuthenticateHook,
@@ -209,7 +210,10 @@ export class SirannonServer<Identity = unknown> {
       await Promise.all([this.wsHandler.close(deadline.signal), this.drain.close(deadline.signal)])
     } finally {
       clearTimeout(timer)
-      runtime?.app.close()
+      if (runtime) {
+        await setImmediate()
+        runtime.app.close()
+      }
     }
   }
 

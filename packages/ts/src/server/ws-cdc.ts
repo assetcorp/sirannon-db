@@ -42,17 +42,22 @@ export interface CDCContext {
   acks: DeviceAckWriter
   /** The interval at which a device stream checks a socket that holds unsent bytes, in milliseconds. */
   pollIntervalMs: number
-  stopPolling: () => void
-  releaseHold: () => void
+  close: () => void
   epoch: string
+}
+
+interface DatabaseFeed {
+  database: Database
+  subscribing: number
+  opening?: Promise<CDCContext>
+  context?: CDCContext
 }
 
 export class CdcContextRegistry {
   private readonly sirannon: Sirannon
   private readonly retentionMs: number | undefined
   private readonly serverDeviceRetention: ChangeRetentionOptions
-  private readonly contexts = new Map<string, CDCContext>()
-  private readonly pending = new Map<string, Promise<CDCContext>>()
+  private readonly feeds = new Map<string, DatabaseFeed>()
   private closed = false
 
   constructor(sirannon: Sirannon, serverRetention: ChangeRetentionOptions = {}) {
@@ -61,54 +66,55 @@ export class CdcContextRegistry {
     this.serverDeviceRetention = serverRetention
   }
 
-  async ensure(databaseId: string, database: Database): Promise<CDCContext> {
-    const existing = this.contexts.get(databaseId)
-    if (existing) return existing
+  async subscribe(database: Database, attach: (ctx: CDCContext) => Promise<void>): Promise<void> {
+    this.assertOpen(database)
+    let feed = this.feeds.get(database.id)
+    if (feed?.database !== database) {
+      feed?.context?.close()
+      feed = { database, subscribing: 0 }
+      this.feeds.set(database.id, feed)
+    }
 
-    const pending = this.pending.get(databaseId)
-    if (pending) return pending
-
-    const promise = this.createContext(database)
-    this.pending.set(databaseId, promise)
+    feed.subscribing++
     try {
-      const ctx = await promise
-      if (this.closed) {
-        ctx.stopPolling()
-        ctx.releaseHold()
-        throw new SirannonError('WebSocket handler is shut down', 'HANDLER_CLOSED')
-      }
-      this.contexts.set(databaseId, ctx)
-      return ctx
+      feed.opening ??= this.createContext(feed)
+      const ctx = await feed.opening
+      this.assertOpen(database)
+      await attach(ctx)
     } finally {
-      this.pending.delete(databaseId)
+      feed.subscribing--
+      this.maybeCleanup(database)
     }
   }
 
-  get(databaseId: string): CDCContext | undefined {
-    return this.contexts.get(databaseId)
+  get(database: Database): CDCContext | undefined {
+    const feed = this.feeds.get(database.id)
+    return feed?.database === database ? feed.context : undefined
   }
 
-  maybeCleanup(databaseId: string): void {
-    const ctx = this.contexts.get(databaseId)
-    if (!ctx || ctx.manager.size > 0) return
-
-    ctx.stopPolling()
-    ctx.releaseHold()
-    this.contexts.delete(databaseId)
+  maybeCleanup(database: Database): void {
+    const feed = this.feeds.get(database.id)
+    if (feed?.database !== database || feed.subscribing > 0 || (feed.context?.manager.size ?? 0) > 0) return
+    this.closeDatabase(database.id)
   }
 
-  async closeAll(): Promise<void> {
-    if (this.closed) return
+  closeDatabase(databaseId: string): void {
+    this.feeds.get(databaseId)?.context?.close()
+    this.feeds.delete(databaseId)
+  }
+
+  closeAll(): void {
     this.closed = true
-
-    for (const ctx of this.contexts.values()) {
-      ctx.stopPolling()
-      ctx.releaseHold()
-    }
-    this.contexts.clear()
+    for (const id of this.feeds.keys()) this.closeDatabase(id)
   }
 
-  private async createContext(database: Database): Promise<CDCContext> {
+  private assertOpen(database: Database): void {
+    if (this.closed) throw new SirannonError('WebSocket handler is shut down', 'HANDLER_CLOSED')
+    if (database.closed) throw new SirannonError(`Database '${database.id}' is closed`, 'DATABASE_CLOSED')
+  }
+
+  private async createContext(entry: DatabaseFeed): Promise<CDCContext> {
+    const { database } = entry
     const retention = database.changeRetention.cdcRetention ?? this.retentionMs
     const deviceRetention = resolveDeviceRetentionPolicy(database.changeRetention, this.serverDeviceRetention)
     const retentionMs = retention ?? DEFAULT_CHANGE_LOG_RETENTION_MS
@@ -120,9 +126,7 @@ export class CdcContextRegistry {
     await database.runCdcMaintenance(async writer => {
       epoch = await ensureCdcEpoch(writer)
     })
-    if (epoch === '') {
-      throw new SirannonError(`Database '${database.id}' is closed`, 'DATABASE_CLOSED')
-    }
+    this.assertOpen(database)
 
     const feed: ChangeFeed = startChangeFeed({
       tracker,
@@ -149,15 +153,18 @@ export class CdcContextRegistry {
         feed.resume()
       },
     })
-    return {
+    entry.context = {
       read,
       tracker,
       manager,
       acks: new DeviceAckWriter(database, () => feed.requestPrune()),
       pollIntervalMs: database.cdcPollInterval,
-      stopPolling: () => feed.stop(),
-      releaseHold,
+      close: () => {
+        feed.stop()
+        releaseHold()
+      },
       epoch,
     }
+    return entry.context
   }
 }

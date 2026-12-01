@@ -188,6 +188,7 @@ export function registerWebSocketRoute(options: WebSocketRouteOptions): void {
           } catch {}
         },
         close(code?: number, reason?: string) {
+          if (closing) return
           closing = true
           endWebSocket(ws, code, reason)
         },

@@ -68,7 +68,7 @@ export async function execute(
   options?: QueryOptions,
 ): Promise<ExecuteResult> {
   const held = activeTransaction(engine)
-  if (held) return held.tx.execute(sql, params)
+  if (held) return joinTransaction(held, tx => tx.execute(sql, params))
   assertReadyPhase(engine, 'accept operations')
 
   if (!(await canAcceptLocalWrite(engine))) {

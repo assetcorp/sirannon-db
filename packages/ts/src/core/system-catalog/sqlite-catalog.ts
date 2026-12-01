@@ -70,6 +70,7 @@ export async function tableInfoRows(conn: SQLiteConnection, table: string): Prom
  * @internal
  */
 export interface TableColumnRow extends TableInfoRow {
+  dflt_value: string | null
   hidden: number
 }
 
@@ -82,8 +83,8 @@ export interface TableColumnRow extends TableInfoRow {
  * @internal
  */
 export async function tableColumnsWithGenerated(conn: SQLiteConnection, table: string): Promise<TableColumnRow[]> {
-  const stmt = await conn.prepare(`PRAGMA table_xinfo("${table}")`)
-  return ((await stmt.all()) as TableColumnRow[]).map(row => ({ ...row, hidden: Number(row.hidden) }))
+  const stmt = await conn.prepare('SELECT * FROM pragma_table_xinfo(?) ORDER BY cid')
+  return ((await stmt.all(table)) as TableColumnRow[]).map(row => ({ ...row, hidden: Number(row.hidden) }))
 }
 
 /**

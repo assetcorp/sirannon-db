@@ -1,7 +1,7 @@
 import { selectMaxAssignedChangeSeq } from '../../core/system-catalog/index.js'
 import { IN_SYNC_ACKNOWLEDGEMENT_FEATURE_LEVEL, majorityOf } from '../coordinator/group-rules.js'
 import type { ReplicationGroupState } from '../coordinator/types.js'
-import { CoordinatorError } from '../errors.js'
+import { AuthorityError, CoordinatorError } from '../errors.js'
 import { DEFAULT_COORDINATOR_SESSION_TTL_MS } from './constants.js'
 import { applyCoordinatorState, errorDetails, hasCurrentPrimaryAuthorityFor } from './coordinator-authority.js'
 import type { ReplicationEngine } from './engine.js'
@@ -24,24 +24,38 @@ function otherVoterIds(engine: ReplicationEngine, state: ReplicationGroupState):
   return state.votingDataBearingNodeIds.filter(nodeId => nodeId !== engine.nodeId)
 }
 
-async function advanceOwnTerm(engine: ReplicationEngine, state: ReplicationGroupState): Promise<void> {
+async function advanceOwnTerm(
+  engine: ReplicationEngine,
+  state: ReplicationGroupState,
+  proof: RestartProof,
+): Promise<void> {
   const config = engine.config.coordinator
-  if (!config) return
+  if (!config || engine.inSync.restartProof !== proof) return
+  if (engine.host && (!proof.sessionLease || engine.host.liveLease !== proof.sessionLease))
+    throw new AuthorityError('The primary restart proof lost its node session', 'AUTHORITY_LOST')
   const result = await config.coordinator.compareAndAdvancePrimaryTerm({
     clusterId: config.clusterId,
     groupId: config.groupId,
     expectedPrimaryTerm: state.primaryTerm,
     nextPrimary: localPrimary(engine),
-    sessionLeaseId: engine.host?.lease ?? undefined,
+    sessionLeaseId: proof.sessionLease,
   })
+  if (engine.inSync.restartProof !== proof) return
   if (!result.state) {
     throw new CoordinatorError(
       'The coordinator holds no state for this replication group, so this restarted primary cannot start a new term',
       errorDetails(engine, state),
     )
   }
-  engine.inSync.restartProof = null
   applyCoordinatorState(engine, result.state)
+  if (
+    !result.advanced &&
+    holdsPrimaryDuty(engine, result.state) &&
+    (result.state.primaryTerm === state.primaryTerm ||
+      (proof.sessionLease && result.state.inSyncSessionLeases?.[engine.nodeId] !== proof.sessionLease))
+  )
+    throw new CoordinatorError('The group changed during the primary restart proof')
+  engine.inSync.restartProof = null
   if (result.advanced) await ensurePrimaryTermStart(engine)
 }
 
@@ -83,7 +97,7 @@ async function settleRestartProof(engine: ReplicationEngine): Promise<void> {
   proof.settling = true
   try {
     if (keepsDuty) {
-      await advanceOwnTerm(engine, state)
+      await advanceOwnTerm(engine, state, proof)
       return
     }
     await markLocalNodeRepairing(engine, state)
@@ -110,8 +124,13 @@ async function settleRestartProof(engine: ReplicationEngine): Promise<void> {
 export async function beginRestartProof(engine: ReplicationEngine, state: ReplicationGroupState): Promise<void> {
   if (!holdsPrimaryDuty(engine, state) || state.featureLevel < IN_SYNC_ACKNOWLEDGEMENT_FEATURE_LEVEL) return
   const ttlMs = engine.config.coordinator?.sessionTtlMs ?? DEFAULT_COORDINATOR_SESSION_TTL_MS
+  const sessionLease = engine.host?.liveLease ?? undefined
+  const highestAssignedSeq = await selectMaxAssignedChangeSeq(engine.writerConn)
+  if (engine.host && (!sessionLease || engine.host.liveLease !== sessionLease))
+    throw new AuthorityError('The primary restart proof lost its node session', 'AUTHORITY_LOST')
   const proof: RestartProof = {
-    highestAssignedSeq: await selectMaxAssignedChangeSeq(engine.writerConn),
+    sessionLease,
+    highestAssignedSeq,
     deadlineMs: Date.now() + ttlMs,
     reports: new Map(),
     settling: false,
@@ -120,7 +139,7 @@ export async function beginRestartProof(engine: ReplicationEngine, state: Replic
   if (state.inSyncMajorityTerm >= state.primaryTerm && otherVoterIds(engine, state).length > 0) return
   proof.settling = true
   try {
-    await advanceOwnTerm(engine, state)
+    await advanceOwnTerm(engine, state, proof)
   } finally {
     proof.settling = false
   }

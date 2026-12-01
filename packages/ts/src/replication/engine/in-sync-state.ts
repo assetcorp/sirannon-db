@@ -4,6 +4,7 @@
  * @internal
  */
 export interface RestartProof {
+  readonly sessionLease?: string
   /** Holds the highest sequence that the restarted node has assigned in its change log. */
   highestAssignedSeq: bigint
   /** Holds the time, in milliseconds since the Unix epoch, after which the node gives up and marks itself repairing while other in-sync voters stay silent. */

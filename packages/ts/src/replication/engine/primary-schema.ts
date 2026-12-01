@@ -8,6 +8,7 @@ import {
   undoSchemaChangeEffects,
 } from '../../core/sync/schema-change-run.js'
 import { insertDdlChange, selectSchemaVersion } from '../../core/system-catalog/index.js'
+import { runInSavepoint } from '../../core/writer-transaction.js'
 import { throwNotCurrentPrimary } from './coordinator-authority.js'
 import type { ReplicationEngine } from './engine.js'
 import {
@@ -151,13 +152,27 @@ export class PrimarySchemaWrite {
     undoSchemaChangeEffects(this.effects)
   }
 
+  async runCallbackStatement<T>(
+    tx: SQLiteConnection,
+    planned: ReplicatedSchemaChange,
+    execute: (statement: string, trusted: boolean) => Promise<T>,
+  ): Promise<T> {
+    const undo = this.savepoint()
+    try {
+      return await runInSavepoint(tx, () => this.run(tx, planned, execute))
+    } catch (error) {
+      undo()
+      throw error
+    }
+  }
+
   savepoint(): () => void {
     const undo = this.effects.undo.length
-    const drops = this.effects.droppedTables.length
+    const drops = this.effects.droppedTables.slice()
     const { schemaVersion, schemaVersionStale, sawSchemaChange } = this
     return () => {
       for (const revert of this.effects.undo.splice(undo).reverse()) revert()
-      this.effects.droppedTables.length = drops
+      this.effects.droppedTables.splice(0, this.effects.droppedTables.length, ...drops)
       this.schemaVersion = schemaVersion
       this.schemaVersionStale = schemaVersionStale
       this.sawSchemaChange = sawSchemaChange

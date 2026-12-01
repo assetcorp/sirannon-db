@@ -133,6 +133,82 @@ describe('databases on a shared replication node', () => {
     if (dockerStarted) await cleanupRunResources(dockerPrefix)
     if (directory) await rm(directory, { force: true, recursive: true })
   })
+  it('recovers the other primaries while one group holds its writer across a session change', async () => {
+    const clusterId = 'receivables'
+    const nodeId = 'billing-storage'
+    const registry = new Sirannon({ driver: nodeSqlite() })
+    const coordinator = createEtcdCoordinator({ hosts: endpoints, keyPrefix: namespace, allowInsecure: true })
+    const node = new ReplicationNode({
+      nodeId,
+      clusterId,
+      coordinator,
+      transport: { host: '127.0.0.1', insecure: true },
+      sessionTtlMs: 2000,
+      controller: { enabled: false, tickIntervalMs: 100 },
+    })
+    let release = () => {}
+    const gate = new Promise<void>(resolve => {
+      release = resolve
+    })
+    try {
+      const openGroup = async (groupId: string) => {
+        const db = await registry.open(groupId, join(directory, groupId + '.sqlite'), { replicated: true })
+        const engine = await node.attach(db, { groupId, role: 'primary', votingDataBearingNodeIds: [nodeId] })
+        await db.execute('CREATE TABLE receipts(id INTEGER PRIMARY KEY)', undefined, write)
+        return { db, engine }
+      }
+      const billing = await openGroup('billing')
+      const statements = await openGroup('statements')
+      let entered = () => {}
+      const started = new Promise<void>(resolve => {
+        entered = resolve
+      })
+      const held = billing.db
+        .transaction(async tx => {
+          await tx.execute('INSERT INTO receipts VALUES (1)')
+          entered()
+          await gate
+        })
+        .then(
+          () => 'committed',
+          (error: Error & { code?: string }) => error.code,
+        )
+      await started
+      const previous = statements.engine.status().coordinator?.primaryTerm ?? 0n
+      try {
+        await coordinator.deregisterNodeSession(clusterId, nodeId)
+        await until(
+          () => (statements.engine.status().coordinator?.primaryTerm ?? 0n) > previous,
+          'The free group must renew its term',
+        )
+        await statements.db.execute('INSERT INTO receipts VALUES (2)', undefined, write)
+      } finally {
+        release()
+      }
+      expect(await held).toBe('STALE_PRIMARY')
+      await until(
+        () => (billing.engine.status().coordinator?.primaryTerm ?? 0n) > previous,
+        'The held group must renew its term',
+      )
+      await billing.db.execute('INSERT INTO receipts VALUES (3)', undefined, write)
+      for (const [group, id] of [
+        ['billing', 3],
+        ['statements', 2],
+      ] as const) {
+        const file = new DatabaseSync(join(directory, group + '.sqlite'), { readOnly: true })
+        try {
+          expect(file.prepare('SELECT id FROM receipts').all()).toEqual([{ id }])
+        } finally {
+          file.close()
+        }
+      }
+    } finally {
+      release()
+      await node.stop()
+      await registry.shutdown()
+      await coordinator.close()
+    }
+  })
   it('moves an existing private group without losing an acknowledged write', async () => {
     const id = 'invoices'
     const source = 'billing'
@@ -230,6 +306,8 @@ describe('databases on a shared replication node', () => {
       await expect(db.close()).rejects.toMatchObject({ code: 'WRITER_HELD_BY_CALLBACK' })
       await tx.execute('CREATE TABLE adjustments(id INTEGER PRIMARY KEY, quantity INTEGER)')
       await db.execute('INSERT INTO adjustments VALUES (1, 21)')
+      await expect(db.execute('INSERT OR FAIL INTO adjustments VALUES (2, 0), (1, 0)')).rejects.toThrow()
+      await expect(tx.execute('CREATE TABLE rejected(id INTEGER PRIMARY KEY, "item code" TEXT)')).rejects.toThrow()
       expect(await db.queryOne('SELECT quantity FROM adjustments WHERE id = 1')).toEqual({ quantity: 21 })
       await expect(
         db.transaction(async inner => {
@@ -243,8 +321,10 @@ describe('databases on a shared replication node', () => {
       () => ids.every((_, i) => rows(i, id, 'SELECT quantity FROM adjustments')[0]?.quantity === 22),
       'Every copy must commit the writes from the callback',
     )
-    for (let i = 0; i < ids.length; i++)
-      expect(rows(i, id, "SELECT name FROM sqlite_schema WHERE name='discarded'")).toEqual([])
+    for (let i = 0; i < ids.length; i++) {
+      expect(rows(i, id, "SELECT name FROM sqlite_schema WHERE name IN ('discarded','rejected')")).toEqual([])
+      expect(rows(i, id, 'SELECT id FROM adjustments')).toEqual([{ id: 1 }])
+    }
     const migration = {
       version: 2,
       name: 'receipts',

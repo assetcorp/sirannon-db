@@ -50,6 +50,7 @@ export class ReplicationTransaction extends Transaction {
   }
 
   async executeBatch(sql: string, paramsBatch: Params[]): Promise<ExecuteResult[]> {
+    this.assertOpen()
     if (replicatedSchemaChangeOf(sql) !== null) {
       throw new ReplicationError('DDL statements are not allowed via executeBatch inside a replication transaction')
     }

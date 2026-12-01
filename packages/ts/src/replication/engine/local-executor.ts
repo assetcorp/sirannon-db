@@ -227,7 +227,7 @@ export class LocalExecutor {
 
         const hooks: ReplicationTransactionHooks = {
           runSchemaChange: (planned, executeStatement) =>
-            write.run(tx, planned, (statement, trusted) =>
+            write.runCallbackStatement(tx, planned, (statement, trusted) =>
               trusted ? execute(tx, statement, undefined, true).then(withoutRowCounts) : executeStatement(statement),
             ),
         }

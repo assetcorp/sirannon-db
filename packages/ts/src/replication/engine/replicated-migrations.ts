@@ -77,7 +77,7 @@ async function apply<T>(
             }
             const handle = new ReplicationTransaction(tx, {
               runSchemaChange: (planned, exec) =>
-                schema.run(tx, planned, (statement, trusted) =>
+                schema.runCallbackStatement(tx, planned, (statement, trusted) =>
                   trusted ? execute(tx, statement, undefined, true).then(withoutRowCounts) : exec(statement),
                 ),
             })

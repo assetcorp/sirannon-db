@@ -79,17 +79,17 @@ describe('connections that end early or never belonged', () => {
     await expectServing(served)
   })
 
-  it('answers DATABASE_CLOSED on a WebSocket whose database closes while the socket stays open', async () => {
+  it('closes a writer socket with 1008 when its database closes', async () => {
     const served = await serveVisits()
     const ws = await RawSocket.open(`${served.wsBase}/db/visits`)
     const before = await ws.request({ id: 'before', type: 'execute', sql: INSERT_VISIT, params: ['ama'] })
 
     await served.sirannon.close('visits')
-    const after = await ws.request({ id: 'after', type: 'execute', sql: INSERT_VISIT, params: ['kofi'] })
+    const closed = await within(ws.closed, 'the writer socket closing')
     const overHttp = await postJson(served.base, '/db/visits/execute', { sql: INSERT_VISIT, params: ['esi'] })
 
     expect(before.type).toBe('result')
-    expect([after.type, after.error?.code]).toEqual(['error', 'DATABASE_CLOSED'])
+    expect(closed.code).toBe(1008)
     expect(overHttp.status).toBe(404)
     expect(countSqlite(path, 'visits')).toBe(1)
   })

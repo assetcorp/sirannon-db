@@ -46,6 +46,10 @@ export class OpeningMessages {
     return this.held.has(conn)
   }
 
+  connections(): Iterable<WSConnection> {
+    return this.held.keys()
+  }
+
   /**
    * Holds one message of a connection that is still opening.
    *

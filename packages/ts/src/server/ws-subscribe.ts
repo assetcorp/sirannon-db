@@ -6,7 +6,7 @@ import { DEVICE_SYNC_NOT_ACCEPTED_MESSAGE, TABLE_SUBSCRIPTION_NOT_ACCEPTED_MESSA
 import type { AckResponse } from './protocol.js'
 import { decodeBoundParams } from './protocol.js'
 import { isValidDeviceId, isValidSchemaVersion, schemaVersionGateRefusal } from './sync-protocol.js'
-import type { CdcContextRegistry } from './ws-cdc.js'
+import type { CDCContext, CdcContextRegistry } from './ws-cdc.js'
 import { needsResync, PrimedSubscription } from './ws-cdc-resume.js'
 import type { WSConnection, WSSendOutcome } from './ws-connection.js'
 import type { ConnectionState } from './ws-connection-state.js'
@@ -180,38 +180,36 @@ export async function handleSubscribeMessage(
     }
   }
 
-  if (deviceId !== undefined) {
-    await subscribeDevice(deps, conn, state, {
-      id,
-      tables,
-      filter,
-      sinceSeq,
-      clientEpoch,
-      deviceId,
-      stagedStream: msg.stagedStream === true,
+  try {
+    await deps.cdc.subscribe(state.database, ctx => {
+      if (deviceId !== undefined) {
+        return subscribeDevice(ctx, deps, conn, state, {
+          id,
+          tables,
+          filter,
+          sinceSeq,
+          clientEpoch,
+          deviceId,
+          stagedStream: msg.stagedStream === true,
+        })
+      }
+      const table = tables[0]
+      if (sinceSeq === undefined) return subscribeLive(ctx, deps, conn, state, id, table, filter)
+      return subscribeResuming(ctx, deps, conn, state, id, table, filter, sinceSeq, clientEpoch)
     })
-    return
+  } catch (err) {
+    deps.sendSirannonError(conn, id, err)
   }
-
-  const table = tables[0]
-  if (sinceSeq === undefined) {
-    await subscribeLive(deps, conn, state, id, table, filter)
-    return
-  }
-
-  await subscribeResuming(deps, conn, state, id, table, filter, sinceSeq, clientEpoch)
 }
 
 export function releaseUnattached(
   deps: WSSubscribeDeps,
   conn: WSConnection,
-  state: ConnectionState,
   id: string,
   subscription: Subscription,
   attachment: SubscriptionAttachment,
 ): void {
   subscription.unsubscribe()
-  deps.cdc.maybeCleanup(state.databaseId)
   if (attachment === 'duplicate') {
     deps.sendError(conn, id, 'DUPLICATE_SUBSCRIPTION', `Subscription '${id}' already exists on this connection`)
   }
@@ -242,6 +240,7 @@ function readTableSet(msg: Record<string, unknown>): string[] | string {
 }
 
 async function subscribeLive(
+  ctx: CDCContext,
   deps: WSSubscribeDeps,
   conn: WSConnection,
   state: ConnectionState,
@@ -251,7 +250,6 @@ async function subscribeLive(
 ): Promise<void> {
   let subscription: Subscription | null = null
   try {
-    const ctx = await deps.cdc.ensure(state.databaseId, state.database)
     await state.database.watch(table)
 
     const grouper = new TransactionGrouper(event => deps.sendChange(conn, id, event) !== 'dropped')
@@ -271,18 +269,18 @@ async function subscribeLive(
     }
     const attachment = deps.attachSubscription(conn, id, subscription)
     if (attachment !== 'attached') {
-      releaseUnattached(deps, conn, state, id, subscription, attachment)
+      releaseUnattached(deps, conn, id, subscription, attachment)
       return
     }
     deps.sendSubscribed(conn, id, boundary.toString(), ctx.epoch, false)
   } catch (err) {
     if (subscription) deps.detachSubscription(conn, id, subscription)
-    deps.cdc.maybeCleanup(state.databaseId)
-    deps.sendSirannonError(conn, id, err)
+    throw err
   }
 }
 
 async function subscribeResuming(
+  ctx: CDCContext,
   deps: WSSubscribeDeps,
   conn: WSConnection,
   state: ConnectionState,
@@ -292,14 +290,12 @@ async function subscribeResuming(
   sinceSeq: bigint,
   clientEpoch: string | undefined,
 ): Promise<void> {
-  let ctx: Awaited<ReturnType<CdcContextRegistry['ensure']>>
   let primed: PrimedSubscription
   let boundary: bigint
   let resync: boolean
   let goLive: () => void
   let subscription: Subscription | null = null
   try {
-    ctx = await deps.cdc.ensure(state.databaseId, state.database)
     await state.database.watch(table)
     const tracker = ctx.tracker
     const logEnd = await ctx.read(conn => selectMaxAssignedChangeSeq(conn, tracker.changeLogTable))
@@ -332,7 +328,7 @@ async function subscribeResuming(
     }
     const attachment = deps.attachSubscription(conn, id, subscription)
     if (attachment !== 'attached') {
-      releaseUnattached(deps, conn, state, id, subscription, attachment)
+      releaseUnattached(deps, conn, id, subscription, attachment)
       return
     }
 
@@ -341,9 +337,7 @@ async function subscribeResuming(
     deps.sendSubscribed(conn, id, boundary.toString(), ctx.epoch, resync)
   } catch (err) {
     if (subscription) deps.detachSubscription(conn, id, subscription)
-    deps.cdc.maybeCleanup(state.databaseId)
-    deps.sendSirannonError(conn, id, err)
-    return
+    throw err
   }
 
   if (!resync) {
@@ -351,7 +345,7 @@ async function subscribeResuming(
       const tracker = ctx.tracker
       await ctx.read(conn => primed.replay(tracker, conn, table, filter, boundary))
     } catch {
-      deps.sendSubscribed(conn, id, boundary.toString(), ctx.epoch, true)
+      if (!state.database.closed) deps.sendSubscribed(conn, id, boundary.toString(), ctx.epoch, true)
     }
   }
   goLive()

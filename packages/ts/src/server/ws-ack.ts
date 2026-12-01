@@ -38,7 +38,7 @@ export async function handleAckMessage(
     return
   }
 
-  const ctx = deps.cdc.get(state.databaseId)
+  const ctx = deps.cdc.get(state.database)
   if (ctx === undefined) {
     deps.sendError(conn, id, 'DATABASE_CLOSED', `Database '${state.databaseId}' is closed`)
     return

@@ -3,6 +3,7 @@ import { filteredChange } from '../core/cdc/subscription.js'
 import { selectMaxAssignedChangeSeq } from '../core/system-catalog/index.js'
 import type { ChangeEvent, Subscription } from '../core/types.js'
 import { DEVICE_CURSOR_DROPPED_REASON, deviceCursorExists, WS_CLOSE_DEVICE_CURSOR_DROPPED } from './device-cursors.js'
+import type { CDCContext } from './ws-cdc.js'
 import type { WSConnection } from './ws-connection.js'
 import type { ConnectionState } from './ws-connection-state.js'
 import { DeviceFramePacker, deviceFrameTargetBytes } from './ws-device-frames.js'
@@ -27,6 +28,7 @@ export interface DeviceSubscribeRequest {
 }
 
 export async function subscribeDevice(
+  ctx: CDCContext,
   deps: WSSubscribeDeps,
   conn: WSConnection,
   state: ConnectionState,
@@ -40,7 +42,6 @@ export async function subscribeDevice(
   let epoch: string
   let subscription: Subscription | null = null
   try {
-    const ctx = await deps.cdc.ensure(state.databaseId, state.database)
     for (const table of tables) {
       await state.database.watch(table)
     }
@@ -78,6 +79,7 @@ export async function subscribeDevice(
         socketCheckIntervalMs: ctx.pollIntervalMs,
         onOverload: () => deps.handleOverload(conn),
         onFault: err => {
+          if (state.database.closed) return
           if (err instanceof DroppedDeviceCursor) {
             conn.close(WS_CLOSE_DEVICE_CURSOR_DROPPED, err.message)
             return
@@ -123,15 +125,13 @@ export async function subscribeDevice(
     }
     const attachment = deps.attachSubscription(conn, id, subscription)
     if (attachment !== 'attached') {
-      releaseUnattached(deps, conn, state, id, subscription, attachment)
+      releaseUnattached(deps, conn, id, subscription, attachment)
       return
     }
     state.deviceStreams.set(id, stream)
   } catch (err) {
     if (subscription) deps.detachSubscription(conn, id, subscription)
-    deps.cdc.maybeCleanup(state.databaseId)
-    deps.sendSirannonError(conn, id, err)
-    return
+    throw err
   }
 
   deps.sendSubscribed(conn, id, boundary.toString(), epoch, resync, deps.maxUnacknowledgedChanges)

@@ -11,6 +11,7 @@ import { CdcContextRegistry, toChangeRetentionOptions } from './ws-cdc.js'
 import type { WSConnection } from './ws-connection.js'
 import { WS_CLOSE_GOING_AWAY, WS_CLOSE_MESSAGE_TOO_BIG, WS_CLOSE_OVERLOADED } from './ws-connection.js'
 import type { ConnectionState } from './ws-connection-state.js'
+import { DatabaseSockets } from './ws-database-sockets.js'
 import { DEFAULT_MAX_UNACKNOWLEDGED_CHANGES } from './ws-device-stream.js'
 import { WSFrameWriter } from './ws-frame-writer.js'
 import type { WSLiveDeps } from './ws-live.js'
@@ -40,6 +41,11 @@ const DEFAULT_MAX_BACKPRESSURE_BYTES = 16 * 1_048_576
 
 const TOO_MANY_OPENING_MESSAGES_REASON = 'Too many messages arrived before the database opened'
 
+function stopSubscriptions(state: ConnectionState): void {
+  for (const sub of state.subscriptions.values()) sub.unsubscribe()
+  state.subscriptions.clear()
+}
+
 /**
  * Serves the WebSocket protocol for one server: queries, writes, change subscriptions, and live queries.
  *
@@ -50,6 +56,8 @@ export class WSHandler<Identity = unknown> {
   private readonly maxPayloadLength: number
   private readonly resolveExecutionTarget: WSHandlerOptions['resolveExecutionTarget']
   private readonly connections = new Map<WSConnection, ConnectionState>()
+  private readonly databaseSockets = new DatabaseSockets()
+  private readonly stopObservingCloses: () => void
   private readonly cdc: CdcContextRegistry
   private readonly maxUnacknowledgedChanges: number
   private readonly socketResumeBytes: number
@@ -71,55 +79,51 @@ export class WSHandler<Identity = unknown> {
     this.resolveExecutionTarget = options?.resolveExecutionTarget
     this.cdc = new CdcContextRegistry(sirannon, toChangeRetentionOptions(options))
     this.opening = new OpeningMessages(this.maxPayloadLength)
+    this.stopObservingCloses = sirannon.onDatabaseClose(({ databaseId }) => {
+      this.cdc.closeDatabase(databaseId)
+      for (const conn of this.databaseSockets.forDatabase(databaseId)) this.closeDatabaseSocket(conn)
+    })
   }
 
   async handleOpen(conn: WSConnection, databaseId: string, identity?: unknown): Promise<void> {
+    if (this.refuseWhileClosed(conn)) return
     this.opening.begin(conn)
     try {
       await this.openConnection(conn, databaseId, identity)
     } finally {
+      if (!this.connections.has(conn)) this.databaseSockets.delete(conn)
       for (const data of this.opening.finish(conn)) this.handleMessage(conn, data)
     }
   }
 
   private async openConnection(conn: WSConnection, databaseId: string, identity?: unknown): Promise<void> {
-    if (this.refuseWhileClosed(conn)) return
-
     let database: Database | undefined
+    let executionTarget: ServerExecutionTarget | null | undefined
     try {
       database = await this.sirannon.resolve(databaseId)
+      if (!this.opening.opening(conn)) return
+      if (database && !database.closed) {
+        this.databaseSockets.add(databaseId, conn)
+        executionTarget = this.resolveExecutionTarget ? await this.resolveExecutionTarget(databaseId) : database
+      }
     } catch (err) {
-      this.frames.sendSirannonError(conn, '', err)
-      conn.close(1011, 'Database open failed')
-      return
+      if (this.opening.opening(conn) && !database?.closed) {
+        this.frames.sendSirannonError(conn, '', err)
+        conn.close(1011, database ? 'Execution target resolution failed' : 'Database open failed')
+        return
+      }
     }
-    if (!database) {
-      this.frames.sendError(conn, '', 'DATABASE_NOT_FOUND', `Database '${databaseId}' not found`)
-      conn.close(1008, 'Database not found')
-      return
-    }
-
-    if (database.closed) {
+    if (!this.opening.opening(conn)) return
+    if (database?.closed) {
       this.frames.sendError(conn, '', 'DATABASE_CLOSED', `Database '${databaseId}' is closed`)
-      conn.close(1008, 'Database closed')
+      this.closeDatabaseSocket(conn)
       return
     }
-
-    let executionTarget: ServerExecutionTarget | null
-    try {
-      executionTarget = await this.resolveTarget(databaseId)
-    } catch (err) {
-      this.frames.sendSirannonError(conn, '', err)
-      conn.close(1011, 'Execution target resolution failed')
-      return
-    }
-    if (!executionTarget) {
+    if (!database || !executionTarget) {
       this.frames.sendError(conn, '', 'DATABASE_NOT_FOUND', `Database '${databaseId}' not found`)
       conn.close(1008, 'Database not found')
       return
     }
-    if (this.refuseWhileClosed(conn) || !this.opening.opening(conn)) return
-
     this.connections.set(conn, {
       databaseId,
       database,
@@ -137,6 +141,11 @@ export class WSHandler<Identity = unknown> {
     this.frames.sendError(conn, '', 'HANDLER_CLOSED', SHUTTING_DOWN_MESSAGE)
     conn.close(WS_CLOSE_GOING_AWAY, SHUTTING_DOWN_REASON)
     return true
+  }
+
+  private closeDatabaseSocket(conn: WSConnection): void {
+    this.handleClose(conn)
+    conn.close(1008, 'Database closed')
   }
 
   /**
@@ -260,15 +269,12 @@ export class WSHandler<Identity = unknown> {
 
   handleClose(conn: WSConnection): void {
     this.opening.finish(conn)
+    this.databaseSockets.delete(conn)
     const state = this.connections.get(conn)
     if (!state) return
 
-    for (const sub of state.subscriptions.values()) {
-      sub.unsubscribe()
-    }
-    state.subscriptions.clear()
-
-    this.cdc.maybeCleanup(state.databaseId)
+    stopSubscriptions(state)
+    this.cdc.maybeCleanup(state.database)
     this.connections.delete(conn)
     state.requests.release()
   }
@@ -288,19 +294,20 @@ export class WSHandler<Identity = unknown> {
   async close(deadline: AbortSignal = new AbortController().signal): Promise<void> {
     if (this.closed) return
     this.closed = true
+    this.stopObservingCloses()
+    for (const conn of this.opening.connections()) {
+      this.handleClose(conn)
+      this.refuseWhileClosed(conn)
+    }
 
     const closing: Promise<void>[] = []
     for (const [conn, state] of this.connections) {
-      for (const sub of state.subscriptions.values()) {
-        sub.unsubscribe()
-      }
-      state.subscriptions.clear()
+      stopSubscriptions(state)
       closing.push(closeGoingAway(conn, state.requests, deadline))
     }
     await Promise.all(closing)
-    this.connections.clear()
-
-    await this.cdc.closeAll()
+    for (const conn of this.connections.keys()) this.handleClose(conn)
+    this.cdc.closeAll()
   }
 
   private operationContext(conn: WSConnection, state: ConnectionState): WSOperationContext {
@@ -360,13 +367,6 @@ export class WSHandler<Identity = unknown> {
       closeFaulted: conn => conn.close(1011, 'Device stream failed'),
       handleOverload: conn => this.handleOverload(conn),
     }
-  }
-
-  private async resolveTarget(databaseId: string): Promise<ServerExecutionTarget | null> {
-    if (!this.resolveExecutionTarget) {
-      return (await this.sirannon.resolve(databaseId)) ?? null
-    }
-    return (await this.resolveExecutionTarget(databaseId)) ?? null
   }
 
   private attachSubscription(conn: WSConnection, id: string, subscription: Subscription): SubscriptionAttachment {

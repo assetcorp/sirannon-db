@@ -1,7 +1,8 @@
+import { join } from 'node:path'
 import { afterEach, describe, expect, it } from 'vitest'
 import { SirannonClient } from '../../../client/index.js'
 import type { ChangeEvent } from '../../../core/types.js'
-import { postJson, serveRegistry, trackedRegistry } from '../lib/served-registry.js'
+import { postJson, scratchDirectory, serveRegistry, trackedRegistry, within } from '../lib/served-registry.js'
 import {
   cdcEpochOf,
   changeLog,
@@ -48,6 +49,72 @@ function loggedAfter(path: string, cursor: bigint): string[] {
 }
 
 describe('resuming a subscription from a cursor', () => {
+  it('closes the sockets of an evicted database and replays its committed rows after it reopens', async () => {
+    const dir = scratchDirectory('resume-eviction')
+    const path = join(dir, 'notes.db')
+    const archivePath = join(dir, 'archive.db')
+    const files = new Map([
+      ['notes', { path }],
+      ['archive', { path: archivePath }],
+      ['overflow', { path: join(dir, 'overflow.db') }],
+    ])
+    const registry = trackedRegistry({ lifecycle: { maxOpen: 2, autoOpen: { resolver: id => files.get(id) } } })
+    const { base, wsBase } = await serveRegistry(registry, { acceptSql: true })
+    const writer = new SirannonClient(base, { transport: 'http' })
+    const notes = writer.database('notes')
+    const archive = writer.database('archive')
+    const subscribe = { id: 'feed', type: 'subscribe', table: 'notes' }
+    try {
+      await notes.execute(NOTES_SCHEMA)
+      const url = `${wsBase}/db/notes`
+      const first = await WireSocket.open(url)
+      const second = await WireSocket.open(url)
+      await Promise.all([first.request(subscribe), second.request(subscribe)])
+      await notes.execute(INSERT_NOTE, ['before eviction'])
+      const cursor = highestSeq(path).toString()
+      const epoch = cdcEpochOf(path)
+      for (const socket of [first, second]) {
+        expect((await socket.waitForEvents('feed', 1)).map(event => event.seq)).toEqual([cursor])
+      }
+
+      await archive.execute(NOTES_SCHEMA)
+      const unaffected = await WireSocket.open(`${wsBase}/db/archive`)
+      await unaffected.request(subscribe)
+      await writer.database('overflow').query('SELECT 1')
+      await archive.execute(INSERT_NOTE, ['while notes is closed'])
+      await notes.execute(INSERT_NOTE, ['first retained change'])
+      await notes.execute(INSERT_NOTE, ['second retained change'])
+
+      const boundary = highestSeq(path).toString()
+      const fresh = await WireSocket.open(url)
+      const resumed = await WireSocket.open(url)
+      const replies = await Promise.all([
+        fresh.request(subscribe),
+        resumed.request({ ...subscribe, sinceSeq: cursor, epoch }),
+      ])
+      for (const reply of replies) {
+        expect(reply).toEqual({ type: 'subscribed', id: 'feed', seq: boundary, epoch })
+      }
+      const closes = await within(Promise.all([first.closed, second.closed]), 'the evicted sockets closing')
+      expect(closes.map(close => close.code)).toEqual([1008, 1008])
+
+      await notes.execute(INSERT_NOTE, ['live after reopening'])
+      await archive.execute(INSERT_NOTE, ['after notes reopened'])
+      const retained = changeLog(path, 'notes').filter(row => row.seq > BigInt(cursor))
+      expect(retained).toHaveLength(3)
+      const events = await resumed.waitForEvents('feed', retained.length)
+      expect(events.map(event => [event.seq, event.row])).toEqual(
+        retained.map(row => [row.seq.toString(), JSON.parse(row.new_data ?? 'null')]),
+      )
+      const live = await fresh.waitForEvents('feed', 1)
+      expect(live.map(event => event.seq)).toEqual(loggedAfter(path, BigInt(boundary)))
+      const archiveEvents = await unaffected.waitForEvents('feed', 2)
+      expect(archiveEvents.map(event => event.seq)).toEqual(loggedAfter(archivePath, 0n))
+    } finally {
+      writer.close()
+    }
+  })
+
   it('replays every retained change after the cursor, then streams live changes, with no gap and no repeat', async () => {
     const served = await notes('resume-replay')
     const log = changeLog(served.path, 'notes')

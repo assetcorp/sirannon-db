@@ -1,3 +1,4 @@
+const { spawnSync } = require('node:child_process')
 const { existsSync, lstatSync, readFileSync, readdirSync } = require('node:fs')
 const { join } = require('node:path')
 
@@ -99,11 +100,7 @@ const checkDependencyCooldowns = () => {
       failures.push(`pnpm-workspace.yaml: minimumReleaseAge must be at least ${MINIMUM_RELEASE_AGE_MINUTES} minutes`)
     }
 
-    for (const entry of parseMinimumReleaseAgeExcludes(workspace)) {
-      failures.push(
-        `pnpm-workspace.yaml: minimumReleaseAgeExclude exempts '${entry}' from the ${MINIMUM_RELEASE_AGE_DAYS} day cooldown and must stay empty`,
-      )
-    }
+    failures.push(...checkMinimumReleaseAgeExcludes(workspace))
   }
 
   const dependabot = readRequiredFile(
@@ -210,61 +207,62 @@ const findWorkflowActions = content => {
   return actions
 }
 
-const parseMinimumReleaseAgeExcludes = content => {
-  const entries = []
-  const lines = content.split(/\r?\n/)
-  let inExcludes = false
+const checkMinimumReleaseAgeExcludes = content => {
+  const reader = `
+import json, sys, yaml
 
-  for (const rawLine of lines) {
-    const line = stripYamlComment(rawLine)
-
-    if (line.trim() === '') {
-      continue
-    }
-
-    if (indentOf(line) === 0) {
-      const [key, ...rest] = line.split(':')
-      inExcludes = key.trim() === 'minimumReleaseAgeExclude'
-
-      if (!inExcludes) {
+document = yaml.compose(sys.stdin, Loader=yaml.SafeLoader)
+if not isinstance(document, yaml.MappingNode) or document.tag != 'tag:yaml.org,2002:map':
+    sys.exit(1)
+entries = []
+seen = set()
+for key, value in document.value:
+    if key.tag != 'tag:yaml.org,2002:str' or '\${' in key.value or key.value in seen:
+        sys.exit(1)
+    seen.add(key.value)
+    if key.value != 'minimumReleaseAgeExclude':
+        if ''.join(c for c in key.value.lower() if c.isalnum()) == 'minimumreleaseageexclude':
+            sys.exit(1)
         continue
-      }
-
-      const inline = rest.join(':').trim()
-
-      if (inline.startsWith('[')) {
-        inExcludes = false
-
-        for (const entry of inline.replace(/^\[|\]$/g, '').split(',')) {
-          const value = unquote(entry.trim())
-
-          if (value !== '') {
-            entries.push(value)
-          }
-        }
-      }
-
-      continue
-    }
-
-    if (!inExcludes) {
-      continue
-    }
-
-    const trimmed = line.trim()
-
-    if (!trimmed.startsWith('- ')) {
-      continue
-    }
-
-    const value = unquote(trimmed.slice(2).trim())
-
-    if (value !== '') {
-      entries.push(value)
-    }
+    if value.tag == 'tag:yaml.org,2002:null' and value.value in ('', '~', 'null', 'Null', 'NULL'):
+        continue
+    if not isinstance(value, yaml.SequenceNode) or value.tag != 'tag:yaml.org,2002:seq':
+        sys.exit(1)
+    for item in value.value:
+        if not isinstance(item, yaml.ScalarNode) or item.tag != 'tag:yaml.org,2002:str':
+            sys.exit(1)
+        entries.append(item.value)
+print(json.dumps(entries))
+`
+  const { status, stdout, error } = spawnSync('/usr/bin/python3', ['-I', '-c', reader], {
+    input: content,
+    encoding: 'utf8',
+  })
+  if (error || status !== 0 || /[\u0085\u2028\u2029]/u.test(content)) {
+    return ['pnpm-workspace.yaml: cannot read minimumReleaseAgeExclude as an unambiguous YAML list with system PyYAML']
   }
+  const entries = JSON.parse(stdout)
+  if (entries.every(isExactNpmRelease)) return []
+  return [
+    'pnpm-workspace.yaml: each minimumReleaseAgeExclude entry must contain one npm package and one exact x.y.z version',
+  ]
+}
 
-  return entries
+const isExactNpmRelease = entry => {
+  const separator = entry.lastIndexOf('@')
+  const name = entry.slice(0, separator)
+  const version = entry.slice(separator + 1)
+  const packageName = /^(?:@[a-z0-9][a-z0-9._-]*\/[a-z0-9_-]|[a-z0-9])[a-z0-9._-]*$/
+  const numericVersion = /^(0|[1-9]\d*)\.(0|[1-9]\d*)\.(0|[1-9]\d*)$/
+  return (
+    separator > 0 &&
+    name.length <= 214 &&
+    name !== 'node_modules' &&
+    name !== 'favicon.ico' &&
+    packageName.test(name) &&
+    numericVersion.test(version) &&
+    version.split('.').every(part => Number.isSafeInteger(Number(part)))
+  )
 }
 
 const parseDependabotUpdates = content => {

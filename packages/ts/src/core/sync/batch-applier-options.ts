@@ -17,6 +17,7 @@ export type AppliedSchemaChanges = 'logged' | 'unlogged'
  * @internal
  */
 export interface BatchApplierOptions {
+  watchCreated?: () => boolean
   /** Holds the change tracker whose triggers the applier refreshes after a schema change. */
   tracker?: ChangeTracker
   /** Names the change-log table, which defaults to the standard one. */

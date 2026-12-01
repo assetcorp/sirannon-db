@@ -2,6 +2,7 @@ import { EventEmitter } from 'node:events'
 import type { ChangeTracker } from '../../core/cdc/change-tracker.js'
 import type { Database } from '../../core/database.js'
 import type { SQLiteConnection } from '../../core/driver/types.js'
+import { maxChangeBytes } from '../../core/sync/change-bytes.js'
 import { LWWResolver } from '../../core/sync/conflict/lww.js'
 import { HLC } from '../../core/sync/hlc.js'
 import type { Transaction } from '../../core/transaction.js'
@@ -14,6 +15,7 @@ import type {
 } from '../../core/types.js'
 import type { CoordinatorWatchDisposer, ReplicationGroupState } from '../coordinator/types.js'
 import { ReplicationLog } from '../log.js'
+import type { NodeSession } from '../node/node-session.js'
 import { generateNodeId } from '../node-id.js'
 import { PeerTracker } from '../peer-tracker.js'
 import type {
@@ -32,7 +34,7 @@ import {
   getForwardingPrimaryPeerId,
   verifyPrimaryAuthority,
 } from './coordinator-authority.js'
-import { assertCoordinatorModeConfig } from './coordinator-lifecycle.js'
+import { assertCoordinatorModeConfig } from './coordinator-config.js'
 import { markCoordinatorSyncReady } from './coordinator-membership.js'
 import { execute, executeBatch, executeTransaction, forwardStatements, query, transaction } from './data-api.js'
 import { InSyncState } from './in-sync-state.js'
@@ -173,7 +175,12 @@ export class ReplicationEngine extends EventEmitter {
   /** @internal */
   readonly senderLoop: SenderLoop
 
-  constructor(database: Database, writerConn: SQLiteConnection, config: ReplicationConfig) {
+  constructor(
+    database: Database,
+    writerConn: SQLiteConnection,
+    config: ReplicationConfig,
+    readonly host?: NodeSession,
+  ) {
     super()
     this.database = database
     this.writerConn = writerConn
@@ -182,11 +189,18 @@ export class ReplicationEngine extends EventEmitter {
     this.nodeId = config.nodeId ?? generateNodeId()
     this.hlc = new HLC(this.nodeId)
     this.tracker = config.changeTracker
-    this.log = new ReplicationLog(writerConn, this.nodeId, this.hlc, {
-      tracker: this.tracker,
-      appliedSchemaChanges: config.coordinator ? 'logged' : 'unlogged',
-      triggerGuards: 'received',
-    })
+    this.log = new ReplicationLog(
+      writerConn,
+      this.nodeId,
+      this.hlc,
+      {
+        tracker: this.tracker,
+        appliedSchemaChanges: config.coordinator ? 'logged' : 'unlogged',
+        triggerGuards: 'received',
+        watchCreated: () => !this.isCoordinatorMode() || (this.coordinatorState?.featureLevel ?? 0) >= 4,
+      },
+      maxChangeBytes(config.maxChangeBytes),
+    )
     this.defaultResolver = config.defaultConflictResolver ?? new LWWResolver()
     const settings = engineSettings(config)
     this.batchSize = settings.batchSize

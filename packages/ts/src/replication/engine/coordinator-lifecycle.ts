@@ -1,9 +1,8 @@
 import type { RegisterNodeSessionInput, ReplicationGroupState } from '../coordinator/types.js'
-import { AuthorityError, CoordinatorError, ProtocolVersionMismatchError, TopologyError } from '../errors.js'
-import type { CoordinatorModeConfig, ReplicationConfig } from '../types.js'
+import { CoordinatorError, ProtocolVersionMismatchError } from '../errors.js'
+import type { CoordinatorModeConfig } from '../types.js'
 import { reportPositionForAdmission } from './admission-report.js'
 import {
-  COORDINATOR_ENDPOINTS_REFUSAL,
   COORDINATOR_SESSION_RENEWAL_FLOOR_MS,
   DEFAULT_COORDINATOR_SESSION_TTL_MS,
   FIRST_PRIMARY_TERM,
@@ -29,6 +28,7 @@ import { keepTermHistoryCurrent } from './history-anchor.js'
 import { removeLaggingReplicas } from './in-sync-lag.js'
 import { applyCoordinatorRestartRules } from './local-membership.js'
 import { refreshMemberAddresses } from './member-addresses.js'
+import { applyRegistryMigrations } from './replicated-migrations.js'
 import { reportEngineError } from './report-error.js'
 import { beginRestartProof, checkRestartProof } from './restart-proof.js'
 import {
@@ -46,45 +46,8 @@ function localCoordinatorPrimary(engine: ReplicationEngine): { nodeId: string; e
   return endpoint ? { nodeId: engine.nodeId, endpoint } : { nodeId: engine.nodeId }
 }
 
-/**
- * Refuses a replication config that coordinator mode cannot run with: one without a stable node ID, and one that
- * configures peer addresses, which coordinator mode takes from the members' sessions, one with a replica lag limit
- * that is not a positive whole number of milliseconds, and one with a session lease of 1,000 ms or less, which lapses
- * before the node's next renewal.
- *
- * @param config - The replication config that the engine receives.
- * @throws AuthorityError when coordinator mode has no `nodeId`.
- * @throws TopologyError when coordinator mode has `transportConfig.endpoints`.
- * @throws RangeError when `coordinator.maxReplicaLagMs` is not a positive safe integer, or when
- * `coordinator.sessionTtlMs` is not a safe integer above 1,000.
- *
- * @internal
- */
-export function assertCoordinatorModeConfig(config: ReplicationConfig): void {
-  if (!config.coordinator) return
-  if (!config.nodeId) {
-    throw new AuthorityError('Coordinator mode requires a stable persisted nodeId')
-  }
-  const lagMs = config.coordinator.maxReplicaLagMs
-  if (lagMs !== undefined && (!Number.isSafeInteger(lagMs) || lagMs <= 0)) {
-    throw new RangeError('coordinator.maxReplicaLagMs must be a positive safe integer')
-  }
-  const sessionTtlMs = config.coordinator.sessionTtlMs
-  if (
-    sessionTtlMs !== undefined &&
-    (!Number.isSafeInteger(sessionTtlMs) || sessionTtlMs <= COORDINATOR_SESSION_RENEWAL_FLOOR_MS)
-  ) {
-    throw new RangeError(
-      `coordinator.sessionTtlMs must be a safe integer above ${COORDINATOR_SESSION_RENEWAL_FLOOR_MS}, because a node renews its session at most once every ${COORDINATOR_SESSION_RENEWAL_FLOOR_MS} ms, so a shorter lease lapses between renewals`,
-    )
-  }
-  if (config.transportConfig?.endpoints !== undefined) {
-    throw new TopologyError(COORDINATOR_ENDPOINTS_REFUSAL)
-  }
-}
-
 function assertSupportedFeatureLevel(engine: ReplicationEngine, state: ReplicationGroupState): void {
-  if (state.featureLevel <= SUPPORTED_FEATURE_LEVEL) return
+  if (state.featureLevel <= (engine.host ? 4 : SUPPORTED_FEATURE_LEVEL)) return
   throw new ProtocolVersionMismatchError(
     `Replication group '${state.groupId}' runs at feature level ${state.featureLevel}, and this node supports levels up to ${SUPPORTED_FEATURE_LEVEL}`,
     {
@@ -136,7 +99,8 @@ async function openReplicationGroup(
       primaryTerm: FIRST_PRIMARY_TERM,
       inSyncNodeIds: [engine.nodeId],
       compatibility: config.compatibility,
-      featureLevel: SUPPORTED_FEATURE_LEVEL,
+      featureLevel: engine.host ? 4 : SUPPORTED_FEATURE_LEVEL,
+      ...(engine.host?.lease ? { inSyncSessionLeases: { [engine.nodeId]: engine.host.lease } } : {}),
     })
     if (opened.state) {
       if (!opened.created) await forgetUnheldFirstPrimaryTermStart(engine, opened.state)
@@ -152,9 +116,13 @@ export async function startCoordinatorMode(engine: ReplicationEngine): Promise<v
 
   const coordinator = config.coordinator
   engine.coordinatorDemotionHandler = next => demoteFormerPrimary(engine, next)
+  if (engine.host) engine.nodeSessionLeaseId = engine.host.lease
   const opened = await openReplicationGroup(engine, config)
   assertSupportedFeatureLevel(engine, opened.state)
   noteCoordinatorContact(engine)
+  if (engine.host && opened.state.featureLevel !== 4)
+    throw new CoordinatorError('A shared node requires a feature level 4 group')
+  if (engine.host) opened.state = engine.host.project(opened.state)
   engine.coordinatorState = opened.state
   engine.coordinatorAuthority = hasCurrentPrimaryAuthorityFor(engine, opened.state)
   if (!opened.created) await beginRestartProof(engine, await applyCoordinatorRestartRules(engine, opened.state))
@@ -166,6 +134,11 @@ export async function startCoordinatorMode(engine: ReplicationEngine): Promise<v
     )
   }
 
+  if (engine.host) {
+    engine.coordinatorWatchDisposer = engine.host.listen(engine, next => handleCoordinatorStateUpdate(engine, next))
+    startInSyncReconcileLoop(engine)
+    return
+  }
   const registration = sessionRegistration(engine, config, state, sessionTtlMs(config))
   const session = await coordinator.registerNodeSession(registration)
   engine.nodeSessionLeaseId = session.lease.id
@@ -194,6 +167,7 @@ function sessionTtlMs(config: CoordinatorModeConfig): number {
 
 function startInSyncReconcileLoop(engine: ReplicationEngine): void {
   const timer = setInterval(() => {
+    void applyRegistryMigrations(engine).catch(error => reportEngineError(engine, error, 'registry-migrations', true))
     keepTermHistoryCurrent(engine)
     checkRestartProof(engine).catch((err: unknown) => reportEngineError(engine, err, 'restart-proof-check', true))
     reconcileInSyncSet(engine).catch((err: unknown) =>
@@ -221,6 +195,13 @@ function keepMemberSessionsCurrent(engine: ReplicationEngine): void {
   const state = engine.coordinatorState
   if (!config || !state || !engine.running) return
   const addresses = engine.memberAddresses
+  if (engine.host) {
+    if (addresses.stale)
+      void refreshMemberAddresses(engine).catch(err =>
+        reportEngineError(engine, err, 'coordinator-member-addresses', true),
+      )
+    return
+  }
   const refreshDue = Date.now() - addresses.refreshedAtMs >= MEMBER_ADDRESS_REFRESH_INTERVAL_MS
   if (addresses.stale || refreshDue || !config.coordinator.watchNodeSessions) {
     refreshMemberAddresses(engine).catch((err: unknown) =>
@@ -365,6 +346,7 @@ export async function stopCoordinatorMode(engine: ReplicationEngine): Promise<vo
     engine.nodeSessionWatchDisposer = null
   }
   engine.liveNodeIds = null
+  if (engine.host) return
   await stopControllerLeaseWatch(engine)
   const leaseId = engine.controller.leaseId
   if (leaseId) {

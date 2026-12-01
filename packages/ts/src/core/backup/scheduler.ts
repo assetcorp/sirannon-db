@@ -243,9 +243,9 @@ export class BackupScheduler {
         const names = source ?? (await this.namesFor(conn, run, runExclusive))
         source = names
         const destPath = join(resolvedDir, this.manager.generateFilename())
-        copy = await startCopyWithoutHoldingWriter(runExclusive, onFirstStep =>
-          this.manager.backup(conn, destPath, onFirstStep),
-        )
+        const start = () =>
+          startCopyWithoutHoldingWriter(runExclusive, onFirstStep => this.manager.backup(conn, destPath, onFirstStep))
+        copy = await (run.admitCopy ? run.admitCopy(start) : start())
         await this.handToCaller({ ...copy, ...names }, run)
       } catch (err) {
         announce(err)

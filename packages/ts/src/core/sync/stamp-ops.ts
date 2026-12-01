@@ -17,11 +17,15 @@ export async function recordLocalColumnVersions(
   changesTable: string,
   localNodeId: string,
   afterSeq: bigint,
+  check?: (row: ChangeRow) => Promise<void> | void,
 ): Promise<void> {
   const selectStmt = await tx.prepare(selectNodeChangesAfterSeqSql(changesTable))
   const rows = (await selectStmt.all(afterSeq.toString(), localNodeId)) as ChangeRow[]
 
   for (const row of rows) {
+    const checked = check?.(row)
+    if (checked) await checked
+    if (row.operation === 'DDL' || row.operation === 'MIGRATION') continue
     if (row.operation === 'DELETE') {
       const tombstoneStmt = await prepareUpsertNewerColumnVersion(tx)
       await tombstoneStmt.run(row.table_name, String(row.row_id), ROW_TOMBSTONE_COLUMN, row.hlc, row.node_id)
@@ -57,6 +61,7 @@ export class StampOps {
     private readonly localNodeId: string,
     private readonly hlc: HLC,
     private readonly changesTable: string,
+    private readonly check?: (row: ChangeRow) => Promise<void> | void,
   ) {}
 
   async stampChanges(tx: SQLiteConnection, afterSeq: bigint, txId: string): Promise<void> {
@@ -67,6 +72,6 @@ export class StampOps {
   }
 
   updateColumnVersions(tx: SQLiteConnection, afterSeq: bigint): Promise<void> {
-    return recordLocalColumnVersions(tx, this.changesTable, this.localNodeId, afterSeq)
+    return recordLocalColumnVersions(tx, this.changesTable, this.localNodeId, afterSeq, this.check)
   }
 }

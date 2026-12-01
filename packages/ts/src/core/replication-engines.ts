@@ -1,5 +1,11 @@
+import type { Database } from './database.js'
 import type { SirannonError } from './errors.js'
 import { ReplicationError } from './sync/errors.js'
+
+export type ReplicatedWrites = Pick<
+  Database,
+  'execute' | 'executeBatch' | 'executeTransaction' | 'transaction' | 'migrate' | 'rollback'
+> & { stop(): Promise<void> }
 
 /**
  * Counts the replication engines that write to one database through a separate writer connection, so that the
@@ -9,6 +15,9 @@ import { ReplicationError } from './sync/errors.js'
  */
 export class RegisteredReplicationEngines {
   private count = 0
+  writes: ReplicatedWrites | undefined
+  pooled = false
+  deferred?: () => Promise<void>
   private readonly replacements = new Set<() => SirannonError>()
 
   constructor(private readonly databaseId: string) {}
@@ -25,15 +34,23 @@ export class RegisteredReplicationEngines {
    * @returns The call that removes the record.
    * @throws The error of a file replacement under way, which would leave the engine on the replaced file.
    */
-  register(): () => void {
+  register(writes?: ReplicatedWrites, pooled = false): () => void {
     const replacement = this.replacements.values().next()
     if (replacement.done !== true) throw replacement.value()
+    if (writes && this.count > 0)
+      throw new ReplicationError('The database already belongs to a replication group', 'REPLICATION_ACTIVE')
     this.count++
+    this.writes = writes
+    this.pooled = pooled
     let registered = true
     return () => {
       if (!registered) return
       registered = false
       this.count--
+      if (this.writes === writes) {
+        this.writes = undefined
+        this.pooled = false
+      }
     }
   }
 

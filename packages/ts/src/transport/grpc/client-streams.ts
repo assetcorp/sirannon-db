@@ -20,6 +20,7 @@ import {
 import { ReplicationClient, type ReplicationMessage, type SyncMessage } from './generated/replication.js'
 import { buildChannelCreds } from './grpc-credentials.js'
 import { localHello, peerHelloFields } from './hello.js'
+import { grpcMessageLimits } from './options.js'
 import { refusalCodeOf } from './peer-refusal.js'
 import { type ClientPeerEntry, registerPeer, removePeer } from './peer-streams.js'
 import type { GrpcReplicationTransport } from './transport.js'
@@ -36,6 +37,7 @@ export function connectToEndpoint(t: GrpcReplicationTransport, endpoint: string)
 
   const channelCreds = buildChannelCreds(t.options)
   const clientOpts: Partial<ClientOptions> = {
+    ...grpcMessageLimits(t.maxChangeBytes),
     'grpc.keepalive_time_ms': t.timing.keepaliveIntervalMs,
     'grpc.keepalive_timeout_ms': t.timing.keepaliveTimeoutMs,
     'grpc.keepalive_permit_without_calls': 1,

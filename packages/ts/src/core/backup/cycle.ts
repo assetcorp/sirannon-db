@@ -98,7 +98,7 @@ export class BackupCycle {
         this.report(err)
       }
     })
-    if (!this.stopped) this.timer.arm(this.intervalMs, () => void this.tick())
+    if (!this.stopped) this.timer.arm(this.intervalMs, () => void this.tick(), this.request.intervalPhase?.())
   }
 
   /**
@@ -191,7 +191,7 @@ export class BackupCycle {
    * that the turn recorded.
    */
   private runTurn<T>(op: () => Promise<T>): Promise<T> {
-    return this.turns.run(async () => {
+    const turn = async () => {
       this.busy = true
       this.captured = false
       this.sendRefused = false
@@ -206,7 +206,8 @@ export class BackupCycle {
         this.busy = false
         this.turnLog.turnFinished()
       }
-    })
+    }
+    return this.turns.run(() => (this.request.admitTurn ? this.request.admitTurn(turn) : turn()))
   }
 
   /** The callbacks and paths that the stand-down code uses to release the chain of this cycle. */

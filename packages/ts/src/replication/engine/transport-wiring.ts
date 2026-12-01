@@ -7,16 +7,12 @@ import { handleCoordinatorAckProgress } from './coordinator-membership.js'
 import { creditsAcknowledgement } from './copy-proof.js'
 import { forgetPeerRefusal } from './encryption-refusal.js'
 import type { ReplicationEngine } from './engine.js'
-import {
-  acceptsBatchTerm,
-  applyInAnchoredTerm,
-  handleHistoryRefusal,
-  isAnchoredToCurrentTerm,
-} from './history-anchor.js'
+import { acceptsBatchTerm, handleHistoryRefusal, isAnchoredToCurrentTerm } from './history-anchor.js'
 import { servesItsData } from './internal-types.js'
 import { acknowledgement, isPositionReport, positionReport } from './position-report.js'
 import { reportEngineError } from './report-error.js'
 import { noteRestartReport } from './restart-proof.js'
+import { abortTransactionStream, applyReceivedBatch } from './transaction-stream.js'
 import { refreshTriggersAfterDdl } from './trigger-refresh.js'
 
 function clockLeadMs(remoteHlc: string): number {
@@ -38,6 +34,7 @@ async function reportAppliedPosition(engine: ReplicationEngine, peer: NodeInfo, 
 }
 
 function persistAckProgress(engine: ReplicationEngine, nodeId: string, ackedSeq: bigint, credited = true): void {
+  engine.senderLoop.noteAck()
   engine.log
     .setLastAppliedSeq(nodeId, ackedSeq)
     .then(() => (credited ? handleCoordinatorAckProgress(engine, nodeId, ackedSeq) : undefined))
@@ -87,39 +84,35 @@ export function wireTransportHandlers(engine: ReplicationEngine): void {
         )
       }
 
-      const appliedSeq = await engine.log.getLastAppliedSeq(fromPeerId)
-      if (batch.afterSeq !== undefined && batch.afterSeq > appliedSeq) {
-        await engine.config.transport.sendAck(fromPeerId, positionReport(engine, appliedSeq))
-        return
-      }
-
-      const applyResult = await applyInAnchoredTerm(engine, batch, () =>
-        engine.log.applyBatch(batch, table => resolverFor(engine, table)),
-      )
-      if (applyResult === null) return
-
-      const batchContainedDdl = batch.changes.some(c => c.operation === 'ddl')
-      if (batchContainedDdl) {
+      const applyResult = await applyReceivedBatch(engine, batch)
+      if (!applyResult) return
+      const { committed } = applyResult
+      if (!applyResult.staged && applyResult.ddl) {
         if (applyResult.droppedTables.length > 0 && engine.tracker) {
           await engine.tracker.pruneDroppedTables(engine.writerConn, applyResult.droppedTables)
         }
         await refreshTriggersAfterDdl(engine)
       }
 
-      await engine.log.setLastAppliedSeq(fromPeerId, batch.toSeq)
+      if (!applyResult.staged) await engine.log.setLastAppliedSeq(fromPeerId, committed)
       engine.peerTracker.onBatchApplied(fromPeerId, batch.hlcRange.max)
 
       const previousApplied = engine.appliedSeqByPeer.get(fromPeerId) ?? 0n
-      if (batch.toSeq > previousApplied) {
-        engine.appliedSeqByPeer.set(fromPeerId, batch.toSeq)
+      if (committed > previousApplied) {
+        engine.appliedSeqByPeer.set(fromPeerId, committed)
       }
 
-      if (batch.toSeq > engine.highestSourceSeqSeen) {
-        engine.highestSourceSeqSeen = batch.toSeq
+      if (committed > engine.highestSourceSeqSeen) {
+        engine.highestSourceSeqSeen = committed
       }
 
-      await engine.config.transport.sendAck(fromPeerId, acknowledgement(engine, batch.batchId, batch.toSeq))
+      await engine.config.transport.sendAck(fromPeerId, acknowledgement(engine, batch.batchId, committed))
     } catch (err: unknown) {
+      await abortTransactionStream(engine, fromPeerId)
+      if (err instanceof BatchValidationError && engine.running && engine.config.transport.peers().has(fromPeerId))
+        await engine.config.transport
+          .sendAck(fromPeerId, positionReport(engine, await engine.log.getLastAppliedSeq(fromPeerId)))
+          .catch(() => undefined)
       const wrappedErr = err instanceof Error ? err : new Error(String(err))
       engine.emitError({ error: wrappedErr, operation: 'batch-received', peerId: fromPeerId, recoverable: true })
     }
@@ -166,7 +159,7 @@ export function wireTransportHandlers(engine: ReplicationEngine): void {
       .then(() => {
         if (isPositionReport(ack)) engine.peerTracker.resumeFrom(ack.nodeId, ack.ackedSeq)
         const credited = creditsAcknowledgement(engine, ack)
-        engine.peerTracker.onAckReceived(ack.nodeId, ack.ackedSeq, credited)
+        engine.peerTracker.onAckReceived(ack.nodeId, ack.ackedSeq, credited, ack.batchId)
         persistAckProgress(engine, ack.nodeId, ack.ackedSeq, credited)
       })
       .catch((err: unknown) => {
@@ -220,6 +213,7 @@ export function wireTransportHandlers(engine: ReplicationEngine): void {
   })
 
   engine.config.transport.onPeerDisconnected(peerId => {
+    void abortTransactionStream(engine, peerId)
     forgetPeerRefusal(engine, peerId)
     engine.peerTracker.removePeer(peerId)
 

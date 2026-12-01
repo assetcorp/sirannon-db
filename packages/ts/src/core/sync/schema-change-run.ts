@@ -103,6 +103,7 @@ export async function runSchemaChange<T>(
   tracker: ChangeTracker | null,
   effects: SchemaChangeEffects,
   execute: (statement: string) => Promise<T>,
+  watchCreated = false,
 ): Promise<T> {
   const { statement, change } = planned
   if (tracker !== null && CAPTURE_SHAPE_KINDS.has(change.kind)) await adoptCapturedTables(conn, tracker)
@@ -113,7 +114,12 @@ export async function runSchemaChange<T>(
       : await execute(statement)
 
   const versioned = await selectTableExists(conn, COLUMN_VERSIONS_TABLE)
-  if (change.kind === 'rename-table') {
+  if (change.kind === 'create-table' && watchCreated && tracker) {
+    effects.undo.push(await tracker.watchCreatedTable(conn, change.table))
+    for (let i = effects.droppedTables.length - 1; i >= 0; i--) {
+      if (effects.droppedTables[i].toLowerCase() === change.table.toLowerCase()) effects.droppedTables.splice(i, 1)
+    }
+  } else if (change.kind === 'rename-table') {
     const undo = await tracker?.followRename(conn, change.table, change.to)
     if (undo) effects.undo.push(undo)
     const renamedTo = await selectOrdinaryTableName(conn, change.to)

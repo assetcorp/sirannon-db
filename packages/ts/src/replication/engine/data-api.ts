@@ -12,6 +12,7 @@ import {
 } from './coordinator-authority.js'
 import type { ReplicationEngine } from './engine.js'
 import { isLocalNodeRemoved } from './local-membership.js'
+import { activeTransaction, joinTransaction } from './transaction-context.js'
 
 /**
  * Throws when this node is outside its replication group, or has yet to finish its first sync.
@@ -49,6 +50,8 @@ export async function query<T>(
   params?: Params,
   options?: QueryOptions,
 ): Promise<T[]> {
+  const held = activeTransaction(engine)
+  if (held) return held.tx.query<T>(sql, params)
   assertReadyPhase(engine, 'serve reads')
   await assertReadConcern(engine, options?.readConcern?.level)
   return engine.database.query<T>(sql, params, options)
@@ -60,6 +63,8 @@ export async function execute(
   params?: Params,
   options?: QueryOptions,
 ): Promise<ExecuteResult> {
+  const held = activeTransaction(engine)
+  if (held) return held.tx.execute(sql, params)
   assertReadyPhase(engine, 'accept operations')
 
   if (!(await canAcceptLocalWrite(engine))) {
@@ -80,6 +85,8 @@ export async function executeBatch(
   paramsBatch: Params[],
   options?: QueryOptions,
 ): Promise<ExecuteResult[]> {
+  const held = activeTransaction(engine)
+  if (held) return joinTransaction(held, tx => tx.executeBatch(sql, paramsBatch))
   assertReadyPhase(engine, 'accept operations')
 
   if (!(await canAcceptLocalWrite(engine))) {
@@ -100,6 +107,13 @@ export async function executeTransaction(
   options?: QueryOptions,
 ): Promise<ExecuteResult[]> {
   assertReadyPhase(engine, 'accept operations')
+  const held = activeTransaction(engine)
+  if (held)
+    return joinTransaction(held, async tx => {
+      const results: ExecuteResult[] = []
+      for (const stmt of statements) results.push(await tx.execute(stmt.sql, stmt.params))
+      return results
+    })
   const owned = statements.map(statement => ({ sql: statement.sql, params: statement.params }))
   if (owned.length === 0) return []
 
@@ -119,6 +133,8 @@ export async function transaction<T>(
   fn: (tx: Transaction) => Promise<T>,
   options?: QueryOptions,
 ): Promise<T> {
+  const held = activeTransaction(engine)
+  if (held) return joinTransaction(held, fn)
   assertReadyPhase(engine, 'accept operations')
   if (!(await canAcceptLocalWrite(engine))) {
     throw new TopologyError('This node cannot accept writes in transaction mode')

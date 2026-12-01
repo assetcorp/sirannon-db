@@ -196,6 +196,8 @@ export interface CoordinatorPrimary {
  * @public
  */
 export interface ReplicationGroupState {
+  /** The revision of the consistent session and drain records used to project this state. */
+  observedRevision?: bigint
   /** Identifies the cluster that contains the group. */
   clusterId: string
   /** Identifies the group. */
@@ -210,6 +212,8 @@ export interface ReplicationGroupState {
   durabilityPointSeq: bigint
   /** Lists the nodes that are in sync with the primary. */
   inSyncNodeIds: string[]
+  /** Records the session lease under which each copy entered the in-sync set at feature level 4. */
+  inSyncSessionLeases?: Record<string, string>
   /** Lists the draining nodes, which are leaving service. */
   drainingNodeIds: string[]
   /** Lists the repairing nodes, which are rebuilding their copy of the data. */

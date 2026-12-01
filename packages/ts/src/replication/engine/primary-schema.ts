@@ -97,8 +97,13 @@ export class PrimarySchemaWrite {
         : planned.statement
     const guarded = statement !== planned.statement
     if (guarded) assertSqlAllowed(planned.statement)
-    const result = await runSchemaChange(tx, { statement, change }, this.engine.tracker ?? null, this.effects, sql =>
-      execute(sql, guarded),
+    const result = await runSchemaChange(
+      tx,
+      { statement, change },
+      this.engine.tracker ?? null,
+      this.effects,
+      sql => execute(sql, guarded),
+      !this.engine.isCoordinatorMode() || (this.engine.coordinatorState?.featureLevel ?? 0) >= 4,
     )
     await this.log(tx, statement)
     this.sawSchemaChange = true

@@ -137,6 +137,10 @@ export interface BackupCycleOptions {
  * @internal
  */
 export interface BackupCycleRequest extends BackupCycleOptions {
+  /** Admits a turn when the hosting node has a backup slot. */
+  admitTurn?: <T>(work: () => Promise<T>) => Promise<T>
+  /** Returns the database's position within the interval, between zero and one. */
+  intervalPhase?: () => number
   /** The identifier of the database to capture from. */
   databaseId: string
   /** The path of its file. */

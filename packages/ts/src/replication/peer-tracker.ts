@@ -79,14 +79,31 @@ export class PeerTracker {
    * @param nodeId - The peer's node ID.
    */
   forgetConnectionAcks(nodeId: string): void {
+    const peer = this.peers.get(nodeId)
+    if (peer) {
+      peer.stagedSeq = undefined
+      peer.stagedAtMs = undefined
+    }
     this.connectionAcks.delete(nodeId)
   }
 
-  onAckReceived(nodeId: string, ackedSeq: bigint, credited = true): void {
+  onAckReceived(nodeId: string, ackedSeq: bigint, credited = true, batchId?: string): void {
     const connectionAcked = this.connectionAcks.get(nodeId)
     const peer = this.peers.get(nodeId)
     if (credited && peer?.connected && (connectionAcked === undefined || ackedSeq > connectionAcked)) {
       this.connectionAcks.set(nodeId, ackedSeq)
+    }
+    if (peer && batchId && credited) {
+      const index = peer.inFlightBatches.findIndex(batch => batch.batchId === batchId)
+      const received = peer.inFlightBatches[index]
+      if (received && received.toSeq > ackedSeq) {
+        peer.inFlightBatches.splice(index, 1)
+        peer.pendingBatches = peer.inFlightBatches.length
+        if (received.toSeq > (peer.stagedSeq ?? 0n)) {
+          peer.stagedSeq = received.toSeq
+          peer.stagedAtMs = Date.now()
+        }
+      }
     }
     if (peer && ackedSeq > peer.lastAckedSeq) {
       peer.lastAckedSeq = ackedSeq
@@ -100,6 +117,8 @@ export class PeerTracker {
   resumeFrom(nodeId: string, appliedSeq: bigint): void {
     const peer = this.peers.get(nodeId)
     if (!peer) return
+    peer.stagedSeq = undefined
+    peer.stagedAtMs = undefined
     peer.lastSentSeq = appliedSeq
     peer.inFlightBatches = []
     peer.pendingBatches = 0
@@ -109,6 +128,8 @@ export class PeerTracker {
     this.connectionAcks.clear()
     for (const peer of this.peers.values()) {
       peer.lastAckedSeq = 0n
+      peer.stagedSeq = undefined
+      peer.stagedAtMs = undefined
       peer.lastSentSeq = sentSeq
       peer.inFlightBatches = []
       peer.pendingBatches = 0

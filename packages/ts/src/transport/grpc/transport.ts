@@ -70,6 +70,7 @@ export class GrpcReplicationTransport implements ReplicationTransport {
   localProtocolVersion: string | undefined
   /** @internal */
   localEncrypted = false
+  maxChangeBytes?: number
   /** @internal */
   connected = false
   /** @internal */
@@ -155,6 +156,7 @@ export class GrpcReplicationTransport implements ReplicationTransport {
     this.localPrimaryTerm = config.primaryTerm
     this.localProtocolVersion = config.protocolVersion
     this.localEncrypted = config.encrypted === true
+    this.maxChangeBytes = config.maxChangeBytes
     this.connected = true
 
     if (this.localRole === 'primary' || config.groupId) {

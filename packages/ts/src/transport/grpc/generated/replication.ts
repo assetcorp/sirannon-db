@@ -70,6 +70,8 @@ export interface BatchPayload {
   groupId: string;
   primaryTerm: bigint;
   afterSeq: bigint;
+  changeSeqs: bigint[];
+  txContinues?: boolean | undefined;
 }
 
 export interface AckPayload {
@@ -88,12 +90,31 @@ export interface Hello {
   primaryTerm: bigint;
   protocolVersion: string;
   encrypted: boolean;
+  multiplexing?: boolean | undefined;
+}
+
+export interface GroupOpen {
+  groupId: string;
+  role: string;
+  primaryTerm: bigint;
+  protocolVersion: string;
+  encrypted: boolean;
+  openId: string;
+}
+
+export interface GroupClose {
+  groupId: string;
+  openId: string;
+  errorCode: string;
+  message: string;
 }
 
 export interface ReplicationMessage {
   hello?: Hello | undefined;
   batch?: BatchPayload | undefined;
   ack?: AckPayload | undefined;
+  groupOpen?: GroupOpen | undefined;
+  groupClose?: GroupClose | undefined;
 }
 
 export interface SyncRequestPayload {
@@ -868,6 +889,8 @@ function createBaseBatchPayload(): BatchPayload {
     groupId: "",
     primaryTerm: 0n,
     afterSeq: 0n,
+    changeSeqs: [],
+    txContinues: undefined,
   };
 }
 
@@ -914,6 +937,17 @@ export const BatchPayload: MessageFns<BatchPayload> = {
         throw new globalThis.Error("value provided for field message.afterSeq of type int64 too large");
       }
       writer.uint32(80).int64(message.afterSeq);
+    }
+    writer.uint32(90).fork();
+    for (const v of message.changeSeqs) {
+      if (BigInt.asIntN(64, v) !== v) {
+        throw new globalThis.Error("a value provided in array field changeSeqs of type int64 is too large");
+      }
+      writer.int64(v);
+    }
+    writer.join();
+    if (message.txContinues !== undefined) {
+      writer.uint32(96).bool(message.txContinues);
     }
     return writer;
   },
@@ -1005,6 +1039,32 @@ export const BatchPayload: MessageFns<BatchPayload> = {
           message.afterSeq = reader.int64() as bigint;
           continue;
         }
+        case 11: {
+          if (tag === 88) {
+            message.changeSeqs.push(reader.int64() as bigint);
+
+            continue;
+          }
+
+          if (tag === 90) {
+            const end2 = reader.uint32() + reader.pos;
+            while (reader.pos < end2) {
+              message.changeSeqs.push(reader.int64() as bigint);
+            }
+
+            continue;
+          }
+
+          break;
+        }
+        case 12: {
+          if (tag !== 96) {
+            break;
+          }
+
+          message.txContinues = reader.bool();
+          continue;
+        }
       }
       if ((tag & 7) === 4 || tag === 0) {
         break;
@@ -1052,6 +1112,16 @@ export const BatchPayload: MessageFns<BatchPayload> = {
         : isSet(object.after_seq)
         ? BigInt(object.after_seq)
         : 0n,
+      changeSeqs: globalThis.Array.isArray(object?.changeSeqs)
+        ? object.changeSeqs.map((e: any) => BigInt(e))
+        : globalThis.Array.isArray(object?.change_seqs)
+        ? object.change_seqs.map((e: any) => BigInt(e))
+        : [],
+      txContinues: isSet(object.txContinues)
+        ? globalThis.Boolean(object.txContinues)
+        : isSet(object.tx_continues)
+        ? globalThis.Boolean(object.tx_continues)
+        : undefined,
     };
   },
 
@@ -1087,6 +1157,12 @@ export const BatchPayload: MessageFns<BatchPayload> = {
     if (message.afterSeq !== 0n) {
       obj.afterSeq = message.afterSeq.toString();
     }
+    if (message.changeSeqs?.length) {
+      obj.changeSeqs = message.changeSeqs.map((e) => e.toString());
+    }
+    if (message.txContinues !== undefined) {
+      obj.txContinues = message.txContinues;
+    }
     return obj;
   },
 
@@ -1107,6 +1183,8 @@ export const BatchPayload: MessageFns<BatchPayload> = {
     message.groupId = object.groupId ?? "";
     message.primaryTerm = object.primaryTerm ?? 0n;
     message.afterSeq = object.afterSeq ?? 0n;
+    message.changeSeqs = object.changeSeqs?.map((e) => e) || [];
+    message.txContinues = object.txContinues ?? undefined;
     return message;
   },
 };
@@ -1282,7 +1360,15 @@ export const AckPayload: MessageFns<AckPayload> = {
 };
 
 function createBaseHello(): Hello {
-  return { nodeId: "", role: "", groupId: "", primaryTerm: 0n, protocolVersion: "", encrypted: false };
+  return {
+    nodeId: "",
+    role: "",
+    groupId: "",
+    primaryTerm: 0n,
+    protocolVersion: "",
+    encrypted: false,
+    multiplexing: undefined,
+  };
 }
 
 export const Hello: MessageFns<Hello> = {
@@ -1307,6 +1393,9 @@ export const Hello: MessageFns<Hello> = {
     }
     if (message.encrypted !== false) {
       writer.uint32(48).bool(message.encrypted);
+    }
+    if (message.multiplexing !== undefined) {
+      writer.uint32(56).bool(message.multiplexing);
     }
     return writer;
   },
@@ -1366,6 +1455,14 @@ export const Hello: MessageFns<Hello> = {
           message.encrypted = reader.bool();
           continue;
         }
+        case 7: {
+          if (tag !== 56) {
+            break;
+          }
+
+          message.multiplexing = reader.bool();
+          continue;
+        }
       }
       if ((tag & 7) === 4 || tag === 0) {
         break;
@@ -1399,6 +1496,7 @@ export const Hello: MessageFns<Hello> = {
         ? globalThis.String(object.protocol_version)
         : "",
       encrypted: isSet(object.encrypted) ? globalThis.Boolean(object.encrypted) : false,
+      multiplexing: isSet(object.multiplexing) ? globalThis.Boolean(object.multiplexing) : undefined,
     };
   },
 
@@ -1422,6 +1520,9 @@ export const Hello: MessageFns<Hello> = {
     if (message.encrypted !== false) {
       obj.encrypted = message.encrypted;
     }
+    if (message.multiplexing !== undefined) {
+      obj.multiplexing = message.multiplexing;
+    }
     return obj;
   },
 
@@ -1436,12 +1537,292 @@ export const Hello: MessageFns<Hello> = {
     message.primaryTerm = object.primaryTerm ?? 0n;
     message.protocolVersion = object.protocolVersion ?? "";
     message.encrypted = object.encrypted ?? false;
+    message.multiplexing = object.multiplexing ?? undefined;
+    return message;
+  },
+};
+
+function createBaseGroupOpen(): GroupOpen {
+  return { groupId: "", role: "", primaryTerm: 0n, protocolVersion: "", encrypted: false, openId: "" };
+}
+
+export const GroupOpen: MessageFns<GroupOpen> = {
+  encode(message: GroupOpen, writer: BinaryWriter = new BinaryWriter()): BinaryWriter {
+    if (message.groupId !== "") {
+      writer.uint32(10).string(message.groupId);
+    }
+    if (message.role !== "") {
+      writer.uint32(18).string(message.role);
+    }
+    if (message.primaryTerm !== 0n) {
+      if (BigInt.asIntN(64, message.primaryTerm) !== message.primaryTerm) {
+        throw new globalThis.Error("value provided for field message.primaryTerm of type int64 too large");
+      }
+      writer.uint32(24).int64(message.primaryTerm);
+    }
+    if (message.protocolVersion !== "") {
+      writer.uint32(34).string(message.protocolVersion);
+    }
+    if (message.encrypted !== false) {
+      writer.uint32(40).bool(message.encrypted);
+    }
+    if (message.openId !== "") {
+      writer.uint32(50).string(message.openId);
+    }
+    return writer;
+  },
+
+  decode(input: BinaryReader | Uint8Array, length?: number): GroupOpen {
+    const reader = input instanceof BinaryReader ? input : new BinaryReader(input);
+    const end = length === undefined ? reader.len : reader.pos + length;
+    const message = createBaseGroupOpen();
+    while (reader.pos < end) {
+      const tag = reader.uint32();
+      switch (tag >>> 3) {
+        case 1: {
+          if (tag !== 10) {
+            break;
+          }
+
+          message.groupId = reader.string();
+          continue;
+        }
+        case 2: {
+          if (tag !== 18) {
+            break;
+          }
+
+          message.role = reader.string();
+          continue;
+        }
+        case 3: {
+          if (tag !== 24) {
+            break;
+          }
+
+          message.primaryTerm = reader.int64() as bigint;
+          continue;
+        }
+        case 4: {
+          if (tag !== 34) {
+            break;
+          }
+
+          message.protocolVersion = reader.string();
+          continue;
+        }
+        case 5: {
+          if (tag !== 40) {
+            break;
+          }
+
+          message.encrypted = reader.bool();
+          continue;
+        }
+        case 6: {
+          if (tag !== 50) {
+            break;
+          }
+
+          message.openId = reader.string();
+          continue;
+        }
+      }
+      if ((tag & 7) === 4 || tag === 0) {
+        break;
+      }
+      reader.skip(tag & 7);
+    }
+    return message;
+  },
+
+  fromJSON(object: any): GroupOpen {
+    return {
+      groupId: isSet(object.groupId)
+        ? globalThis.String(object.groupId)
+        : isSet(object.group_id)
+        ? globalThis.String(object.group_id)
+        : "",
+      role: isSet(object.role) ? globalThis.String(object.role) : "",
+      primaryTerm: isSet(object.primaryTerm)
+        ? BigInt(object.primaryTerm)
+        : isSet(object.primary_term)
+        ? BigInt(object.primary_term)
+        : 0n,
+      protocolVersion: isSet(object.protocolVersion)
+        ? globalThis.String(object.protocolVersion)
+        : isSet(object.protocol_version)
+        ? globalThis.String(object.protocol_version)
+        : "",
+      encrypted: isSet(object.encrypted) ? globalThis.Boolean(object.encrypted) : false,
+      openId: isSet(object.openId)
+        ? globalThis.String(object.openId)
+        : isSet(object.open_id)
+        ? globalThis.String(object.open_id)
+        : "",
+    };
+  },
+
+  toJSON(message: GroupOpen): unknown {
+    const obj: any = {};
+    if (message.groupId !== "") {
+      obj.groupId = message.groupId;
+    }
+    if (message.role !== "") {
+      obj.role = message.role;
+    }
+    if (message.primaryTerm !== 0n) {
+      obj.primaryTerm = message.primaryTerm.toString();
+    }
+    if (message.protocolVersion !== "") {
+      obj.protocolVersion = message.protocolVersion;
+    }
+    if (message.encrypted !== false) {
+      obj.encrypted = message.encrypted;
+    }
+    if (message.openId !== "") {
+      obj.openId = message.openId;
+    }
+    return obj;
+  },
+
+  create<I extends Exact<DeepPartial<GroupOpen>, I>>(base?: I): GroupOpen {
+    return GroupOpen.fromPartial(base ?? ({} as any));
+  },
+  fromPartial<I extends Exact<DeepPartial<GroupOpen>, I>>(object: I): GroupOpen {
+    const message = createBaseGroupOpen();
+    message.groupId = object.groupId ?? "";
+    message.role = object.role ?? "";
+    message.primaryTerm = object.primaryTerm ?? 0n;
+    message.protocolVersion = object.protocolVersion ?? "";
+    message.encrypted = object.encrypted ?? false;
+    message.openId = object.openId ?? "";
+    return message;
+  },
+};
+
+function createBaseGroupClose(): GroupClose {
+  return { groupId: "", openId: "", errorCode: "", message: "" };
+}
+
+export const GroupClose: MessageFns<GroupClose> = {
+  encode(message: GroupClose, writer: BinaryWriter = new BinaryWriter()): BinaryWriter {
+    if (message.groupId !== "") {
+      writer.uint32(10).string(message.groupId);
+    }
+    if (message.openId !== "") {
+      writer.uint32(18).string(message.openId);
+    }
+    if (message.errorCode !== "") {
+      writer.uint32(26).string(message.errorCode);
+    }
+    if (message.message !== "") {
+      writer.uint32(34).string(message.message);
+    }
+    return writer;
+  },
+
+  decode(input: BinaryReader | Uint8Array, length?: number): GroupClose {
+    const reader = input instanceof BinaryReader ? input : new BinaryReader(input);
+    const end = length === undefined ? reader.len : reader.pos + length;
+    const message = createBaseGroupClose();
+    while (reader.pos < end) {
+      const tag = reader.uint32();
+      switch (tag >>> 3) {
+        case 1: {
+          if (tag !== 10) {
+            break;
+          }
+
+          message.groupId = reader.string();
+          continue;
+        }
+        case 2: {
+          if (tag !== 18) {
+            break;
+          }
+
+          message.openId = reader.string();
+          continue;
+        }
+        case 3: {
+          if (tag !== 26) {
+            break;
+          }
+
+          message.errorCode = reader.string();
+          continue;
+        }
+        case 4: {
+          if (tag !== 34) {
+            break;
+          }
+
+          message.message = reader.string();
+          continue;
+        }
+      }
+      if ((tag & 7) === 4 || tag === 0) {
+        break;
+      }
+      reader.skip(tag & 7);
+    }
+    return message;
+  },
+
+  fromJSON(object: any): GroupClose {
+    return {
+      groupId: isSet(object.groupId)
+        ? globalThis.String(object.groupId)
+        : isSet(object.group_id)
+        ? globalThis.String(object.group_id)
+        : "",
+      openId: isSet(object.openId)
+        ? globalThis.String(object.openId)
+        : isSet(object.open_id)
+        ? globalThis.String(object.open_id)
+        : "",
+      errorCode: isSet(object.errorCode)
+        ? globalThis.String(object.errorCode)
+        : isSet(object.error_code)
+        ? globalThis.String(object.error_code)
+        : "",
+      message: isSet(object.message) ? globalThis.String(object.message) : "",
+    };
+  },
+
+  toJSON(message: GroupClose): unknown {
+    const obj: any = {};
+    if (message.groupId !== "") {
+      obj.groupId = message.groupId;
+    }
+    if (message.openId !== "") {
+      obj.openId = message.openId;
+    }
+    if (message.errorCode !== "") {
+      obj.errorCode = message.errorCode;
+    }
+    if (message.message !== "") {
+      obj.message = message.message;
+    }
+    return obj;
+  },
+
+  create<I extends Exact<DeepPartial<GroupClose>, I>>(base?: I): GroupClose {
+    return GroupClose.fromPartial(base ?? ({} as any));
+  },
+  fromPartial<I extends Exact<DeepPartial<GroupClose>, I>>(object: I): GroupClose {
+    const message = createBaseGroupClose();
+    message.groupId = object.groupId ?? "";
+    message.openId = object.openId ?? "";
+    message.errorCode = object.errorCode ?? "";
+    message.message = object.message ?? "";
     return message;
   },
 };
 
 function createBaseReplicationMessage(): ReplicationMessage {
-  return { hello: undefined, batch: undefined, ack: undefined };
+  return { hello: undefined, batch: undefined, ack: undefined, groupOpen: undefined, groupClose: undefined };
 }
 
 export const ReplicationMessage: MessageFns<ReplicationMessage> = {
@@ -1454,6 +1835,12 @@ export const ReplicationMessage: MessageFns<ReplicationMessage> = {
     }
     if (message.ack !== undefined) {
       AckPayload.encode(message.ack, writer.uint32(26).fork()).join();
+    }
+    if (message.groupOpen !== undefined) {
+      GroupOpen.encode(message.groupOpen, writer.uint32(34).fork()).join();
+    }
+    if (message.groupClose !== undefined) {
+      GroupClose.encode(message.groupClose, writer.uint32(42).fork()).join();
     }
     return writer;
   },
@@ -1489,6 +1876,22 @@ export const ReplicationMessage: MessageFns<ReplicationMessage> = {
           message.ack = AckPayload.decode(reader, reader.uint32());
           continue;
         }
+        case 4: {
+          if (tag !== 34) {
+            break;
+          }
+
+          message.groupOpen = GroupOpen.decode(reader, reader.uint32());
+          continue;
+        }
+        case 5: {
+          if (tag !== 42) {
+            break;
+          }
+
+          message.groupClose = GroupClose.decode(reader, reader.uint32());
+          continue;
+        }
       }
       if ((tag & 7) === 4 || tag === 0) {
         break;
@@ -1503,6 +1906,16 @@ export const ReplicationMessage: MessageFns<ReplicationMessage> = {
       hello: isSet(object.hello) ? Hello.fromJSON(object.hello) : undefined,
       batch: isSet(object.batch) ? BatchPayload.fromJSON(object.batch) : undefined,
       ack: isSet(object.ack) ? AckPayload.fromJSON(object.ack) : undefined,
+      groupOpen: isSet(object.groupOpen)
+        ? GroupOpen.fromJSON(object.groupOpen)
+        : isSet(object.group_open)
+        ? GroupOpen.fromJSON(object.group_open)
+        : undefined,
+      groupClose: isSet(object.groupClose)
+        ? GroupClose.fromJSON(object.groupClose)
+        : isSet(object.group_close)
+        ? GroupClose.fromJSON(object.group_close)
+        : undefined,
     };
   },
 
@@ -1517,6 +1930,12 @@ export const ReplicationMessage: MessageFns<ReplicationMessage> = {
     if (message.ack !== undefined) {
       obj.ack = AckPayload.toJSON(message.ack);
     }
+    if (message.groupOpen !== undefined) {
+      obj.groupOpen = GroupOpen.toJSON(message.groupOpen);
+    }
+    if (message.groupClose !== undefined) {
+      obj.groupClose = GroupClose.toJSON(message.groupClose);
+    }
     return obj;
   },
 
@@ -1530,6 +1949,12 @@ export const ReplicationMessage: MessageFns<ReplicationMessage> = {
       ? BatchPayload.fromPartial(object.batch)
       : undefined;
     message.ack = (object.ack !== undefined && object.ack !== null) ? AckPayload.fromPartial(object.ack) : undefined;
+    message.groupOpen = (object.groupOpen !== undefined && object.groupOpen !== null)
+      ? GroupOpen.fromPartial(object.groupOpen)
+      : undefined;
+    message.groupClose = (object.groupClose !== undefined && object.groupClose !== null)
+      ? GroupClose.fromPartial(object.groupClose)
+      : undefined;
     return message;
   },
 };

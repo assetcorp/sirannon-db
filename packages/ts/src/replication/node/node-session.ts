@@ -1,0 +1,167 @@
+import type { ClusterRecords } from '../coordinator/cluster-records.js'
+import type { EtcdClusterCoordinator } from '../coordinator/etcd.js'
+import type { EtcdClusterStore } from '../coordinator/etcd-cluster-store.js'
+import type { CoordinatorWatchDisposer, RegisterNodeSessionInput, ReplicationGroupState } from '../coordinator/types.js'
+import { applyCoordinatorState, noteCoordinatorContact } from '../engine/coordinator-authority.js'
+import type { ReplicationEngine } from '../engine/engine.js'
+import { applyCoordinatorRestartRules } from '../engine/local-membership.js'
+import { beginRestartProof } from '../engine/restart-proof.js'
+import type { CoordinatorControllerConfig } from '../types.js'
+import { AuthorityReads } from './authority-reads.js'
+import { ClusterController } from './cluster-controller.js'
+
+interface AttachedGroup {
+  engine: ReplicationEngine
+  changed: (state: ReplicationGroupState) => void
+}
+
+/** Shares the machine's session, cluster watch, and authority reads among its groups. @internal */
+export class NodeSession {
+  readonly authority: AuthorityReads
+  readonly controller: ClusterController
+  records: ClusterRecords | null = null
+  lease: string | null = null
+  private readonly groups = new Map<string, AttachedGroup>()
+  private disposeWatch: CoordinatorWatchDisposer | undefined
+  private disposeContact: CoordinatorWatchDisposer | undefined
+  private timer: ReturnType<typeof setInterval> | undefined
+  private restoring: Promise<void> | null = null
+  private stopped = false
+
+  constructor(
+    readonly store: EtcdClusterStore,
+    readonly coordinator: EtcdClusterCoordinator,
+    private readonly registration: RegisterNodeSessionInput,
+    controller: CoordinatorControllerConfig,
+    private readonly report: (error: unknown) => void,
+    private readonly updatePeers: (sessions: ClusterRecords) => void,
+  ) {
+    this.authority = new AuthorityReads(store, registration.nodeId, () => this.lease)
+    this.controller = new ClusterController(
+      store,
+      coordinator,
+      controller.holderId ?? registration.nodeId,
+      registration.ttlMs,
+      controller,
+      report,
+    )
+  }
+
+  async start(interval: number): Promise<void> {
+    await this.register()
+    this.disposeWatch = await this.store.watch((view, id) => {
+      if (this.stopped) return
+      this.records = view
+      this.controller.changed(view, id)
+      if (id === undefined) {
+        this.updatePeers(view)
+        for (const [group, attached] of this.groups) this.refresh(group, attached, true)
+      } else {
+        const attached = this.groups.get(id)
+        if (attached) this.refresh(id, attached, false)
+      }
+      this.controller.tick()
+    })
+    this.timer = setInterval(() => {
+      if (!this.lease && !this.restoring && !this.records?.sessions.has(this.registration.nodeId)) {
+        this.restoring = this.register()
+          .catch(this.report)
+          .finally(() => {
+            this.restoring = null
+          })
+      }
+      if (this.lease) this.controller.tick()
+    }, interval)
+    this.timer.unref()
+  }
+
+  private async register(): Promise<void> {
+    const session = await this.coordinator.registerNodeSession(this.registration)
+    if (this.stopped) {
+      await this.coordinator.releaseLease(session.lease.id)
+      return
+    }
+    const id = session.lease.id
+    this.lease = id
+    this.disposeContact = this.coordinator.observeLease(
+      id,
+      () => {
+        if (this.lease !== id) return
+        for (const { engine } of this.groups.values()) noteCoordinatorContact(engine)
+      },
+      () => {
+        if (this.lease !== id) return
+        this.lease = null
+        for (const { engine } of this.groups.values()) {
+          engine.nodeSessionLeaseId = null
+          engine.coordinatorAuthority = false
+        }
+      },
+    )
+    for (const { engine } of this.groups.values()) {
+      engine.nodeSessionLeaseId = id
+      const group = engine.config.coordinator?.groupId
+      if (!group) continue
+      const state = await this.authority.read(group)
+      if (state) await beginRestartProof(engine, await applyCoordinatorRestartRules(engine, state))
+    }
+  }
+
+  project(state: ReplicationGroupState): ReplicationGroupState {
+    if (
+      !this.records ||
+      this.records.storeId !== state.storeId ||
+      (state.observedRevision ?? state.version) >= this.records.revision
+    )
+      return state
+    const latest = this.records.groups.get(state.groupId)
+    if (latest && latest.version >= state.version) return this.records.effective(latest)
+    return this.records.effective(state)
+  }
+
+  peerLease(engine: ReplicationEngine, peerId: string): string | undefined {
+    const lease = this.records?.sessions.get(peerId)?.lease.id
+    return lease && engine.config.transport.peers().get(peerId)?.sessionLeaseId === lease ? lease : undefined
+  }
+
+  listen(engine: ReplicationEngine, changed: AttachedGroup['changed']): () => void {
+    const id = engine.config.coordinator?.groupId
+    if (!id) throw new TypeError('An attached database needs a group ID')
+    engine.nodeSessionLeaseId = this.lease
+    const attached = { engine, changed }
+    this.groups.set(id, attached)
+    this.refresh(id, attached, true)
+    return () => {
+      this.groups.delete(id)
+    }
+  }
+
+  private refresh(id: string, { engine, changed }: AttachedGroup, sessionsChanged: boolean): void {
+    const view = this.records
+    if (!view) return
+    if (sessionsChanged) {
+      engine.liveNodeIds = [...view.sessions.keys()]
+      engine.memberAddresses.markStale()
+      for (const [peerId, lease] of engine.memberAddresses.sessionLeaseIds) {
+        if (view.sessions.get(peerId)?.lease.id !== lease) engine.peerTracker.forgetConnectionAcks(peerId)
+      }
+    }
+    engine.controllerState = this.controller.status
+    const group = view.groups.get(id)
+    if (group) changed(view.effective(group))
+    else if (engine.coordinatorState && view.revision >= engine.coordinatorState.version)
+      applyCoordinatorState(engine, null)
+  }
+
+  async stop(): Promise<void> {
+    this.stopped = true
+    clearInterval(this.timer)
+    await this.restoring
+    await this.disposeWatch?.()
+    await this.controller.stop()
+    await this.disposeContact?.()
+    const lease = this.lease
+    this.lease = null
+    if (lease) await this.coordinator.releaseLease(lease)
+  }
+}

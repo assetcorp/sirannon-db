@@ -54,7 +54,7 @@ const NO_SEQS: ReadonlySet<string> = new Set()
  * @internal
  */
 export async function assertTablesExist(conn: SQLiteConnection, changes: readonly ReplicationChange[]): Promise<void> {
-  if (changes.some(change => change.operation === 'ddl')) return
+  if (changes.some(change => change.operation === 'ddl' || change.operation === 'migration')) return
   const tables = new Set(changes.map(change => change.table))
   for (const table of tables) {
     if (!(await selectTableExists(conn, table))) {

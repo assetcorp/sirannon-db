@@ -217,6 +217,7 @@ export async function handleCoordinatorAckProgress(
       groupId: config.groupId,
       nodeId,
       sourceNodeId: engine.nodeId,
+      sessionLeaseId: engine.host?.peerLease(engine, nodeId),
       appliedSeq: ackedSeq,
       expectedPrimaryTerm: state.primaryTerm,
     })

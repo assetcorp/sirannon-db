@@ -135,6 +135,8 @@ export function toBatchPayload(batch: ReplicationBatch): BatchPayload {
     groupId: batch.groupId ?? '',
     primaryTerm: batch.primaryTerm ?? 0n,
     afterSeq: batch.afterSeq ?? 0n,
+    changeSeqs: batch.changeSeqs ?? [],
+    txContinues: batch.txContinues,
   }
 }
 
@@ -149,6 +151,8 @@ export function fromBatchPayload(payload: BatchPayload): ReplicationBatch {
       max: payload.hlcRange?.max ?? '',
     },
     changes: payload.changes.map(fromProtoChange),
+    ...(payload.changeSeqs?.length ? { changeSeqs: payload.changeSeqs } : {}),
+    ...(payload.txContinues ? { txContinues: true } : {}),
     checksum: payload.checksum,
     groupId: payload.groupId || undefined,
     primaryTerm: payload.primaryTerm === 0n ? undefined : payload.primaryTerm,

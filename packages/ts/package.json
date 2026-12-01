@@ -115,6 +115,10 @@
       "types": "./dist/replication/index.d.ts",
       "import": "./dist/replication/index.mjs"
     },
+    "./replication/node": {
+      "types": "./dist/replication/node.d.ts",
+      "import": "./dist/replication/node.mjs"
+    },
     "./replication/coordinator/etcd": {
       "types": "./dist/replication/coordinator/etcd.d.ts",
       "import": "./dist/replication/coordinator/etcd.mjs"

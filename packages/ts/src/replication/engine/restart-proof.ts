@@ -32,6 +32,7 @@ async function advanceOwnTerm(engine: ReplicationEngine, state: ReplicationGroup
     groupId: config.groupId,
     expectedPrimaryTerm: state.primaryTerm,
     nextPrimary: localPrimary(engine),
+    sessionLeaseId: engine.host?.lease ?? undefined,
   })
   if (!result.state) {
     throw new CoordinatorError(

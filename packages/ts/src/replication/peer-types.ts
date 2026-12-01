@@ -6,6 +6,8 @@ import type { WriteConcern } from '../core/query-types.js'
  * @public
  */
 export interface NodeInfo {
+  /** Identifies the session that opened this group on a shared connection. */
+  sessionLeaseId?: string
   /** Identifies the peer. */
   id: string
   /** Identifies the peer's replication group. */
@@ -108,6 +110,10 @@ export interface PeerState {
   nodeId: string
   /** Holds the highest change-log position among the peer's acknowledgements. */
   lastAckedSeq: bigint
+  /** Holds the highest position that the peer has staged inside its current open transaction. */
+  stagedSeq?: bigint
+  /** Records when the staged position last advanced. */
+  stagedAtMs?: number
   /** Holds the change-log position up to which this node sends batches to the peer. A timeout or a failed send moves it back. */
   lastSentSeq: bigint
   /** Holds the highest hybrid logical clock stamp in any batch that this node has applied from the peer, and an empty string until the first such batch. */

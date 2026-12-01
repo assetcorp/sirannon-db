@@ -297,7 +297,7 @@ export class DatabaseCdcController {
     this.feedSettling = settling
   }
 
-  private ensure(): { tracker: ChangeTracker; subscriptions: SubscriptionManager } {
+  ensure(): { tracker: ChangeTracker; subscriptions: SubscriptionManager } {
     const tracker = this.tracker ?? new ChangeTracker({ retention: this.deps.retention })
     const subscriptions = this.subscriptionManager ?? new SubscriptionManager(this.deps.onDispatched)
     this.tracker = tracker

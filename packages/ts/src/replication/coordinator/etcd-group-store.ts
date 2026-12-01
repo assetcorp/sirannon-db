@@ -214,11 +214,15 @@ export class EtcdGroupStore {
       updatedAtMs: Date.now(),
     }
     removeDisplacedPrimaryFromInSyncSet(next, current.currentPrimary?.nodeId, input.nextPrimary.nodeId)
+    if (input.sessionLeaseId && current.currentPrimary?.nodeId === input.nextPrimary.nodeId) {
+      next.inSyncSessionLeases = { ...current.inSyncSessionLeases, [input.nextPrimary.nodeId]: input.sessionLeaseId }
+      next.inSyncNodeIds = [...new Set([...next.inSyncNodeIds, input.nextPrimary.nodeId])]
+    }
     const nextRaw = serializeGroupState(recordInSyncMajority(next))
-    const result = await this.namespace
-      .if(key, 'Value', '==', currentRaw)
-      .then(this.namespace.put(key).value(nextRaw))
-      .commit()
+    const compare = this.namespace.if(key, 'Value', '==', currentRaw)
+    if (input.sessionLeaseId)
+      compare.and(nodeSessionKey(input.clusterId, input.nextPrimary.nodeId), 'Lease', '==', input.sessionLeaseId)
+    const result = await compare.then(this.namespace.put(key).value(nextRaw)).commit()
     if (result.succeeded) {
       return {
         advanced: true,
@@ -252,9 +256,14 @@ export class EtcdGroupStore {
     assertNonEmpty(input.sourceNodeId, 'sourceNodeId')
     assertNonNegativeSeq(input.appliedSeq, 'appliedSeq')
 
-    return this.updateGroupStateWithRetry(input.clusterId, input.groupId, state =>
-      nextAdmittedInSyncState(state, input, Date.now()),
-    )
+    return (
+      await this.transitionGroupState(
+        input.clusterId,
+        input.groupId,
+        state => nextAdmittedInSyncState(state, input, Date.now()),
+        input.sessionLeaseId ? { id: input.nodeId, lease: input.sessionLeaseId } : undefined,
+      )
+    ).state
   }
 
   async updateNodeMaintenance(input: UpdateNodeMaintenanceInput): Promise<ReplicationGroupState | null> {
@@ -326,6 +335,7 @@ export class EtcdGroupStore {
     clusterId: string,
     groupId: string,
     mutate: (state: ReplicationGroupState) => ReplicationGroupState,
+    session?: { id: string; lease: string },
   ): Promise<GroupTransitionResult> {
     const key = replicationGroupKey(clusterId, groupId)
     for (let attempt = 0; attempt < MAX_CAS_ATTEMPTS; attempt++) {
@@ -338,10 +348,9 @@ export class EtcdGroupStore {
       if (next === state) {
         return { changed: false, state: cloneReplicationGroupState(state) }
       }
-      const result = await this.namespace
-        .if(key, 'Value', '==', storedRaw)
-        .then(this.namespace.put(key).value(serializeGroupState(next)))
-        .commit()
+      const compare = this.namespace.if(key, 'Value', '==', storedRaw)
+      if (session) compare.and(nodeSessionKey(clusterId, session.id), 'Lease', '==', session.lease)
+      const result = await compare.then(this.namespace.put(key).value(serializeGroupState(next))).commit()
       if (result.succeeded) {
         return { changed: true, state: storedAt(next, result) }
       }

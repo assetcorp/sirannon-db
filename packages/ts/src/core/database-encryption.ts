@@ -2,6 +2,7 @@ import { DatabaseChangeFeeds } from './database-change-feeds.js'
 import type { OpenOptions, SQLiteConnection } from './driver/types.js'
 import type { EncryptionChange, EncryptionStatus } from './encryption/types.js'
 import type { FileConnectionHolder } from './file-connections.js'
+import type { ReplicatedWrites } from './replication-engines.js'
 
 /**
  * Gives an open database its encryption methods: the status of its key, and the key change that encrypts it, gives it
@@ -98,9 +99,51 @@ export class DatabaseEncryption extends DatabaseChangeFeeds {
    * @throws `ENCRYPTION_CHANGE_IN_PROGRESS` while a key change runs, and `DATABASE_CLOSED` on a closed database.
    * @internal
    */
-  registerReplicationEngine(): () => void {
+  registerReplicationEngine(writes?: ReplicatedWrites, pooled = false): () => void {
     this.ensureNotClosed()
-    return this.runtime.replicationEngines.register()
+    return this.runtime.replicationEngines.register(writes, pooled)
+  }
+
+  /** Admits this database's backups under its replication node's concurrency limit.
+   * @param limit - Schedules a backup when a slot is available.
+   * @param phase - The fraction of the interval before the first repeating backup.
+   * @internal
+   */
+  shareBackupLimit(limit: <T>(work: () => Promise<T>) => Promise<T>, phase: number): void {
+    this.runtime.backups.share(limit, phase)
+  }
+
+  /** Returns the database's change tracker for an attached replication group. @internal */
+  get replicationTracker() {
+    return this.runtime.cdc.ensure().tracker
+  }
+
+  /** Executes replication work on the registry writer under the database's write gate and lock.
+   * @param operation - The work that uses the writer while the lock is held.
+   * @returns The value that the work returns.
+   * @internal
+   */
+  withReplicationWriter<T>(operation: (writer: SQLiteConnection) => Promise<T>): Promise<T> {
+    const { writeGate, writerLock, pool } = this.runtime
+    return writeGate.run(() => writerLock.run(() => operation(pool.acquireWriter())))
+  }
+
+  /** Returns the registry migration callback that a primary applies when it takes authority. @internal */
+  get registryMigrations() {
+    return this.runtime.replicationEngines.deferred
+  }
+
+  /** Records the registry's migrations until an attached group can apply them as primary.
+   * @param apply - The registry's migration callback.
+   * @internal
+   */
+  deferRegistryMigrations(apply: () => Promise<void>): void {
+    this.runtime.replicationEngines.deferred = apply
+  }
+
+  /** Returns whether the registry may release this database's connections while keeping its group attached. @internal */
+  get keepsIdleGroup(): boolean {
+    return this.runtime.replicationEngines.pooled
   }
 
   /**

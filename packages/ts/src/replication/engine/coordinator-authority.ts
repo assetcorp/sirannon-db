@@ -14,6 +14,7 @@ import {
 import type { ConflictResolver, ReplicationStatus, TopologyRole } from '../types.js'
 import { DEFAULT_COORDINATOR_SESSION_TTL_MS } from './constants.js'
 import type { ReplicationEngine } from './engine.js'
+import { abortTransactionStream } from './transaction-stream.js'
 
 export function errorDetails(engine: ReplicationEngine, state: ReplicationGroupState | null): Record<string, unknown> {
   return {
@@ -60,10 +61,13 @@ export function effectiveTopologyRole(engine: ReplicationEngine): TopologyRole {
  * @returns True when the engine records a state that names another primary in a later term, and false otherwise.
  */
 export function applyCoordinatorState(engine: ReplicationEngine, next: ReplicationGroupState | null): boolean {
+  if (engine.host && next) next = engine.host.project(next)
   const previous = engine.coordinatorState
   const wasPrimary = previous ? hasCurrentPrimaryAuthorityFor(engine, previous) : engine.coordinatorAuthority
   noteCoordinatorContact(engine)
   if (isOlderGroupState(next, previous)) return false
+  if (next?.primaryTerm !== previous?.primaryTerm || next?.storeId !== previous?.storeId)
+    void abortTransactionStream(engine)
   engine.coordinatorState = next
   engine.coordinatorAuthority = next ? hasCurrentPrimaryAuthorityFor(engine, next) : false
   engine.peerTracker.recheckWaiters()
@@ -85,7 +89,12 @@ export function applyCoordinatorState(engine: ReplicationEngine, next: Replicati
  * @internal
  */
 export function isOlderGroupState(next: ReplicationGroupState | null, held: ReplicationGroupState | null): boolean {
-  return next !== null && held !== null && next.storeId === held.storeId && next.version < held.version
+  return (
+    next !== null &&
+    held !== null &&
+    next.storeId === held.storeId &&
+    (next.observedRevision ?? next.version) < (held.observedRevision ?? held.version)
+  )
 }
 
 /**
@@ -102,11 +111,14 @@ export async function refreshCoordinatorState(engine: ReplicationEngine): Promis
   const config = engine.config.coordinator
   if (!config) return null
   try {
-    const state = await config.coordinator.getReplicationGroupState(config.clusterId, config.groupId)
+    const state = engine.host
+      ? await engine.host.authority.read(config.groupId)
+      : await config.coordinator.getReplicationGroupState(config.clusterId, config.groupId)
     applyCoordinatorState(engine, state)
     return engine.coordinatorState
   } catch (err: unknown) {
     engine.coordinatorAuthority = false
+    if (err instanceof AuthorityError) throw err
     throw new CoordinatorError('Coordinator is unavailable while refreshing replication-group authority', {
       ...errorDetails(engine, engine.coordinatorState),
       cause: err instanceof Error ? err.message : String(err),
@@ -178,6 +190,8 @@ export async function canAcceptLocalWrite(engine: ReplicationEngine): Promise<bo
 }
 
 function assertEligiblePrimary(engine: ReplicationEngine, state: ReplicationGroupState): void {
+  if (engine.host && (!engine.host.lease || state.inSyncSessionLeases?.[engine.nodeId] !== engine.host.lease))
+    throw new AuthorityError('This primary has not proved its session', 'AUTHORITY_LOST')
   assertLocalCompatibility(engine, state)
   if (state.drainingNodeIds.includes(engine.nodeId)) {
     throw new NodeDrainingError('Node is draining and cannot accept writes', errorDetails(engine, state))

@@ -1,0 +1,177 @@
+import type { ClusterRecords } from '../coordinator/cluster-records.js'
+import { compatibilityAllowsPromotion } from '../coordinator/compatibility.js'
+import type { EtcdClusterCoordinator } from '../coordinator/etcd.js'
+import type { EtcdClusterStore } from '../coordinator/etcd-cluster-store.js'
+import {
+  isEligiblePromotionSession,
+  MIN_AUTOMATIC_FAILOVER_VOTERS,
+  SHARED_NODE_FEATURE_LEVEL,
+} from '../coordinator/group-rules.js'
+import type { CoordinatorWatchDisposer, ReplicationGroupState } from '../coordinator/types.js'
+import type { CoordinatorControllerConfig } from '../types.js'
+
+const PROMOTION_CONCURRENCY = 64
+const FULL_PASS_INTERVAL_MS = 60_000
+
+/** Elects one controller and checks the primary of every group in its cluster. @internal */
+export class ClusterController {
+  private lease: string | null = null
+  private observing: CoordinatorWatchDisposer | undefined
+  private bid: Promise<void> | null = null
+  private view: ClusterRecords | null = null
+  private readonly queued = new Set<string>()
+  private readonly working = new Set<string>()
+  private readonly seen = new Set<string>()
+  private heldSince = 0
+  private lastPass = 0
+  private listing: Promise<void> | null = null
+  private stopped = false
+  private graceTimer: ReturnType<typeof setTimeout> | null = null
+  readonly enabled: boolean
+
+  constructor(
+    private readonly store: EtcdClusterStore,
+    private readonly coordinator: EtcdClusterCoordinator,
+    private readonly holderId: string,
+    private readonly sessionTtlMs: number,
+    private readonly config: CoordinatorControllerConfig,
+    private readonly report: (error: unknown) => void,
+  ) {
+    this.enabled = config.enabled !== false
+  }
+
+  get status(): 'active' | 'standby' | 'disabled' {
+    return !this.enabled ? 'disabled' : this.lease ? 'active' : 'standby'
+  }
+
+  changed(records: ClusterRecords, groupId?: string): void {
+    this.view = records
+    if (!this.lease || this.stopped) return
+    if (records.controller?.id !== this.lease) return
+    for (const id of records.sessions.keys()) this.seen.add(id)
+    if (groupId !== undefined) this.queued.add(groupId)
+    else for (const id of records.groups.keys()) this.queued.add(id)
+    this.pump()
+  }
+
+  tick(): void {
+    if (this.stopped || !this.enabled || !this.view) return
+    if (this.lease) {
+      if (performance.now() - this.lastPass >= FULL_PASS_INTERVAL_MS) this.fullPass()
+    } else if (!this.view.controller && !this.bid) {
+      this.bid = this.acquire()
+        .catch(this.report)
+        .finally(() => {
+          this.bid = null
+        })
+    }
+  }
+
+  private async acquire(): Promise<void> {
+    const acquired = await this.coordinator.tryAcquireControllerLease({
+      clusterId: this.store.clusterId,
+      holderId: this.holderId,
+      ttlMs: this.config.leaseTtlMs ?? 10_000,
+    })
+    if (!acquired.acquired) return
+    if (this.stopped) {
+      await this.coordinator.releaseLease(acquired.lease.id)
+      return
+    }
+    this.lease = acquired.lease.id
+    this.seen.clear()
+    this.heldSince = performance.now()
+    this.observing = this.coordinator.observeLease(
+      this.lease,
+      () => {},
+      () => {
+        this.lease = null
+        this.queued.clear()
+      },
+    )
+    this.graceTimer = setTimeout(() => this.fullPass(), this.sessionTtlMs)
+    this.graceTimer.unref()
+    this.fullPass()
+  }
+
+  private fullPass(): void {
+    if (this.listing || !this.lease || this.stopped) return
+    this.lastPass = performance.now()
+    this.listing = this.store
+      .list()
+      .then(records => {
+        if (this.stopped || records.controller?.id !== this.lease) return
+        const latest = this.view
+        this.changed(
+          latest && latest.storeId === records.storeId && latest.revision > records.revision ? latest : records,
+        )
+      })
+      .catch(this.report)
+      .finally(() => {
+        this.listing = null
+      })
+  }
+
+  private pump(): void {
+    if (this.stopped || !this.lease || this.view?.controller?.id !== this.lease) return
+    for (const id of this.queued) {
+      if (this.working.size >= PROMOTION_CONCURRENCY) break
+      if (this.working.has(id)) continue
+      this.queued.delete(id)
+      const records = this.view
+      const group = records.groups.get(id)
+      if (
+        !group ||
+        group.featureLevel !== SHARED_NODE_FEATURE_LEVEL ||
+        group.votingDataBearingNodeIds.length < MIN_AUTOMATIC_FAILOVER_VOTERS
+      )
+        continue
+      const target = this.target(records, group)
+      if (!target) continue
+      this.working.add(id)
+      void this.store
+        .promote(records, group, target, this.lease)
+        .catch(this.report)
+        .finally(() => {
+          this.working.delete(id)
+          this.pump()
+        })
+    }
+  }
+
+  private target(records: ClusterRecords, group: ReplicationGroupState): string | undefined {
+    const primary = group.currentPrimary?.nodeId
+    const session = primary ? records.sessions.get(primary) : undefined
+    if (primary && !session && !this.seen.has(primary) && performance.now() - this.heldSince < this.sessionTtlMs) return
+    const eligible = (id: string) =>
+      !records.drains.has(id) && isEligiblePromotionSession(group, id, records.sessions.get(id) ?? null)
+    const voters = group.votingDataBearingNodeIds
+    let hash = 0
+    for (const ch of group.groupId) hash = (Math.imul(hash, 31) + ch.charCodeAt(0)) >>> 0
+    const preferred = voters[hash % voters.length]
+    if (
+      primary &&
+      session &&
+      !records.drains.has(primary) &&
+      !group.drainingNodeIds.includes(primary) &&
+      !group.repairingNodeIds.includes(primary) &&
+      !group.faultedNodeIds.includes(primary) &&
+      compatibilityAllowsPromotion(group.compatibility, session.compatibility)
+    ) {
+      return preferred !== primary && voters.every(eligible) ? preferred : undefined
+    }
+    return eligible(preferred) ? preferred : voters.find(eligible)
+  }
+
+  async stop(): Promise<void> {
+    this.stopped = true
+    this.queued.clear()
+    if (this.graceTimer) clearTimeout(this.graceTimer)
+    await this.bid
+    await this.observing?.()
+    const lease = this.lease
+    this.lease = null
+    if (lease) await this.coordinator.releaseLease(lease)
+    await this.listing
+  }
+}

@@ -73,7 +73,9 @@ export async function refreshMemberAddresses(engine: ReplicationEngine): Promise
         if (config.endpoint) clientEndpoints[nodeId] = config.endpoint
         continue
       }
-      const session = await config.coordinator.getLiveNodeSession(config.clusterId, nodeId)
+      const session = engine.host
+        ? engine.host.records?.sessions.get(nodeId)
+        : await config.coordinator.getLiveNodeSession(config.clusterId, nodeId)
       if (!session) {
         const lastKnown = addresses.replicationEndpoints.get(nodeId)
         if (lastKnown !== undefined) replicationEndpoints.set(nodeId, lastKnown)

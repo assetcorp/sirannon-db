@@ -60,7 +60,7 @@ export class Sirannon {
     this.lifecycleManager = options.lifecycle
       ? new LifecycleManager(options.lifecycle, {
           open: (id, path, opts) => this.open(id, path, opts),
-          close: id => this.close(id),
+          close: id => (this.dbs.get(id)?.keepsIdleGroup ? Promise.resolve() : this.close(id)),
           count: () => this.dbs.size + this.opening.size,
           has: id => this.dbs.has(id),
         })
@@ -122,7 +122,8 @@ export class Sirannon {
     }
 
     try {
-      await this.migrations.applyTo(db)
+      if (resolvedOptions?.replicated) db.deferRegistryMigrations(() => this.migrations.applyTo(db))
+      else await this.migrations.applyTo(db)
     } catch (err) {
       await db.close().catch(() => {})
       if (err instanceof SirannonError) throw err

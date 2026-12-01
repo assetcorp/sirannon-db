@@ -15,6 +15,7 @@ import { noteAssignedSeq } from './in-sync-lag.js'
 import { PrimarySchemaWrite, PrimaryTriggerGuards } from './primary-schema.js'
 import { ReplicationTransaction, type ReplicationTransactionHooks } from './replication-transaction.js'
 import { assertGroupReplaysSchemaChange, replicatedSchemaChangeOf } from './schema-statement.js'
+import { withTransaction } from './transaction-context.js'
 import { refreshTriggersAfterDdl } from './trigger-refresh.js'
 import { waitForWriteConcern } from './write-concern.js'
 
@@ -249,7 +250,7 @@ export class LocalExecutor {
         const replicationTx = new ReplicationTransaction(tx, hooks).withMeter(engine.database.observer.meter)
         let result: T
         try {
-          result = await fn(replicationTx)
+          result = await withTransaction(engine, tx, replicationTx, fn)
         } finally {
           replicationTx.end()
         }

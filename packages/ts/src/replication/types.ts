@@ -77,6 +77,8 @@ export interface Topology {
  * @public
  */
 export interface TransportConfig {
+  /** Sets the largest encoded change that this connection must carry. */
+  maxChangeBytes?: number
   /** Lists the addresses of the peers that this node dials. */
   endpoints?: string[]
   /** Sets the role that this node announces. The replication engine fills it in when it starts. */
@@ -219,6 +221,8 @@ export interface ReplicationConfig {
   defaultConflictResolver?: ConflictResolver
   /** Sets the most changes that one outgoing batch holds. */
   batchSize?: number
+  /** Sets the largest encoded change in bytes. Defaults to 64 MiB. */
+  maxChangeBytes?: number
   /** Sets how many milliseconds the sender loop waits between passes. */
   batchIntervalMs?: number
   /** Sets how many unacknowledged batches one peer can have before this node pauses sending to it. */

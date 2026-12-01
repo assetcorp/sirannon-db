@@ -1,12 +1,16 @@
+import { maxChangeBytes } from '../../core/sync/change-bytes.js'
 import { loadPersistedHlc } from '../../core/sync/hlc-store.js'
 import { selectMaxAppliedSourceSeqByNode, setForeignKeysEnabled } from '../../core/system-catalog/index.js'
 import { SyncError } from '../errors.js'
+import { snapshotPageRows } from '../log/snapshot-bytes.js'
 import { startCoordinatorMode, stopCoordinatorMode, stopCoordinatorTimers } from './coordinator-lifecycle.js'
 import { prepareCoordinatorRejoinIfNeeded } from './coordinator-membership.js'
 import type { ReplicationEngine } from './engine.js'
 import { refreshMemberAddresses } from './member-addresses.js'
+import { applyRegistryMigrations, databaseWrites } from './replicated-migrations.js'
 import { reportEngineError } from './report-error.js'
 import { loadTermHistory } from './term-history.js'
+import { abortTransactionStream } from './transaction-stream.js'
 import { wireTransportHandlers } from './transport-wiring.js'
 
 async function loadAppliedSeqs(engine: ReplicationEngine): Promise<void> {
@@ -40,15 +44,18 @@ const databaseRegistrations = new WeakMap<ReplicationEngine, () => void>()
 
 export async function startEngine(engine: ReplicationEngine): Promise<void> {
   if (engine.running) return
-  databaseRegistrations.set(engine, engine.database.registerReplicationEngine())
+  databaseRegistrations.set(engine, engine.database.registerReplicationEngine(databaseWrites(engine), !!engine.host))
   engine.running = true
   engine.history.active = false
   await startEngineSteps(engine)
   engine.history.active = true
+  await applyRegistryMigrations(engine)
 }
 
 async function startEngineSteps(engine: ReplicationEngine): Promise<void> {
   await engine.log.ensureReplicationTables()
+  for (const table of await engine.log.getTablesInFkOrder(engine.writerConn))
+    await snapshotPageRows(engine.writerConn, table, maxChangeBytes(engine.config.maxChangeBytes), engine.syncBatchSize)
   await recoverHlcFromDurableState(engine)
   engine.lastSentSeq = await engine.log.getLocalSeq()
   engine.lastLocalSeq = engine.lastSentSeq
@@ -66,6 +73,7 @@ async function startEngineSteps(engine: ReplicationEngine): Promise<void> {
     protocolVersion:
       engine.config.coordinator?.compatibility?.protocolVersion ?? engine.config.transportConfig?.protocolVersion,
     encrypted: engine.database.encryptedFile,
+    maxChangeBytes: engine.config.maxChangeBytes,
   }
   await engine.config.transport.connect(engine.nodeId, transportConfig)
   await refreshMemberAddresses(engine).catch((err: unknown) =>
@@ -149,6 +157,7 @@ export async function stopEngine(engine: ReplicationEngine): Promise<void> {
 }
 
 async function stopEngineSteps(engine: ReplicationEngine): Promise<void> {
+  await abortTransactionStream(engine)
   stopCoordinatorTimers(engine)
 
   engine.syncJoiner.stopTimers()

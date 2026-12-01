@@ -1,3 +1,15 @@
+import { BATCH_ENVELOPE_BYTES, maxChangeBytes } from '../../core/sync/change-bytes.js'
+
+/** Returns gRPC's send and receive limits for a replication connection.
+ * @param limit - The largest encoded change that the node admits.
+ * @returns Both gRPC message lengths, including the batch envelope.
+ * @internal
+ */
+export function grpcMessageLimits(limit?: number): Record<string, number> {
+  const size = maxChangeBytes(limit) + BATCH_ENVELOPE_BYTES
+  return { 'grpc.max_receive_message_length': size, 'grpc.max_send_message_length': size }
+}
+
 /**
  * Sets the address that the gRPC transport listens on and the certificates that it presents and trusts.
  *

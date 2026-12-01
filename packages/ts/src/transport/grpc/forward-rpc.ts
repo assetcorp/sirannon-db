@@ -7,17 +7,20 @@ import type { ForwardResponse as ProtoForwardResponse } from './generated/replic
 import type { ClientPeerEntry } from './peer-streams.js'
 
 export function forwardOverRpc(
-  entry: ClientPeerEntry,
+  entry: Pick<ClientPeerEntry, 'client'>,
   request: ForwardedTransaction,
   deadlineMs: number,
+  nodeId?: string,
 ): Promise<ForwardedTransactionResult> {
   const protoRequest = toForwardRequest(request)
+  const metadata = new Metadata()
+  if (nodeId) metadata.set('sirannon-node-id', nodeId)
   const deadline = new Date(Date.now() + deadlineMs)
 
   return new Promise<ForwardedTransactionResult>((resolve, reject) => {
     entry.client.forward(
       protoRequest,
-      new Metadata(),
+      metadata,
       { deadline },
       (err: ServiceError | null, response: ProtoForwardResponse | undefined) => {
         if (err) {
@@ -40,7 +43,10 @@ export function forwardOverRpc(
           requestId: response.requestId,
           results: response.results.map(r => ({
             changes: r.changes,
-            lastInsertRowId: Number(r.lastInsertRowId),
+            lastInsertRowId:
+              r.lastInsertRowId > BigInt(Number.MAX_SAFE_INTEGER) || r.lastInsertRowId < BigInt(Number.MIN_SAFE_INTEGER)
+                ? r.lastInsertRowId.toString()
+                : Number(r.lastInsertRowId),
           })),
           groupId: response.groupId || undefined,
           primaryTerm: response.primaryTerm === 0n ? undefined : response.primaryTerm,

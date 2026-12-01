@@ -1,4 +1,5 @@
 import { CoordinatorError } from '../errors.js'
+import { EtcdClusterStore } from './etcd-cluster-store.js'
 import { parseLeaseIdForEntry, parseNodeSession, type SerializedLease, serializeLease } from './etcd-codec.js'
 import {
   assertEtcdOptions,
@@ -288,6 +289,25 @@ export class EtcdClusterCoordinator implements ClusterCoordinator {
   async promoteEligibleReplica(input: PromoteEligibleReplicaInput): Promise<ReplicationGroupState> {
     const { groups } = await this.connect()
     return groups.promoteEligibleReplica(input)
+  }
+
+  /** Returns the store for a machine's replication groups.
+   * @param clusterId - The cluster that contains the groups.
+   * @returns The store for that cluster.
+   */
+  async clusterStore(clusterId: string): Promise<EtcdClusterStore> {
+    const { namespace } = await this.connect()
+    return new EtcdClusterStore(namespace, clusterId, this.watchers, this.onWatcherError)
+  }
+
+  /** Subscribes to keepalive replies and lease loss for a lease that this process holds. */
+  observeLease(id: string, contact: () => void, lost: () => void): CoordinatorWatchDisposer {
+    const entry = this.leases.get(id)
+    if (!entry) throw new CoordinatorError('The coordinator has lost the lease')
+    entry.lease.on('keepaliveSucceeded', contact).on('lost', lost)
+    return () => {
+      entry.lease.off('keepaliveSucceeded', contact).off('lost', lost)
+    }
   }
 
   /** Stops every watch, revokes every lease that this coordinator granted, and closes the etcd client. */

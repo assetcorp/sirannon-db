@@ -78,7 +78,7 @@ export function selectNodeChangesAfterSeqSql(tableName: string): string {
  * @internal
  */
 export function selectOutboundChangesSql(tableName: string, excludeDdl: boolean): string {
-  const ddlFilter = excludeDdl ? "AND operation != 'DDL'" : ''
+  const ddlFilter = excludeDdl ? "AND operation NOT IN ('DDL', 'MIGRATION')" : ''
   return `SELECT ${CHANGE_LOG_COLUMNS} FROM "${tableName}"
           WHERE seq > ? AND node_id = ? ${ddlFilter}
           ORDER BY seq ASC LIMIT ?`
@@ -101,7 +101,7 @@ export async function selectCountOutboundChanges(
   nodeId: string,
 ): Promise<number> {
   const stmt = await conn.prepare(
-    `SELECT COUNT(*) AS pending FROM "${tableName}" WHERE seq > ? AND node_id = ? AND operation != 'DDL'`,
+    `SELECT COUNT(*) AS pending FROM "${tableName}" WHERE seq > ? AND node_id = ? AND operation NOT IN ('DDL', 'MIGRATION')`,
   )
   const row = (await stmt.get(afterSeq.toString(), nodeId)) as { pending: number | bigint }
   return Number(row.pending)
@@ -126,6 +126,25 @@ export async function insertDdlChange(
      VALUES ('${DDL_CHANGE_ROW_TABLE}', 'DDL', '', ?, ?, ?, ?)`,
   )
   await stmt.run(JSON.stringify({ ddlStatement: entry.ddlStatement }), entry.nodeId, entry.txId, entry.hlc)
+}
+
+/** Records an applied or reverted migration in its replication transaction.
+ * @param conn - The writer inside the transaction.
+ * @param tableName - The change log.
+ * @param history - The migration version, name, checksum, and direction.
+ * @param stamp - The node, transaction, and clock reading.
+ * @internal
+ */
+export async function insertMigrationChange(
+  conn: SQLiteConnection,
+  tableName: string,
+  history: Record<string, unknown>,
+  stamp: { nodeId: string; txId: string; hlc: string },
+): Promise<void> {
+  const stmt = await conn.prepare(
+    `INSERT INTO "${tableName}" (table_name,operation,row_id,new_data,node_id,tx_id,hlc) VALUES ('__migration__','MIGRATION','',?,?,?,?)`,
+  )
+  await stmt.run(JSON.stringify(history), stamp.nodeId, stamp.txId, stamp.hlc)
 }
 
 /**

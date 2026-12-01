@@ -1,6 +1,8 @@
 import { createHash } from 'node:crypto'
 import type { SQLiteConnection } from '../../core/driver/types.js'
+import { maxChangeBytes } from '../../core/sync/change-bytes.js'
 import { SyncError } from '../errors.js'
+import { snapshotPageRows } from '../log/snapshot-bytes.js'
 import { canonicaliseForChecksum } from '../log.js'
 import type { SyncAck, SyncBatch, SyncRequest, SyncTableManifest } from '../types.js'
 import { IDENTIFIER_RE } from './constants.js'
@@ -8,6 +10,7 @@ import { encryptionRequired, refusePlaintextPeer, withholdsDataFrom } from './en
 import type { ReplicationEngine } from './engine.js'
 import type { ActiveSyncSession, SyncAckWaiter } from './internal-types.js'
 import { groupReplaysSchemaObjects } from './schema-statement.js'
+import { schemaPageChecksum, snapshotMigrations } from './sync-migrations.js'
 import { advanceStreamDigest } from './sync-verification.js'
 import { answerSyncFromHistory, ensurePrimaryTermStart, selectCopyHistoryPoint } from './term-history.js'
 
@@ -268,13 +271,15 @@ export class SyncServer {
     const engine = this.engine
     const schemaDdl = await engine.log.dumpSchema(session.readConn)
     if (groupReplaysSchemaObjects(engine)) schemaDdl.push(...(await engine.log.dumpViewsAndTriggers(session.readConn)))
-    const schemaChecksum = createHash('sha256').update(canonicaliseForChecksum(schemaDdl)).digest('hex')
+    const history =
+      (engine.coordinatorState?.featureLevel ?? 0) >= 4 ? await snapshotMigrations(session.readConn) : undefined
+    const schemaChecksum = schemaPageChecksum(schemaDdl, history)
 
     const schemaAck = await this.sendSyncBatchAndWaitForAck(session.joinerNodeId, {
       requestId: session.requestId,
       table: '__schema__',
       batchIndex: 0,
-      rows: [],
+      rows: history ?? [],
       schema: schemaDdl,
       checksum: schemaChecksum,
       isLastBatchForTable: true,
@@ -293,7 +298,12 @@ export class SyncServer {
       for await (const { rows, checksum, isLast } of engine.log.dumpTableOnConnection(
         session.readConn,
         table,
-        engine.syncBatchSize,
+        await snapshotPageRows(
+          session.readConn,
+          table,
+          maxChangeBytes(engine.config.maxChangeBytes),
+          engine.syncBatchSize,
+        ),
       )) {
         if (session.aborted) return
 

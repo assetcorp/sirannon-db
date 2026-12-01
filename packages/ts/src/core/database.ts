@@ -8,6 +8,7 @@ import type { HookDispose } from './hooks/types.js'
 import { openLiveQuery } from './live/database-live.js'
 import type { LiveQuery, LiveQueryOptions } from './live/types.js'
 import type { Migration, MigrationResult, RollbackResult } from './migrations/types.js'
+import { ReplicationError } from './sync/errors.js'
 import type { ApplyResult, ConflictResolver, ReplicationBatch } from './sync/types.js'
 import type { AppliedMigrationRow } from './system-catalog/index.js'
 import type { Transaction } from './transaction.js'
@@ -126,7 +127,7 @@ export class Database extends DatabaseColumnQueries {
    */
   async execute(sql: string, params?: Params, options?: QueryOptions): Promise<ExecuteResult> {
     this.ensureWritable()
-    return this.runtime.writes.execute(sql, params, options)
+    return (this.runtime.replicationEngines.writes ?? this.runtime.writes).execute(sql, params, options)
   }
 
   /**
@@ -139,7 +140,7 @@ export class Database extends DatabaseColumnQueries {
    */
   async executeBatch(sql: string, paramsBatch: Params[], options?: QueryOptions): Promise<ExecuteResult[]> {
     this.ensureWritable()
-    return this.runtime.writes.executeBatch(sql, paramsBatch, options)
+    return (this.runtime.replicationEngines.writes ?? this.runtime.writes).executeBatch(sql, paramsBatch, options)
   }
 
   /**
@@ -168,6 +169,11 @@ export class Database extends DatabaseColumnQueries {
    */
   async bulkLoad(sql: string, paramsBatch: Params[], options?: BulkLoadOptions): Promise<BulkLoadResult> {
     this.ensureWritable()
+    if (this.runtime.replicationEngines.writes)
+      throw new ReplicationError(
+        'Replicated databases accept bulk writes through executeBatch',
+        'BULK_LOAD_UNSUPPORTED',
+      )
     return this.runtime.writes.bulkLoad(sql, paramsBatch, options)
   }
 
@@ -192,7 +198,7 @@ export class Database extends DatabaseColumnQueries {
   ): Promise<ExecuteResult[]> {
     this.ensureWritable()
     if (statements.length === 0) return []
-    return this.runtime.writes.executeTransaction(statements, options)
+    return (this.runtime.replicationEngines.writes ?? this.runtime.writes).executeTransaction(statements, options)
   }
 
   /**
@@ -227,7 +233,7 @@ export class Database extends DatabaseColumnQueries {
    */
   async transaction<T>(fn: (tx: Transaction) => Promise<T>, options?: QueryOptions): Promise<T> {
     this.ensureWritable()
-    return this.runtime.writes.transaction(fn, options)
+    return (this.runtime.replicationEngines.writes ?? this.runtime.writes).transaction(fn, options)
   }
 
   /**
@@ -306,7 +312,7 @@ export class Database extends DatabaseColumnQueries {
   async migrate(migrations: Migration[]): Promise<MigrationResult> {
     this.ensureWritable()
     this.ensureWriterCanWait()
-    return this.runtime.migrations.migrate(migrations)
+    return (this.runtime.replicationEngines.writes ?? this.runtime.migrations).migrate(migrations)
   }
 
   /**
@@ -331,7 +337,7 @@ export class Database extends DatabaseColumnQueries {
   async rollback(migrations: Migration[], version?: number): Promise<RollbackResult> {
     this.ensureWritable()
     this.ensureWriterCanWait()
-    return this.runtime.migrations.rollback(migrations, version)
+    return (this.runtime.replicationEngines.writes ?? this.runtime.migrations).rollback(migrations, version)
   }
 
   /**

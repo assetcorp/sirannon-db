@@ -9,6 +9,7 @@ import type { ReplicationEngine } from './engine.js'
 import { handleHistoryAnswer, handleHistoryCopyBatch, recordCopiedHistory } from './history-anchor.js'
 import { isLocalNodeMember, markRepairingBeforeCopy } from './local-membership.js'
 import { reportEngineError } from './report-error.js'
+import { restoreSnapshotMigrations, schemaPageChecksum } from './sync-migrations.js'
 import { reportSnapshotPosition, SyncRecovery } from './sync-recovery.js'
 import { applySyncSchema, createSyncedTriggers } from './sync-schema.js'
 import { advanceStreamDigest, copiedTables, copyMatchesManifests } from './sync-verification.js'
@@ -142,7 +143,11 @@ export class SyncJoiner {
           engine.syncState.totalTables = batch.totalTables
         }
         if (batch.schema) {
+          const history = (engine.coordinatorState?.featureLevel ?? 0) >= 4 ? batch.rows : undefined
+          if (schemaPageChecksum(batch.schema, history) !== batch.checksum)
+            throw new SyncError('The schema snapshot checksum does not match')
           this.heldTriggers = await applySyncSchema(engine, batch.schema)
+          if (history) await restoreSnapshotMigrations(engine.writerConn, history)
         }
 
         await this.sendSyncAck(fromPeerId, {

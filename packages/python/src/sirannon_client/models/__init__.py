@@ -713,7 +713,7 @@ class ClusterStatusResponse(ApiModel):
     """The primary that this node reports as current, or null when the node reports none."""
     read_endpoints: list[ClusterReadEndpointInfo] | None = Field(default=None, alias="readEndpoints")
     """Every node that a client can read from, with the read concerns that each one meets."""
-    health: Annotated[Literal["degraded", "failing_over", "unavailable", "repairing", "syncing", "healthy"], OPEN_ENUM]
+    health: Annotated[Literal["healthy", "degraded", "failing_over", "repairing", "syncing", "unavailable"], OPEN_ENUM]
     """What this node can do now."""
     health_reason: Annotated[
         Literal[
@@ -1055,10 +1055,36 @@ class QueryResponse(ApiModel):
     """
 
 
+class ReplicationNodeStatusGroups(ApiModel):
+    """Counts the attached groups in each health state."""
+
+    healthy: int | float
+    degraded: int | float
+    failing_over: int | float
+    repairing: int | float
+    syncing: int | float
+    unavailable: int | float
+
+
+class ReplicationNodeStatus(ApiModel):
+    """Reports the machine's coordinator session and the health of its attached groups."""
+
+    node_id: str = Field(alias="nodeId")
+    """Identifies the machine in the coordinator cluster."""
+    connected: bool
+    """Reports whether this process holds the machine's session lease."""
+    controller: Annotated[Literal["active", "standby", "disabled", "lost"], OPEN_ENUM]
+    """Reports whether this node holds the cluster controller lease or is waiting for it."""
+    incompatible_controller: bool = Field(alias="incompatibleController")
+    """Reports whether the controller lease holder supports a feature level below 4."""
+    groups: ReplicationNodeStatusGroups
+    """Counts the attached groups in each health state."""
+
+
 class ReplicationReadinessController(ApiModel):
     """The state of this node's failover controller."""
 
-    state: Annotated[Literal["disabled", "standby", "active", "lost"], OPEN_ENUM]
+    state: Annotated[Literal["active", "standby", "disabled", "lost"], OPEN_ENUM]
     """Whether the controller is off, waiting, leading the group, or has lost its lease."""
 
 
@@ -1126,7 +1152,8 @@ class ReplicationReadiness(ApiModel):
 class ReadinessResponse(ApiModel):
     """The body of `GET /health/ready`, with whether the node can serve reads and writes."""
 
-    status: Annotated[Literal["ok", "degraded", "failing_over", "unavailable", "repairing", "syncing"], OPEN_ENUM]
+    replication_node: ReplicationNodeStatus | None = Field(default=None, alias="replicationNode")
+    status: Annotated[Literal["ok", "degraded", "failing_over", "repairing", "syncing", "unavailable"], OPEN_ENUM]
     """What the node can do now: `ok` when it is healthy, `degraded` when a database has closed,
     and the replication health state otherwise.
     """
@@ -1688,6 +1715,8 @@ __all__ = [
     "ReadConcern",
     "ReadConcernLevel",
     "ReadinessResponse",
+    "ReplicationNodeStatus",
+    "ReplicationNodeStatusGroups",
     "ReplicationReadiness",
     "ReplicationReadinessController",
     "ReplicationReadinessCoordinator",

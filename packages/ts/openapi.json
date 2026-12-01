@@ -2090,12 +2090,12 @@
           "health": {
             "type": "string",
             "enum": [
+              "healthy",
               "degraded",
               "failing_over",
-              "unavailable",
               "repairing",
               "syncing",
-              "healthy"
+              "unavailable"
             ],
             "description": "What this node can do now."
           },
@@ -2758,15 +2758,18 @@
       "ReadinessResponse": {
         "type": "object",
         "properties": {
+          "replicationNode": {
+            "$ref": "#/components/schemas/ReplicationNodeStatus"
+          },
           "status": {
             "type": "string",
             "enum": [
               "ok",
               "degraded",
               "failing_over",
-              "unavailable",
               "repairing",
-              "syncing"
+              "syncing",
+              "unavailable"
             ],
             "description": "What the node can do now: `ok` when it is healthy, `degraded` when a database has closed, and the replication health state otherwise."
           },
@@ -2787,6 +2790,73 @@
           "databases"
         ],
         "description": "The body of `GET /health/ready`, with whether the node can serve reads and writes."
+      },
+      "ReplicationNodeStatus": {
+        "type": "object",
+        "properties": {
+          "nodeId": {
+            "type": "string",
+            "description": "Identifies the machine in the coordinator cluster."
+          },
+          "connected": {
+            "type": "boolean",
+            "description": "Reports whether this process holds the machine's session lease."
+          },
+          "controller": {
+            "type": "string",
+            "enum": [
+              "active",
+              "standby",
+              "disabled",
+              "lost"
+            ],
+            "description": "Reports whether this node holds the cluster controller lease or is waiting for it."
+          },
+          "incompatibleController": {
+            "type": "boolean",
+            "description": "Reports whether the controller lease holder supports a feature level below 4."
+          },
+          "groups": {
+            "type": "object",
+            "properties": {
+              "healthy": {
+                "type": "number"
+              },
+              "degraded": {
+                "type": "number"
+              },
+              "failing_over": {
+                "type": "number"
+              },
+              "repairing": {
+                "type": "number"
+              },
+              "syncing": {
+                "type": "number"
+              },
+              "unavailable": {
+                "type": "number"
+              }
+            },
+            "required": [
+              "healthy",
+              "degraded",
+              "failing_over",
+              "repairing",
+              "syncing",
+              "unavailable"
+            ],
+            "description": "Counts the attached groups in each health state."
+          }
+        },
+        "required": [
+          "nodeId",
+          "connected",
+          "controller",
+          "incompatibleController",
+          "groups"
+        ],
+        "description": "Reports the machine's coordinator session and the health of its attached groups."
       },
       "ReplicationReadiness": {
         "type": "object",
@@ -2843,9 +2913,9 @@
               "state": {
                 "type": "string",
                 "enum": [
-                  "disabled",
-                  "standby",
                   "active",
+                  "standby",
+                  "disabled",
                   "lost"
                 ],
                 "description": "Whether the controller is off, waiting, leading the group, or has lost its lease."

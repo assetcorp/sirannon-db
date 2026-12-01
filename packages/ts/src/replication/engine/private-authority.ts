@@ -1,24 +1,18 @@
 import type { ReplicationGroupState } from '../coordinator/types.js'
-import { AuthorityReads } from '../node/authority-reads.js'
+import { AuthorityError } from '../errors.js'
 import type { CoordinatorModeConfig } from '../types.js'
 import type { ReplicationEngine } from './engine.js'
 
-const privateReads = new WeakMap<ReplicationEngine, AuthorityReads>()
-
-export function readPrivateGroup(
+export async function readPrivateGroup(
   engine: ReplicationEngine,
   config: CoordinatorModeConfig,
 ): Promise<ReplicationGroupState | null> {
-  let reads = privateReads.get(engine)
-  if (!reads) {
-    const read = config.coordinator.getGroupForSession?.bind(config.coordinator)
-    if (!read) return config.coordinator.getReplicationGroupState(config.clusterId, config.groupId)
-    reads = new AuthorityReads(
-      { readAuthority: async ([id], node, lease) => new Map([[id, await read(config.clusterId, id, node, lease)]]) },
-      engine.nodeId,
-      () => engine.nodeSessionLeaseId,
-    )
-    privateReads.set(engine, reads)
-  }
-  return reads.read(config.groupId)
+  const { coordinator, clusterId, groupId } = config
+  if (!coordinator.getGroupForSession) return coordinator.getReplicationGroupState(clusterId, groupId)
+  const lease = engine.nodeSessionLeaseId
+  if (!lease) throw new AuthorityError('This node has no live session', 'AUTHORITY_LOST')
+  const state = await coordinator.getGroupForSession(clusterId, groupId, engine.nodeId, lease)
+  if (engine.nodeSessionLeaseId !== lease)
+    throw new AuthorityError('The node session changed during an authority read', 'AUTHORITY_LOST')
+  return state
 }

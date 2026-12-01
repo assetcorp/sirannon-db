@@ -191,7 +191,7 @@ export class BackupCycle {
    * that the turn recorded.
    */
   private runTurn<T>(op: () => Promise<T>): Promise<T> {
-    return this.turns.run(async () => {
+    return this.turns.run<T>(async () => {
       this.busy = true
       this.captured = false
       this.sendRefused = false

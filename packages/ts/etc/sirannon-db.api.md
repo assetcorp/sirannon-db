@@ -739,7 +739,7 @@ export interface DatabaseFileSystem {
 export class DatabaseLifecycle {
     protected constructor(id: string, path: string, runtime: DatabaseRuntime, options?: DatabaseOptions);
     // @internal
-    addCloseListener(fn: () => void | Promise<void>): void;
+    addCloseListener(fn: () => void | Promise<void>): () => void;
     // @internal
     readonly changeRetention: ChangeRetentionOptions;
     close(): Promise<void>;
@@ -979,6 +979,8 @@ export function isSynchronousLevel(value: unknown): value is SynchronousLevel;
 
 // @internal
 export interface LifecycleCallbacks {
+    // (undocumented)
+    canEvict?: (id: string) => boolean;
     // (undocumented)
     close: (id: string) => Promise<void>;
     // (undocumented)

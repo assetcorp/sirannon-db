@@ -14,7 +14,7 @@ import { dumpSchema, tablesInFkOrder } from '../core/sync/schema-dump.js'
 import {
   selectAppliedMigrations,
   selectCountTableRows,
-  selectMaxChangeSeq,
+  selectMaxAssignedChangeSeq,
   selectTableExists,
 } from '../core/system-catalog/index.js'
 import type { ResponseAbort } from './http-common.js'
@@ -51,7 +51,7 @@ async function resolveSnapshotDatabase(
 
 async function changeLogStartSeq(conn: SQLiteConnection): Promise<bigint> {
   if (!(await selectTableExists(conn, CHANGES_TABLE))) return 0n
-  return selectMaxChangeSeq(conn)
+  return selectMaxAssignedChangeSeq(conn)
 }
 
 async function refuseUngrantedTables(

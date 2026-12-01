@@ -12,6 +12,8 @@ onlyBuiltDependencies:
   - protobufjs
 
 minimumReleaseAge: 5760
+minimumReleaseAgeExclude:
+  - cross-spawn@7.1.2
 
 overrides:
   '@expo/fingerprint>minimatch@10': 11.0.8

@@ -1,3 +1,18 @@
+## 0.4.10 (2026-12-01)
+
+### 🩹 Fixes
+
+- **deps:** update vulnerable dependencies and group security updates ([97051b5](https://github.com/assetcorp/sirannon-db/commit/97051b5))
+- **deps:** preserve browser types and failover startup checks ([112b239](https://github.com/assetcorp/sirannon-db/commit/112b239))
+- **examples:** use the router that TanStack Start provides ([417fc7e](https://github.com/assetcorp/sirannon-db/commit/417fc7e))
+- **server:** close change feeds when their database closes ([aa13759](https://github.com/assetcorp/sirannon-db/commit/aa13759))
+- **server:** drain write replies when a close hook starts shutdown ([e199ac0](https://github.com/assetcorp/sirannon-db/commit/e199ac0))
+- **server:** let the transport flush before closing the app ([5ecdfce](https://github.com/assetcorp/sirannon-db/commit/5ecdfce))
+
+### ❤️ Thank You
+
+- assetcorp @assetcorp
+
 ## 0.4.9 (2026-11-29)
 
 ### 🩹 Fixes

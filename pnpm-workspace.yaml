@@ -16,6 +16,7 @@ minimumReleaseAge: 5760
 overrides:
   '@expo/fingerprint>minimatch@10': 11.0.8
   '@microsoft/api-extractor>minimatch@10': 11.0.8
+  'tsup@8.5.1>esbuild': 0.27.2
 
 hoistPattern:
   - '*'

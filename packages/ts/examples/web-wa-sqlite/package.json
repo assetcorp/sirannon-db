@@ -40,7 +40,7 @@
     "@types/react-dom": "19.2.3",
     "@vitejs/plugin-react": "6.0.2",
     "concurrently": "9.2.5",
-    "tsx": "4.22.0",
+    "tsx": "4.22.3",
     "typescript": "5.9.3",
     "vite": "8.1.6"
   }

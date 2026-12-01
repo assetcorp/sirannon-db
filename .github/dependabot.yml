@@ -85,7 +85,9 @@ updates:
       prefix: "deps"
 
   - package-ecosystem: "github-actions"
-    directory: "/"
+    directories:
+      - "/"
+      - "/.github/actions/native-binary"
     schedule:
       interval: "monthly"
     cooldown:

@@ -210,7 +210,51 @@ describe('databases on a shared replication node', () => {
       await coordinator.close()
     }
   })
-  it('moves an existing private group without losing an acknowledged write', async () => {
+  it('refuses a move until every destination member supports it and keeps earlier session bindings', async () => {
+    const coordinator = coordinators[0]
+    const source = 'archive'
+    const destination = 'warehouse'
+    const groupId = 'purchase-orders'
+    const pending = 'inventory-storage'
+    const register = (clusterId: string, nodeId: string, featureLevel: number) =>
+      coordinator.registerNodeSession({ clusterId, nodeId, ttlMs: 10000, featureLevel })
+    const old = await register(source, ids[0], 4)
+    const group = await coordinator.setReplicationGroupState({
+      clusterId: source,
+      groupId,
+      featureLevel: 4,
+      votingDataBearingNodeIds: [ids[0]],
+      pendingVoterNodeIds: [pending],
+      currentPrimary: { nodeId: ids[0] },
+      primaryTerm: 8n,
+      durabilityPointSeq: 13n,
+      inSyncNodeIds: [ids[0]],
+      inSyncSessionLeases: { [ids[0]]: old.lease.id },
+    })
+    try {
+      await coordinator.deregisterNodeSession(source, ids[0])
+      expect(await nodes[0].moveGroup(source, groupId)).toBe(false)
+      await register(destination, pending, 3)
+      expect(await nodes[0].moveGroup(source, groupId)).toBe(false)
+      expect(await coordinator.getReplicationGroupState(source, groupId)).toEqual(group)
+      expect(await coordinator.getReplicationGroupState(destination, groupId)).toBeNull()
+      await register(destination, pending, 4)
+      expect(await nodes[0].moveGroup(source, groupId)).toBe(true)
+      expect(await coordinator.getReplicationGroupState(destination, groupId)).toMatchObject({
+        primaryTerm: 8n,
+        durabilityPointSeq: 13n,
+        inSyncNodeIds: [ids[0]],
+        inSyncSessionLeases: { [ids[0]]: old.lease.id },
+        inSyncMajorityTerm: 8n,
+      })
+      const live = await coordinator.getLiveNodeSession(destination, ids[0])
+      expect(live?.lease.id).toBeTruthy()
+      expect(live?.lease.id).not.toBe(old.lease.id)
+    } finally {
+      await coordinator.deregisterNodeSession(destination, pending)
+    }
+  })
+  it('fences an outstanding majority write while moving a private group and preserves its acknowledged rows', async () => {
     const id = 'invoices'
     const source = 'billing'
     const ports = await allocatePorts(3)
@@ -255,8 +299,32 @@ describe('databases on a shared replication node', () => {
         () => ids.every((_, i) => rows(i, id, 'SELECT id FROM invoices').length === 1),
         'Every old copy must contain the receipt',
       )
-      await Promise.all(engines.map(engine => engine.stop()))
+      await Promise.all(engines.slice(1).map(engine => engine.stop()))
+      const pending = engines[0].execute('INSERT INTO invoices VALUES (99, 50)', undefined, write).then(
+        () => 'acknowledged',
+        (error: Error & { code?: string }) => error.code,
+      )
+      await until(
+        () => rows(0, id, 'SELECT id FROM invoices WHERE id = 99').length === 1,
+        'The primary must have committed the outstanding write locally',
+      )
+      for (const i of [1, 2]) expect(rows(i, id, 'SELECT id FROM invoices WHERE id = 99')).toEqual([])
+      expect(await nodes[0].moveGroup(source, id)).toBe(false)
+      await coordinators[0].deregisterNodeSession(source, ids[0])
+      const original = await coordinators[0].getReplicationGroupState(source, id)
+      expect(original?.inSyncNodeIds).toContain(ids[0])
       expect(await nodes[0].moveGroup(source, id)).toBe(true)
+      expect(await pending).toBe('STALE_PRIMARY')
+      await engines[0].stop()
+      expect(await coordinators[0].getReplicationGroupState('warehouse', id)).toMatchObject({
+        inSyncNodeIds: original?.inSyncNodeIds,
+        inSyncMajorityTerm: original?.primaryTerm,
+      })
+      expect(await coordinators[0].getReplicationGroupState(source, id)).toMatchObject({
+        currentPrimary: null,
+        featureLevel: 4,
+        retiredToClusterId: 'warehouse',
+      })
       expect(await nodes[0].moveGroup(source, id)).toBe(false)
       for (const i of [1, 2, 0]) {
         const db = privateNodes[i].get(id)
@@ -268,11 +336,11 @@ describe('databases on a shared replication node', () => {
       if (!moved) throw new Error('Missing promoted invoice database')
       await moved.execute('INSERT INTO invoices VALUES (2, 40)', undefined, write)
       await until(
-        () => ids.every((_, i) => rows(i, id, 'SELECT id FROM invoices').length === 2),
+        () => ids.every((_, i) => rows(i, id, 'SELECT id FROM invoices WHERE id IN (1, 2)').length === 2),
         'Every moved copy must receive the new write',
       )
       for (let i = 0; i < ids.length; i++)
-        expect(rows(i, id, 'SELECT id,total FROM invoices ORDER BY id')).toEqual([
+        expect(rows(i, id, 'SELECT id,total FROM invoices WHERE id IN (1, 2) ORDER BY id')).toEqual([
           { id: 1, total: 25 },
           { id: 2, total: 40 },
         ])
@@ -281,6 +349,48 @@ describe('databases on a shared replication node', () => {
       await Promise.allSettled(nodes.map(node => node.detach(id)))
       await Promise.allSettled(writers.map(conn => conn.close()))
       await Promise.allSettled(privateNodes.map(registry => registry.shutdown()))
+    }
+  })
+  it('prevents a released engine from recreating a moved database at its former cluster key', async () => {
+    const source = 'closed-accounts'
+    const id = 'closed-invoices'
+    const nodeId = ids[0]
+    const group = { clusterId: source, groupId: id, currentPrimary: { nodeId }, votingDataBearingNodeIds: [nodeId] }
+    await coordinators[0].createReplicationGroupState(group)
+    expect(await nodes[0].moveGroup(source, id)).toBe(true)
+    const retired = await coordinators[0].getReplicationGroupState(source, id)
+    expect(retired).toMatchObject({ featureLevel: 4, currentPrimary: null, retiredToClusterId: 'warehouse' })
+    const { Sirannon: ReleasedRegistry } = await import('sirannon-db-before-hosting')
+    const { betterSqlite3 } = await import('sirannon-db-before-hosting/driver/better-sqlite3')
+    const { ReplicationEngine: ReleasedEngine, PrimaryReplicaTopology: ReleasedTopology } = await import(
+      'sirannon-db-before-hosting/replication'
+    )
+    const { createEtcdCoordinator: releasedCoordinator } = await import(
+      'sirannon-db-before-hosting/replication/coordinator/etcd'
+    )
+    const { GrpcReplicationTransport: ReleasedTransport } = await import('sirannon-db-before-hosting/transport/grpc')
+    const coordinator = releasedCoordinator({ hosts: endpoints, keyPrefix: namespace, allowInsecure: true })
+    const driver = betterSqlite3()
+    const registry = new ReleasedRegistry({ driver })
+    const path = join(directory, 'retired-invoices.sqlite')
+    const db = await registry.open(id, path)
+    const writer = await driver.open(path)
+    const engine = new ReleasedEngine(db, writer, {
+      nodeId,
+      topology: new ReleasedTopology('primary'),
+      transport: new ReleasedTransport({ host: '127.0.0.1', insecure: true }),
+      coordinator: { ...group, coordinator },
+    })
+    try {
+      await expect(engine.start()).rejects.toMatchObject({ code: 'PROTOCOL_VERSION_MISMATCH' })
+      expect(await coordinators[0].createReplicationGroupState(group)).toMatchObject({ created: false, state: retired })
+      await expect(coordinators[0].setReplicationGroupState(group)).rejects.toMatchObject({ code: 'TOPOLOGY_ERROR' })
+      expect(await coordinators[0].getReplicationGroupState(source, id)).toEqual(retired)
+    } finally {
+      await engine.stop()
+      await writer.close()
+      await registry.shutdown()
+      await coordinator.close()
     }
   })
   it('replicates registry migrations, data backfills, and writes to new tables after a drain', async () => {

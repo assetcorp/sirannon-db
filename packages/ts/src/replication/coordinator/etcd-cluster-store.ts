@@ -1,11 +1,14 @@
 import type { IKeyValue, Namespace } from 'etcd3'
 import { AuthorityError, CoordinatorError } from '../errors.js'
 import { ClusterRecords } from './cluster-records.js'
-import { parseGroupState, serializeGroupState } from './etcd-codec.js'
-import { replicationGroupKey } from './etcd-connection.js'
+import { serializeGroupState } from './etcd-codec.js'
+import { nodeSessionKey, replicationGroupKey } from './etcd-connection.js'
+import { compareMemberSessions, readGroupRecord } from './etcd-group-record.js'
 import { assertReadFromWatchedCluster, connectEtcdWatch, type EtcdWatchers, followEtcdCluster } from './etcd-watches.js'
+import { supportedFeatureLevel } from './feature-level-rules.js'
 import {
   assertNonEmpty,
+  groupMemberIds,
   recordInSyncMajority,
   removeDisplacedPrimaryFromInSyncSet,
   SHARED_NODE_FEATURE_LEVEL,
@@ -135,7 +138,8 @@ export class EtcdClusterStore {
   ): Promise<boolean> {
     const key = 'groups/' + encodeURIComponent(group.groupId)
     const session = records.sessions.get(target)
-    if (!session || group.inSyncSessionLeases?.[target] !== session.lease.id) return false
+    if (group.retiredToClusterId !== undefined || !session || group.inSyncSessionLeases?.[target] !== session.lease.id)
+      return false
     const tx = this.ns
       .if('controller', 'Lease', '==', controllerLease)
       .and('nodes/' + encodeURIComponent(controllerNode), 'Lease', '==', controllerSession)
@@ -172,26 +176,44 @@ export class EtcdClusterStore {
     assertNonEmpty(destination, 'destination')
     const oldKey = replicationGroupKey(this.clusterId, groupId)
     const newKey = replicationGroupKey(destination, groupId)
-    const read = await this.root.get(oldKey).exec()
-    const kv = read.kvs[0]
-    if (!kv) return false
-    const state = parseGroupState(kv.value.toString(), {
-      version: BigInt(kv.mod_revision),
-      storeId: read.header.cluster_id,
-    })
+    if (oldKey === newKey) return false
+    const record = await readGroupRecord(this.root, oldKey)
+    if (!record) return false
+    const { state } = record
+    if (
+      state.retiredToClusterId !== undefined ||
+      !state.votingDataBearingNodeIds.length ||
+      state.featureLevel > SHARED_NODE_FEATURE_LEVEL
+    )
+      return false
+    const compare = this.root.if(oldKey, 'Mod', '==', state.version.toString()).and(newKey, 'Version', '==', 0)
+    const sessions = await compareMemberSessions(this.root, destination, state, compare)
+    for (const id of groupMemberIds(state)) {
+      const session = sessions.get(id)
+      if (!session || supportedFeatureLevel(session) < SHARED_NODE_FEATURE_LEVEL) return false
+      compare.and(nodeSessionKey(this.clusterId, id), 'Version', '==', 0)
+    }
     const next = {
       ...state,
       clusterId: destination,
       featureLevel: SHARED_NODE_FEATURE_LEVEL,
-      inSyncSessionLeases: {},
-      inSyncNodeIds: [],
+      inSyncMajorityTerm: state.inSyncMajorityTerm > state.primaryTerm ? state.inSyncMajorityTerm : state.primaryTerm,
       updatedAtMs: Date.now(),
     }
+    const retired = {
+      ...next,
+      clusterId: this.clusterId,
+      retiredToClusterId: destination,
+      currentPrimary: null,
+      inSyncNodeIds: [],
+      inSyncSessionLeases: {},
+    }
     return (
-      await this.root
-        .if(oldKey, 'Mod', '==', kv.mod_revision)
-        .and(newKey, 'Version', '==', 0)
-        .then(this.root.put(newKey).value(serializeGroupState(next)), this.root.delete().key(oldKey))
+      await compare
+        .then(
+          this.root.put(newKey).value(serializeGroupState(next)),
+          this.root.put(oldKey).value(serializeGroupState(retired)),
+        )
         .commit()
     ).succeeded
   }

@@ -658,6 +658,7 @@ export interface ReplicationGroupState {
     pendingVoterNodeIds: string[];
     primaryTerm: bigint;
     repairingNodeIds: string[];
+    retiredToClusterId?: string;
     storeId: string;
     updatedAtMs: number;
     version: bigint;

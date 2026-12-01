@@ -158,6 +158,7 @@ export class NodeSession {
     for (const { engine } of this.groups.values()) {
       engine.nodeSessionLeaseId = null
       engine.coordinatorAuthority = false
+      engine.peerTracker.recheckWaiters()
       engine.inSync.restartProof = null
     }
   }

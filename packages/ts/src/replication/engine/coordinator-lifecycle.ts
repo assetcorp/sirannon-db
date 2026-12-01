@@ -1,5 +1,5 @@
 import type { CoordinatorWatchDisposer, RegisterNodeSessionInput, ReplicationGroupState } from '../coordinator/types.js'
-import { CoordinatorError, ProtocolVersionMismatchError } from '../errors.js'
+import { CoordinatorError, ProtocolVersionMismatchError, TopologyError } from '../errors.js'
 import type { CoordinatorModeConfig } from '../types.js'
 import { reportPositionForAdmission } from './admission-report.js'
 import {
@@ -47,13 +47,18 @@ function localCoordinatorPrimary(engine: ReplicationEngine): { nodeId: string; e
 }
 
 function assertSupportedFeatureLevel(engine: ReplicationEngine, state: ReplicationGroupState): void {
-  if (state.featureLevel <= (engine.host ? 4 : SUPPORTED_FEATURE_LEVEL)) return
+  const supported = engine.host ? 4 : SUPPORTED_FEATURE_LEVEL
+  if (state.featureLevel <= supported) {
+    if (state.retiredToClusterId !== undefined)
+      throw new TopologyError(`Replication group moved to cluster '${state.retiredToClusterId}'`)
+    return
+  }
   throw new ProtocolVersionMismatchError(
-    `Replication group '${state.groupId}' runs at feature level ${state.featureLevel}, and this node supports levels up to ${SUPPORTED_FEATURE_LEVEL}`,
+    `Replication group '${state.groupId}' runs at feature level ${state.featureLevel}, and this node supports levels up to ${supported}`,
     {
       ...errorDetails(engine, state),
       groupFeatureLevel: state.featureLevel,
-      supportedFeatureLevel: SUPPORTED_FEATURE_LEVEL,
+      supportedFeatureLevel: supported,
     },
   )
 }
@@ -84,10 +89,7 @@ async function openReplicationGroup(
 ): Promise<{ state: ReplicationGroupState; created: boolean } | null> {
   const coordinator = config.coordinator
   const existing = await coordinator.getReplicationGroupState(config.clusterId, config.groupId)
-  if (existing) {
-    await forgetUnheldFirstPrimaryTermStart(engine, existing)
-    return { state: existing, created: false }
-  }
+  if (existing) return { state: existing, created: false }
   if (engine.host && engine.config.topology.role !== 'primary') return null
   if (config.votingDataBearingNodeIds) {
     const createsAsPrimary = engine.config.topology.role === 'primary'
@@ -103,10 +105,7 @@ async function openReplicationGroup(
       featureLevel: engine.host ? 4 : SUPPORTED_FEATURE_LEVEL,
       ...(engine.host?.lease ? { inSyncSessionLeases: { [engine.nodeId]: engine.host.lease } } : {}),
     })
-    if (opened.state) {
-      if (!opened.created) await forgetUnheldFirstPrimaryTermStart(engine, opened.state)
-      return { state: opened.state, created: opened.created }
-    }
+    if (opened.state) return { state: opened.state, created: opened.created }
   }
   throw new CoordinatorError(`Replication group '${config.groupId}' is not registered`)
 }
@@ -127,6 +126,7 @@ export async function startCoordinatorMode(engine: ReplicationEngine): Promise<v
     return
   }
   assertSupportedFeatureLevel(engine, opened.state)
+  if (!opened.created) await forgetUnheldFirstPrimaryTermStart(engine, opened.state)
   noteCoordinatorContact(engine)
   if (engine.host && opened.state.featureLevel !== 4)
     throw new CoordinatorError('A shared node requires a feature level 4 group')
@@ -269,6 +269,7 @@ function observeSession(engine: ReplicationEngine, id: string): void {
       if (engine.nodeSessionLeaseId !== id) return
       engine.nodeSessionLeaseId = null
       engine.coordinatorAuthority = false
+      engine.peerTracker.recheckWaiters()
       observers.delete(engine)
       void stop()
     },
@@ -330,6 +331,7 @@ async function restoreCoordinatorSession(engine: ReplicationEngine, ttlMs: numbe
     if (!state) {
       throw new CoordinatorError(`Replication group '${config.groupId}' is not registered`)
     }
+    assertSupportedFeatureLevel(engine, state)
     const registration = sessionRegistration(engine, config, state, ttlMs)
     const session = await config.coordinator.registerNodeSession(registration)
     if (!engine.running) {

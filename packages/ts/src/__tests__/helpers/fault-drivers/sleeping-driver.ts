@@ -23,6 +23,7 @@ function pauseIfMarked(sql: string): void {
   const hold = sql.match(new RegExp(`${HOLD_MARKER}:(.+?) \\*/`))
   const releaseFile = hold?.[1]
   if (!releaseFile) return
+  writeFileSync(`${releaseFile}.entered`, '')
   while (!existsSync(releaseFile)) pause(HOLD_POLL_MS)
 }
 

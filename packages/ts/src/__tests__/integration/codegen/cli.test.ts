@@ -4,6 +4,8 @@ import { afterEach, beforeEach, describe, expect, it } from 'vitest'
 import { CLI_ENTRY, type CodegenWorkspace, codegenWorkspace, PACKAGE_ROOT } from './workspace.js'
 
 const CLI_TIMEOUT_MS = 60_000
+const NODE_COLOUR_WARNING =
+  /^\(node:\d+\) Warning: The 'NO_COLOR' env is ignored due to the 'FORCE_COLOR' env being set\.\r?\n(?:\(Use `node --trace-warnings \.\.\.` to show where the warning was created\)\r?\n)?/gm
 
 const REGISTRY = `export const operations = {
   shop: {
@@ -72,7 +74,11 @@ describe('the sirannon-codegen command', () => {
       const unresolved = withoutSdk.compile(['generated.ts'])
       withoutSdk.dispose()
 
-      expect(outcome).toEqual({ code: 0, stdout: '', stderr: '' })
+      expect({ ...outcome, stderr: outcome.stderr.replace(NODE_COLOUR_WARNING, '') }).toEqual({
+        code: 0,
+        stdout: '',
+        stderr: '',
+      })
       expect(JSON.parse(readFileSync(manifest, 'utf8'))).toMatchObject({
         databases: {
           shop: { reads: { openOrders: { args: ['status'], identityArgs: [], columns: ['id', 'total'] } } },

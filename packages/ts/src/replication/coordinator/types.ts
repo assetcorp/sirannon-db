@@ -222,6 +222,12 @@ export interface ReplicationGroupState {
    * @public
    */
   inSyncSessionLeases?: Record<string, string>
+  /**
+   * Identifies the destination cluster after a move retires this group record.
+   *
+   * @public
+   */
+  retiredToClusterId?: string
   /** Lists the draining nodes, which are leaving service. */
   drainingNodeIds: string[]
   /** Lists the repairing nodes, which are rebuilding their copy of the data. */

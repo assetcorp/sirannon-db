@@ -43,7 +43,8 @@ export class PrimarySchemaWrite {
   private schemaVersion: bigint | null = null
   private schemaVersionStale = false
   private readonly term: bigint | undefined
-  private readonly lease: string | undefined | null
+  private readonly lease: string | null
+  private readonly store: string | undefined
 
   /**
    * @param engine - The primary's engine.
@@ -56,7 +57,24 @@ export class PrimarySchemaWrite {
     private readonly txId: string,
   ) {
     this.term = engine.coordinatorState?.primaryTerm
-    this.lease = engine.host?.lease
+    this.lease = engine.nodeSessionLeaseId
+    this.store = engine.coordinatorState?.storeId
+  }
+
+  get currentPrimaryState() {
+    const engine = this.engine
+    const state = engine.coordinatorState
+    const session = engine.host ? engine.host.liveLease : engine.nodeSessionLeaseId
+    return engine.running &&
+      engine.coordinatorAuthority &&
+      state &&
+      state.primaryTerm === this.term &&
+      state.currentPrimary?.nodeId === engine.nodeId &&
+      state.storeId === this.store &&
+      this.lease &&
+      session === this.lease
+      ? state
+      : null
   }
 
   /**
@@ -126,15 +144,7 @@ export class PrimarySchemaWrite {
    * @returns A promise that settles once the version is read.
    */
   async end(tx: SQLiteConnection): Promise<void> {
-    if (
-      this.engine.host &&
-      (!this.engine.running ||
-        !this.engine.coordinatorAuthority ||
-        this.engine.coordinatorState?.primaryTerm !== this.term ||
-        !this.lease ||
-        this.engine.host.lease !== this.lease)
-    )
-      throwNotCurrentPrimary(this.engine)
+    if (this.engine.isCoordinatorMode() && !this.currentPrimaryState) throwNotCurrentPrimary(this.engine)
     if (!this.schemaVersionStale || !groupReplaysSchemaObjects(this.engine)) return
     this.schemaVersion = await selectSchemaVersion(tx)
     this.schemaVersionStale = false

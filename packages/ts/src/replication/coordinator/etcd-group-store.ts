@@ -2,6 +2,7 @@ import type { Namespace } from 'etcd3'
 import { CoordinatorError, NoSafePrimaryError } from '../errors.js'
 import { parseGroupState, parseNodeSession, serializeGroupState } from './etcd-codec.js'
 import { nodeSessionKey, replicationGroupKey } from './etcd-connection.js'
+import { assertActiveGroup, compareMemberSessions, overwriteGroupRecord, readGroupRecord } from './etcd-group-record.js'
 import { proveInSyncMajority } from './etcd-majority.js'
 import { assertReadFromWatchedCluster, connectEtcdWatch, type EtcdWatchers, followEtcdCluster } from './etcd-watches.js'
 import { assertRaiseFeatureLevelInput, nextFeatureLevelState } from './feature-level-rules.js'
@@ -13,7 +14,6 @@ import {
   assertPrimaryInGroup,
   buildReplicationGroupState,
   cloneReplicationGroupState,
-  groupMemberIds,
   isEligiblePromotionSession,
   MIN_AUTOMATIC_FAILOVER_VOTERS,
   nextAdmittedInSyncState,
@@ -51,11 +51,6 @@ interface GroupTransitionResult {
   state: ReplicationGroupState | null
 }
 
-interface StoredGroupRecord {
-  raw: string
-  state: ReplicationGroupState
-}
-
 interface EtcdResponse {
   header: { revision: string; cluster_id: string }
 }
@@ -90,9 +85,7 @@ export class EtcdGroupStore {
 
   async setReplicationGroupState(input: SetReplicationGroupStateInput): Promise<ReplicationGroupState> {
     const state = buildReplicationGroupState(overwriteGroupInput(input))
-    const response = await this.namespace
-      .put(replicationGroupKey(input.clusterId, input.groupId))
-      .value(serializeGroupState(state))
+    const response = await overwriteGroupRecord(this.namespace, state)
     return storedAt(state, response)
   }
 
@@ -124,17 +117,12 @@ export class EtcdGroupStore {
 
   async raiseFeatureLevel(input: RaiseFeatureLevelInput): Promise<ReplicationGroupState | null> {
     assertRaiseFeatureLevelInput(input)
-    const known = await this.getReplicationGroupState(input.clusterId, input.groupId)
-    if (!known) return null
-    const sessions = new Map<string, CoordinatorNodeSession | null>()
-    for (const nodeId of groupMemberIds(known)) {
-      sessions.set(nodeId, await this.getLiveNodeSession(input.clusterId, nodeId))
-    }
-    const sessionFor = (nodeId: string): CoordinatorNodeSession | null => sessions.get(nodeId) ?? null
     return (
-      await this.transitionGroupState(input.clusterId, input.groupId, state =>
-        nextFeatureLevelState(state, input, sessionFor, Date.now()),
-      )
+      await this.transitionGroupState(input.clusterId, input.groupId, async (state, compare) => {
+        if (state.featureLevel === input.featureLevel) return state
+        const sessions = await compareMemberSessions(this.namespace, input.clusterId, state, compare)
+        return nextFeatureLevelState(state, input, id => sessions.get(id) ?? null, Date.now())
+      })
     ).state
   }
 
@@ -201,6 +189,7 @@ export class EtcdGroupStore {
       return { advanced: false, state: null }
     }
     const { raw: currentRaw, state: current } = stored
+    assertActiveGroup(current)
     if (current.primaryTerm !== input.expectedPrimaryTerm) {
       return { advanced: false, state: current }
     }
@@ -356,7 +345,10 @@ export class EtcdGroupStore {
   private async transitionGroupState(
     clusterId: string,
     groupId: string,
-    mutate: (state: ReplicationGroupState) => ReplicationGroupState,
+    mutate: (
+      state: ReplicationGroupState,
+      compare: ReturnType<Namespace['if']>,
+    ) => ReplicationGroupState | Promise<ReplicationGroupState>,
     admission?: AdmitNodeToInSyncSetInput,
   ): Promise<GroupTransitionResult> {
     const key = replicationGroupKey(clusterId, groupId)
@@ -366,8 +358,14 @@ export class EtcdGroupStore {
         return { changed: false, state: null }
       }
       const { state } = stored
+      assertActiveGroup(state)
       const compare = this.namespace.if(key, 'Mod', '==', state.version.toString())
-      const next = await proveInSyncMajority(this.namespace, compare, mutate(state), state.inSyncMajorityTerm)
+      const next = await proveInSyncMajority(
+        this.namespace,
+        compare,
+        await mutate(state, compare),
+        state.inSyncMajorityTerm,
+      )
       if (next === state) {
         return { changed: false, state: cloneReplicationGroupState(state) }
       }
@@ -383,15 +381,7 @@ export class EtcdGroupStore {
     throw new CoordinatorError(`Failed to update replication group '${groupId}' after concurrent coordinator writes`)
   }
 
-  private async readGroupRecord(key: string): Promise<StoredGroupRecord | null> {
-    const response = await this.namespace.get(key).exec()
-    const kv = response.kvs[0]
-    if (kv === undefined) return null
-    const raw = kv.value.toString('utf8')
-    if (raw === '') return null
-    return {
-      raw,
-      state: parseGroupState(raw, { version: BigInt(kv.mod_revision), storeId: response.header.cluster_id }),
-    }
+  private readGroupRecord(key: string) {
+    return readGroupRecord(this.namespace, key)
   }
 }

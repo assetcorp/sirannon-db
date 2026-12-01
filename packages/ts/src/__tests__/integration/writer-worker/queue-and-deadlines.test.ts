@@ -1,5 +1,6 @@
+import { existsSync } from 'node:fs'
 import { performance } from 'node:perf_hooks'
-import { afterEach, beforeEach, describe, expect, it } from 'vitest'
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import type { Database } from '../../../core/database.js'
 import { WriteOverloadError } from '../../../core/errors.js'
 import type { WriterWorkerOptions } from '../../../core/types.js'
@@ -17,7 +18,7 @@ import {
 const PENDING_LIMIT = 3
 const SPEC_RETRY_AFTER_MS = 1_000
 const INSIDE_THE_GRACE_WINDOW_MS = HELD_WRITE_DEADLINE_MS * 1.5
-const TIMER_TOLERANCE_MS = 50
+const STALLED_WORKER_DEADLINE_MS = 60_000
 const INSERT_MARKER = 'INSERT INTO markers (n) VALUES (?)'
 
 let workspace: Workspace
@@ -116,18 +117,19 @@ describe('the writer worker deadline', () => {
   }, 30_000)
 
   it('rejects a write still running at twice its deadline with WRITER_WORKER_TIMEOUT, then commits it once the worker finishes and keeps accepting writes', async () => {
-    const { db, path } = await openMarkers('stalled', { writeTimeoutMs: HELD_WRITE_DEADLINE_MS })
+    const { db, path } = await openMarkers('stalled', { writeTimeoutMs: STALLED_WORKER_DEADLINE_MS })
     const release = workspace.releaseFile('stalled')
-
-    const started = performance.now()
-    const stalled = await db.execute(heldSql('INSERT INTO markers (n) VALUES (1)', release)).catch(error => error)
-    const waited = performance.now() - started
-
-    expect(stalled).toMatchObject({ code: 'WRITER_WORKER_TIMEOUT' })
-    expect(waited).toBeGreaterThan(HELD_WRITE_DEADLINE_MS * 2 - TIMER_TOLERANCE_MS)
-    expect(storedMarkers(path)).toEqual([])
-
-    releaseHeldWrite(release)
+    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] })
+    try {
+      const stalled = db.execute(heldSql('INSERT INTO markers (n) VALUES (1)', release)).catch(error => error)
+      await vi.waitFor(() => expect(existsSync(`${release}.entered`)).toBe(true), { timeout: 30_000 })
+      await vi.advanceTimersByTimeAsync(STALLED_WORKER_DEADLINE_MS * 2)
+      expect(await stalled).toMatchObject({ code: 'WRITER_WORKER_TIMEOUT' })
+      expect(storedMarkers(path)).toEqual([])
+    } finally {
+      vi.useRealTimers()
+      releaseHeldWrite(release)
+    }
     await eventually(() => storedMarkers(path).length === 1, 'the held write to commit')
     await expect(db.execute(INSERT_MARKER, [2])).resolves.toMatchObject({ changes: 1 })
     expect(storedMarkers(path)).toEqual([1n, 2n])

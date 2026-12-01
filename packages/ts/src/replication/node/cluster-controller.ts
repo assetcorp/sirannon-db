@@ -130,6 +130,7 @@ export class ClusterController {
       const group = records.groups.get(id)
       if (
         !group ||
+        group.retiredToClusterId !== undefined ||
         group.featureLevel !== SHARED_NODE_FEATURE_LEVEL ||
         group.votingDataBearingNodeIds.length < MIN_AUTOMATIC_FAILOVER_VOTERS
       )

@@ -75,7 +75,7 @@ export class LocalExecutor {
 
     const writeConcern = resolveWriteConcern(engine, options?.writeConcern)
     if (writeConcern) {
-      await waitForWriteConcern(engine, newSeq, writeConcern)
+      await waitForWriteConcern(engine, newSeq, writeConcern, write)
     }
 
     return withoutRowCounts(result)
@@ -85,7 +85,7 @@ export class LocalExecutor {
     const observer = this.engine.database.observer
     return observer.withQueryHooks(sql, undefined, options, async () => {
       const recorder = new StatementRecorder()
-      const { results, newSeq } = await observer.track(
+      const { results, newSeq, write } = await observer.track(
         sql,
         () =>
           this.executeInOneTransaction(
@@ -95,7 +95,7 @@ export class LocalExecutor {
         written => batchWriteOutcome(written.results),
         error => recorder.failedTotal(error, failedStatementOutcome),
       )
-      await this.waitForWriteConcernOf(newSeq, options?.writeConcern)
+      await this.waitForWriteConcernOf(newSeq, options?.writeConcern, write)
       return results.map(withoutRowCounts)
     })
   }
@@ -135,31 +135,37 @@ export class LocalExecutor {
     statedWriteConcern?: WriteConcern,
   ): Promise<ExecuteResult[]> {
     const recorder = new StatementRecorder()
+    let write: PrimarySchemaWrite | undefined
     let newSeq = 0n
     const results = await this.engine.database.observer.withTransactionHooks(
       statements,
       async () => {
         const written = await this.executeInOneTransaction(statements, recorder)
+        write = written.write
         newSeq = written.newSeq
         return written.results
       },
       recorder.transactionOutcomes(),
     )
-    await this.waitForWriteConcernOf(newSeq, statedWriteConcern)
+    if (write) await this.waitForWriteConcernOf(newSeq, statedWriteConcern, write)
     return results.map(withoutRowCounts)
   }
 
-  private async waitForWriteConcernOf(seq: bigint, stated: WriteConcern | undefined): Promise<void> {
+  private async waitForWriteConcernOf(
+    seq: bigint,
+    stated: WriteConcern | undefined,
+    write: PrimarySchemaWrite,
+  ): Promise<void> {
     const writeConcern = resolveWriteConcern(this.engine, stated)
     if (writeConcern) {
-      await waitForWriteConcern(this.engine, seq, writeConcern)
+      await waitForWriteConcern(this.engine, seq, writeConcern, write)
     }
   }
 
   private async executeInOneTransaction(
     statements: Array<{ sql: string; params?: Params }>,
     meter: StatementMeter,
-  ): Promise<{ results: ExecuteResult[]; newSeq: bigint }> {
+  ): Promise<{ results: ExecuteResult[]; newSeq: bigint; write: PrimarySchemaWrite }> {
     const engine = this.engine
     const results: ExecuteResult[] = []
     const txId = randomUUID()
@@ -190,7 +196,7 @@ export class LocalExecutor {
     noteAssignedSeq(engine, newSeq)
     await this.afterSchemaChanges(write)
 
-    return { results, newSeq }
+    return { results, newSeq, write }
   }
 
   private async committing<T>(write: PrimarySchemaWrite, transaction: () => Promise<T>): Promise<T> {
@@ -252,7 +258,7 @@ export class LocalExecutor {
 
     const writeConcern = resolveWriteConcern(engine, options?.writeConcern)
     if (writeConcern) {
-      await waitForWriteConcern(engine, newSeq, writeConcern)
+      await waitForWriteConcern(engine, newSeq, writeConcern, write)
     }
 
     return userResult

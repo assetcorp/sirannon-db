@@ -28,7 +28,7 @@ import { startCluster } from './gate-scenarios.js'
 import { sleep, waitForCondition } from './gate-support.js'
 import type { ItemRow } from './sqlite-oracle.js'
 
-const COORDINATOR_REFUSALS = ['COORDINATOR_UNAVAILABLE', 'STALE_PRIMARY', 'TOPOLOGY_ERROR']
+const COORDINATOR_REFUSALS = ['COORDINATOR_UNAVAILABLE', 'AUTHORITY_LOST']
 const OUTAGE_CALL_TIMEOUT_MS = 500
 const CALLS_DURING_OUTAGE = 3
 

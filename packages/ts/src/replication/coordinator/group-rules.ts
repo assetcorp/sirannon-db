@@ -214,6 +214,10 @@ export function nextAdmittedInSyncState(
   const pendingVoterNeedsCopy = pendingVoter && state.featureLevel < IN_SYNC_ACKNOWLEDGEMENT_FEATURE_LEVEL
   if (
     state.currentPrimary?.nodeId !== input.sourceNodeId ||
+    (state.featureLevel >= SHARED_NODE_FEATURE_LEVEL &&
+      (!input.sessionLeaseId ||
+        !input.sourceSessionLeaseId ||
+        state.inSyncSessionLeases?.[input.sourceNodeId] !== input.sourceSessionLeaseId)) ||
     (input.expectedPrimaryTerm !== undefined && state.primaryTerm !== input.expectedPrimaryTerm) ||
     state.drainingNodeIds.includes(input.nodeId) ||
     state.faultedNodeIds.includes(input.nodeId) ||

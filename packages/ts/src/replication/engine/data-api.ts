@@ -12,6 +12,7 @@ import {
 } from './coordinator-authority.js'
 import type { ReplicationEngine } from './engine.js'
 import { isLocalNodeRemoved } from './local-membership.js'
+import { replicatedSchemaChangeOf } from './schema-statement.js'
 import { activeTransaction, joinTransaction } from './transaction-context.js'
 
 /**
@@ -24,6 +25,7 @@ import { activeTransaction, joinTransaction } from './transaction-context.js'
  */
 export function assertReadyPhase(engine: ReplicationEngine, activity: 'serve reads' | 'accept operations'): void {
   assertGroupMember(engine)
+  if (engine.host && !engine.coordinatorState) throw new SyncError('This group is waiting for its primary to create it')
   if (engine.syncState.phase !== 'ready') {
     throw new SyncError(`Node is in '${engine.syncState.phase}' phase and cannot ${activity}`)
   }
@@ -52,8 +54,10 @@ export async function query<T>(
 ): Promise<T[]> {
   const held = activeTransaction(engine)
   if (held) return held.tx.query<T>(sql, params)
-  assertReadyPhase(engine, 'serve reads')
-  await assertReadConcern(engine, options?.readConcern?.level)
+  if (!engine.host) {
+    assertReadyPhase(engine, 'serve reads')
+    await assertReadConcern(engine, options?.readConcern?.level)
+  }
   return engine.database.query<T>(sql, params, options)
 }
 
@@ -153,6 +157,8 @@ export async function forwardStatements(
     return engine.localExecutor.executeForwardedLocally(statements, writeConcern)
   }
 
+  if (engine.host && statements.some(statement => replicatedSchemaChangeOf(statement.sql)))
+    throwNotCurrentPrimary(engine)
   const primaryPeerId = getForwardingPrimaryPeerId(engine)
 
   if (primaryPeerId === null) {

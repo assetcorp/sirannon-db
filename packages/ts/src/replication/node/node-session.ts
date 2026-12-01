@@ -15,7 +15,6 @@ interface AttachedGroup {
   changed: (state: ReplicationGroupState) => void
 }
 
-/** Shares the machine's session, cluster watch, and authority reads among its groups. @internal */
 export class NodeSession {
   readonly authority: AuthorityReads
   readonly controller: ClusterController
@@ -27,6 +26,7 @@ export class NodeSession {
   private timer: ReturnType<typeof setInterval> | undefined
   private restoring: Promise<void> | null = null
   private stopped = false
+  private checkingSession = false
 
   constructor(
     readonly store: EtcdClusterStore,
@@ -41,10 +41,18 @@ export class NodeSession {
       store,
       coordinator,
       controller.holderId ?? registration.nodeId,
+      registration.nodeId,
+      () => this.liveLease,
       registration.ttlMs,
       controller,
       report,
     )
+  }
+
+  get liveLease(): string | null {
+    return this.lease && this.records?.sessions.get(this.registration.nodeId)?.lease.id === this.lease
+      ? this.lease
+      : null
   }
 
   async start(interval: number): Promise<void> {
@@ -54,6 +62,7 @@ export class NodeSession {
       this.records = view
       this.controller.changed(view, id)
       if (id === undefined) {
+        this.checkOwnership()
         this.updatePeers(view)
         for (const [group, attached] of this.groups) this.refresh(group, attached, true)
       } else {
@@ -86,16 +95,11 @@ export class NodeSession {
     this.disposeContact = this.coordinator.observeLease(
       id,
       () => {
-        if (this.lease !== id) return
+        if (this.liveLease !== id) return
         for (const { engine } of this.groups.values()) noteCoordinatorContact(engine)
       },
       () => {
-        if (this.lease !== id) return
-        this.lease = null
-        for (const { engine } of this.groups.values()) {
-          engine.nodeSessionLeaseId = null
-          engine.coordinatorAuthority = false
-        }
+        this.lose(id)
       },
     )
     for (const { engine } of this.groups.values()) {
@@ -107,11 +111,40 @@ export class NodeSession {
     }
   }
 
+  private lose(id: string): void {
+    if (this.lease !== id) return
+    this.lease = null
+    if (this.records) this.updatePeers(this.records)
+    this.controller.tick()
+    for (const { engine } of this.groups.values()) {
+      engine.nodeSessionLeaseId = null
+      engine.coordinatorAuthority = false
+    }
+  }
+
+  private checkOwnership(): void {
+    const id = this.lease
+    if (!id || this.liveLease || this.checkingSession) return
+    this.checkingSession = true
+    void this.coordinator
+      .getLiveNodeSession(this.registration.clusterId, this.registration.nodeId)
+      .then(async session => {
+        if (this.stopped || this.lease !== id || session?.lease.id === id) return
+        this.lose(id)
+        await this.disposeContact?.()
+        await this.coordinator.releaseLease(id)
+      })
+      .catch(this.report)
+      .finally(() => {
+        this.checkingSession = false
+      })
+  }
+
   project(state: ReplicationGroupState): ReplicationGroupState {
     if (
       !this.records ||
       this.records.storeId !== state.storeId ||
-      (state.observedRevision ?? state.version) >= this.records.revision
+      (state.observedRevision !== undefined && state.observedRevision >= this.records.revision)
     )
       return state
     const latest = this.records.groups.get(state.groupId)
@@ -140,6 +173,7 @@ export class NodeSession {
     const view = this.records
     if (!view) return
     if (sessionsChanged) {
+      engine.nodeSessionLeaseId = this.liveLease
       engine.liveNodeIds = [...view.sessions.keys()]
       engine.memberAddresses.markStale()
       for (const [peerId, lease] of engine.memberAddresses.sessionLeaseIds) {
@@ -151,6 +185,7 @@ export class NodeSession {
     if (group) changed(view.effective(group))
     else if (engine.coordinatorState && view.revision >= engine.coordinatorState.version)
       applyCoordinatorState(engine, null)
+    if (!this.liveLease) engine.coordinatorAuthority = false
   }
 
   async stop(): Promise<void> {

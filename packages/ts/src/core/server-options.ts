@@ -1,6 +1,5 @@
 import type { NodeHealthState } from './types.js'
 
-/** Summarises the health of the replication groups on a machine. @public */
 export interface ReplicationNodeStatus {
   nodeId: string
   connected: boolean
@@ -260,7 +259,6 @@ export interface ServerOptions<Identity = unknown> {
   resolveExecutionTarget?: ServerExecutionTargetResolver
   /** Returns the replication figures that the readiness endpoint reports. */
   getReplicationStatus?: () => ReplicationStatusInfo | null
-  /** Uses the attached groups for SQL execution, per-database cluster status, and machine readiness. */
   replicationNode?: {
     database: ServerExecutionTargetResolver
     getClusterStatus: (id: string) => ClusterStatusInfo | null

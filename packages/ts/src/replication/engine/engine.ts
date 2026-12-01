@@ -2,7 +2,6 @@ import { EventEmitter } from 'node:events'
 import type { ChangeTracker } from '../../core/cdc/change-tracker.js'
 import type { Database } from '../../core/database.js'
 import type { SQLiteConnection } from '../../core/driver/types.js'
-import { maxChangeBytes } from '../../core/sync/change-bytes.js'
 import { LWWResolver } from '../../core/sync/conflict/lww.js'
 import { HLC } from '../../core/sync/hlc.js'
 import type { Transaction } from '../../core/transaction.js'
@@ -14,7 +13,7 @@ import type {
   QueryWithColumnsResult,
 } from '../../core/types.js'
 import type { CoordinatorWatchDisposer, ReplicationGroupState } from '../coordinator/types.js'
-import { ReplicationLog } from '../log.js'
+import type { ReplicationLog } from '../log.js'
 import type { NodeSession } from '../node/node-session.js'
 import { generateNodeId } from '../node-id.js'
 import { PeerTracker } from '../peer-tracker.js'
@@ -37,6 +36,7 @@ import {
 import { assertCoordinatorModeConfig } from './coordinator-config.js'
 import { markCoordinatorSyncReady } from './coordinator-membership.js'
 import { execute, executeBatch, executeTransaction, forwardStatements, query, transaction } from './data-api.js'
+import { createEngineLog } from './engine-log.js'
 import { InSyncState } from './in-sync-state.js'
 import { type CoordinatorStampedMessage, initialSyncState } from './internal-types.js'
 import { LocalExecutor } from './local-executor.js'
@@ -189,18 +189,7 @@ export class ReplicationEngine extends EventEmitter {
     this.nodeId = config.nodeId ?? generateNodeId()
     this.hlc = new HLC(this.nodeId)
     this.tracker = config.changeTracker
-    this.log = new ReplicationLog(
-      writerConn,
-      this.nodeId,
-      this.hlc,
-      {
-        tracker: this.tracker,
-        appliedSchemaChanges: config.coordinator ? 'logged' : 'unlogged',
-        triggerGuards: 'received',
-        watchCreated: () => !this.isCoordinatorMode() || (this.coordinatorState?.featureLevel ?? 0) >= 4,
-      },
-      maxChangeBytes(config.maxChangeBytes),
-    )
+    this.log = createEngineLog(this)
     this.defaultResolver = config.defaultConflictResolver ?? new LWWResolver()
     const settings = engineSettings(config)
     this.batchSize = settings.batchSize

@@ -1,7 +1,6 @@
 import { parseGroupState, parseLease, parseNodeSession } from './etcd-codec.js'
 import type { CoordinatorLease, CoordinatorNodeSession, ReplicationGroupState } from './types.js'
 
-/** Holds the groups, sessions, and maintenance records from one revision of a cluster. @internal */
 export class ClusterRecords {
   readonly groups = new Map<string, ReplicationGroupState>()
   readonly sessions = new Map<string, CoordinatorNodeSession>()
@@ -40,7 +39,7 @@ export class ClusterRecords {
   effective(state: ReplicationGroupState): ReplicationGroupState {
     return {
       ...state,
-      observedRevision: this.revision,
+      observedRevision: state.version > this.revision ? state.version : this.revision,
       inSyncNodeIds: state.inSyncNodeIds.filter(id => {
         const session = this.sessions.get(id)
         return session !== undefined && session.lease.id === state.inSyncSessionLeases?.[id]

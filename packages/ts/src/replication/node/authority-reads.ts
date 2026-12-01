@@ -8,13 +8,12 @@ interface Waiter {
   reject: (error: unknown) => void
 }
 
-/** Shares a linearizable read among requests that arrived before that read started. @internal */
 export class AuthorityReads {
   private readonly waiting = new Map<string, Waiter[]>()
   private scheduled = false
 
   constructor(
-    private readonly store: EtcdClusterStore,
+    private readonly store: Pick<EtcdClusterStore, 'readAuthority'>,
     private readonly nodeId: string,
     private readonly lease: () => string | null,
   ) {}

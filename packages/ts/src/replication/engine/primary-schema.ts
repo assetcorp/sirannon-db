@@ -8,6 +8,7 @@ import {
   undoSchemaChangeEffects,
 } from '../../core/sync/schema-change-run.js'
 import { insertDdlChange, selectSchemaVersion } from '../../core/system-catalog/index.js'
+import { throwNotCurrentPrimary } from './coordinator-authority.js'
 import type { ReplicationEngine } from './engine.js'
 import {
   assertGroupReplaysSchemaChange,
@@ -40,6 +41,8 @@ export class PrimarySchemaWrite {
   sawSchemaChange = false
   private schemaVersion: bigint | null = null
   private schemaVersionStale = false
+  private readonly term: bigint | undefined
+  private readonly lease: string | undefined | null
 
   /**
    * @param engine - The primary's engine.
@@ -50,7 +53,10 @@ export class PrimarySchemaWrite {
     private readonly engine: ReplicationEngine,
     private readonly guards: PrimaryTriggerGuards,
     private readonly txId: string,
-  ) {}
+  ) {
+    this.term = engine.coordinatorState?.primaryTerm
+    this.lease = engine.host?.lease
+  }
 
   /**
    * Brings every trigger's guard in line with the watched tables when the schema changed since the last check, and
@@ -119,6 +125,15 @@ export class PrimarySchemaWrite {
    * @returns A promise that settles once the version is read.
    */
   async end(tx: SQLiteConnection): Promise<void> {
+    if (
+      this.engine.host &&
+      (!this.engine.running ||
+        !this.engine.coordinatorAuthority ||
+        this.engine.coordinatorState?.primaryTerm !== this.term ||
+        !this.lease ||
+        this.engine.host.lease !== this.lease)
+    )
+      throwNotCurrentPrimary(this.engine)
     if (!this.schemaVersionStale || !groupReplaysSchemaObjects(this.engine)) return
     this.schemaVersion = await selectSchemaVersion(tx)
     this.schemaVersionStale = false
@@ -134,6 +149,19 @@ export class PrimarySchemaWrite {
   /** Restores the change tracker's records that the rolled-back transaction's schema changes moved. */
   rolledBack(): void {
     undoSchemaChangeEffects(this.effects)
+  }
+
+  savepoint(): () => void {
+    const undo = this.effects.undo.length
+    const drops = this.effects.droppedTables.length
+    const { schemaVersion, schemaVersionStale, sawSchemaChange } = this
+    return () => {
+      for (const revert of this.effects.undo.splice(undo).reverse()) revert()
+      this.effects.droppedTables.length = drops
+      this.schemaVersion = schemaVersion
+      this.schemaVersionStale = schemaVersionStale
+      this.sawSchemaChange = sawSchemaChange
+    }
   }
 
   private async reconcile(tx: SQLiteConnection): Promise<void> {

@@ -15,7 +15,6 @@ import type { CoordinatorWatchDisposer, ReplicationGroupState } from './types.js
 const RECORDS_PER_PAGE = 512
 export const GROUPS_PER_AUTHORITY_READ = 126
 
-/** Reads and updates the coordinator records that a replication node shares across its groups. @internal */
 export class EtcdClusterStore {
   private readonly ns: Namespace
 
@@ -131,12 +130,15 @@ export class EtcdClusterStore {
     group: ReplicationGroupState,
     target: string,
     controllerLease: string,
+    controllerNode: string,
+    controllerSession: string,
   ): Promise<boolean> {
     const key = 'groups/' + encodeURIComponent(group.groupId)
     const session = records.sessions.get(target)
     if (!session || group.inSyncSessionLeases?.[target] !== session.lease.id) return false
     const tx = this.ns
       .if('controller', 'Lease', '==', controllerLease)
+      .and('nodes/' + encodeURIComponent(controllerNode), 'Lease', '==', controllerSession)
       .and(key, 'Mod', '==', group.version.toString())
       .and('nodes/' + encodeURIComponent(target), 'Lease', '==', session.lease.id)
       .and('maintenance/' + encodeURIComponent(target), 'Version', '==', 0)
@@ -157,7 +159,12 @@ export class EtcdClusterStore {
       inSyncNodeIds: records.effective(group).inSyncNodeIds,
     }
     removeDisplacedPrimaryFromInSyncSet(next, previous, target)
-    return (await tx.then(this.ns.put(key).value(serializeGroupState(recordInSyncMajority(next)))).commit()).succeeded
+    const recorded = recordInSyncMajority(next)
+    if (recorded.inSyncMajorityTerm > group.inSyncMajorityTerm) {
+      for (const id of next.inSyncNodeIds)
+        tx.and('nodes/' + encodeURIComponent(id), 'Lease', '==', next.inSyncSessionLeases?.[id] ?? '')
+    }
+    return (await tx.then(this.ns.put(key).value(serializeGroupState(recorded))).commit()).succeeded
   }
 
   async moveGroup(groupId: string, destination: string): Promise<boolean> {

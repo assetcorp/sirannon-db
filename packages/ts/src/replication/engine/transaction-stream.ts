@@ -102,8 +102,10 @@ function start(engine: ReplicationEngine, batch: ReplicationBatch, txId: string,
       },
     }),
   ).finally(() => {
+    source.abort()
     if (open.get(engine)?.source === source) open.delete(engine)
   })
+  void done.catch(() => undefined)
   const pending = { source, done }
   open.set(engine, pending)
   return pending
@@ -118,7 +120,9 @@ function start(engine: ReplicationEngine, batch: ReplicationBatch, txId: string,
 export async function applyReceivedBatch(engine: ReplicationEngine, batch: ReplicationBatch) {
   const peer = batch.sourceNodeId
   let pending = open.get(engine)
-  const applied = pending?.source.committed ?? (await engine.log.getLastAppliedSeq(peer))
+  const applied =
+    pending?.source.committed ??
+    (batch.txContinues ? await engine.log.getLastAppliedSeq(peer) : (engine.appliedSeqByPeer.get(peer) ?? 0n))
   const cursor = pending?.source.staged ?? applied
   if (
     pending &&
@@ -130,7 +134,8 @@ export async function applyReceivedBatch(engine: ReplicationEngine, batch: Repli
     await abortTransactionStream(engine)
     throw new BatchValidationError('The batch does not continue the open transaction')
   }
-  if ((batch.afterSeq ?? 0n) > cursor) throw new BatchValidationError('The replica does not hold the preceding batch')
+  if ((pending || batch.txContinues) && (batch.afterSeq ?? 0n) > cursor)
+    throw new BatchValidationError('The replica does not hold the preceding batch')
   const resolver = (table: string) => resolverFor(engine, table)
   if (!pending && !batch.txContinues) {
     const result = await applyInAnchoredTerm(engine, batch, () => engine.log.applyBatch(batch, resolver))
@@ -176,12 +181,7 @@ export async function applyReceivedBatch(engine: ReplicationEngine, batch: Repli
         !continues,
       )
       if (continues) {
-        await Promise.race([
-          consumed,
-          done.then(() => {
-            throw new BatchValidationError('The replica closed the streamed transaction')
-          }),
-        ])
+        await consumed
         source.assertOpen()
         return { committed, staged: true, droppedTables, ddl }
       }

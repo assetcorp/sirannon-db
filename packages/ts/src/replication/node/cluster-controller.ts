@@ -13,7 +13,6 @@ import type { CoordinatorControllerConfig } from '../types.js'
 const PROMOTION_CONCURRENCY = 64
 const FULL_PASS_INTERVAL_MS = 60_000
 
-/** Elects one controller and checks the primary of every group in its cluster. @internal */
 export class ClusterController {
   private lease: string | null = null
   private observing: CoordinatorWatchDisposer | undefined
@@ -33,6 +32,8 @@ export class ClusterController {
     private readonly store: EtcdClusterStore,
     private readonly coordinator: EtcdClusterCoordinator,
     private readonly holderId: string,
+    private readonly nodeId: string,
+    private readonly sessionLease: () => string | null,
     private readonly sessionTtlMs: number,
     private readonly config: CoordinatorControllerConfig,
     private readonly report: (error: unknown) => void,
@@ -56,6 +57,10 @@ export class ClusterController {
 
   tick(): void {
     if (this.stopped || !this.enabled || !this.view) return
+    if (!this.sessionLease()) {
+      if (this.lease) void this.release().catch(this.report)
+      return
+    }
     if (this.lease) {
       if (performance.now() - this.lastPass >= FULL_PASS_INTERVAL_MS) this.fullPass()
     } else if (!this.view.controller && !this.bid) {
@@ -71,10 +76,11 @@ export class ClusterController {
     const acquired = await this.coordinator.tryAcquireControllerLease({
       clusterId: this.store.clusterId,
       holderId: this.holderId,
+      metadata: { nodeId: this.nodeId },
       ttlMs: this.config.leaseTtlMs ?? 10_000,
     })
     if (!acquired.acquired) return
-    if (this.stopped) {
+    if (this.stopped || !this.sessionLease()) {
       await this.coordinator.releaseLease(acquired.lease.id)
       return
     }
@@ -85,6 +91,7 @@ export class ClusterController {
       this.lease,
       () => {},
       () => {
+        if (this.lease !== acquired.lease.id) return
         this.lease = null
         this.queued.clear()
       },
@@ -113,7 +120,8 @@ export class ClusterController {
   }
 
   private pump(): void {
-    if (this.stopped || !this.lease || this.view?.controller?.id !== this.lease) return
+    const session = this.sessionLease()
+    if (this.stopped || !session || !this.lease || this.view?.controller?.id !== this.lease) return
     for (const id of this.queued) {
       if (this.working.size >= PROMOTION_CONCURRENCY) break
       if (this.working.has(id)) continue
@@ -130,7 +138,7 @@ export class ClusterController {
       if (!target) continue
       this.working.add(id)
       void this.store
-        .promote(records, group, target, this.lease)
+        .promote(records, group, target, this.lease, this.nodeId, session)
         .catch(this.report)
         .finally(() => {
           this.working.delete(id)
@@ -168,10 +176,14 @@ export class ClusterController {
     this.queued.clear()
     if (this.graceTimer) clearTimeout(this.graceTimer)
     await this.bid
-    await this.observing?.()
+    await this.release()
+    await this.listing
+  }
+  private async release(): Promise<void> {
     const lease = this.lease
     this.lease = null
+    this.queued.clear()
+    await this.observing?.()
     if (lease) await this.coordinator.releaseLease(lease)
-    await this.listing
   }
 }

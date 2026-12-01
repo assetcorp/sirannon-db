@@ -263,7 +263,13 @@ export async function createDatabaseRuntime(
     sync,
     groupCommitter,
     writes,
-    reads: { pool, writerLock, observer, executionTimeouts: driver.capabilities.executionTimeouts === true },
+    reads: {
+      pool,
+      writerLock,
+      observer,
+      replicationEngines,
+      executionTimeouts: driver.capabilities.executionTimeouts === true,
+    },
     migrations,
     loadExtension: extensionPath =>
       writerLock.run(() => pool.whileConnectionsOpen(() => extensions.load(() => pool.connections(), extensionPath))),

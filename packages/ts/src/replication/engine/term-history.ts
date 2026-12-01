@@ -212,6 +212,8 @@ async function recordPrimaryTermStart(engine: ReplicationEngine, state: Replicat
   engine.history.anchoredTerm = term
   engine.history.heldPrimaryInAnchoredTerm = true
   engine.history.termStartSeq = seq
+  await engine.log.recoverReadBounds()
+  if (engine.lastLocalSeq < seq) engine.lastLocalSeq = seq
   engine.inSync.acknowledgedSeq = seq
   engine.inSync.pendingAdmissions.clear()
   restartLagClock(engine)

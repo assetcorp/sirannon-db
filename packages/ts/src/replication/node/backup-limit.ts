@@ -1,7 +1,6 @@
 import { AsyncLocalStorage } from 'node:async_hooks'
 import { BackupError } from '../../core/errors.js'
 
-/** Limits concurrent backups across the databases that share a node. @internal */
 export class BackupLimit {
   private active = 0
   private readonly waiting = new Set<() => void>()

@@ -1,12 +1,19 @@
-import { CoordinatorError } from '../errors.js'
+import { AuthorityError, CoordinatorError } from '../errors.js'
 import { EtcdClusterStore } from './etcd-cluster-store.js'
-import { parseLeaseIdForEntry, parseNodeSession, type SerializedLease, serializeLease } from './etcd-codec.js'
+import {
+  parseGroupState,
+  parseLeaseIdForEntry,
+  parseNodeSession,
+  type SerializedLease,
+  serializeLease,
+} from './etcd-codec.js'
 import {
   assertEtcdOptions,
   type EtcdClusterCoordinatorOptions,
   type EtcdConnection,
   nodeSessionKey,
   normaliseKeyPrefix,
+  replicationGroupKey,
   toEtcdOptions,
 } from './etcd-connection.js'
 import { acquireEtcdControllerLease, watchEtcdControllerLease } from './etcd-controller-lease.js'
@@ -239,6 +246,24 @@ export class EtcdClusterCoordinator implements ClusterCoordinator {
     return groups.raiseFeatureLevel(input)
   }
 
+  async getGroupForSession(
+    clusterId: string,
+    groupId: string,
+    nodeId: string,
+    leaseId: string,
+  ): Promise<ReplicationGroupState | null> {
+    const { namespace } = await this.connect()
+    const result = await namespace
+      .if(nodeSessionKey(clusterId, nodeId), 'Lease', '==', leaseId)
+      .then(namespace.get(replicationGroupKey(clusterId, groupId)))
+      .commit()
+    if (!result.succeeded) throw new AuthorityError('This process no longer holds the node session', 'AUTHORITY_LOST')
+    const kv = result.responses[0]?.response_range?.kvs[0]
+    return kv
+      ? parseGroupState(kv.value.toString(), { storeId: result.header.cluster_id, version: BigInt(kv.mod_revision) })
+      : null
+  }
+
   /** Returns the group's state, or null when etcd has no state for the group. */
   async getReplicationGroupState(clusterId: string, groupId: string): Promise<ReplicationGroupState | null> {
     const { groups } = await this.connect()
@@ -291,16 +316,11 @@ export class EtcdClusterCoordinator implements ClusterCoordinator {
     return groups.promoteEligibleReplica(input)
   }
 
-  /** Returns the store for a machine's replication groups.
-   * @param clusterId - The cluster that contains the groups.
-   * @returns The store for that cluster.
-   */
   async clusterStore(clusterId: string): Promise<EtcdClusterStore> {
     const { namespace } = await this.connect()
     return new EtcdClusterStore(namespace, clusterId, this.watchers, this.onWatcherError)
   }
 
-  /** Subscribes to keepalive replies and lease loss for a lease that this process holds. */
   observeLease(id: string, contact: () => void, lost: () => void): CoordinatorWatchDisposer {
     const entry = this.leases.get(id)
     if (!entry) throw new CoordinatorError('The coordinator has lost the lease')

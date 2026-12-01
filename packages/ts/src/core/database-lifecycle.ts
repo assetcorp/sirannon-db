@@ -105,6 +105,8 @@ export class DatabaseLifecycle {
   protected ensureWritable(): void {
     this.ensureOpen()
     if (this.readOnly) throw new ReadOnlyError(this.id)
+    if (this.runtime.replicationEngines.deferred && !this.runtime.replicationEngines.writes)
+      throw new SirannonError('The database is waiting for its replication group', 'REPLICATION_ERROR')
   }
 
   /**

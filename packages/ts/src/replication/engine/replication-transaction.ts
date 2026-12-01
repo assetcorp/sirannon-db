@@ -38,9 +38,15 @@ export class ReplicationTransaction extends Transaction {
   }
 
   async execute(sql: string, params?: Params): Promise<ExecuteResult> {
+    this.assertOpen()
     const planned = replicatedSchemaChangeOf(sql)
     if (planned === null) return super.execute(sql, params)
     return this.hooks.runSchemaChange(planned, statement => super.execute(statement, params))
+  }
+
+  nested(conn: SQLiteConnection): ReplicationTransaction {
+    this.assertOpen()
+    return new ReplicationTransaction(conn, this.hooks)
   }
 
   async executeBatch(sql: string, paramsBatch: Params[]): Promise<ExecuteResult[]> {

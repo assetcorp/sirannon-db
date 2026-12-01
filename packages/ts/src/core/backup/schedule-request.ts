@@ -18,6 +18,5 @@ export interface BackupScheduleRequest extends BackupScheduleOptions {
   sourcePath?: string
   /** Runs each copy while no other operation holds the writer. By default, Sirannon runs each copy without a lock. */
   runExclusive?: RunExclusive
-  /** Admits a scheduled copy when the hosting node has a backup slot. */
   admitCopy?: <T>(work: () => Promise<T>) => Promise<T>
 }

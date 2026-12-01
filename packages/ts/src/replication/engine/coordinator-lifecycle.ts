@@ -1,4 +1,4 @@
-import type { RegisterNodeSessionInput, ReplicationGroupState } from '../coordinator/types.js'
+import type { CoordinatorWatchDisposer, RegisterNodeSessionInput, ReplicationGroupState } from '../coordinator/types.js'
 import { CoordinatorError, ProtocolVersionMismatchError } from '../errors.js'
 import type { CoordinatorModeConfig } from '../types.js'
 import { reportPositionForAdmission } from './admission-report.js'
@@ -81,13 +81,14 @@ function sessionRegistration(
 async function openReplicationGroup(
   engine: ReplicationEngine,
   config: CoordinatorModeConfig,
-): Promise<{ state: ReplicationGroupState; created: boolean }> {
+): Promise<{ state: ReplicationGroupState; created: boolean } | null> {
   const coordinator = config.coordinator
   const existing = await coordinator.getReplicationGroupState(config.clusterId, config.groupId)
   if (existing) {
     await forgetUnheldFirstPrimaryTermStart(engine, existing)
     return { state: existing, created: false }
   }
+  if (engine.host && engine.config.topology.role !== 'primary') return null
   if (config.votingDataBearingNodeIds) {
     const createsAsPrimary = engine.config.topology.role === 'primary'
     if (createsAsPrimary) await recordFirstPrimaryTermStart(engine, config.votingDataBearingNodeIds)
@@ -118,6 +119,13 @@ export async function startCoordinatorMode(engine: ReplicationEngine): Promise<v
   engine.coordinatorDemotionHandler = next => demoteFormerPrimary(engine, next)
   if (engine.host) engine.nodeSessionLeaseId = engine.host.lease
   const opened = await openReplicationGroup(engine, config)
+  if (!opened) {
+    if (!engine.host) throw new CoordinatorError('The replication group has no primary')
+    engine.coordinatorAuthority = false
+    engine.coordinatorWatchDisposer = engine.host.listen(engine, next => handleCoordinatorStateUpdate(engine, next))
+    startInSyncReconcileLoop(engine)
+    return
+  }
   assertSupportedFeatureLevel(engine, opened.state)
   noteCoordinatorContact(engine)
   if (engine.host && opened.state.featureLevel !== 4)
@@ -156,6 +164,7 @@ export async function startCoordinatorMode(engine: ReplicationEngine): Promise<v
     })
   }
 
+  observeSession(engine, session.lease.id)
   startCoordinatorLeaseRenewal(engine)
   startInSyncReconcileLoop(engine)
   await startControllerLoop(engine)
@@ -246,6 +255,27 @@ function demoteFormerPrimary(engine: ReplicationEngine, next: ReplicationGroupSt
   )
 }
 
+const observers = new WeakMap<ReplicationEngine, CoordinatorWatchDisposer>()
+
+function observeSession(engine: ReplicationEngine, id: string): void {
+  const coordinator = engine.config.coordinator?.coordinator
+  if (!coordinator?.observeLease) return
+  const stop = coordinator.observeLease(
+    id,
+    () => {
+      if (engine.running && engine.nodeSessionLeaseId === id) noteCoordinatorContact(engine)
+    },
+    () => {
+      if (engine.nodeSessionLeaseId !== id) return
+      engine.nodeSessionLeaseId = null
+      engine.coordinatorAuthority = false
+      observers.delete(engine)
+      void stop()
+    },
+  )
+  observers.set(engine, stop)
+}
+
 function startCoordinatorLeaseRenewal(engine: ReplicationEngine): void {
   const config = engine.config.coordinator
   if (!config || !engine.nodeSessionLeaseId) return
@@ -271,6 +301,7 @@ async function keepCoordinatorSessionAlive(engine: ReplicationEngine, ttlMs: num
 
   const leaseId = engine.nodeSessionLeaseId
   if (leaseId) {
+    if (observers.has(engine)) return
     try {
       if (await config.coordinator.renewLease(leaseId, ttlMs)) {
         noteCoordinatorContact(engine)
@@ -306,6 +337,7 @@ async function restoreCoordinatorSession(engine: ReplicationEngine, ttlMs: numbe
       return
     }
     engine.nodeSessionLeaseId = session.lease.id
+    observeSession(engine, session.lease.id)
     engine.nodeSessionVoting = registration.voting ?? null
     applyCoordinatorState(engine, state)
   } catch (err: unknown) {
@@ -347,6 +379,8 @@ export async function stopCoordinatorMode(engine: ReplicationEngine): Promise<vo
   }
   engine.liveNodeIds = null
   if (engine.host) return
+  await observers.get(engine)?.()
+  observers.delete(engine)
   await stopControllerLeaseWatch(engine)
   const leaseId = engine.controller.leaseId
   if (leaseId) {

@@ -54,6 +54,7 @@ export class LocalExecutor {
     if (planned !== null) assertGroupReplaysSchemaChange(engine, planned.change)
     const txId = randomUUID()
     const write = new PrimarySchemaWrite(engine, this.triggerGuards, txId)
+    let newSeq = 0n
 
     let countsBeforeCommit: RowCounts | undefined
     const result = await this.committing(write, () =>
@@ -71,7 +72,8 @@ export class LocalExecutor {
             countsBeforeCommit = rowCountsOf(r)
 
             await engine.log.stampChanges(tx, seqBefore, txId)
-            await engine.log.updateColumnVersions(tx, seqBefore)
+            newSeq = await engine.log.getLocalSeq()
+            await engine.log.updateColumnVersions(tx, seqBefore, newSeq)
             await write.end(tx)
             return r
           }),
@@ -80,7 +82,6 @@ export class LocalExecutor {
       ),
     )
 
-    const newSeq = await engine.log.getLocalSeq()
     noteAssignedSeq(engine, newSeq)
     await this.afterSchemaChanges(write)
 
@@ -118,6 +119,8 @@ export class LocalExecutor {
     const hook = this.engine.config.onBeforeForwardedQuery
 
     for (const { sql } of statements) {
+      if (this.engine.host && replicatedSchemaChangeOf(sql))
+        throw new ReplicationError('Schema changes must execute on the primary')
       if (!SAFE_SQL_PREFIX_RE.test(sql)) {
         throw new ReplicationError('Forwarded statement rejected: only DML and safe DDL are allowed')
       }
@@ -173,6 +176,7 @@ export class LocalExecutor {
     const results: ExecuteResult[] = []
     const txId = randomUUID()
     const write = new PrimarySchemaWrite(engine, this.triggerGuards, txId)
+    let newSeq = 0n
 
     await this.committing(write, () =>
       runWriterTransaction(engine.writerConn, async tx => {
@@ -189,12 +193,12 @@ export class LocalExecutor {
         }
 
         await engine.log.stampChanges(tx, seqBefore, txId)
-        await engine.log.updateColumnVersions(tx, seqBefore)
+        newSeq = await engine.log.getLocalSeq()
+        await engine.log.updateColumnVersions(tx, seqBefore, newSeq)
         await write.end(tx)
       }),
     )
 
-    const newSeq = await engine.log.getLocalSeq()
     noteAssignedSeq(engine, newSeq)
     await this.afterSchemaChanges(write)
 
@@ -235,6 +239,7 @@ export class LocalExecutor {
     const engine = this.engine
     const txId = randomUUID()
     const write = new PrimarySchemaWrite(engine, this.triggerGuards, txId)
+    let newSeq = 0n
 
     const userResult = await this.committing(write, () =>
       runWriterTransaction(engine.writerConn, async tx => {
@@ -250,19 +255,19 @@ export class LocalExecutor {
         const replicationTx = new ReplicationTransaction(tx, hooks).withMeter(engine.database.observer.meter)
         let result: T
         try {
-          result = await withTransaction(engine, tx, replicationTx, fn)
+          result = await withTransaction(engine, tx, replicationTx, write, fn)
         } finally {
           replicationTx.end()
         }
 
         await engine.log.stampChanges(tx, seqBefore, txId)
-        await engine.log.updateColumnVersions(tx, seqBefore)
+        newSeq = await engine.log.getLocalSeq()
+        await engine.log.updateColumnVersions(tx, seqBefore, newSeq)
         await write.end(tx)
         return result
       }),
     )
 
-    const newSeq = await engine.log.getLocalSeq()
     noteAssignedSeq(engine, newSeq)
     await this.afterSchemaChanges(write)
 

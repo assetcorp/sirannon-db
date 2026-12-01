@@ -95,6 +95,8 @@ export class DatabaseEncryption extends DatabaseChangeFeeds {
    * Records a replication engine that writes to this database through a separate writer connection, so that a key
    * change or a restore refuses to replace the file under that connection while the engine runs.
    *
+   * @param writes - The operations that the group handles for the database.
+   * @param pooled - Whether the group borrows the registry writer.
    * @returns A function that removes the record, which the engine calls when it stops.
    * @throws `ENCRYPTION_CHANGE_IN_PROGRESS` while a key change runs, and `DATABASE_CLOSED` on a closed database.
    * @internal
@@ -113,7 +115,10 @@ export class DatabaseEncryption extends DatabaseChangeFeeds {
     this.runtime.backups.share(limit, phase)
   }
 
-  /** Returns the database's change tracker for an attached replication group. @internal */
+  /**
+   * Returns the database's change tracker for an attached replication group.
+   * @internal
+   */
   get replicationTracker() {
     return this.runtime.cdc.ensure().tracker
   }
@@ -128,7 +133,10 @@ export class DatabaseEncryption extends DatabaseChangeFeeds {
     return writeGate.run(() => writerLock.run(() => operation(pool.acquireWriter())))
   }
 
-  /** Returns the registry migration callback that a primary applies when it takes authority. @internal */
+  /**
+   * Returns the registry migration callback that a primary applies when it takes authority.
+   * @internal
+   */
   get registryMigrations() {
     return this.runtime.replicationEngines.deferred
   }
@@ -141,7 +149,10 @@ export class DatabaseEncryption extends DatabaseChangeFeeds {
     this.runtime.replicationEngines.deferred = apply
   }
 
-  /** Returns whether the registry may release this database's connections while keeping its group attached. @internal */
+  /**
+   * Returns whether the registry may release this database's connections while keeping its group attached.
+   * @internal
+   */
   get keepsIdleGroup(): boolean {
     return this.runtime.replicationEngines.pooled
   }

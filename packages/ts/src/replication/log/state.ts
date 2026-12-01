@@ -18,7 +18,7 @@ import {
 import type { SyncPhase } from '../types.js'
 
 export class StateOps {
-  private readonly activeSyncSnapshotSeqs = new Set<bigint>()
+  private readonly activeSyncSnapshotSeqs = new Map<bigint, number>()
 
   constructor(private readonly conn: SQLiteConnection) {}
 
@@ -54,7 +54,7 @@ export class StateOps {
   async getMinAckedSeq(): Promise<bigint | null> {
     let result = await selectMinPeerAckedSeq(this.conn)
 
-    for (const syncSeq of this.activeSyncSnapshotSeqs) {
+    for (const syncSeq of this.activeSyncSnapshotSeqs.keys()) {
       if (result === null || syncSeq < result) {
         result = syncSeq
       }
@@ -64,11 +64,13 @@ export class StateOps {
   }
 
   registerActiveSyncSeq(seq: bigint): void {
-    this.activeSyncSnapshotSeqs.add(seq)
+    this.activeSyncSnapshotSeqs.set(seq, (this.activeSyncSnapshotSeqs.get(seq) ?? 0) + 1)
   }
 
   unregisterActiveSyncSeq(seq: bigint): void {
-    this.activeSyncSnapshotSeqs.delete(seq)
+    const remaining = (this.activeSyncSnapshotSeqs.get(seq) ?? 0) - 1
+    if (remaining > 0) this.activeSyncSnapshotSeqs.set(seq, remaining)
+    else this.activeSyncSnapshotSeqs.delete(seq)
   }
 
   setSyncTableStatus(table: string, status: string, rowCount?: number, pkHash?: string): Promise<void> {

@@ -4,17 +4,23 @@ import { insertDdlChange, selectMaxChangeSeq, updateChangeStampsAfterSeqSql } fr
 import { openStreamedRows } from '../system-catalog/streamed-rows-table.js'
 import { applyMigrationEntry } from './applied-migration.js'
 import { ApplyScope } from './apply-scope.js'
-import type { BatchApplierOptions } from './batch-applier-options.js'
+import type {
+  ApplyGroupOptions,
+  ApplyStagedGroupOptions,
+  ApplyTally,
+  BatchApplierOptions,
+  StagedGroupResult,
+} from './batch-applier-options.js'
 import { assertTablesExist, type PlannedGroup, planBatch } from './batch-plan.js'
 import { attributeChangeSeqs } from './change-seqs.js'
 import { computeChecksum } from './checksum.js'
-import { resolveConflict } from './conflict/resolve-conflict.js'
 import { BatchValidationError } from './errors.js'
-import { HLC } from './hlc.js'
+import type { HLC } from './hlc.js'
 import { persistHlcClock } from './hlc-store.js'
 import { REMOTE_ORIGIN_NODE_ID } from './origins.js'
 import type { PkResolver } from './pk.js'
 import { completeStagedPush, recordAppliedSeqs, StagedPushSource, stagePushedChanges } from './push-staging.js'
+import { RowChangeApplier } from './row-change-applier.js'
 import { RowWriter } from './row-writer.js'
 import {
   receivedSchemaChange,
@@ -25,58 +31,29 @@ import {
 import type { ApplyResult, ConflictResolver, ReplicationBatch, ReplicationChange } from './types.js'
 import { IDENTIFIER_RE } from './validators.js'
 
-interface ApplyTally {
-  applied: number
-  skipped: number
-  conflicts: number
-  writtenRows: Set<string>
-  priorRows?: Awaited<ReturnType<typeof openStreamedRows>>
-}
-
-export interface ApplyGroupOptions {
-  sourceNodeId: string
-  txId: string
-  changes: readonly ReplicationChange[]
-  resolver: ConflictResolver | ((table: string) => ConflictResolver)
-  withinTx?: (tx: SQLiteConnection) => Promise<void>
-}
-
-export interface StagedGroupEntry {
-  seq: bigint
-  change: ReplicationChange
-}
-
-export interface StagedGroupSource {
-  nextBatch(afterSeq: bigint): Promise<readonly StagedGroupEntry[]>
-}
-
-export interface ApplyStagedGroupOptions {
-  source: StagedGroupSource
-  replicationSource?: string
-  resolver: ConflictResolver | ((table: string) => ConflictResolver)
-  withinTx?: (tx: SQLiteConnection) => Promise<void>
-}
-
-export interface StagedGroupResult extends ApplyResult {
-  maxHlc: string
-  lastSeq: bigint | null
-}
+export type {
+  ApplyGroupOptions,
+  ApplyStagedGroupOptions,
+  StagedGroupEntry,
+  StagedGroupResult,
+  StagedGroupSource,
+} from './batch-applier-options.js'
 
 export class BatchApplier {
-  private readonly rows: RowWriter
+  private readonly rows: RowChangeApplier
   private readonly changesTable: string
   private readonly scope: ApplyScope
 
   constructor(
     private readonly conn: SQLiteConnection,
-    private readonly localNodeId: string,
+    localNodeId: string,
     private readonly hlc: HLC,
     pkResolver: PkResolver,
     private readonly getLastAppliedSeq: (fromNodeId: string) => Promise<bigint>,
     private readonly options: BatchApplierOptions = {},
   ) {
     this.changesTable = options.changesTable ?? CHANGES_TABLE
-    this.rows = new RowWriter(pkResolver, this.changesTable)
+    this.rows = new RowChangeApplier(new RowWriter(pkResolver, this.changesTable), localNodeId)
     this.scope = new ApplyScope(this.changesTable, options.triggerGuards ?? 'local')
   }
 
@@ -103,6 +80,8 @@ export class BatchApplier {
     await assertTablesExist(this.conn, batch.changes)
 
     const lastApplied = await this.getLastAppliedSeq(batch.sourceNodeId)
+    if (this.options.triggerGuards === 'received' && (batch.afterSeq ?? 0n) > lastApplied)
+      throw new BatchValidationError('The replica does not hold the preceding batch')
     if (batch.toSeq <= lastApplied) {
       return { applied: 0, skipped: batch.changes.length, conflicts: 0, droppedTables: [] }
     }
@@ -196,7 +175,7 @@ export class BatchApplier {
     }
     if (!['insert', 'update', 'delete'].includes(change.operation))
       throw new BatchValidationError('Unknown change operation')
-    return this.applyDataChange(tx, change, resolver, tally)
+    return this.rows.apply(tx, change, resolver, tally)
   }
 
   private async applySchemaChange(
@@ -310,86 +289,6 @@ export class BatchApplier {
       undoSchemaChangeEffects(effects)
       throw error
     }
-  }
-
-  private async applyDataChange(
-    tx: SQLiteConnection,
-    change: ReplicationChange,
-    resolver: ConflictResolver | ((table: string) => ConflictResolver),
-    tally: ApplyTally,
-  ): Promise<void> {
-    if (isReservedIdentifier(change.table)) {
-      throw new BatchValidationError(`Invalid table name: ${change.table}`)
-    }
-
-    const rowKey = `${change.table}\u0000${change.rowId}`
-    const existingRow = await this.rows.findExistingRow(tx, change)
-
-    if (existingRow === undefined) {
-      if (await this.applyToAbsentRow(tx, change, tally)) tally.writtenRows.add(rowKey)
-      return
-    }
-
-    if (tally.writtenRows.has(rowKey) || (tally.priorRows && (await tally.priorRows.has(rowKey)))) {
-      await this.rows.applyAfterSameTransaction(tx, change, existingRow)
-      tally.applied += 1
-      return
-    }
-
-    tally.conflicts += 1
-    const localHlc = await this.rows.getLocalHlcForRow(tx, change.table, change.rowId)
-
-    const localChange: ReplicationChange = {
-      table: change.table,
-      operation: 'update',
-      rowId: change.rowId,
-      primaryKey: change.primaryKey,
-      hlc: localHlc ?? '',
-      txId: '',
-      nodeId: this.localNodeId,
-      newData: existingRow,
-      oldData: null,
-    }
-
-    const resolution = await resolveConflict(resolver, {
-      table: change.table,
-      rowId: change.rowId,
-      localChange,
-      remoteChange: change,
-      localHlc,
-      remoteHlc: change.hlc,
-    })
-
-    if (resolution.action === 'accept_remote') {
-      await this.rows.applyRemoteChange(tx, change)
-      await this.rows.recordColumnVersions(tx, change, change.newData)
-    } else if (resolution.action === 'merge' && resolution.mergedData) {
-      await this.rows.applyMergedData(tx, change, resolution.mergedData)
-      await this.rows.recordColumnVersions(tx, change, resolution.mergedData)
-    } else {
-      tally.skipped += 1
-      return
-    }
-    tally.applied += 1
-    tally.writtenRows.add(rowKey)
-  }
-
-  private async applyToAbsentRow(tx: SQLiteConnection, change: ReplicationChange, tally: ApplyTally): Promise<boolean> {
-    if (change.operation === 'delete') {
-      await this.rows.recordTombstone(tx, change)
-      tally.applied += 1
-      return true
-    }
-    const deletedAt = await this.rows.getAbsentRowHlc(tx, change.table, change.rowId)
-    const wins = deletedAt === null ? change.operation === 'insert' : HLC.compare(change.hlc, deletedAt) >= 0
-    if (!wins || !change.newData) {
-      tally.skipped += 1
-      return false
-    }
-    await this.rows.insertRow(tx, change)
-    await this.rows.recordColumnVersions(tx, change, change.newData)
-    tally.applied += 1
-    return true
   }
 
   async mergeHlc(remoteHlc: string): Promise<void> {

@@ -255,6 +255,8 @@ export class Database extends DatabaseColumnQueries {
   async unwatch(table: string): Promise<void> {
     this.ensureOpen()
     this.ensureWriterCanWait()
+    if (this.runtime.replicationEngines.pooled && this.runtime.replicationEngines.writes)
+      throw new ReplicationError('The replication group requires change capture on its tables')
     await this.runtime.cdc.unwatch(table)
   }
 

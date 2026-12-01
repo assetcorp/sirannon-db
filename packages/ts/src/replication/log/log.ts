@@ -66,6 +66,7 @@ export class ReplicationLog {
       { ...options, changesTable },
     )
     this.stampOps = new StampOps(localNodeId, hlc, changesTable, row => {
+      this.batchReader.noteLogged(row)
       if (changeSizeBound(row) <= this.maxChangeBytes) return
       return loggedChange(row, this.pkResolver).then(change =>
         checkChangeBytes(changeBytes(change), this.maxChangeBytes, row.table_name),
@@ -74,8 +75,12 @@ export class ReplicationLog {
     this.dump = new DumpOps(conn, this.pkResolver)
   }
 
-  ensureReplicationTables(): Promise<void> {
-    return this.schema.ensureReplicationTables()
+  async ensureReplicationTables(): Promise<void> {
+    await this.schema.ensureReplicationTables()
+    await this.batchReader.recoverReadBounds()
+  }
+  recoverReadBounds(): Promise<void> {
+    return this.batchReader.recoverReadBounds()
   }
 
   readBatch(
@@ -97,8 +102,8 @@ export class ReplicationLog {
     return this.stampOps.stampChanges(tx, afterSeq, txId)
   }
 
-  updateColumnVersions(tx: SQLiteConnection, afterSeq: bigint): Promise<void> {
-    return this.stampOps.updateColumnVersions(tx, afterSeq)
+  updateColumnVersions(tx: SQLiteConnection, afterSeq: bigint, through?: bigint): Promise<void> {
+    return this.stampOps.updateColumnVersions(tx, afterSeq, through)
   }
 
   applyBatch(

@@ -1,11 +1,12 @@
 import type { Database } from './database.js'
+import type { SQLiteConnection } from './driver/types.js'
 import type { SirannonError } from './errors.js'
 import { ReplicationError } from './sync/errors.js'
 
 export type ReplicatedWrites = Pick<
   Database,
   'execute' | 'executeBatch' | 'executeTransaction' | 'transaction' | 'migrate' | 'rollback'
-> & { stop(): Promise<void> }
+> & { stop(): Promise<void>; authorizeRead?: (level?: string) => Promise<SQLiteConnection | undefined> }
 
 /**
  * Counts the replication engines that write to one database through a separate writer connection, so that the

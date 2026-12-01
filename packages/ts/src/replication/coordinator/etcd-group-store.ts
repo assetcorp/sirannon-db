@@ -2,6 +2,7 @@ import type { Namespace } from 'etcd3'
 import { CoordinatorError, NoSafePrimaryError } from '../errors.js'
 import { parseGroupState, parseNodeSession, serializeGroupState } from './etcd-codec.js'
 import { nodeSessionKey, replicationGroupKey } from './etcd-connection.js'
+import { proveInSyncMajority } from './etcd-majority.js'
 import { assertReadFromWatchedCluster, connectEtcdWatch, type EtcdWatchers, followEtcdCluster } from './etcd-watches.js'
 import { assertRaiseFeatureLevelInput, nextFeatureLevelState } from './feature-level-rules.js'
 import { overwriteGroupInput } from './group-overwrite.js'
@@ -19,8 +20,8 @@ import {
   nextInSyncSetState,
   nextMaintenanceState,
   normaliseNodeIds,
-  recordInSyncMajority,
   removeDisplacedPrimaryFromInSyncSet,
+  SHARED_NODE_FEATURE_LEVEL,
 } from './group-rules.js'
 import type {
   AddVoterInput,
@@ -96,12 +97,11 @@ export class EtcdGroupStore {
   }
 
   async createReplicationGroupState(input: SetReplicationGroupStateInput): Promise<CreateReplicationGroupStateResult> {
-    const state = buildReplicationGroupState(input)
+    const candidate = buildReplicationGroupState(input)
     const key = replicationGroupKey(input.clusterId, input.groupId)
-    const result = await this.namespace
-      .if(key, 'Create', '==', 0)
-      .then(this.namespace.put(key).value(serializeGroupState(state)))
-      .commit()
+    const tx = this.namespace.if(key, 'Create', '==', 0)
+    const state = await proveInSyncMajority(this.namespace, tx, candidate, input.inSyncMajorityTerm ?? 0n)
+    const result = await tx.then(this.namespace.put(key).value(serializeGroupState(state))).commit()
     if (result.succeeded) {
       return { created: true, state: storedAt(state, result) }
     }
@@ -218,10 +218,32 @@ export class EtcdGroupStore {
       next.inSyncSessionLeases = { ...current.inSyncSessionLeases, [input.nextPrimary.nodeId]: input.sessionLeaseId }
       next.inSyncNodeIds = [...new Set([...next.inSyncNodeIds, input.nextPrimary.nodeId])]
     }
-    const nextRaw = serializeGroupState(recordInSyncMajority(next))
     const compare = this.namespace.if(key, 'Value', '==', currentRaw)
     if (input.sessionLeaseId)
       compare.and(nodeSessionKey(input.clusterId, input.nextPrimary.nodeId), 'Lease', '==', input.sessionLeaseId)
+    if (next.featureLevel >= SHARED_NODE_FEATURE_LEVEL && current.currentPrimary?.nodeId !== input.nextPrimary.nodeId) {
+      const id = input.nextPrimary.nodeId
+      const binding = current.inSyncSessionLeases?.[id]
+      if (
+        !binding ||
+        !current.inSyncNodeIds.includes(id) ||
+        current.drainingNodeIds.includes(id) ||
+        current.faultedNodeIds.includes(id) ||
+        current.repairingNodeIds.includes(id)
+      )
+        return { advanced: false, state: current }
+      compare
+        .and(nodeSessionKey(input.clusterId, id), 'Lease', '==', binding)
+        .and(
+          'clusters/' + encodeURIComponent(input.clusterId) + '/maintenance/' + encodeURIComponent(id),
+          'Version',
+          '==',
+          0,
+        )
+    }
+    const nextRaw = serializeGroupState(
+      await proveInSyncMajority(this.namespace, compare, next, current.inSyncMajorityTerm),
+    )
     const result = await compare.then(this.namespace.put(key).value(nextRaw)).commit()
     if (result.succeeded) {
       return {
@@ -261,7 +283,7 @@ export class EtcdGroupStore {
         input.clusterId,
         input.groupId,
         state => nextAdmittedInSyncState(state, input, Date.now()),
-        input.sessionLeaseId ? { id: input.nodeId, lease: input.sessionLeaseId } : undefined,
+        input,
       )
     ).state
   }
@@ -335,7 +357,7 @@ export class EtcdGroupStore {
     clusterId: string,
     groupId: string,
     mutate: (state: ReplicationGroupState) => ReplicationGroupState,
-    session?: { id: string; lease: string },
+    admission?: AdmitNodeToInSyncSetInput,
   ): Promise<GroupTransitionResult> {
     const key = replicationGroupKey(clusterId, groupId)
     for (let attempt = 0; attempt < MAX_CAS_ATTEMPTS; attempt++) {
@@ -343,13 +365,16 @@ export class EtcdGroupStore {
       if (!stored) {
         return { changed: false, state: null }
       }
-      const { raw: storedRaw, state } = stored
-      const next = recordInSyncMajority(mutate(state))
+      const { state } = stored
+      const compare = this.namespace.if(key, 'Mod', '==', state.version.toString())
+      const next = await proveInSyncMajority(this.namespace, compare, mutate(state), state.inSyncMajorityTerm)
       if (next === state) {
         return { changed: false, state: cloneReplicationGroupState(state) }
       }
-      const compare = this.namespace.if(key, 'Value', '==', storedRaw)
-      if (session) compare.and(nodeSessionKey(clusterId, session.id), 'Lease', '==', session.lease)
+      if (admission?.sessionLeaseId)
+        compare.and(nodeSessionKey(clusterId, admission.nodeId), 'Lease', '==', admission.sessionLeaseId)
+      if (admission?.sourceSessionLeaseId)
+        compare.and(nodeSessionKey(clusterId, admission.sourceNodeId), 'Lease', '==', admission.sourceSessionLeaseId)
       const result = await compare.then(this.namespace.put(key).value(serializeGroupState(next))).commit()
       if (result.succeeded) {
         return { changed: true, state: storedAt(next, result) }

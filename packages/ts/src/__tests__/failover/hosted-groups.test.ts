@@ -9,6 +9,7 @@ import { Sirannon } from '../../core/sirannon.js'
 import { nodeSqlite } from '../../drivers/node/index.js'
 import { createEtcdCoordinator } from '../../replication/coordinator/etcd.js'
 import { ReplicationNode } from '../../replication/node.js'
+import { ReplicationChange } from '../../transport/grpc/generated/replication.js'
 import { cleanupRunResources, failoverRunPrefix, startEtcdCluster, waitForEtcdHealthy } from './docker.js'
 
 const ids = ['storage-east', 'storage-north', 'storage-west']
@@ -27,6 +28,14 @@ const migrations = [
     name: 'inventory',
     up: 'CREATE TABLE stock(id INTEGER PRIMARY KEY, quantity INTEGER NOT NULL); INSERT INTO stock VALUES (1, 21);',
   },
+]
+const history = [
+  ...migrations,
+  ...Array.from({ length: 9 }, (_, i) => ({
+    version: i + 2,
+    name: 'audit_' + String(i) + '_' + 'x'.repeat(1200),
+    up: 'UPDATE stock SET quantity = quantity WHERE id = 1',
+  })),
 ]
 const write = { writeConcern: { level: 'majority', timeoutMs: 10000 } } as const
 
@@ -71,6 +80,8 @@ async function open(index: number) {
       groupId: id,
       role: index === 0 ? 'primary' : 'replica',
       votingDataBearingNodeIds: ids,
+      maxChangeBytes: id === 'accounts' || id === 'inventory' ? 4096 : undefined,
+      writeForwarding: true,
       batchSize: 8,
       batchIntervalMs: 25,
       maxPendingBatches: 1,
@@ -100,7 +111,11 @@ describe('databases on a shared replication node', () => {
       await waitForEtcdHealthy(etcd, 30000)
       endpoints = etcd.endpoints
     }
-    for (let i = 0; i < ids.length; i++) await open(i)
+    await open(0)
+    const inventory = registries[0].get('inventory')
+    if (!inventory) throw new Error('Missing inventory database')
+    await inventory.migrate(history)
+    for (let i = 1; i < ids.length; i++) await open(i)
     await until(() => tenants.every(synced), 'Every copy must join its in-sync set')
   })
   afterAll(async () => {
@@ -112,10 +127,40 @@ describe('databases on a shared replication node', () => {
     for (const id of tenants)
       for (let i = 0; i < ids.length; i++)
         expect(rows(i, id, 'SELECT id, quantity FROM stock')).toEqual([{ id: 1, quantity: 21 }])
+    const sourceHistory = rows(
+      0,
+      'inventory',
+      'SELECT version,name,checksum FROM _sirannon_migrations ORDER BY version',
+    )
+    expect(sourceHistory.map(row => row.name)).toEqual(history.map(entry => entry.name))
+    for (const i of [1, 2]) {
+      expect(rows(i, 'inventory', 'SELECT version,name,checksum FROM _sirannon_migrations ORDER BY version')).toEqual(
+        sourceHistory,
+      )
+      expect(rows(i, 'inventory', 'PRAGMA user_version')).toEqual([{ user_version: history.length }])
+    }
     const id = tenants[0]
     const first = primary(id)
     const db = registries[first].get(id)
     if (!db) throw new Error('Missing primary database')
+    await db.transaction(async tx => {
+      await tx.execute('CREATE TABLE adjustments(id INTEGER PRIMARY KEY, quantity INTEGER)')
+      await db.execute('INSERT INTO adjustments VALUES (1, 21)')
+      expect(await db.queryOne('SELECT quantity FROM adjustments WHERE id = 1')).toEqual({ quantity: 21 })
+      await expect(
+        db.transaction(async inner => {
+          await inner.execute('CREATE TABLE discarded(id INTEGER PRIMARY KEY)')
+          await inner.execute('INSERT INTO adjustments VALUES (1, 0)')
+        }),
+      ).rejects.toThrow()
+      await db.execute('UPDATE adjustments SET quantity = 22 WHERE id = 1')
+    }, write)
+    await until(
+      () => ids.every((_, i) => rows(i, id, 'SELECT quantity FROM adjustments')[0]?.quantity === 22),
+      'Every copy must commit the writes from the callback',
+    )
+    for (let i = 0; i < ids.length; i++)
+      expect(rows(i, id, "SELECT name FROM sqlite_schema WHERE name='discarded'")).toEqual([])
     const migration = {
       version: 2,
       name: 'receipts',
@@ -146,6 +191,88 @@ describe('databases on a shared replication node', () => {
     await nodes[first].setDraining(false)
     await until(() => tenants.every(synced), 'The drained machine must rejoin')
   })
+  it('replicates a change one byte below the limit and rolls back an oversized change on every write path', async () => {
+    const tenant = 'accounts'
+    const leader = primary(tenant)
+    const source = registries[leader].get(tenant)
+    const replica = registries[(leader + 1) % 3].get(tenant)
+    if (!source || !replica) throw new Error('Missing accounts database')
+    const table = 'attachments'
+    await source.execute('CREATE TABLE attachments(id INTEGER PRIMARY KEY, body BLOB)', undefined, write)
+    const nodeId = ids[leader]
+    const size = (n: number) =>
+      ReplicationChange.encode({
+        table,
+        operation: 'insert',
+        rowId: '1',
+        primaryKey: { fields: { id: { intValue: 1n } } },
+        hlc: '000000000000-0000-' + nodeId,
+        txId: randomUUID(),
+        nodeId,
+        newData: { fields: { id: { intValue: 1n }, body: { blobValue: Buffer.alloc(n) } } },
+        oldData: undefined,
+        ddlStatement: '',
+      }).finish().length
+    const base = 4095 - (size(2048) - 2048)
+    expect(size(base)).toBe(4095)
+    expect(size(base + 2)).toBe(4097)
+    const insert = 'INSERT INTO attachments VALUES (?, ?)'
+    await source.execute(insert, [1, Buffer.alloc(base, 19)], write)
+    const body = Buffer.alloc(base + 2, 37)
+    const rejected = { code: 'REPLICATION_ERROR' }
+    await expect(source.execute(insert, [2, body])).rejects.toMatchObject(rejected)
+    await expect(
+      source.executeBatch(insert, [
+        [2, Buffer.alloc(1)],
+        [3, body],
+      ]),
+    ).rejects.toMatchObject(rejected)
+    await expect(
+      source.transaction(async tx => {
+        await tx.execute(insert, [2, Buffer.alloc(1)])
+        await tx.execute(insert, [3, body])
+      }),
+    ).rejects.toMatchObject(rejected)
+    await expect(replica.execute(insert, [2, body])).rejects.toMatchObject(rejected)
+    await expect(replica.execute('CREATE TABLE local_only(id INTEGER PRIMARY KEY)')).rejects.toMatchObject({
+      code: 'STALE_PRIMARY',
+    })
+    await expect(
+      source.migrate([
+        ...migrations,
+        {
+          version: 2,
+          name: 'backfill',
+          up: async tx => {
+            await tx.execute(insert, [2, body])
+          },
+        },
+      ]),
+    ).rejects.toMatchObject(rejected)
+    await until(
+      () => ids.every((_, i) => rows(i, tenant, 'SELECT COUNT(*) AS n FROM attachments')[0].n === 1),
+      'Every replica must store the admitted change',
+    )
+    for (let i = 0; i < ids.length; i++) {
+      expect(
+        rows(i, tenant, 'SELECT id,length(body) AS bytes,hex(substr(body,1,1)) AS first FROM attachments'),
+      ).toEqual([{ id: 1, bytes: base, first: '13' }])
+      expect(rows(i, tenant, 'PRAGMA user_version')[0].user_version).toBe(1)
+    }
+    const existing = await registries[leader].open('imported', join(directory, 'imported.sqlite'))
+    await existing.execute('CREATE TABLE documents(body BLOB)')
+    await existing.execute('INSERT INTO documents VALUES (?)', [Buffer.alloc(4097)])
+    await expect(
+      nodes[leader].attach(existing, {
+        groupId: 'imported',
+        role: 'primary',
+        votingDataBearingNodeIds: ids,
+        maxChangeBytes: 4096,
+      }),
+    ).rejects.toMatchObject(rejected)
+    expect(nodes[leader].database('imported')).toBeUndefined()
+  })
+
   it('rolls back a partially delivered transaction on failover and restart', async () => {
     const id = tenants[1]
     const old = primary(id)

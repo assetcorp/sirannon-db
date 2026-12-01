@@ -15,6 +15,8 @@ interface Copy {
   stream: Duplex<SyncMessage>
   client: boolean
   ended: boolean
+  persistent: boolean
+  receiving: boolean
   timer: ReturnType<typeof setTimeout>
 }
 const COPY_IDLE_MS = 60_000
@@ -22,10 +24,10 @@ function key(group: string, peer: string, id: string) {
   return JSON.stringify([group, peer, id])
 }
 
-/** Gives each first sync a separate stream under the machine's limit on simultaneous copies. @internal */
 export class NodeCopies {
   private readonly copies = new Map<string, Copy>()
   private incoming = 0
+  private readonly legacy = new Map<string, { group: GroupTransport; peer: string; stream: Duplex<SyncMessage> }>()
   private readonly waiting = new Map<
     string,
     { group: GroupTransport; peer: string; start: () => void; cancel: () => void }
@@ -54,12 +56,22 @@ export class NodeCopies {
         })
       })
     }
+    const existing = this.legacy.get(key(group.group, peer, ''))
+    if (existing) {
+      this.register(group, peer, request.requestId, existing.stream, true, true)
+      await writeWithBackpressure(existing.stream, { syncRequest: request })
+      return
+    }
     const stream = this.host.client(peer).sync()
     const copy = this.register(group, peer, request.requestId, stream, true)
     let welcomed = false
     stream.on('data', (msg: SyncMessage) => {
       if (!welcomed) {
-        welcomed = msg.hello?.nodeId === peer && msg.hello?.groupId === group.group && msg.hello?.multiplexing === true
+        welcomed =
+          msg.hello?.nodeId === peer &&
+          msg.hello?.groupId === group.group &&
+          (msg.hello.multiplexing === true || this.host.legacyPeer(peer)) &&
+          (!group.localEncrypted || msg.hello.encrypted)
         if (!welcomed) this.close(copy)
         return
       }
@@ -104,16 +116,26 @@ export class NodeCopies {
         }
         peer = hello.nodeId
         group = this.host.groups.get(hello.groupId)
-        if (!group?.admitted(peer) || (group.localEncrypted && !hello.encrypted)) {
+        if (!group?.member(peer) || (group.localEncrypted && !hello.encrypted)) {
           call.end()
           return
         }
-        call.write({ hello: { ...localHello(group), multiplexing: true } })
+        if (!hello.multiplexing) {
+          clearTimeout(timer)
+          release()
+          this.acceptLegacy(group, peer, call)
+        }
+        call.write({ hello: { ...localHello(group), multiplexing: !!hello.multiplexing } })
+        return
+      }
+      if (this.legacy.get(key(group.group, peer, ''))?.stream === call) {
+        void this.legacyFrame(group, peer, call, msg).catch(() => call.end())
         return
       }
       if (!copy) {
         const request = msg.syncRequest
         if (
+          !group.admitted(peer) ||
           !request ||
           request.groupId !== group.group ||
           request.joinerNodeId !== peer ||
@@ -156,17 +178,71 @@ export class NodeCopies {
     })
   }
 
+  private acceptLegacy(group: GroupTransport, peer: string, stream: Duplex<SyncMessage>): void {
+    const id = key(group.group, peer, '')
+    this.legacy.get(id)?.stream.end()
+    this.legacy.set(id, { group, peer, stream })
+    const clear = () => {
+      if (this.legacy.get(id)?.stream === stream) this.legacy.delete(id)
+      for (const copy of this.copies.values()) if (copy.stream === stream) this.close(copy)
+    }
+    stream.once('close', clear)
+    stream.once('end', clear)
+    stream.once('error', clear)
+  }
+
+  private async legacyFrame(
+    group: GroupTransport,
+    peer: string,
+    stream: Duplex<SyncMessage>,
+    msg: SyncMessage,
+  ): Promise<void> {
+    const frame = msg.syncRequest ?? msg.syncBatch ?? msg.syncAck ?? msg.syncComplete
+    if (
+      !group.admitted(peer) ||
+      !frame ||
+      frame.groupId !== group.group ||
+      !frame.requestId ||
+      frame.requestId.length > 256
+    ) {
+      stream.end()
+      return
+    }
+    const copy = this.copies.get(key(group.group, peer, frame.requestId))
+    if (msg.syncRequest) {
+      if (copy || msg.syncRequest.joinerNodeId !== peer || this.copies.size >= this.capacity) {
+        stream.write({
+          syncAck: {
+            requestId: frame.requestId,
+            joinerNodeId: peer,
+            table: '__schema__',
+            batchIndex: -1,
+            success: false,
+            error: 'Sync capacity reached or duplicate request',
+            groupId: group.group,
+            primaryTerm: frame.primaryTerm,
+          },
+        })
+        return
+      }
+      this.register(group, peer, frame.requestId, stream, false, true)
+      await group.syncRequestHandler?.(fromSyncRequestPayload(msg.syncRequest), peer)
+    } else if (copy) await this.receive(copy, msg)
+  }
+
   private register(
     group: GroupTransport,
     peer: string,
     id: string,
     stream: Duplex<SyncMessage>,
     client: boolean,
+    persistent = false,
   ): Copy {
     const timer = setTimeout(() => this.close(copy), COPY_IDLE_MS)
     timer.unref()
-    const copy = { group, peer, id, stream, client, timer, ended: false }
+    const copy = { group, peer, id, stream, client, timer, ended: false, persistent, receiving: false }
     this.copies.set(key(group.group, peer, id), copy)
+    if (persistent) return copy
     stream.on('error', () => this.close(copy))
     stream.once('close', () => this.close(copy))
     stream.once('end', () => this.close(copy))
@@ -182,8 +258,18 @@ export class NodeCopies {
       return
     }
     copy.timer.refresh()
-    if (copy.client && msg.syncBatch) await group.syncBatchHandler?.(fromSyncBatchPayload(msg.syncBatch), peer)
-    else if (copy.client && msg.syncComplete) {
+    if (copy.receiving) {
+      this.close(copy)
+      return
+    }
+    if (copy.client && msg.syncBatch) {
+      copy.receiving = true
+      try {
+        await group.syncBatchHandler?.(fromSyncBatchPayload(msg.syncBatch), peer)
+      } finally {
+        copy.receiving = false
+      }
+    } else if (copy.client && msg.syncComplete) {
       copy.ended = true
       try {
         await group.syncCompleteHandler?.(fromSyncCompletePayload(msg.syncComplete), peer)
@@ -209,7 +295,7 @@ export class NodeCopies {
     clearTimeout(copy.timer)
     const interrupted = copy.client && !copy.ended
     copy.ended = true
-    copy.stream.end()
+    if (!copy.persistent) copy.stream.end()
     if (interrupted)
       copy.group.syncAckHandler?.(
         {
@@ -227,6 +313,12 @@ export class NodeCopies {
     this.waiting.values().next().value?.start()
   }
   closeGroup(group: string, peer?: string): void {
+    for (const [id, channel] of this.legacy) {
+      if (channel.group.group === group && (!peer || channel.peer === peer)) {
+        this.legacy.delete(id)
+        channel.stream.end()
+      }
+    }
     for (const pending of this.waiting.values())
       if (pending.group.group === group && (!peer || pending.peer === peer)) pending.cancel()
     for (const copy of this.copies.values())

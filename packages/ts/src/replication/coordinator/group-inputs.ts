@@ -25,7 +25,6 @@ export interface SetReplicationGroupStateInput {
   durabilityPointSeq?: bigint
   /** Lists the nodes to record as in sync. */
   inSyncNodeIds?: string[]
-  /** Records the session lease of each admitted copy at feature level 4. */
   inSyncSessionLeases?: Record<string, string>
   /** Lists the nodes to record as draining. */
   drainingNodeIds?: string[]
@@ -117,7 +116,6 @@ export interface CompareAndAdvancePrimaryTermInput {
   expectedPrimaryTerm: bigint
   /** Identifies the node to promote. */
   nextPrimary: CoordinatorPrimary
-  /** Identifies the new session of a primary that proved its file after restarting. */
   sessionLeaseId?: string
 }
 
@@ -172,8 +170,8 @@ export interface AdmitNodeToInSyncSetInput {
   groupId: string
   /** Identifies the node to admit. */
   nodeId: string
-  /** Identifies the session that sent the catch-up proof at feature level 4. */
   sessionLeaseId?: string
+  sourceSessionLeaseId?: string
   /** Identifies the node whose changes the admitted node applied. */
   sourceNodeId: string
   /** Holds the change-log position up to which the node applied those changes. */

@@ -14,6 +14,7 @@ import {
 import type { ConflictResolver, ReplicationStatus, TopologyRole } from '../types.js'
 import { DEFAULT_COORDINATOR_SESSION_TTL_MS } from './constants.js'
 import type { ReplicationEngine } from './engine.js'
+import { readPrivateGroup } from './private-authority.js'
 import { abortTransactionStream } from './transaction-stream.js'
 
 export function errorDetails(engine: ReplicationEngine, state: ReplicationGroupState | null): Record<string, unknown> {
@@ -113,7 +114,7 @@ export async function refreshCoordinatorState(engine: ReplicationEngine): Promis
   try {
     const state = engine.host
       ? await engine.host.authority.read(config.groupId)
-      : await config.coordinator.getReplicationGroupState(config.clusterId, config.groupId)
+      : await readPrivateGroup(engine, config)
     applyCoordinatorState(engine, state)
     return engine.coordinatorState
   } catch (err: unknown) {
@@ -234,14 +235,12 @@ export async function assertReadConcern(engine: ReplicationEngine, level: string
   if (!engine.isCoordinatorMode()) return
   const readConcern = level ?? 'majority'
   if (readConcern === 'local') return
-  const state = await refreshCoordinatorState(engine)
-  if (!state) {
-    throw new CoordinatorError('Cannot satisfy read concern without replication-group state')
-  }
   if (readConcern === 'linearizable') {
     await verifyPrimaryAuthority(engine)
     return
   }
+  const state = await refreshCoordinatorState(engine)
+  if (!state) throw new CoordinatorError('Cannot satisfy read concern without replication-group state')
   if (readConcern === 'majority') {
     if (!state.inSyncNodeIds.includes(engine.nodeId)) {
       throw new NodeNotInSyncError('Node is not in the in-sync set for majority reads', errorDetails(engine, state))

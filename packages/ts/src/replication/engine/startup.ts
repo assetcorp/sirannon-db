@@ -1,7 +1,7 @@
 import { maxChangeBytes } from '../../core/sync/change-bytes.js'
 import { loadPersistedHlc } from '../../core/sync/hlc-store.js'
 import { selectMaxAppliedSourceSeqByNode, setForeignKeysEnabled } from '../../core/system-catalog/index.js'
-import { SyncError } from '../errors.js'
+import { ReplicationError, SyncError } from '../errors.js'
 import { snapshotPageRows } from '../log/snapshot-bytes.js'
 import { startCoordinatorMode, stopCoordinatorMode, stopCoordinatorTimers } from './coordinator-lifecycle.js'
 import { prepareCoordinatorRejoinIfNeeded } from './coordinator-membership.js'
@@ -9,6 +9,7 @@ import type { ReplicationEngine } from './engine.js'
 import { refreshMemberAddresses } from './member-addresses.js'
 import { applyRegistryMigrations, databaseWrites } from './replicated-migrations.js'
 import { reportEngineError } from './report-error.js'
+import { migrationCopyPages } from './sync-migrations.js'
 import { loadTermHistory } from './term-history.js'
 import { abortTransactionStream } from './transaction-stream.js'
 import { wireTransportHandlers } from './transport-wiring.js'
@@ -54,8 +55,17 @@ export async function startEngine(engine: ReplicationEngine): Promise<void> {
 
 async function startEngineSteps(engine: ReplicationEngine): Promise<void> {
   await engine.log.ensureReplicationTables()
-  for (const table of await engine.log.getTablesInFkOrder(engine.writerConn))
-    await snapshotPageRows(engine.writerConn, table, maxChangeBytes(engine.config.maxChangeBytes), engine.syncBatchSize)
+  const limit = maxChangeBytes(engine.config.maxChangeBytes)
+  const tables = await engine.log.getTablesInFkOrder(engine.writerConn)
+  for (const table of tables) {
+    if (engine.host && ['__schema__', '__migrations__'].includes(table.toLowerCase()))
+      throw new ReplicationError(`The table '${table}' uses a reserved first-sync page name`)
+    await snapshotPageRows(engine.writerConn, table, limit, engine.syncBatchSize)
+  }
+  if (engine.host) {
+    for await (const page of migrationCopyPages(engine.writerConn, limit, engine.syncBatchSize)) if (page.last) break
+    for (const table of tables) await engine.tracker?.watch(engine.writerConn, table)
+  }
   await recoverHlcFromDurableState(engine)
   engine.lastSentSeq = await engine.log.getLocalSeq()
   engine.lastLocalSeq = engine.lastSentSeq

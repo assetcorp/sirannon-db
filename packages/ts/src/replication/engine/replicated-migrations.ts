@@ -12,13 +12,14 @@ import { assertSqlAllowed } from '../../core/sql-guard.js'
 import { insertMigrationChange } from '../../core/system-catalog/changes-table.js'
 import { selectUserTableNames } from '../../core/system-catalog/sqlite-catalog.js'
 import { ReplicationError } from '../errors.js'
-import { canAcceptLocalWrite, throwNotCurrentPrimary } from './coordinator-authority.js'
+import { assertReadConcern, canAcceptLocalWrite, throwNotCurrentPrimary } from './coordinator-authority.js'
+import { assertReadyPhase } from './data-api.js'
 import type { ReplicationEngine } from './engine.js'
 import { noteAssignedSeq } from './in-sync-lag.js'
 import { PrimarySchemaWrite, PrimaryTriggerGuards } from './primary-schema.js'
 import { ReplicationTransaction } from './replication-transaction.js'
 import { replicatedSchemaChangeOf } from './schema-statement.js'
-import { withTransaction } from './transaction-context.js'
+import { activeTransaction, withTransaction } from './transaction-context.js'
 
 function statements(sql: string): string[] {
   const result: string[] = []
@@ -42,6 +43,7 @@ async function apply<T>(
   engine: ReplicationEngine,
   run: (conn: SQLiteConnection, steps: MigrationSteps) => Promise<T>,
 ): Promise<T> {
+  if (activeTransaction(engine)) throw new ReplicationError('Migrations require a separate transaction on the primary')
   if (!engine.running || !(await canAcceptLocalWrite(engine))) throwNotCurrentPrimary(engine)
   if (engine.isCoordinatorMode() && (engine.coordinatorState?.featureLevel ?? 0) < 4)
     throw new ReplicationError('Replication of migration history requires group feature level 4')
@@ -80,7 +82,8 @@ async function apply<T>(
                 ),
             })
             try {
-              if (typeof step === 'function') await withTransaction(engine, tx, handle, async handle => step(handle))
+              if (typeof step === 'function')
+                await withTransaction(engine, tx, handle, schema, async handle => step(handle))
               else for (const statement of statements(step)) await handle.execute(statement)
             } finally {
               handle.end()
@@ -101,7 +104,8 @@ async function apply<T>(
           const outcome = await fn(tx)
           if (begun) {
             await engine.log.stampChanges(tx, before, txId)
-            await engine.log.updateColumnVersions(tx, before)
+            seq = await engine.log.getLocalSeq()
+            await engine.log.updateColumnVersions(tx, before, seq)
             await schema.end(tx)
             if (
               !engine.running ||
@@ -109,7 +113,6 @@ async function apply<T>(
               term !== engine.coordinatorState?.primaryTerm
             )
               throwNotCurrentPrimary(engine)
-            seq = await engine.log.getLocalSeq()
           }
           return outcome
         })
@@ -133,13 +136,26 @@ async function apply<T>(
  * @internal
  */
 export function databaseWrites(engine: ReplicationEngine): ReplicatedWrites {
-  const exclusive = <T>(fn: () => Promise<T>) => (engine.host ? engine.database.withReplicationWriter(fn) : fn())
+  const exclusive = <T>(fn: () => Promise<T>) => {
+    if (activeTransaction(engine))
+      return Promise.reject(new ReplicationError('Migrations require a separate transaction on the primary'))
+    return engine.host ? engine.database.withReplicationWriter(fn) : fn()
+  }
   return {
     execute: engine.execute.bind(engine),
     executeBatch: engine.executeBatch.bind(engine),
     executeTransaction: engine.executeTransaction.bind(engine),
     transaction: engine.transaction.bind(engine),
     stop: () => engine.stop(),
+    authorizeRead: engine.host
+      ? async level => {
+          const held = activeTransaction(engine)
+          if (held) return held.conn
+          assertReadyPhase(engine, 'serve reads')
+          await assertReadConcern(engine, level)
+          return undefined
+        }
+      : undefined,
     migrate: (set: Migration[]): Promise<MigrationResult> =>
       exclusive(() => apply(engine, (conn, steps) => MigrationRunner.run(conn, set, steps))),
     rollback: (set: Migration[], version?: number): Promise<RollbackResult> =>

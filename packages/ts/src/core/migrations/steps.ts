@@ -3,7 +3,6 @@ import type { ExecutionDeadline } from '../execution-deadline.js'
 import { Transaction } from '../transaction.js'
 import type { Migration } from './types.js'
 
-/** Executes migration statements and records their history in the same transaction. @internal */
 export interface MigrationSteps {
   validate?(sql: string): void
   execute?(conn: SQLiteConnection, step: Migration['up']): Promise<void>

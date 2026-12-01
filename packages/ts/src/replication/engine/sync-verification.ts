@@ -1,7 +1,9 @@
 import { createHash } from 'node:crypto'
+import { isReservedIdentifier } from '../../core/internal-tables.js'
 import type { SyncComplete, SyncTableManifest } from '../types.js'
 import { IDENTIFIER_RE } from './constants.js'
 import type { ReplicationEngine } from './engine.js'
+import { MIGRATION_COPY_PAGE, type MigrationCopy } from './sync-migrations.js'
 
 /**
  * Holds the running digest of one table's copy batches, which the joiner compares with the source's manifest.
@@ -57,17 +59,33 @@ export function matchesStreamDigest(manifest: SyncTableManifest, local: TableStr
  *
  * @param engine - The joining engine, which holds the digest of each table that it received in this copy.
  * @param complete - The completion message that closes the copy.
+ * @param migrations - The staged history when the group copies applied migrations.
  * @returns True when every received table has a manifest and every manifest matches by chained digest, or by key hash
  * when it carries no digest.
  *
  * @internal
  */
-export async function copyMatchesManifests(engine: ReplicationEngine, complete: SyncComplete): Promise<boolean> {
+export async function copyMatchesManifests(
+  engine: ReplicationEngine,
+  complete: SyncComplete,
+  migrations?: MigrationCopy,
+): Promise<boolean> {
   const covered = new Set(complete.manifests.map(manifest => manifest.table))
+  if (covered.size !== complete.manifests.length) return false
+  if (
+    migrations &&
+    (!migrations.matches(complete.manifests.find(m => m.table === MIGRATION_COPY_PAGE)) ||
+      engine.syncTableDigests.size !== engine.syncState.totalTables)
+  )
+    return false
   for (const table of engine.syncTableDigests.keys()) {
     if (!covered.has(table)) return false
   }
   for (const manifest of complete.manifests) {
+    if (migrations && manifest.table === MIGRATION_COPY_PAGE) continue
+    if (!IDENTIFIER_RE.test(manifest.table) || isReservedIdentifier(manifest.table) || manifest.table === '__schema__')
+      return false
+    if (migrations && !engine.syncState.completedTables.includes(manifest.table)) return false
     const valid =
       manifest.batchDigest !== undefined
         ? matchesStreamDigest(manifest, engine.syncTableDigests.get(manifest.table))
@@ -81,12 +99,10 @@ export async function copyMatchesManifests(engine: ReplicationEngine, complete: 
  * Returns the tables that a first copy wrote to, which the joiner wipes when the copy fails verification.
  *
  * @param engine - The joining engine, which holds the digest of each table that it received in this copy.
- * @param complete - The completion message that closes the copy.
- * @returns Every table that the copy received or that a manifest names, keeping only valid identifiers.
+ * @returns The user tables whose rows the joiner received.
  *
  * @internal
  */
-export function copiedTables(engine: ReplicationEngine, complete: SyncComplete): string[] {
-  const tables = new Set([...engine.syncTableDigests.keys(), ...complete.manifests.map(manifest => manifest.table)])
-  return [...tables].filter(table => IDENTIFIER_RE.test(table))
+export function copiedTables(engine: ReplicationEngine): string[] {
+  return [...engine.syncTableDigests.keys()].filter(table => IDENTIFIER_RE.test(table) && !isReservedIdentifier(table))
 }

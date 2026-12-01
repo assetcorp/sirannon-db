@@ -1,5 +1,6 @@
 import { HLC } from '../core/sync/hlc.js'
 import { WriteConcernError } from './errors.js'
+import { acknowledgeBatch } from './peer-progress.js'
 import type { InFlightBatch, PeerState } from './types.js'
 
 interface Waiter {
@@ -93,24 +94,7 @@ export class PeerTracker {
     if (credited && peer?.connected && (connectionAcked === undefined || ackedSeq > connectionAcked)) {
       this.connectionAcks.set(nodeId, ackedSeq)
     }
-    if (peer && batchId && credited) {
-      const index = peer.inFlightBatches.findIndex(batch => batch.batchId === batchId)
-      const received = peer.inFlightBatches[index]
-      if (received && received.toSeq > ackedSeq) {
-        peer.inFlightBatches.splice(index, 1)
-        peer.pendingBatches = peer.inFlightBatches.length
-        if (received.toSeq > (peer.stagedSeq ?? 0n)) {
-          peer.stagedSeq = received.toSeq
-          peer.stagedAtMs = Date.now()
-        }
-      }
-    }
-    if (peer && ackedSeq > peer.lastAckedSeq) {
-      peer.lastAckedSeq = ackedSeq
-      const ackedCount = peer.inFlightBatches.filter(b => b.toSeq <= ackedSeq).length
-      peer.inFlightBatches = peer.inFlightBatches.filter(b => b.toSeq > ackedSeq)
-      peer.pendingBatches = Math.max(0, peer.pendingBatches - Math.max(1, ackedCount))
-    }
+    if (peer) acknowledgeBatch(peer, ackedSeq, credited ? batchId : undefined)
     this.checkWaiters()
   }
 
@@ -119,6 +103,8 @@ export class PeerTracker {
     if (!peer) return
     peer.stagedSeq = undefined
     peer.stagedAtMs = undefined
+    peer.lastAckedSeq = appliedSeq
+    if (this.connectionAcks.has(nodeId)) this.connectionAcks.set(nodeId, appliedSeq)
     peer.lastSentSeq = appliedSeq
     peer.inFlightBatches = []
     peer.pendingBatches = 0

@@ -34,7 +34,6 @@ export interface DatabaseStatus {
  * @public
  */
 export interface ReadinessResponse {
-  /** Reports the machine session and the counts of attached groups in each health state. */
   replicationNode?: ReplicationNodeStatus
   /**
    * What the node can do now: `ok` when it is healthy, `degraded` when a database has closed, and the replication

@@ -1,6 +1,8 @@
 import type { ChangeTracker } from '../cdc/change-tracker.js'
 import type { SQLiteConnection } from '../driver/types.js'
+import type { openStreamedRows } from '../system-catalog/streamed-rows-table.js'
 import type { TriggerGuardSource } from './apply-scope.js'
+import type { ApplyResult, ConflictResolver, ReplicationChange } from './types.js'
 
 /**
  * States whether a node records each schema change that it applies from a peer in its change log. A node in a
@@ -10,6 +12,43 @@ import type { TriggerGuardSource } from './apply-scope.js'
  * @internal
  */
 export type AppliedSchemaChanges = 'logged' | 'unlogged'
+
+export interface ApplyTally {
+  applied: number
+  skipped: number
+  conflicts: number
+  writtenRows: Set<string>
+  priorRows?: Awaited<ReturnType<typeof openStreamedRows>>
+}
+
+export interface ApplyGroupOptions {
+  sourceNodeId: string
+  txId: string
+  changes: readonly ReplicationChange[]
+  resolver: ConflictResolver | ((table: string) => ConflictResolver)
+  withinTx?: (tx: SQLiteConnection) => Promise<void>
+}
+
+export interface StagedGroupEntry {
+  seq: bigint
+  change: ReplicationChange
+}
+
+export interface StagedGroupSource {
+  nextBatch(afterSeq: bigint): Promise<readonly StagedGroupEntry[]>
+}
+
+export interface ApplyStagedGroupOptions {
+  source: StagedGroupSource
+  replicationSource?: string
+  resolver: ConflictResolver | ((table: string) => ConflictResolver)
+  withinTx?: (tx: SQLiteConnection) => Promise<void>
+}
+
+export interface StagedGroupResult extends ApplyResult {
+  maxHlc: string
+  lastSeq: bigint | null
+}
 
 /**
  * Configures a batch applier beyond the connection, the node, and the clock that every applier needs.

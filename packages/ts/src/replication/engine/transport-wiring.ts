@@ -2,7 +2,7 @@ import { HLC } from '../../core/sync/hlc.js'
 import { setForeignKeysEnabled } from '../../core/system-catalog/index.js'
 import { BatchValidationError, ReplicationError } from '../errors.js'
 import type { NodeInfo, ReplicationBatch } from '../types.js'
-import { assertInboundCoordinatorMessage, assertNoRestartProofPending, resolverFor } from './coordinator-authority.js'
+import { assertInboundCoordinatorMessage, assertNoRestartProofPending } from './coordinator-authority.js'
 import { handleCoordinatorAckProgress } from './coordinator-membership.js'
 import { creditsAcknowledgement } from './copy-proof.js'
 import { forgetPeerRefusal } from './encryption-refusal.js'
@@ -45,7 +45,12 @@ function persistAckProgress(engine: ReplicationEngine, nodeId: string, ackedSeq:
 }
 
 export function wireTransportHandlers(engine: ReplicationEngine): void {
-  const receiveBatch = async (batch: ReplicationBatch, fromPeerId: string): Promise<void> => {
+  const streams = new Map<string, object>()
+  const receiveBatch = async (
+    batch: ReplicationBatch,
+    fromPeerId: string,
+    stream: object | undefined,
+  ): Promise<void> => {
     if (!engine.running) return
     if (engine.syncState.phase !== 'ready' && engine.syncState.phase !== 'catching-up') return
 
@@ -69,7 +74,7 @@ export function wireTransportHandlers(engine: ReplicationEngine): void {
       }
 
       await assertInboundCoordinatorMessage(engine, batch, fromPeerId, 'batch')
-      if (!acceptsBatchTerm(engine, batch)) return
+      if (!engine.running || !stream || streams.get(fromPeerId) !== stream || !acceptsBatchTerm(engine, batch)) return
 
       if (batch.changes.length > engine.maxBatchChanges) {
         throw new BatchValidationError(
@@ -120,7 +125,10 @@ export function wireTransportHandlers(engine: ReplicationEngine): void {
 
   const batchQueues = new Map<string, Promise<void>>()
   engine.config.transport.onBatchReceived((batch, fromPeerId) => {
-    const received = (batchQueues.get(fromPeerId) ?? Promise.resolve()).then(() => receiveBatch(batch, fromPeerId))
+    const stream = streams.get(fromPeerId)
+    const received = (batchQueues.get(fromPeerId) ?? Promise.resolve()).then(() =>
+      receiveBatch(batch, fromPeerId, stream),
+    )
     batchQueues.set(
       fromPeerId,
       received.catch(() => undefined),
@@ -191,6 +199,7 @@ export function wireTransportHandlers(engine: ReplicationEngine): void {
   }
 
   engine.config.transport.onPeerConnected(peer => {
+    streams.set(peer.id, {})
     engine.peerTracker.addPeer(peer.id)
     engine.log
       .getPeerAckedSeq(peer.id)
@@ -213,6 +222,8 @@ export function wireTransportHandlers(engine: ReplicationEngine): void {
   })
 
   engine.config.transport.onPeerDisconnected(peerId => {
+    streams.delete(peerId)
+    batchQueues.delete(peerId)
     void abortTransactionStream(engine, peerId)
     forgetPeerRefusal(engine, peerId)
     engine.peerTracker.removePeer(peerId)

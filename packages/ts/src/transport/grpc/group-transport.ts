@@ -23,11 +23,11 @@ import {
 } from './codec.js'
 import { forwardOverRpc } from './forward-rpc.js'
 import type { GroupOpen, ReplicationMessage } from './generated/replication.js'
+import { checkGroupBatchSize } from './group-message-size.js'
 import type { NodeTransport } from './node-transport.js'
 import { DEFAULT_FORWARD_DEADLINE_MS } from './options.js'
 import { GrpcReplicationTransport } from './transport.js'
 
-/** Routes one database's messages through its machine's peer connections. @internal */
 export class GroupTransport extends GrpcReplicationTransport {
   readonly remoteIds = new Map<string, string>()
   readonly offers = new Map<string, string>()
@@ -37,6 +37,7 @@ export class GroupTransport extends GrpcReplicationTransport {
     readonly group: string,
     readonly member: (id: string) => boolean,
     private readonly window: number,
+    private readonly sizeLimit: number,
   ) {
     super(host.options)
   }
@@ -79,8 +80,9 @@ export class GroupTransport extends GrpcReplicationTransport {
         if (this.offers.get(peer) === openId) this.offers.delete(peer)
       })
   }
-  opened(peer: string, frame: GroupOpen): void {
+  opened(peer: string, frame: GroupOpen, offer = true): void {
     const lease = this.host.peerLease(peer)
+    if (this.remoteIds.has(peer) && this.remoteIds.get(peer) !== frame.openId) this.forget(peer, false)
     if (
       !this.member(peer) ||
       !lease ||
@@ -109,7 +111,7 @@ export class GroupTransport extends GrpcReplicationTransport {
     }
     if (this.remoteIds.get(peer) === frame.openId) return
     this.forget(peer, false)
-    this.offer(peer)
+    if (offer) this.offer(peer)
     this.remoteIds.set(peer, frame.openId)
     const now = Date.now()
     const info = {
@@ -138,6 +140,7 @@ export class GroupTransport extends GrpcReplicationTransport {
     const info = this.connectedPeers.get(peer)
     return (
       !!info &&
+      !!this.host.lease() &&
       info.sessionLeaseId === this.host.peerLease(peer) &&
       this.member(peer) &&
       (!this.localEncrypted || info.encrypted)
@@ -150,6 +153,15 @@ export class GroupTransport extends GrpcReplicationTransport {
       return
     }
     if (!message.batch) return
+    try {
+      checkGroupBatchSize(message, this.sizeLimit)
+    } catch (error) {
+      void this.refusePeer(
+        peer,
+        error instanceof ReplicationError ? error : new ReplicationError('Invalid change in replication batch'),
+      )
+      return
+    }
     const count = this.pending.get(peer) ?? 0
     if (count >= this.window) {
       void this.refusePeer(peer, new ReplicationError('The peer exceeded the group receive window'))

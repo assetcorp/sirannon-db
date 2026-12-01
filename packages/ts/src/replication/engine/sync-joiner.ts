@@ -1,18 +1,22 @@
-import { createHash, randomUUID } from 'node:crypto'
-import { isReservedIdentifier } from '../../core/internal-tables.js'
-import { prepareInsertAppliedChange, setForeignKeysEnabled } from '../../core/system-catalog/index.js'
+import { randomUUID } from 'node:crypto'
+import { maxChangeBytes } from '../../core/sync/change-bytes.js'
+import {
+  prepareInsertAppliedChange,
+  setForeignKeysEnabled,
+  upsertPeerAckedSeq,
+  upsertSyncMeta,
+} from '../../core/system-catalog/index.js'
 import { SyncError } from '../errors.js'
-import { canonicaliseForChecksum } from '../log.js'
 import type { SyncAck, SyncBatch, SyncComplete } from '../types.js'
-import { IDENTIFIER_RE } from './constants.js'
+import { receiveTablePage } from './copy-table.js'
 import type { ReplicationEngine } from './engine.js'
 import { handleHistoryAnswer, handleHistoryCopyBatch, recordCopiedHistory } from './history-anchor.js'
 import { isLocalNodeMember, markRepairingBeforeCopy } from './local-membership.js'
 import { reportEngineError } from './report-error.js'
-import { restoreSnapshotMigrations, schemaPageChecksum } from './sync-migrations.js'
+import { copyPageChecksum, MIGRATION_COPY_PAGE, MigrationCopy } from './sync-migrations.js'
 import { reportSnapshotPosition, SyncRecovery } from './sync-recovery.js'
 import { applySyncSchema, createSyncedTriggers } from './sync-schema.js'
-import { advanceStreamDigest, copiedTables, copyMatchesManifests } from './sync-verification.js'
+import { copiedTables, copyMatchesManifests } from './sync-verification.js'
 
 /**
  * Copies a source node's tables onto a joining node through a first sync, then marks the node ready once its catch-up
@@ -24,6 +28,8 @@ export class SyncJoiner {
   private catchUpCheckTimer: ReturnType<typeof setInterval> | null = null
   private readonly recovery: SyncRecovery
   private heldTriggers: string[] = []
+  private migrations?: MigrationCopy
+  private schemaReceived = false
 
   constructor(private readonly engine: ReplicationEngine) {
     this.recovery = new SyncRecovery(engine, () => {
@@ -73,10 +79,16 @@ export class SyncJoiner {
     try {
       await markRepairingBeforeCopy(engine)
       const savedState = await engine.log.getSyncState()
-      const completedTables = savedState.phase === 'pending' ? [] : savedState.completedTables
+      this.migrations = (engine.coordinatorState?.featureLevel ?? 0) >= 4 ? new MigrationCopy() : undefined
+      this.schemaReceived = false
+      this.heldTriggers = []
+      engine.expectedBatchIndex.clear()
+      const completedTables = this.migrations || savedState.phase === 'pending' ? [] : savedState.completedTables
+      engine.syncState.completedTables = [...completedTables]
       const requestId = randomUUID()
       engine.syncTableDigests.clear()
       await engine.log.setSyncMeta('syncing', undefined, sourcePeerId, requestId)
+      this.recovery.beginRequest(requestId, sourcePeerId)
       await engine.config.transport.requestSync(
         sourcePeerId,
         engine.decorate({
@@ -86,7 +98,7 @@ export class SyncJoiner {
           supportsStreamVerification: true,
         }),
       )
-      this.recovery.markRequestSent(requestId, sourcePeerId)
+      this.recovery.markRequestSent(requestId)
     } catch (err: unknown) {
       const wrappedErr = err instanceof Error ? err : new Error(String(err))
       this.recovery.markRequestFailed()
@@ -117,6 +129,7 @@ export class SyncJoiner {
     if (engine.syncState.phase !== 'syncing') return
     if (fromPeerId !== engine.syncState.sourcePeerId) return
 
+    if (!this.recovery.awaits(batch.requestId)) return
     this.recovery.noteSourceResponded(batch.requestId)
 
     if (!engine.tracker) {
@@ -142,13 +155,12 @@ export class SyncJoiner {
         if (typeof batch.totalTables === 'number' && Number.isInteger(batch.totalTables) && batch.totalTables >= 0) {
           engine.syncState.totalTables = batch.totalTables
         }
-        if (batch.schema) {
-          const history = (engine.coordinatorState?.featureLevel ?? 0) >= 4 ? batch.rows : undefined
-          if (schemaPageChecksum(batch.schema, history) !== batch.checksum)
-            throw new SyncError('The schema snapshot checksum does not match')
-          this.heldTriggers = await applySyncSchema(engine, batch.schema)
-          if (history) await restoreSnapshotMigrations(engine.writerConn, history)
-        }
+        if (this.schemaReceived || (this.migrations && (!batch.isLastBatchForTable || batch.rows.length > 0)))
+          throw new SyncError('Invalid schema page')
+        if (copyPageChecksum(batch.schema ?? []) !== batch.checksum)
+          throw new SyncError('The schema snapshot checksum does not match')
+        this.heldTriggers = await applySyncSchema(engine, batch.schema ?? [])
+        this.schemaReceived = true
 
         await this.sendSyncAck(fromPeerId, {
           requestId: batch.requestId,
@@ -160,61 +172,25 @@ export class SyncJoiner {
         return
       }
 
-      if (!IDENTIFIER_RE.test(batch.table) || isReservedIdentifier(batch.table)) {
-        throw new SyncError(`Invalid table name in sync batch: ${batch.table}`)
-      }
-
-      const expectedChecksum = createHash('sha256').update(canonicaliseForChecksum(batch.rows)).digest('hex')
-      if (batch.checksum !== expectedChecksum) {
-        throw new SyncError(`Checksum mismatch for ${batch.table} batch ${batch.batchIndex}`)
-      }
-
-      if (batch.batchIndex === 0 && !engine.syncState.completedTables.includes(batch.table)) {
-        engine.syncTableDigests.delete(batch.table)
-        await engine.tracker.stopCapturing(engine.writerConn, batch.table)
-        await engine.writerConn.exec(`DELETE FROM "${batch.table}"`)
-      }
-
-      if (batch.rows.length > 0) {
-        const columns = Object.keys(batch.rows[0])
-        if (columns.length === 0) {
-          throw new SyncError(`No columns in sync batch for ${batch.table}`)
+      if (this.migrations) {
+        if (!this.schemaReceived) throw new SyncError('The schema must precede the migration history')
+        if (batch.table === MIGRATION_COPY_PAGE) {
+          await this.migrations.stage(engine.writerConn, batch, maxChangeBytes(engine.config.maxChangeBytes))
+          await this.sendSyncAck(fromPeerId, {
+            requestId: batch.requestId,
+            joinerNodeId: engine.nodeId,
+            table: batch.table,
+            batchIndex: batch.batchIndex,
+            success: true,
+          })
+          return
         }
-        for (const col of columns) {
-          if (!IDENTIFIER_RE.test(col)) {
-            throw new SyncError(`Invalid column name '${col}' in sync batch for ${batch.table}`)
-          }
-        }
-        const columnSet = new Set(columns)
-        for (const row of batch.rows) {
-          const keys = Object.keys(row)
-          if (keys.length !== columns.length || keys.some(k => !columnSet.has(k))) {
-            throw new SyncError(`Row columns do not match batch columns for ${batch.table}`)
-          }
-        }
-        const placeholders = columns.map(() => '?').join(', ')
-        const colNames = columns.map(c => `"${c}"`).join(', ')
-        const insertSql = `INSERT INTO "${batch.table}" (${colNames}) VALUES (${placeholders})`
-
-        await engine.writerConn.transaction(async tx => {
-          const stmt = await tx.prepare(insertSql)
-          for (const row of batch.rows) {
-            const values = columns.map(c => row[c])
-            await stmt.run(...values)
-          }
-        })
+        if (!this.migrations.complete) throw new SyncError('The migration history must precede the user tables')
+        if (engine.syncState.completedTables.includes(batch.table))
+          throw new SyncError('The table has already completed its copy')
       }
 
-      engine.syncTableDigests.set(
-        batch.table,
-        advanceStreamDigest(engine.syncTableDigests.get(batch.table), batch.checksum, batch.rows.length),
-      )
-
-      if (batch.isLastBatchForTable) {
-        await engine.log.setSyncTableStatus(batch.table, 'completed')
-        engine.syncState.completedTables.push(batch.table)
-        engine.expectedBatchIndex.delete(batch.table)
-      }
+      await receiveTablePage(engine, batch)
 
       await this.sendSyncAck(fromPeerId, {
         requestId: batch.requestId,
@@ -249,19 +225,14 @@ export class SyncJoiner {
     if (!engine.tracker) {
       throw new SyncError('Initial sync requires a ChangeTracker in ReplicationConfig')
     }
+    if (!this.recovery.awaits(complete.requestId)) return
     this.recovery.noteCopyReceived(complete.requestId)
 
     try {
-      for (const manifest of complete.manifests) {
-        if (IDENTIFIER_RE.test(manifest.table)) {
-          await engine.tracker.watch(engine.writerConn, manifest.table)
-        }
-      }
-
       await setForeignKeysEnabled(engine.writerConn, true)
 
-      if (!(await copyMatchesManifests(engine, complete))) {
-        await engine.log.wipeTables(engine.writerConn, copiedTables(engine, complete), engine.tracker)
+      if (!(await copyMatchesManifests(engine, complete, this.migrations))) {
+        await engine.log.wipeTables(engine.writerConn, copiedTables(engine), engine.tracker)
         engine.syncState.phase = 'pending'
         engine.syncState.completedTables = []
         engine.expectedBatchIndex.clear()
@@ -271,14 +242,32 @@ export class SyncJoiner {
         return
       }
       engine.syncTableDigests.clear()
-      await createSyncedTriggers(engine.writerConn, this.heldTriggers)
+      const tracker = engine.tracker
+      const undo: Array<() => void> = []
+      try {
+        await recordCopiedHistory(engine, complete, fromPeerId, async tx => {
+          for (const manifest of complete.manifests) {
+            if (this.migrations && manifest.table === MIGRATION_COPY_PAGE) continue
+            undo.push(await tracker.watchCreatedTable(tx, manifest.table))
+          }
+          await createSyncedTriggers(tx, this.heldTriggers)
+          await this.migrations?.install(tx)
+          const now = Date.now() / 1000
+          await upsertPeerAckedSeq(tx, fromPeerId, complete.snapshotSeq, now)
+          await (await prepareInsertAppliedChange(tx)).run(fromPeerId, complete.snapshotSeq.toString(), now)
+          await upsertSyncMeta(tx, {
+            status: 'catching-up',
+            snapshotSeq: complete.snapshotSeq,
+            sourcePeerId: fromPeerId,
+            startedAt: null,
+            requestId: complete.requestId,
+          })
+        })
+      } catch (error) {
+        for (const revert of undo.reverse()) revert()
+        throw error
+      }
       this.heldTriggers = []
-
-      await recordCopiedHistory(engine, complete, fromPeerId)
-      await engine.log.setLastAppliedSeq(fromPeerId, complete.snapshotSeq)
-
-      const recordStmt = await prepareInsertAppliedChange(engine.writerConn)
-      await recordStmt.run(fromPeerId, complete.snapshotSeq.toString(), Date.now() / 1000)
 
       const previousApplied = engine.appliedSeqByPeer.get(fromPeerId) ?? 0n
       if (complete.snapshotSeq > previousApplied) {
@@ -287,12 +276,11 @@ export class SyncJoiner {
 
       engine.syncState.phase = 'catching-up'
       engine.syncState.snapshotSeq = complete.snapshotSeq
-      await engine.log.setSyncMeta('catching-up', complete.snapshotSeq)
       await reportSnapshotPosition(engine, fromPeerId, complete.snapshotSeq)
 
       engine.senderLoop.start()
       this.startCatchUpCheck()
-    } catch {
+    } catch (error) {
       try {
         await setForeignKeysEnabled(engine.writerConn, true)
       } catch (pragmaErr: unknown) {
@@ -300,11 +288,11 @@ export class SyncJoiner {
         engine.emitError({ error: wrappedErr, operation: 'sync-complete-pragma-restore', recoverable: false })
       }
       engine.emitError({
-        error: new SyncError('Failed during sync completion handling'),
+        error: error instanceof Error ? error : new SyncError(String(error)),
         operation: 'sync-complete-handling',
         recoverable: false,
       })
-      return
+      if (engine.running) this.recovery.handleCopyFailure(error)
     }
   }
 

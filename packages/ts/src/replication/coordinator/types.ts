@@ -196,7 +196,6 @@ export interface CoordinatorPrimary {
  * @public
  */
 export interface ReplicationGroupState {
-  /** The revision of the consistent session and drain records used to project this state. */
   observedRevision?: bigint
   /** Identifies the cluster that contains the group. */
   clusterId: string
@@ -212,7 +211,6 @@ export interface ReplicationGroupState {
   durabilityPointSeq: bigint
   /** Lists the nodes that are in sync with the primary. */
   inSyncNodeIds: string[]
-  /** Records the session lease under which each copy entered the in-sync set at feature level 4. */
   inSyncSessionLeases?: Record<string, string>
   /** Lists the draining nodes, which are leaving service. */
   drainingNodeIds: string[]
@@ -275,6 +273,7 @@ export interface ClusterCoordinator {
   ): CoordinatorWatchDisposer | Promise<CoordinatorWatchDisposer>
   /** Extends a lease, and returns false for a lease that is expired or unknown to this coordinator. */
   renewLease(leaseId: string, ttlMs: number): Promise<boolean>
+  observeLease?(id: string, contact: () => void, lost: () => void): CoordinatorWatchDisposer
   /** Releases a lease at once, and returns whether the release succeeded. */
   releaseLease(leaseId: string): Promise<boolean>
   /** Records one node as a live member of the cluster, and replaces any session that an earlier process of the same node left behind. */
@@ -294,6 +293,12 @@ export interface ClusterCoordinator {
   createReplicationGroupState(input: SetReplicationGroupStateInput): Promise<CreateReplicationGroupStateResult>
   /** Returns the group's state, or null when the coordinator has no state for the group. */
   getReplicationGroupState(clusterId: string, groupId: string): Promise<ReplicationGroupState | null>
+  getGroupForSession?(
+    clusterId: string,
+    groupId: string,
+    nodeId: string,
+    leaseId: string,
+  ): Promise<ReplicationGroupState | null>
   /** Calls `watcher` with the new state after each change to the group, and returns a function that stops the watch. */
   watchReplicationGroup(
     clusterId: string,

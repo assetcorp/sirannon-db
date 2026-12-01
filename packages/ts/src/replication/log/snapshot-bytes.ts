@@ -1,6 +1,6 @@
 import type { SQLiteConnection } from '../../core/driver/types.js'
 import { checkChangeBytes, rowBytes } from '../../core/sync/change-bytes.js'
-import { tableColumns } from '../../core/system-catalog/columns.js'
+import { tableColumnsWithGenerated, tablePkColumns } from '../../core/system-catalog/sqlite-catalog.js'
 
 function quote(name: string) {
   return '"' + name.replaceAll('"', '""') + '"'
@@ -20,7 +20,10 @@ export async function snapshotPageRows(
   limit: number,
   pageRows: number,
 ): Promise<number> {
-  const columns = [...(await tableColumns(conn, table))]
+  const columns = (await tableColumnsWithGenerated(conn, table)).filter(col => col.hidden !== 1).map(col => col.name)
+  const keys = await tablePkColumns(conn, table)
+  const implicit = keys.length === 0
+  if (implicit && !columns.includes('rowid')) columns.push('rowid')
   const keyBytes = columns.reduce((total, col) => total + Buffer.byteLength(col) + 26, 32)
   const lengths = columns.map(col => `coalesce(length(CAST(${quote(col)} AS BLOB)),0)`)
   const size = balancedSum(lengths) + ' + ' + keyBytes
@@ -29,11 +32,28 @@ export async function snapshotPageRows(
   }>()
   const upper = Number(maximum?.bytes ?? 0)
   if (upper > limit) {
-    const select = await conn.prepare(`SELECT * FROM ${quote(table)} WHERE (${size}) > ? LIMIT 1 OFFSET ?`)
-    for (let offset = 0; ; offset++) {
-      const row = await select.get<Record<string, unknown>>(limit, offset)
-      if (!row) break
+    const primaryKey = implicit ? ['rowid'] : keys
+    const order = primaryKey.map(quote).join(', ')
+    const projection = implicit ? 'rowid, *' : '*'
+    const query = `SELECT ${projection} FROM ${quote(table)} WHERE (${size}) > ?`
+    const first = await conn.prepare(`${query} ORDER BY ${order} LIMIT 1`)
+    const following = await conn.prepare(
+      `${query} AND (${order}) > (${primaryKey.map(() => '?').join(',')}) ORDER BY ${order} LIMIT 1`,
+    )
+    let row = await first.get<Record<string, unknown>>(limit)
+    while (row) {
       checkChangeBytes(rowBytes(row), limit, table)
+      const values = primaryKey.map(key => row?.[key])
+      if (values.some(value => value == null)) {
+        const scan = await conn.prepare(`${query} LIMIT 1 OFFSET ?`)
+        for (let index = 0; ; index++) {
+          const candidate = await scan.get<Record<string, unknown>>(limit, index)
+          if (!candidate) break
+          checkChangeBytes(rowBytes(candidate), limit, table)
+        }
+        break
+      }
+      row = await following.get<Record<string, unknown>>(limit, ...values)
     }
   }
   return Math.max(1, Math.min(pageRows, Math.floor(Math.min(limit, 1024 * 1024) / Math.max(1, upper + 8))))

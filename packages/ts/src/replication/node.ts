@@ -20,7 +20,6 @@ import { pooledWriter } from './node/pooled-writer.js'
 import { PrimaryReplicaTopology } from './topology/primary-replica.js'
 import type { CoordinatorModeConfig, ReplicationConfig, TopologyRole } from './types.js'
 
-/** Configures the session and replication listener that all databases on a machine share. @public */
 export interface ReplicationNodeOptions
   extends Pick<
     CoordinatorModeConfig,
@@ -34,7 +33,6 @@ export interface ReplicationNodeOptions
   maxConcurrentBackups?: number
   onError?: (error: Error) => void
 }
-/** Configures one database on a replication node. @public */
 export interface ReplicationGroupConfig
   extends Omit<
     ReplicationConfig,
@@ -55,7 +53,6 @@ function boundedId(id: string, label: string): void {
     throw new TopologyError(label + ' must contain between 1 and 1024 bytes')
 }
 
-/** Hosts multiple replicated databases behind one coordinator session and one listening port. @public */
 export class ReplicationNode {
   private readonly groups = new Map<string, ReplicationEngine>()
   private readonly byDatabase = new Map<string, ReplicationEngine>()
@@ -77,7 +74,6 @@ export class ReplicationNode {
     if (!Number.isSafeInteger(ttl) || ttl <= 1000 || ttl > 2147483647)
       throw new RangeError('sessionTtlMs must be between 1001 and 2147483647 milliseconds')
   }
-  /** Registers this machine and starts listening for peers. */
   start(): Promise<void> {
     if (this.closed) return Promise.reject(new TopologyError('The replication node has closed'))
     this.starting ??= this.startNode().catch(async error => {
@@ -93,7 +89,7 @@ export class ReplicationNode {
     const network = new NodeTransport(
       config.nodeId,
       config.transport,
-      () => this.session?.lease ?? null,
+      () => this.session?.liveLease ?? null,
       maxChangeBytes(config.maxChangeBytes),
       config.maxConcurrentSyncs ?? DEFAULT_MAX_CONCURRENT_SYNCS,
     )
@@ -125,15 +121,9 @@ export class ReplicationNode {
     this.session = session
     await session.start(positive(controller.tickIntervalMs ?? 1000, 'tickIntervalMs'))
   }
-  /** Returns the bound port, or zero before the listener starts. */
   getPort(): number {
     return this.network?.port ?? 0
   }
-  /** Attaches a database to the cluster and returns its running group.
-   * @param db - The database whose writer will serve replication.
-   * @param config - The group's identity, starting role, and replication settings.
-   * @returns The group's engine.
-   */
   attach(db: Database, config: ReplicationGroupConfig): Promise<ReplicationEngine> {
     boundedId(config.groupId, 'groupId')
     if (
@@ -167,6 +157,7 @@ export class ReplicationNode {
       group.groupId,
       id => !!engine.coordinatorState && isGroupMember(engine.coordinatorState, id),
       positive(group.maxPendingBatches ?? DEFAULT_MAX_PENDING_BATCHES, 'maxPendingBatches'),
+      size,
     )
     const engine: ReplicationEngine = new ReplicationEngine(
       db,
@@ -201,9 +192,6 @@ export class ReplicationNode {
     db.addCloseListener(() => this.detach(group.groupId))
     return engine
   }
-  /** Stops the database's group and releases its shared transport registrations.
-   * @param groupId - The attached group.
-   */
   async detach(groupId: string): Promise<void> {
     await this.attaching.get(groupId)
     const engine = this.groups.get(groupId)
@@ -214,22 +202,13 @@ export class ReplicationNode {
       this.byDatabase.delete(engine.database.id)
     }
   }
-  /** Returns the execution target of an attached database.
-   * @param id - The registry's database ID.
-   * @returns The engine, or undefined for a local database.
-   */
   database(id: string) {
     return this.byDatabase.get(id)
   }
-  /** Returns the cluster status for one database.
-   * @param id - The database ID in the registry.
-   * @returns The state of its group, or null when the database has no group.
-   */
   getClusterStatus(id: string) {
     const engine = this.database(id)
     return engine ? toClusterStatusInfo(engine.status(), { databaseId: id }) : null
   }
-  /** Returns the health of the coordinator session and the counts of attached groups in each health state. */
   status() {
     const groups: Record<NodeHealthState, number> = {
       healthy: 0,
@@ -241,33 +220,25 @@ export class ReplicationNode {
     }
     for (const engine of this.groups.values()) groups[engine.status().health.state]++
     const records = this.session?.records
-    const holder = records?.controller?.holderId
+    const node = records?.controller?.metadata?.nodeId
+    const holder = typeof node === 'string' ? node : records?.controller?.holderId
     const incompatibleController = !!holder && (records?.sessions.get(holder)?.featureLevel ?? 0) < 4
     return {
       nodeId: this.options.nodeId,
-      connected: !!this.session?.lease,
+      connected: !!this.session?.liveLease,
       controller: this.session?.controller.status ?? 'disabled',
       incompatibleController,
       groups,
     }
   }
-  /** Sets or clears the drain record for this machine.
-   * @param draining - True to move primaries off this machine.
-   */
   async setDraining(draining: boolean): Promise<void> {
     await this.start()
     await this.session?.store.setDraining(this.options.nodeId, draining)
   }
-  /** Moves an existing group into this cluster before its databases attach here.
-   * @param sourceCluster - The cluster that currently holds the group.
-   * @param groupId - The group to move.
-   * @returns True when the coordinator moved the original revision.
-   */
   async moveGroup(sourceCluster: string, groupId: string): Promise<boolean> {
     const store = await this.options.coordinator.clusterStore(sourceCluster)
     return store.moveGroup(groupId, this.options.clusterId)
   }
-  /** Stops every attached group, closes the listener, and releases this machine's session. */
   stop(): Promise<void> {
     this.closed = true
     this.stopping ??= this.shutdown()

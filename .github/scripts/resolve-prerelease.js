@@ -8,7 +8,7 @@ const readJson = path => JSON.parse(readFileSync(path, 'utf8'))
 
 const releaseTagMatcher = pattern => {
   if (typeof pattern !== 'string' || pattern.length === 0) {
-    throw new Error(`${NX_CONFIG} must define release.releaseTagPattern`)
+    throw new Error(`${NX_CONFIG} must define release.releaseTag.pattern`)
   }
 
   const expanded = pattern
@@ -19,7 +19,7 @@ const releaseTagMatcher = pattern => {
 
   const unsupported = expanded.match(/\\\{[^}]*\\\}/)
   if (unsupported !== null) {
-    throw new Error(`releaseTagPattern uses a placeholder this script cannot expand: ${unsupported[0]}`)
+    throw new Error(`release.releaseTag.pattern uses a placeholder this script cannot expand: ${unsupported[0]}`)
   }
 
   return new RegExp(`^${expanded}$`)
@@ -27,7 +27,7 @@ const releaseTagMatcher = pattern => {
 
 const releaseTagsOn = commit => {
   const listing = execFileSync('git', ['ls-remote', '--tags', 'origin'], { encoding: 'utf8' })
-  const matcher = releaseTagMatcher(readJson(NX_CONFIG).release?.releaseTagPattern)
+  const matcher = releaseTagMatcher(readJson(NX_CONFIG).release?.releaseTag?.pattern)
   const tags = []
 
   for (const line of listing.split('\n')) {

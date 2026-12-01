@@ -37,7 +37,7 @@ CorsOptions { origin?: string or List<string>, methods?: List<string>, headers?:
 
 `maxBodyBytes` must be a positive integer; a transport that stores the limit in a narrower type than the configured value must refuse to start with `INVALID_MAX_BODY_BYTES` rather than enforce a truncated limit (the reference caps the value at 4,294,967,295). `maxWebSocketBackpressureBytes` must be a positive integer of at least `maxBodyBytes`, so one reply frame always fits, and is subject to the same rule with `INVALID_WS_BACKPRESSURE`.
 
-A `replicationNode` supplies the execution target and the cluster status of each database that it hosts, and adds its status to `GET /health/ready`; a configured `resolveExecutionTarget` replaces only the node's execution targets, and a configured `getClusterStatus` replaces only its cluster status.
+With a `replicationNode`, the server must take each hosted database's execution target and cluster status from that node and add the node's status to `GET /health/ready`. A configured `resolveExecutionTarget` or `getClusterStatus` replaces only that part.
 
 `cdcRetentionMs`, `deviceCursorRetentionMs`, and `maxChangesHeldForDevice` govern the subscriptions this server serves, and the matching field in the options of one database overrides the server-wide value for that database. A database that an application also polls inside the application process takes those limits from the options of that database and from the registry default alone (see [02-core.md](02-core.md#database)).
 

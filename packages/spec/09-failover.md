@@ -26,11 +26,29 @@ Each node session includes the node's client address and its replication address
 
 ## Shared Node Sessions
 
-From feature level 4, a process that hosts several groups registers one node session for all of them, and every group that it hosts uses that session and one shared stream to each other node (see [Shared Streams](04-transport.md#shared-streams)). A node must create a new hosted group at level 4. The group records, for each node in its in-sync set, the session lease under which that node joined the set, and a recorded node counts towards a majority only while its live session holds that lease. A node that registers a new session must prove its position again before the primary admits that session, and the coordinator must advance the record of the last term in which the in-sync set held a majority only in a write that checks that a majority of the voters hold their recorded leases. A node must prove the restart of each hosted group, and recover it, independently of the other groups that it hosts.
+From feature level 4, a process that hosts several groups must register one node session for all of them, and those groups must share that session and one stream to each other node (see [Shared Streams](04-transport.md#shared-streams)).
 
-An operator moves a group into a cluster of shared node sessions in one coordinator write, and the coordinator must refuse the move unless the group's state in the source cluster is unchanged since the operator read it and is not retired, the destination holds no state for the group, every member holds no session in the source cluster, and every member holds a live session in the destination that registers level 4 or higher. The write copies the group's state to the destination at level 4 with its primary, term, durability point, in-sync set and recorded leases, members, and maintenance records, and the destination primary must prove its restart before it accepts a write. In the same write the coordinator replaces the source state with a retired state at level 4 that names the destination and holds no primary and an empty in-sync set, so that a node that predates level 4 refuses to start the group and no node can create it again in the source cluster.
+- A node must create every new hosted group at level 4.
+- A group must record the session lease under which each in-sync node joined the set, and a recorded node counts towards a majority only while its live session holds that lease.
+- A node with a new session must prove its position before the primary admits that session.
+- The coordinator must advance the last term in which the in-sync set held a majority only in a write that checks that a majority of the voters hold their recorded leases.
+- A node must prove the restart of each hosted group, and recover it, independently of its other groups.
 
-A node must check its primary authority for its hosted groups, together with the node sessions and maintenance records that the check needs, in one linearisable coordinator read. A node must accept batches and first-sync data of a group only from the group's current primary, and the primary must accept acknowledgements, forwarded writes, and sync requests only from a member of the group. A node that receives a message carrying a higher term for a group must refresh the group's state before it checks the message. The node refuses a message that names another group, an earlier term, or a node other than the current primary with `STALE_PRIMARY`; the primary refuses a node outside the members with `TOPOLOGY_ERROR`. A node fails a write with `COORDINATOR_UNAVAILABLE` when it can read no group state, with `AUTHORITY_LOST` when its session lease is unproven or replaced, and with `NODE_DRAINING` while its machine drains. A node that loses the term or its lease while a `transaction` callback runs must roll that transaction back.
+An operator moves a group into a cluster of shared node sessions with one coordinator write.
+
+- The coordinator must refuse the move unless the source state is unchanged since the operator read it and is not retired, the destination holds no state for the group, and every member holds a live destination session at level 4 or higher and no source session.
+- The move must copy the group's primary, term, durability point, members, in-sync set, recorded leases, and maintenance records to the destination at level 4.
+- The move must replace the source state with a retired state at level 4 that records the destination, no primary, and an empty in-sync set.
+- The destination primary must prove its restart before it accepts a write.
+
+Each node that hosts groups follows these rules for every group.
+
+- A node must read its primary authority, with the node sessions and maintenance records that the check needs, in one linearisable coordinator read.
+- A node must accept a group's batches and first-sync data only from the group's current primary, and the primary must accept acknowledgements, forwarded writes, and sync requests only from a member.
+- A node must refresh a group's state before it checks a message that carries a higher term for that group.
+- A node must refuse a message for another group, from an earlier term, or from a node other than the current primary with `STALE_PRIMARY`, and the primary must refuse a non-member with `TOPOLOGY_ERROR`.
+- A node must fail a write with `COORDINATOR_UNAVAILABLE` when it can read no group state, with `AUTHORITY_LOST` when its session lease is unproven or replaced, and with `NODE_DRAINING` while its machine drains.
+- A node that loses the term or its lease during a `transaction` callback must roll that transaction back.
 
 ## Term Fencing
 
@@ -74,7 +92,15 @@ Only a request that reconciles a replica's history carries `historyTail`. A prim
 
 One active controller per cluster holds the controller lease and makes failover decisions; standby controllers watch the lease and take over on loss. A controller that takes the lease must not promote a replica over a primary whose live session it has not read since taking the lease until one full session lease length, as configured on the node that hosts the controller, has passed since it took the lease. That wait gives every node time to register its session again with a coordinator that lost the sessions, such as one restored from a backup or built anew. Once the controller has read the primary's live session, the wait no longer applies to that primary, and the controller can promote a replica on its first check after that session lapses. Every node in a cluster must use the same session lease length. Coordinator lease expiry or explicit deregistration is the authoritative node-death signal; a transport disconnect is connection state that may drop a replica from the in-sync set but must not by itself trigger promotion. Coordinator mode provides maintenance primitives to drain a node, move primary duty before planned work, remove replicas from safe sets, wait for in-flight work, deregister a session, and rejoin after restart. Sirannon does not provision infrastructure; it detects registration through the coordinator, assigns work, validates catch-up, and marks a node safe only once it is current.
 
-For hosted groups, the controller acts on every change that its watch of the cluster reports, and it must also examine every group when it takes the lease, when that watch starts or restarts, and at least once every 60,000 ms. A promotion must check, in the coordinator write that records it, the controller lease, the group's version, the target's live session, the former primary's session or its absence, and the maintenance records of both nodes, and it increments `primaryTerm` and resets the durability point to 0. Each hosted group has a preferred voter, which a stable hash of the group ID selects from its voters. When the primary is absent or unfit, the controller promotes the preferred voter if it is eligible and otherwise the first eligible voter; while the primary is fit and every voter is eligible, the controller moves primary duty to the preferred voter. The controller promotes nothing in a group with fewer than three voters. An operator drains a machine through a maintenance record that lasts until the operator removes it, and the controller moves primary duty off a draining machine and promotes no voter on it.
+The controller follows these rules for hosted groups.
+
+- The controller must examine every group on each change that its cluster watch reports, when it takes the lease, when the watch starts or restarts, and at least every 60,000 ms.
+- The coordinator write that records a promotion must check the controller lease, the group's version, the target's live session, the former primary's session or its absence, and both nodes' maintenance records, and must increment `primaryTerm` and reset the durability point to 0.
+- The preferred voter of a group is the voter that a stable hash of the group ID selects.
+- When the primary is absent or unfit, the controller must promote the preferred voter if it is eligible, and otherwise the first eligible voter.
+- While the primary is fit and every voter is eligible, the controller must move primary duty to the preferred voter.
+- The controller must promote no voter in a group with fewer than three voters.
+- An operator drains a machine with a maintenance record that lasts until the operator removes it, and the controller must move primary duty off a draining machine and promote no voter on it.
 
 ## Recovery and Rolling Upgrades
 

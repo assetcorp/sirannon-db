@@ -17,14 +17,14 @@
     "@delali/sirannon-example-shared": "workspace:*",
     "@fontsource/ibm-plex-mono": "5.2.7",
     "@fontsource/pt-sans": "5.3.0",
-    "@tanstack/react-router": "1.170.10",
-    "@tanstack/react-start": "1.168.18",
+    "@tanstack/react-router": "1.170.41",
+    "@tanstack/react-start": "1.168.60",
     "better-sqlite3": "12.6.2",
     "lucide-react": "1.17.0",
     "react": "19.2.6",
     "react-dom": "19.2.6",
     "uWebSockets.js": "github:uNetworking/uWebSockets.js#dddd8ffd1b2c28a66022160923ca92f064cdacb4",
-    "zod": "4.4.3"
+    "zod": "4.6.6"
   },
   "devDependencies": {
     "@types/better-sqlite3": "7.6.13",
@@ -32,9 +32,9 @@
     "@types/react": "19.2.15",
     "@types/react-dom": "19.2.3",
     "@vitejs/plugin-react": "6.0.2",
-    "concurrently": "9.2.1",
-    "tsx": "4.21.0",
+    "concurrently": "9.2.5",
+    "tsx": "4.22.3",
     "typescript": "5.9.3",
-    "vite": "8.0.0"
+    "vite": "8.1.6"
   }
 }

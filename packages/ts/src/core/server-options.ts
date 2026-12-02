@@ -1,3 +1,7 @@
+import type { ReplicationNodeStatus } from './replication-node-status.js'
+
+export type { ReplicationNodeStatus } from './replication-node-status.js'
+
 import type { EncryptionKey } from './encryption/types.js'
 import type { DatabaseOperations, OperationRegistry } from './operation-registry.js'
 import type { ApplyResult, ConflictResolver, ReplicationBatch } from './sync/types.js'
@@ -249,6 +253,16 @@ export interface ServerOptions<Identity = unknown> {
   resolveExecutionTarget?: ServerExecutionTargetResolver
   /** Returns the replication figures that the readiness endpoint reports. */
   getReplicationStatus?: () => ReplicationStatusInfo | null
+  /**
+   * Supplies the execution target and cluster status for each hosted database and the group counts for readiness.
+   *
+   * @public
+   */
+  replicationNode?: {
+    database: ServerExecutionTargetResolver
+    getClusterStatus: (id: string) => ClusterStatusInfo | null
+    status: () => ReplicationNodeStatus
+  }
   /** Returns the status that `GET /db/{id}/cluster` reports for one database. */
   getClusterStatus?: (databaseId: string) => ClusterStatusInfo | null
   /** Returns whether a caller may read the addresses of every node in the group. */

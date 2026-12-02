@@ -1,5 +1,6 @@
 import { decodeTaggedValues } from '../cdc/encoding.js'
 import type { SQLiteConnection } from '../driver/types.js'
+import { selectChangePageSql } from '../system-catalog/changes-table.js'
 import {
   prepareUpsertNewerColumnVersion,
   selectNodeChangesAfterSeqSql,
@@ -17,38 +18,58 @@ export async function recordLocalColumnVersions(
   changesTable: string,
   localNodeId: string,
   afterSeq: bigint,
+  check?: (row: ChangeRow) => Promise<void> | void,
+  through?: bigint,
 ): Promise<void> {
-  const selectStmt = await tx.prepare(selectNodeChangesAfterSeqSql(changesTable))
-  const rows = (await selectStmt.all(afterSeq.toString(), localNodeId)) as ChangeRow[]
-
-  for (const row of rows) {
-    if (row.operation === 'DELETE') {
-      const tombstoneStmt = await prepareUpsertNewerColumnVersion(tx)
-      await tombstoneStmt.run(row.table_name, String(row.row_id), ROW_TOMBSTONE_COLUMN, row.hlc, row.node_id)
-      continue
-    }
-
-    const oldData = row.old_data ? (decodeTaggedValues(JSON.parse(row.old_data)) as Record<string, unknown>) : {}
-    const newData = row.new_data ? (decodeTaggedValues(JSON.parse(row.new_data)) as Record<string, unknown>) : {}
-    const changedCols: string[] = []
-
-    if (row.operation === 'INSERT') {
-      for (const key of Object.keys(newData)) {
-        changedCols.push(key)
+  const select = selectNodeChangesAfterSeqSql(changesTable)
+  const bounded = !!check && (through === undefined || through - afterSeq > 1n)
+  const chunkSize = 256
+  const stmt = await tx.prepare(bounded ? selectChangePageSql(changesTable, select + ' LIMIT ?') : select)
+  const upsertStmt = await prepareUpsertNewerColumnVersion(tx)
+  let cursor = afterSeq
+  for (;;) {
+    const rows = await stmt.all<ChangeRow & { lookahead?: number | bigint }>(
+      cursor.toString(),
+      localNodeId,
+      ...(bounded ? [chunkSize, 4 * 1024 * 1024] : []),
+    )
+    for (const row of rows) {
+      if (row.lookahead) break
+      cursor = BigInt(row.seq)
+      const checked = check?.(row)
+      if (checked) await checked
+      if (row.operation === 'DDL' || row.operation === 'MIGRATION') continue
+      if (row.operation === 'DELETE') {
+        await upsertStmt.run(row.table_name, String(row.row_id), ROW_TOMBSTONE_COLUMN, row.hlc, row.node_id)
+        continue
       }
-    } else {
-      for (const key of Object.keys(newData)) {
-        if (canonicaliseForChecksum(newData[key]) !== canonicaliseForChecksum(oldData[key])) {
+
+      const oldData = row.old_data ? (decodeTaggedValues(JSON.parse(row.old_data)) as Record<string, unknown>) : {}
+      const newData = row.new_data ? (decodeTaggedValues(JSON.parse(row.new_data)) as Record<string, unknown>) : {}
+      const changedCols: string[] = []
+
+      if (row.operation === 'INSERT') {
+        for (const key of Object.keys(newData)) {
           changedCols.push(key)
         }
+      } else {
+        for (const key of Object.keys(newData)) {
+          if (canonicaliseForChecksum(newData[key]) !== canonicaliseForChecksum(oldData[key])) {
+            changedCols.push(key)
+          }
+        }
+      }
+
+      for (const col of changedCols) {
+        await upsertStmt.run(row.table_name, String(row.row_id), col, row.hlc, row.node_id)
       }
     }
-
-    const upsertStmt = await prepareUpsertNewerColumnVersion(tx)
-
-    for (const col of changedCols) {
-      await upsertStmt.run(row.table_name, String(row.row_id), col, row.hlc, row.node_id)
-    }
+    if (
+      !bounded ||
+      (through !== undefined && cursor >= through) ||
+      (!rows.at(-1)?.lookahead && rows.length < chunkSize)
+    )
+      break
   }
 }
 
@@ -57,6 +78,7 @@ export class StampOps {
     private readonly localNodeId: string,
     private readonly hlc: HLC,
     private readonly changesTable: string,
+    private readonly check?: (row: ChangeRow) => Promise<void> | void,
   ) {}
 
   async stampChanges(tx: SQLiteConnection, afterSeq: bigint, txId: string): Promise<void> {
@@ -66,7 +88,7 @@ export class StampOps {
     await upsertMetaValue(tx, HLC_CLOCK_META_KEY, hlcValue)
   }
 
-  updateColumnVersions(tx: SQLiteConnection, afterSeq: bigint): Promise<void> {
-    return recordLocalColumnVersions(tx, this.changesTable, this.localNodeId, afterSeq)
+  updateColumnVersions(tx: SQLiteConnection, afterSeq: bigint, through?: bigint): Promise<void> {
+    return recordLocalColumnVersions(tx, this.changesTable, this.localNodeId, afterSeq, this.check, through)
   }
 }

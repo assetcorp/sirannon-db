@@ -1,6 +1,6 @@
 import type { SQLiteConnection } from '../driver/types.js'
-import { MIGRATIONS_TABLE } from '../internal-tables.js'
-import { ensureColumn } from './columns.js'
+import { COPY_MIGRATIONS_TABLE, MIGRATIONS_TABLE } from '../internal-tables.js'
+import { ensureColumn, tableColumns } from './columns.js'
 
 const CREATE_MIGRATIONS_TABLE = `
   CREATE TABLE IF NOT EXISTS ${MIGRATIONS_TABLE} (
@@ -56,6 +56,42 @@ export async function replaceMigrationHistory(
   })
 }
 
+export async function* selectMigrationCopyRows(
+  conn: SQLiteConnection,
+  rowsPerRead: number,
+  byteLimit: number,
+): AsyncGenerator<AppliedMigrationRow> {
+  const columns = await tableColumns(conn, MIGRATIONS_TABLE)
+  if (columns.size === 0) return
+  const checksum = columns.has('checksum') ? 'checksum' : 'NULL'
+  const maximum = await (
+    await conn.prepare(
+      `SELECT max(length(CAST(name AS BLOB)) + coalesce(length(CAST(${checksum} AS BLOB)),0)) AS bytes FROM ${MIGRATIONS_TABLE}`,
+    )
+  ).get<{ bytes: number | null }>()
+  const pageSize = Math.max(1, Math.min(rowsPerRead, Math.floor(byteLimit / (96 + Number(maximum?.bytes ?? 0)))))
+  const stmt = await conn.prepare(
+    `SELECT version, name, ${checksum} AS checksum FROM ${MIGRATIONS_TABLE} WHERE version > ? ORDER BY version LIMIT ?`,
+  )
+  let version = 0
+  for (;;) {
+    const rows = await stmt.all<AppliedMigrationRow>(version, pageSize)
+    for (const row of rows) {
+      version = row.version
+      yield row
+    }
+    if (rows.length < pageSize) return
+  }
+}
+
+export async function installCopiedMigrations(conn: SQLiteConnection): Promise<void> {
+  await ensureMigrationsTable(conn)
+  await conn.exec(`DELETE FROM ${MIGRATIONS_TABLE}`)
+  await conn.exec(
+    `INSERT INTO ${MIGRATIONS_TABLE} (version, name, checksum) SELECT version, name, checksum FROM ${COPY_MIGRATIONS_TABLE}`,
+  )
+}
+
 export async function selectAppliedMigrationsNewestFirst(conn: SQLiteConnection): Promise<MigrationEntryRow[]> {
   const stmt = await conn.prepare(`SELECT version, name FROM ${MIGRATIONS_TABLE} ORDER BY version DESC`)
   return (await stmt.all()) as MigrationEntryRow[]
@@ -63,6 +99,15 @@ export async function selectAppliedMigrationsNewestFirst(conn: SQLiteConnection)
 
 export function prepareInsertMigration(conn: SQLiteConnection): Promise<PreparedStatement> {
   return conn.prepare(`INSERT INTO ${MIGRATIONS_TABLE} (version, name, checksum) VALUES (?, ?, ?)`)
+}
+
+export async function upsertReplicatedMigration(conn: SQLiteConnection, row: AppliedMigrationRow): Promise<boolean> {
+  const write = await conn.prepare(
+    `INSERT INTO ${MIGRATIONS_TABLE} (version, name, checksum) VALUES (?, ?, ?)
+     ON CONFLICT(version) DO UPDATE SET checksum = excluded.checksum
+     WHERE name = excluded.name AND checksum IS NULL AND excluded.checksum IS NOT NULL`,
+  )
+  return (await write.run(row.version, row.name, row.checksum)).changes === 1
 }
 
 export function prepareUpdateMigrationChecksum(conn: SQLiteConnection): Promise<PreparedStatement> {

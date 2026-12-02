@@ -203,11 +203,13 @@ ReplicationBatch {
   hlcRange:     { min: string, max: string }
   changes:      List<ReplicationChange>
   checksum:     string
+  changeSeqs?:  List<number>    -- the sequence of each change, in order
+  txContinues?: boolean         -- the change after the last one belongs to the same transaction
 }
 
 ReplicationChange {
   table:         string
-  operation:     'insert' | 'update' | 'delete' | 'ddl'
+  operation:     'insert' | 'update' | 'delete' | 'ddl' | 'migration'
   rowId:         string
   primaryKey:    Map<string, any>
   hlc:           string
@@ -222,6 +224,20 @@ ReplicationAck { batchId: string, groupId?, primaryTerm?, ackedSeq: number, node
 ```
 
 A batch holds at most 1000 changes (normative); a sender splits larger sets. A sender sets `afterSeq` to the sequence from which it read the batch, which is the `lastSentSeq` of the peer at that moment; a node that predates the field leaves it out, and a receiver skips the `afterSeq` check for a batch without it. `groupId` and `primaryTerm` are required in coordinator mode and absent or ignored in static mode; a coordinator-mode receiver rejects a batch or acknowledgement whose term does not match its current view with `STALE_PRIMARY`. In coordinator mode `copyRequestId` names the last full copy that the sender completed, and a node that has completed none, or that predates the field, leaves it out (see [History Reconciliation](09-failover.md#history-reconciliation)).
+
+### Transactions Across Batches
+
+From feature level 4, a sender may split one transaction across consecutive batches.
+
+- A sender must set `txContinues` on a batch whose last change shares its `txId` with the next change.
+- A sender must set `changeSeqs` only on a batch that sets `txContinues` or whose sequences are not contiguous.
+- A receiver must refuse `txContinues` below feature level 4 with `BATCH_VALIDATION_ERROR`.
+- A receiver must apply the batches of a split transaction in one database transaction and commit it with the batch that holds its last change.
+- Each continuation must come from the same sender in the same term, start with the open `txId`, and carry an `afterSeq` equal to the receiver's last staged sequence.
+- A receiver must roll the open transaction back on a continuation outside these rules, or when the receiver loses the sender's stream, the group, or the term.
+- For a continuation outside these rules, the receiver must also fail the batch with `BATCH_VALIDATION_ERROR` and send its last committed sequence as a `ReplicationAck` with an empty `batchId`.
+- A receiver must acknowledge each staged batch with its last committed sequence, and the sender must free that pending batch without advancing `lastAckedSeq`.
+- Only a committed sequence counts towards a write concern.
 
 ### Checksum (Normative)
 
@@ -249,6 +265,7 @@ A replication engine must register with its database when it starts and unregist
 | `batchIntervalMs` | 100 | No |
 | `maxPendingBatches` | 10 | No |
 | `maxBatchChanges` | 1000 | Yes |
+| `maxChangeBytes` | 67,108,864 | No |
 | `maxClockDriftMs` | 60,000 | Yes |
 | `ackTimeoutMs` | 5,000 | Yes |
 | `initialSync` | true | No |
@@ -263,6 +280,8 @@ A replication engine must register with its database when it starts and unregist
 | `coordinator.controller` (enabled) | true | Yes |
 | `coordinator.controller.leaseTtlMs` | 10,000 | Yes |
 | `coordinator.controller.tickIntervalMs` | 1,000 | No |
+
+`maxChangeBytes` caps the encoded size of one change and must be a whole number from 1 to 2,147,418,111, or the engine fails with `REPLICATION_ERROR`. A primary must roll back a write that produces a larger change with `REPLICATION_ERROR`, and a node must refuse with the same code to start a group whose file holds a row over the cap. A group's cap must not exceed its host node's cap.
 
 Static mode generates a `nodeId` when none is given; coordinator mode requires a stable persisted `nodeId` and rejects a configuration without one. The `snapshotThreshold` field is reserved and has no run-time effect.
 
@@ -356,16 +375,28 @@ SyncAck      { requestId, joinerNodeId, table, batchIndex, success, error?, grou
 ### Flow
 
 1. The joiner sends a `SyncRequest`, listing any tables a resumed sync already finished, and always setting `supportsStreamVerification`.
-2. The source holds a read snapshot, records `snapshotSeq` as its current sequence, sends the schema as a first batch, which holds the tables in foreign-key order and then the indexes, the views, and the triggers, each kind in the order in which SQLite stores it, then streams each table's rows in `SyncBatch` messages ordered by `batchIndex` from 0. The schema batch carries `totalTables`, the full count the joiner will receive; a source that predates the field omits it and the joiner reports a total of 0.
+2. The source holds a read snapshot, records `snapshotSeq` as its current sequence, sends the schema as a first batch, which holds the tables in foreign-key order and then the indexes, the views, and the triggers, each kind in the order in which SQLite stores it, then streams each table's rows in `SyncBatch` messages ordered by `batchIndex` from 0. The schema batch carries `totalTables`, the full count the joiner will receive; a source that predates the field omits it and the joiner reports a total of 0. From feature level 4, the source must send a joiner whose live session registers level 4 or higher, and no other joiner, a table `__migrations__` between the schema batch and the first table. The source must read that table from the same snapshot, with the `version`, `name`, and `checksum` of each `_sirannon_migrations` row in ascending `version` order, and send it with a manifest.
 3. When the schema batch can hold views and triggers, the joiner must first drop every view and trigger that it holds, and must create the triggers only after it verifies every manifest and installs change capture, so that no trigger runs while it loads rows. The joiner acknowledges each batch; an out-of-order `batchIndex` is rejected. On the first batch of a table it clears the target table, then inserts each batch's rows after re-verifying the batch checksum.
 4. The source sends `SyncComplete` with a per-table manifest.
-5. The joiner verifies each manifest, transitions to `catching-up`, and applies changes accumulated since `snapshotSeq`. When its lag falls below `maxSyncLagBeforeReady` (or the catch-up deadline passes), it becomes `ready`.
+5. The joiner verifies each manifest, stores a received `__migrations__` table as its `_sirannon_migrations` rows with its highest `version` in `PRAGMA user_version` in the transaction that completes the copy, transitions to `catching-up`, and applies changes accumulated since `snapshotSeq`. When its lag falls below `maxSyncLagBeforeReady` (or the catch-up deadline passes), it becomes `ready`.
 
 The source's `maxSyncDurationMs` deadline restarts on every acknowledged batch, so the permitted duration scales with the data; the source aborts when no batch is acknowledged within it. A term change before completion restarts the sync. A `SyncRequest` that carries `historyTail` reconciles a replica's history and receives no copy (see [History Reconciliation](09-failover.md#history-reconciliation)).
 
 ### Manifest Verification
 
 With `supportsStreamVerification`, the source sends `batchDigest`: a chained SHA-256 hex digest over the table's batch checksums in order, starting from the empty string, each step hashing the previous digest concatenated with the next batch's `checksum`; an empty table contributes one empty batch. `rowCount` is the total rows streamed. Both sides accumulate these during the stream, so neither re-reads a table. Without the flag, the source sends `pkHash`, the SHA-256 hex digest of all primary key values in primary-key order, which the joiner recomputes by re-reading the table. A manifest is verified by `batchDigest` when present, otherwise by `pkHash`; a manifest with neither fails. Any mismatch wipes the synced tables and restarts the sync.
+
+---
+
+## Replicated Migrations
+
+From feature level 4, a primary must record a migration's schema changes, its row changes, and one `migration` change in the transaction that applies or rolls back the migration (see [02-core.md](02-core.md#replicated-migrations)).
+
+- A `migration` change has `table` `__migration__` and `newData` holding `version`, `name`, `checksum` (16 lowercase hexadecimal digits or null), and `direction` (`up` or `down`).
+- A primary that backfills a null checksum must send an `up` change with the stored `name` and no schema or row change.
+- A replica must apply an `up` change by inserting an absent version into `_sirannon_migrations`, or by setting the non-null `checksum` on a stored row with the same `name` and a null checksum, and must fail any other `up` change with `BATCH_VALIDATION_ERROR`.
+- A replica must apply a `down` change by deleting the version.
+- A replica must store its highest applied version in `PRAGMA user_version` in the same transaction, and must run no migration body.
 
 ---
 
@@ -376,6 +407,10 @@ A node must validate every schema change that it receives through replication or
 The replication engine validates every write that it runs through `execute`, `executeBatch`, `transaction`, or write forwarding against the same allowlist before it runs the write, after the guard of [Reserved Identifiers](02-core.md#reserved-identifiers) has refused temporary objects and reserved names with `FORBIDDEN_SQL`. A statement that begins with `CREATE`, `ALTER`, or `DROP` once its leading whitespace and comments are removed is a schema change; a schema change that fails validation fails with `REPLICATION_ERROR` before SQLite runs it. The engine records an accepted schema change in the change log without its leading whitespace and comments.
 
 In coordinator mode, a primary must refuse `CREATE TRIGGER`, `DROP TRIGGER`, `CREATE VIEW`, `DROP VIEW`, and the `RENAME` and `DROP COLUMN` forms of `ALTER TABLE` with `REPLICATION_ERROR` while the group's feature level is below 3, and must then send no view or trigger in a first sync (see [Recovery and Rolling Upgrades](09-failover.md#recovery-and-rolling-upgrades)). Static mode has no feature level, so an operator must upgrade every replica before the primary; a replica that predates these statements rejects their batch with `BATCH_VALIDATION_ERROR` and applies nothing further from that primary until the operator upgrades it.
+
+### Created Tables
+
+In static mode, and in coordinator mode from feature level 4, a node must watch every table that it creates or that a replicated `CREATE TABLE` creates, in the transaction that creates the table. A table that reuses the name of a dropped watched table is a created table. A node must restore its watched set when that transaction rolls back.
 
 ### Renames and Column Drops
 

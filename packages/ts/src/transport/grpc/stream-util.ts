@@ -12,15 +12,27 @@ export function writeWithBackpressure<T>(
       resolve()
       return
     }
-    const onDrain = () => {
+    const clean = () => {
       stream.removeListener('error', onError)
+      stream.removeListener('drain', onDrain)
+      stream.removeListener('close', onClose)
+      stream.removeListener('end', onClose)
+    }
+    const onClose = () => {
+      clean()
+      reject(new Error('The peer closed the stream while a write waited for space'))
+    }
+    const onDrain = () => {
+      clean()
       resolve()
     }
     const onError = (...args: unknown[]) => {
-      stream.removeListener('drain', onDrain)
+      clean()
       const err = args[0]
       reject(err instanceof Error ? err : new Error(String(err)))
     }
+    stream.once('close', onClose)
+    stream.once('end', onClose)
     stream.once('drain', onDrain)
     stream.once('error', onError)
   })

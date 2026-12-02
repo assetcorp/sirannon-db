@@ -1,3 +1,10 @@
+import { BATCH_ENVELOPE_BYTES, maxChangeBytes } from '../../core/sync/change-bytes.js'
+
+export function grpcMessageLimits(limit?: number): Record<string, number> {
+  const size = maxChangeBytes(limit) + BATCH_ENVELOPE_BYTES
+  return { 'grpc.max_receive_message_length': size, 'grpc.max_send_message_length': size }
+}
+
 /**
  * Sets the address that the gRPC transport listens on and the certificates that it presents and trusts.
  *

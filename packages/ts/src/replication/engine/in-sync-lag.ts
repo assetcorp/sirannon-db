@@ -109,6 +109,14 @@ export async function removeLaggingReplicas(engine: ReplicationEngine): Promise<
   const lagging = state.inSyncNodeIds
     .filter(nodeId => {
       if (nodeId === engine.nodeId) return false
+      const peer = engine.peerTracker.getPeerState(nodeId)
+      if (
+        peer?.connected &&
+        peer.stagedAtMs !== undefined &&
+        (peer.stagedSeq ?? 0n) > (engine.peerTracker.connectionAckedSeq(nodeId) ?? 0n) &&
+        nowMs - peer.stagedAtMs < maxReplicaLagMs(engine)
+      )
+        return false
       const acked = engine.peerTracker.connectionAckedSeq(nodeId)
       return acked === undefined || acked < overdue
     })

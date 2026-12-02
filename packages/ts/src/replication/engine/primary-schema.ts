@@ -8,6 +8,8 @@ import {
   undoSchemaChangeEffects,
 } from '../../core/sync/schema-change-run.js'
 import { insertDdlChange, selectSchemaVersion } from '../../core/system-catalog/index.js'
+import { runInSavepoint } from '../../core/writer-transaction.js'
+import { throwNotCurrentPrimary } from './coordinator-authority.js'
 import type { ReplicationEngine } from './engine.js'
 import {
   assertGroupReplaysSchemaChange,
@@ -40,6 +42,9 @@ export class PrimarySchemaWrite {
   sawSchemaChange = false
   private schemaVersion: bigint | null = null
   private schemaVersionStale = false
+  private readonly term: bigint | undefined
+  private readonly lease: string | null
+  private readonly store: string | undefined
 
   /**
    * @param engine - The primary's engine.
@@ -50,7 +55,27 @@ export class PrimarySchemaWrite {
     private readonly engine: ReplicationEngine,
     private readonly guards: PrimaryTriggerGuards,
     private readonly txId: string,
-  ) {}
+  ) {
+    this.term = engine.coordinatorState?.primaryTerm
+    this.lease = engine.nodeSessionLeaseId
+    this.store = engine.coordinatorState?.storeId
+  }
+
+  get currentPrimaryState() {
+    const engine = this.engine
+    const state = engine.coordinatorState
+    const session = engine.host ? engine.host.liveLease : engine.nodeSessionLeaseId
+    return engine.running &&
+      engine.coordinatorAuthority &&
+      state &&
+      state.primaryTerm === this.term &&
+      state.currentPrimary?.nodeId === engine.nodeId &&
+      state.storeId === this.store &&
+      this.lease &&
+      session === this.lease
+      ? state
+      : null
+  }
 
   /**
    * Brings every trigger's guard in line with the watched tables when the schema changed since the last check, and
@@ -97,8 +122,13 @@ export class PrimarySchemaWrite {
         : planned.statement
     const guarded = statement !== planned.statement
     if (guarded) assertSqlAllowed(planned.statement)
-    const result = await runSchemaChange(tx, { statement, change }, this.engine.tracker ?? null, this.effects, sql =>
-      execute(sql, guarded),
+    const result = await runSchemaChange(
+      tx,
+      { statement, change },
+      this.engine.tracker ?? null,
+      this.effects,
+      sql => execute(sql, guarded),
+      !this.engine.isCoordinatorMode() || (this.engine.coordinatorState?.featureLevel ?? 0) >= 4,
     )
     await this.log(tx, statement)
     this.sawSchemaChange = true
@@ -114,6 +144,7 @@ export class PrimarySchemaWrite {
    * @returns A promise that settles once the version is read.
    */
   async end(tx: SQLiteConnection): Promise<void> {
+    if (this.engine.isCoordinatorMode() && !this.currentPrimaryState) throwNotCurrentPrimary(this.engine)
     if (!this.schemaVersionStale || !groupReplaysSchemaObjects(this.engine)) return
     this.schemaVersion = await selectSchemaVersion(tx)
     this.schemaVersionStale = false
@@ -129,6 +160,33 @@ export class PrimarySchemaWrite {
   /** Restores the change tracker's records that the rolled-back transaction's schema changes moved. */
   rolledBack(): void {
     undoSchemaChangeEffects(this.effects)
+  }
+
+  async runCallbackStatement<T>(
+    tx: SQLiteConnection,
+    planned: ReplicatedSchemaChange,
+    execute: (statement: string, trusted: boolean) => Promise<T>,
+  ): Promise<T> {
+    const undo = this.savepoint()
+    try {
+      return await runInSavepoint(tx, () => this.run(tx, planned, execute))
+    } catch (error) {
+      undo()
+      throw error
+    }
+  }
+
+  savepoint(): () => void {
+    const undo = this.effects.undo.length
+    const drops = this.effects.droppedTables.slice()
+    const { schemaVersion, schemaVersionStale, sawSchemaChange } = this
+    return () => {
+      for (const revert of this.effects.undo.splice(undo).reverse()) revert()
+      this.effects.droppedTables.splice(0, this.effects.droppedTables.length, ...drops)
+      this.schemaVersion = schemaVersion
+      this.schemaVersionStale = schemaVersionStale
+      this.sawSchemaChange = sawSchemaChange
+    }
   }
 
   private async reconcile(tx: SQLiteConnection): Promise<void> {

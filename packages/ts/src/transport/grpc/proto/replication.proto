@@ -52,6 +52,8 @@ message BatchPayload {
   string group_id = 8;
   int64 primary_term = 9;
   int64 after_seq = 10;
+  repeated int64 change_seqs = 11;
+  optional bool tx_continues = 12;
 }
 
 message AckPayload {
@@ -70,6 +72,23 @@ message Hello {
   int64 primary_term = 4;
   string protocol_version = 5;
   bool encrypted = 6;
+  optional bool multiplexing = 7;
+}
+
+message GroupOpen {
+  string group_id = 1;
+  string role = 2;
+  int64 primary_term = 3;
+  string protocol_version = 4;
+  bool encrypted = 5;
+  string open_id = 6;
+}
+
+message GroupClose {
+  string group_id = 1;
+  string open_id = 2;
+  string error_code = 3;
+  string message = 4;
 }
 
 message ReplicationMessage {
@@ -77,6 +96,8 @@ message ReplicationMessage {
     Hello hello = 1;
     BatchPayload batch = 2;
     AckPayload ack = 3;
+    GroupOpen group_open = 4;
+    GroupClose group_close = 5;
   }
 }
 

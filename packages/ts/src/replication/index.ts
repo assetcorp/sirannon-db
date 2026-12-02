@@ -54,6 +54,7 @@ export {
   WriteConcernError,
 } from './errors.js'
 export { ReplicationLog } from './log.js'
+export { type ReplicationGroupConfig, ReplicationNode, type ReplicationNodeOptions } from './node.js'
 export { generateNodeId, validateNodeId } from './node-id.js'
 export { PeerTracker } from './peer-tracker.js'
 export { clearRolledBackChanges, rolledBackChanges } from './rolled-back-changes.js'

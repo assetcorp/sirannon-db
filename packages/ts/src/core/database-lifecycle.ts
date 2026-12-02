@@ -60,12 +60,17 @@ export class DatabaseLifecycle {
    * Registers a function that Sirannon calls while this database closes.
    *
    * @param fn - The function to call during {@link DatabaseLifecycle.close}.
+   * @returns A function that removes this listener.
    *
    * @internal
    */
-  addCloseListener(fn: () => void | Promise<void>): void {
+  addCloseListener(fn: () => void | Promise<void>): () => void {
     this.ensureNotClosed()
     this.closeListeners.push(fn)
+    return () => {
+      const index = this.closeListeners.indexOf(fn)
+      if (index >= 0) this.closeListeners.splice(index, 1)
+    }
   }
 
   /**
@@ -78,6 +83,11 @@ export class DatabaseLifecycle {
    * @returns A promise that resolves once every connection is closed, or rejects with the error from a connection that failed to close.
    */
   close(): Promise<void> {
+    if (this.runtime.writerLock.isHeld() || this.runtime.replicationEngines.writes?.inTransaction())
+      return Promise.reject(
+        new SirannonError('Close the database after its write callback returns', 'WRITER_HELD_BY_CALLBACK'),
+      )
+    this.ensureWriterCanWait()
     this.closing ??= closeDatabaseRuntime(this.runtime, this.closeListeners)
     return this.closing
   }
@@ -105,6 +115,8 @@ export class DatabaseLifecycle {
   protected ensureWritable(): void {
     this.ensureOpen()
     if (this.readOnly) throw new ReadOnlyError(this.id)
+    if (this.runtime.replicationEngines.deferred && !this.runtime.replicationEngines.writes)
+      throw new SirannonError('The database is waiting for its replication group', 'REPLICATION_ERROR')
   }
 
   /**

@@ -1,6 +1,6 @@
 import type { SQLiteConnection } from '../driver/types.js'
-import { CDCError, ForbiddenSqlError } from '../errors.js'
-import { CHANGES_TABLE, isReservedIdentifier } from '../internal-tables.js'
+import { CDCError } from '../errors.js'
+import { CHANGES_TABLE } from '../internal-tables.js'
 import {
   deleteAllReplacedRows,
   deleteChangesBeforeUpToSeqSql,
@@ -18,8 +18,9 @@ import { pollChanges, readSinceTables } from './change-log-reader.js'
 import { PruneBoundaries, type PruneBoundarySource, seqBoundFor } from './prune-boundaries.js'
 import { StatementCache } from './statement-cache.js'
 import { triggerMixedByWatchChange } from './trigger-guards.js'
-import { cdcTriggersMatch, dropCdcTriggers, installCdcTriggers } from './trigger-sql.js'
+import { dropCdcTriggers, installCdcTriggers } from './trigger-sql.js'
 import type { ChangeTrackerOptions, WatchedTableInfo } from './types.js'
+import { watchTableInTransaction } from './watch-table.js'
 
 /** How long the change log keeps a change when the tracker's options set no retention, which is one hour. @internal */
 export const DEFAULT_CHANGE_LOG_RETENTION_MS = 3_600_000
@@ -70,36 +71,28 @@ export class ChangeTracker {
   }
 
   private async watchNow(conn: SQLiteConnection, requested: string): Promise<void> {
-    assertCaptureIdentifier(requested, 'table name')
-    if (isReservedIdentifier(requested)) {
-      throw new ForbiddenSqlError(`Table '${requested}' is reserved for Sirannon and cannot be watched`)
-    }
     await this.ensureChangesTable(conn)
-
-    const table = await selectOrdinaryTableName(conn, requested)
-    if (table === null) {
-      throw new CDCError(`Table '${requested}' does not exist or is not an ordinary table`)
-    }
-    assertCaptureIdentifier(table, 'table name')
-
-    const shape = await this.readShape(conn, table)
-    if (shape.columns.length === 0) {
-      throw new CDCError(`Table '${table}' does not exist or has no columns`)
-    }
-    const mixed = await triggerMixedByWatchChange(conn, this.changesTable, table, true)
-    if (mixed !== null) throw new CDCError(mixed)
-
-    const existing = this.watched.get(table)
-    if (existing && sameCaptureShape(existing.shape, shape)) {
-      return
-    }
-    if (existing || !(await cdcTriggersMatch(conn, this.changesTable, table, shape))) {
-      await conn.transaction(async txConn => {
-        await dropCdcTriggers(txConn, table)
-        await installCdcTriggers(txConn, this.changesTable, table, shape)
-      })
-    }
+    const { table, shape } = await conn.transaction(tx => watchTableInTransaction(tx, this.changesTable, requested))
     this.markWatched(table, shape)
+  }
+
+  /**
+   * Installs change tracking inside the transaction that creates a table.
+   *
+   * @param conn - The connection that created the table.
+   * @param requested - The table to watch.
+   * @returns A function that restores the tracking state after a rollback.
+   * @internal
+   */
+  async watchCreatedTable(conn: SQLiteConnection, requested: string): Promise<() => void> {
+    await ensureReplacedRowsTable(conn)
+    const { table, shape } = await watchTableInTransaction(conn, this.changesTable, requested)
+    const previous = this.watched.get(table)
+    this.markWatched(table, shape)
+    return () => {
+      if (previous) this.markWatched(table, previous.shape)
+      else this.markUnwatched(table)
+    }
   }
 
   /**

@@ -39,7 +39,7 @@ describe('the session a node holds in etcd', () => {
     await waitForSessionGone(env, NODE_A, 15_000)
     await expectRejectsWith(requireNode(env, NODE_A).localWriteProbe(50, 'while-the-session-is-gone'), [
       'COORDINATOR_UNAVAILABLE',
-      'STALE_PRIMARY',
+      'AUTHORITY_LOST',
     ])
     await waitForNoSafePrimaryReport(env)
     await expectGroupHolds(env, NODE_A, 1n, 2_000)

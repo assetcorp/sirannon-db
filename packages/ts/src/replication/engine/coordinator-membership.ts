@@ -109,6 +109,7 @@ export async function markCoordinatorSyncReady(engine: ReplicationEngine): Promi
   if (state.faultedNodeIds.includes(engine.nodeId)) return
 
   if (state.drainingNodeIds.includes(engine.nodeId)) {
+    if (engine.host?.records?.drains.has(engine.nodeId)) return
     await removeLocalNodeFromInSyncSet(engine, state, 'its departure from the in-sync set while it drains')
     return
   }
@@ -135,6 +136,8 @@ export async function markCoordinatorSyncReady(engine: ReplicationEngine): Promi
     appliedSeq,
     expectedPrimaryTerm: state.primaryTerm,
     rejoinSyncCompleted,
+    sessionLeaseId: engine.host?.lease ?? undefined,
+    sourceSessionLeaseId: engine.host?.records?.sessions.get(sourceNodeId)?.lease.id,
     ...(primaryAdmits ? { clearRepairingOnly: true } : {}),
   })
   const next = admitted ?? state
@@ -217,6 +220,8 @@ export async function handleCoordinatorAckProgress(
       groupId: config.groupId,
       nodeId,
       sourceNodeId: engine.nodeId,
+      sessionLeaseId: engine.host?.peerLease(engine, nodeId),
+      sourceSessionLeaseId: engine.host?.lease ?? undefined,
       appliedSeq: ackedSeq,
       expectedPrimaryTerm: state.primaryTerm,
     })

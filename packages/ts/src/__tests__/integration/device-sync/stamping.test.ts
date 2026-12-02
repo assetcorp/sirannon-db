@@ -56,8 +56,8 @@ const WRITE_PATHS: WritePath[] = [
     transactions: 1,
     write: db =>
       db.transaction(async tx => {
-        await tx.execute('INSERT INTO notes (body) VALUES (?)', ['a'])
-        await tx.execute('UPDATE notes SET body = ? WHERE body = ?', ['b', 'a'])
+        const inserted = await tx.execute('INSERT INTO notes (body) VALUES (?)', ['a'])
+        await tx.execute('UPDATE notes SET body = ? WHERE id = ?', ['b', inserted.lastInsertRowId])
       }),
   },
   {
@@ -122,20 +122,17 @@ function expectStampedBy(rows: ChangeLogRow[], nodeId: string, from: number, to:
 describe('stamping local writes', () => {
   it('stamps every write path with the node id, one transaction id per transaction, and a rising clock', async () => {
     for (const writerWorker of [false, true]) {
+      const name = `stamped-${writerWorker}`
+      const db = await workspace.openNotes(name, { writerWorker })
+      const file = workspace.path(name)
+      let checked = 0
       for (const path of WRITE_PATHS) {
         const label = `${path.label} with writerWorker ${writerWorker}`
-        const name = `${path.label.replace(/\W+/g, '-')}-${writerWorker}`
-        const registry = workspace.registry()
-        const db = await registry.open(name, workspace.path(name), { writerWorker })
-        await db.execute(NOTES_DDL)
-        await db.watch('notes')
         const before = Date.now()
         await path.write(db)
         const after = Date.now()
-        await registry.shutdown()
-
-        const file = workspace.path(name)
-        const rows = changeLog(file)
+        const rows = changeLog(file).slice(checked)
+        checked += rows.length
         const nodeId = metaValue(file, 'node_id') ?? ''
         expect(nodeId, label).toMatch(HEX_32)
         expect(rows, label).toHaveLength(path.rows)

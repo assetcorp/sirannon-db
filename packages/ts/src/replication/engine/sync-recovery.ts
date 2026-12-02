@@ -27,10 +27,18 @@ export class SyncRecovery {
     private readonly retryAttempt: () => void,
   ) {}
 
-  markRequestSent(requestId: string, sourcePeerId: string): void {
+  beginRequest(requestId: string, sourcePeerId: string): void {
     this.activeRequestId = requestId
     this.activeSourcePeerId = sourcePeerId
-    this.armResponseTimer(`The sync source sent no data within ${this.engine.syncAckTimeoutMs}ms`)
+  }
+
+  awaits(requestId: string): boolean {
+    return this.activeRequestId === requestId
+  }
+
+  markRequestSent(requestId: string): void {
+    if (this.activeRequestId === requestId && !this.responseTimer)
+      this.armResponseTimer(`The sync source sent no data within ${this.engine.syncAckTimeoutMs}ms`)
   }
 
   markRequestFailed(): void {
@@ -81,6 +89,10 @@ export class SyncRecovery {
     const reason = ack.error ?? 'The sync source refused the request'
     this.report(reason, ack.requestId, 'sync-refused', fromPeerId)
     void this.abandonAndRetry(reason)
+  }
+
+  handleCopyFailure(error: unknown): void {
+    void this.abandonAndRetry(error instanceof Error ? error.message : String(error))
   }
 
   stop(): void {

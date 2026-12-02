@@ -16,10 +16,19 @@ export class BackupCycleTimer {
    * @param intervalMs - The number of milliseconds between one turn and the next.
    * @param tick - Called on every interval.
    */
-  arm(intervalMs: number, tick: () => void): void {
+  arm(intervalMs: number, tick: () => void, phase = 0): void {
     this.disarm()
     if (intervalMs <= 0) return
-    this.handle = setInterval(tick, intervalMs)
+    if (phase > 0) {
+      this.handle = setTimeout(
+        () => {
+          this.handle = setInterval(tick, intervalMs)
+          this.handle.unref?.()
+          tick()
+        },
+        Math.max(1, Math.floor(intervalMs * phase)),
+      )
+    } else this.handle = setInterval(tick, intervalMs)
     this.handle.unref?.()
   }
 
@@ -50,8 +59,9 @@ export class SerialTurns {
    * @param op - The turn to take.
    * @returns The result of that turn.
    */
-  run<T>(op: () => Promise<T>): Promise<T> {
-    const turn = this.inFlight.then(op, op)
+  run<T>(op: () => Promise<T>, admit?: (work: () => Promise<T>) => Promise<T>): Promise<T> {
+    const start = admit ? () => admit(op) : op
+    const turn = this.inFlight.then(start, start)
     this.inFlight = turn.then(
       () => {},
       () => {},

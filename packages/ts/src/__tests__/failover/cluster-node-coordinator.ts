@@ -24,11 +24,20 @@ export function createFailoverCoordinator(
     await inSyncUpdateHold.pass(input)
     return sendAdmission(input)
   }
-  const readGroup = coordinator.getReplicationGroupState.bind(coordinator)
-  coordinator.getReplicationGroupState = async (clusterId, groupId) => {
-    const state = await readGroup(clusterId, groupId)
-    await groupReadHold.pass()
-    return state
+  if (coordinator.getGroupForSession) {
+    const read = coordinator.getGroupForSession.bind(coordinator)
+    coordinator.getGroupForSession = async (...args) => {
+      const state = await read(...args)
+      await groupReadHold.pass()
+      return state
+    }
+  } else {
+    const read = coordinator.getReplicationGroupState.bind(coordinator)
+    coordinator.getReplicationGroupState = async (...args) => {
+      const state = await read(...args)
+      await groupReadHold.pass()
+      return state
+    }
   }
   if (config.dieAfterGroupCreate) {
     const createGroup = coordinator.createReplicationGroupState.bind(coordinator)

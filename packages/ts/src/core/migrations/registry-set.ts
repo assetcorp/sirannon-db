@@ -60,4 +60,9 @@ export class RegistryMigrationSet {
     if (migrations.length === 0) return
     await db.migrate(migrations)
   }
+
+  async onOpen(db: Database, replicated = false): Promise<void> {
+    if (replicated) db.deferRegistryMigrations(() => this.applyTo(db))
+    else await this.applyTo(db)
+  }
 }

@@ -105,6 +105,8 @@ message BatchPayload {
   string group_id       = 8;
   int64  primary_term   = 9;
   int64  after_seq      = 10;
+  repeated int64 change_seqs = 11;
+  optional bool  tx_continues = 12;
 }
 
 message AckPayload {
@@ -123,10 +125,33 @@ message Hello {
   int64  primary_term     = 4;
   string protocol_version = 5;
   bool   encrypted        = 6;
+  optional bool multiplexing = 7;
+}
+
+message GroupOpen {
+  string group_id         = 1;
+  string role             = 2;
+  int64  primary_term     = 3;
+  string protocol_version = 4;
+  bool   encrypted        = 5;
+  string open_id          = 6;
+}
+
+message GroupClose {
+  string group_id   = 1;
+  string open_id    = 2;
+  string error_code = 3;
+  string message    = 4;
 }
 
 message ReplicationMessage {
-  oneof payload { Hello hello = 1; BatchPayload batch = 2; AckPayload ack = 3; }
+  oneof payload {
+    Hello hello = 1;
+    BatchPayload batch = 2;
+    AckPayload ack = 3;
+    GroupOpen group_open = 4;
+    GroupClose group_close = 5;
+  }
 }
 
 message SyncRequestPayload {
@@ -224,7 +249,7 @@ message ForwardResponse {
 
 ### Value Encoding on the Wire
 
-A `ColumnValue` carries the native SQLite value with no tagged envelope: null, string, 64-bit integer, double, byte array, or boolean. Any integer decodes back as a 64-bit integer. An absent `group_id` or `primary_term` encodes as the empty string or 0 and decodes back to absent. An absent `historyTail` or `historyPoint` leaves its field unset, an absent `resumed` encodes as false, and an absent `copyRequestId` encodes as the empty string; a receiver that predates these fields ignores them. A `Statement` carries either `named_params` or `positional_params`; when both are populated, the receiver uses `named_params`. An absent write concern encodes as an empty `write_concern_level`, and an absent `timeoutMs` as 0; the receiver rejects any level other than `local`, `majority`, or `all`. A failed `Forward` sets `error` to the message and `error_code` to the error's code, and the forwarding node raises an error with that code, so that its caller receives `STALE_PRIMARY` or `WRITE_CONCERN_ERROR` as the primary raised it.
+A `ColumnValue` carries the native SQLite value with no tagged envelope: null, string, 64-bit integer, double, byte array, or boolean. Any integer decodes back as a 64-bit integer. An absent `group_id` or `primary_term` encodes as the empty string or 0 and decodes back to absent. An absent `historyTail` or `historyPoint` leaves its field unset, an absent `resumed` encodes as false, and an absent `copyRequestId` encodes as the empty string; a receiver that predates these fields ignores them. An absent `multiplexing` or `tx_continues` encodes as false, and an empty `change_seqs` states that the batch holds every sequence from `from_seq` to `to_seq`. A `Statement` carries either `named_params` or `positional_params`; when both are populated, the receiver uses `named_params`. An absent write concern encodes as an empty `write_concern_level`, and an absent `timeoutMs` as 0; the receiver rejects any level other than `local`, `majority`, or `all`. A failed `Forward` sets `error` to the message and `error_code` to the error's code, and the forwarding node raises an error with that code, so that its caller receives `STALE_PRIMARY` or `WRITE_CONCERN_ERROR` as the primary raised it.
 
 ### Term Fields
 
@@ -243,6 +268,23 @@ The first message on every `Replicate` or `Sync` stream must be a `Hello` carryi
 ### Stream Invariant
 
 At most one active `Replicate` stream per peer. When a new stream opens for a peer that already has one, the server ends the old stream before accepting messages on the new one.
+
+### Shared Streams
+
+- A node that hosts groups through one shared session (see [09-failover.md](09-failover.md#shared-node-sessions)) must set `multiplexing` in every `Hello`.
+- Between two such nodes, only the node with the lower node ID opens a `Replicate` stream, with a `Hello` that carries only `node_id` and `multiplexing`, and that stream carries the batches and acknowledgements of every group that both nodes host.
+- A node that receives a `Hello` without `multiplexing` must open one `Replicate` stream per group with that peer.
+- Each node must send a `GroupOpen` on the shared stream for every group that it hosts with the other node as a member, with `open_id` set to its session lease ID, `/`, and a random UUID, and must answer a `GroupOpen` with its own when it has sent none for that group.
+- A node must accept a group's batches and acknowledgements from a peer only after it accepts that peer's `GroupOpen` for the group, and only while the peer's live session holds the lease at the start of `open_id`.
+- A node must refuse a `GroupOpen` with a `GroupClose` that carries its `open_id` and `TOPOLOGY_ERROR` when the node hosts no such group, the peer is not a member, `open_id` starts with a lease other than the peer's live session lease, or `role` is neither `primary` nor `replica`, and with `ENCRYPTION_REQUIRED` when the node's database is encrypted and `encrypted` is false.
+- A receiver must send a `GroupClose` for a peer's group when the peer sends a batch of that group while `maxPendingBatches` of its batches are pending, or a batch over the group's size limits (see [Message Size](#message-size)).
+- A node must also send a `GroupClose` through `refusePeer` and when it stops hosting the group.
+- A `GroupClose` ends one group between two nodes and leaves the other groups on the stream open.
+- Each first sync uses a separate `Sync` stream, whose `Hello` carries the group's `group_id`, `role`, `primary_term`, `protocol_version`, `encrypted`, and `multiplexing`.
+
+### Message Size
+
+A node must accept a gRPC message of up to its `maxChangeBytes` (see [03-replication.md](03-replication.md#configuration-and-defaults)) plus 65,536 bytes and must send no larger message. A sender must close a batch before it passes 1,048,576 encoded bytes, or `maxChangeBytes` when that is smaller, and must send a single change that exceeds that target as a batch of its own.
 
 ---
 

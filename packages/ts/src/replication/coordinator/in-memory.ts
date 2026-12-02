@@ -1,7 +1,11 @@
 import { randomUUID } from 'node:crypto'
 import { NoSafePrimaryError } from '../errors.js'
-import { assertRaiseFeatureLevelInput, nextFeatureLevelState } from './feature-level-rules.js'
-import { overwriteGroupInput } from './group-overwrite.js'
+import {
+  assertMemberFeatureLevels,
+  assertRaiseFeatureLevelInput,
+  nextFeatureLevelState,
+} from './feature-level-rules.js'
+import { prepareGroupOverwrite } from './group-overwrite.js'
 import {
   assertNonEmpty,
   assertNonNegativeSeq,
@@ -146,6 +150,7 @@ export class InMemoryClusterCoordinator implements ClusterCoordinator {
     for (const [key, session] of this.nodeSessions) {
       if (session.lease.id === leaseId) {
         this.nodeSessions.delete(key)
+        this.notifyNodeSessionWatchers(session.clusterId)
         return true
       }
     }
@@ -168,11 +173,8 @@ export class InMemoryClusterCoordinator implements ClusterCoordinator {
     assertNonEmpty(clusterId, 'clusterId')
     assertNonEmpty(nodeId, 'nodeId')
 
-    const session = this.nodeSessions.get(nodeSessionKey(clusterId, nodeId))
-    if (!session || !this.isLeaseLive(session.lease)) {
-      return null
-    }
-    return cloneNodeSession(session)
+    const session = this.liveNodeSession(clusterId, nodeId)
+    return session ? cloneNodeSession(session) : null
   }
 
   async deregisterNodeSession(clusterId: string, nodeId: string): Promise<void> {
@@ -190,7 +192,10 @@ export class InMemoryClusterCoordinator implements ClusterCoordinator {
   }
 
   async setReplicationGroupState(input: SetReplicationGroupStateInput): Promise<ReplicationGroupState> {
-    return this.storeGroup(buildReplicationGroupState(overwriteGroupInput(input), this.now()))
+    const current = this.replicationGroups.get(replicationGroupKey(input.clusterId, input.groupId))
+    const { state, membersToCheck } = prepareGroupOverwrite(input, current ?? null, this.now())
+    assertMemberFeatureLevels(membersToCheck, state.featureLevel, id => this.liveNodeSession(input.clusterId, id))
+    return this.storeGroup(state)
   }
 
   async createReplicationGroupState(input: SetReplicationGroupStateInput): Promise<CreateReplicationGroupStateResult> {
@@ -290,12 +295,8 @@ export class InMemoryClusterCoordinator implements ClusterCoordinator {
 
   async raiseFeatureLevel(input: RaiseFeatureLevelInput): Promise<ReplicationGroupState | null> {
     assertRaiseFeatureLevelInput(input)
-    const sessionFor = (nodeId: string): CoordinatorNodeSession | null => {
-      const session = this.nodeSessions.get(nodeSessionKey(input.clusterId, nodeId))
-      return session && this.isLeaseLive(session.lease) ? session : null
-    }
     return this.transitionGroup(input.clusterId, input.groupId, state =>
-      nextFeatureLevelState(state, input, sessionFor, this.now()),
+      nextFeatureLevelState(state, input, id => this.liveNodeSession(input.clusterId, id), this.now()),
     ).state
   }
 
@@ -349,6 +350,11 @@ export class InMemoryClusterCoordinator implements ClusterCoordinator {
 
   private isLeaseLive(lease: CoordinatorLease): boolean {
     return isLeaseLiveAt(lease, this.now())
+  }
+
+  private liveNodeSession(clusterId: string, nodeId: string): CoordinatorNodeSession | null {
+    const session = this.nodeSessions.get(nodeSessionKey(clusterId, nodeId))
+    return session && this.isLeaseLive(session.lease) ? session : null
   }
 
   private liveNodeIds(clusterId: string): string[] {

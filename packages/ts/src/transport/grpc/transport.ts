@@ -28,22 +28,14 @@ import {
 import { type ConnectionTiming, resolveConnectionTiming } from './connection-timing.js'
 import type { ReplicationMessage, SyncMessage } from './generated/replication.js'
 import { type GrpcRuntime, loadGrpcRuntime } from './loader.js'
+import { MessageHandlers } from './message-handlers.js'
 import { DEFAULT_FORWARD_DEADLINE_MS, type GrpcReplicationOptions, SERVICE_NAME } from './options.js'
 import { peerCertificateCommonName } from './peer-identity.js'
 import {
-  type AckHandler,
-  type BatchHandler,
   type ClientPeerEntry,
-  type ForwardHandler,
-  type PeerConnectedHandler,
-  type PeerDisconnectedHandler,
   type PeerStreamEntry,
   peerIdForServerStream,
   replicateWriteStream,
-  type SyncAckHandler,
-  type SyncBatchHandler,
-  type SyncCompleteHandler,
-  type SyncRequestHandler,
   syncWriteStream,
 } from './peer-streams.js'
 import { shutdownGrpcServer } from './server-shutdown.js'
@@ -55,7 +47,7 @@ import { writeWithBackpressure } from './stream-util.js'
  *
  * @public
  */
-export class GrpcReplicationTransport implements ReplicationTransport {
+export class GrpcReplicationTransport extends MessageHandlers implements ReplicationTransport {
   /** @internal */
   readonly options: GrpcReplicationOptions
   /** @internal */
@@ -70,6 +62,12 @@ export class GrpcReplicationTransport implements ReplicationTransport {
   localProtocolVersion: string | undefined
   /** @internal */
   localEncrypted = false
+  /**
+   * Holds the configured maximum change size for gRPC messages.
+   *
+   * @internal
+   */
+  maxChangeBytes?: number
   /** @internal */
   connected = false
   /** @internal */
@@ -86,25 +84,6 @@ export class GrpcReplicationTransport implements ReplicationTransport {
   /** @internal */
   readonly clientPeerStreams = new Map<string, ClientPeerEntry>()
 
-  /** @internal */
-  batchHandler: BatchHandler | null = null
-  /** @internal */
-  ackHandler: AckHandler | null = null
-  /** @internal */
-  forwardHandler: ForwardHandler | null = null
-  /** @internal */
-  peerConnectedHandler: PeerConnectedHandler | null = null
-  /** @internal */
-  peerDisconnectedHandler: PeerDisconnectedHandler | null = null
-  /** @internal */
-  syncRequestHandler: SyncRequestHandler | null = null
-  /** @internal */
-  syncBatchHandler: SyncBatchHandler | null = null
-  /** @internal */
-  syncCompleteHandler: SyncCompleteHandler | null = null
-  /** @internal */
-  syncAckHandler: SyncAckHandler | null = null
-
   private runtime: GrpcRuntime | null = null
   private peerEndpoints: ReadonlyMap<string, string> | null = null
 
@@ -119,6 +98,7 @@ export class GrpcReplicationTransport implements ReplicationTransport {
    * a timer accepts, or when `keepaliveIntervalMs` is shorter than 1,000.
    */
   constructor(options: GrpcReplicationOptions = {}) {
+    super()
     this.options = options
     this.timing = resolveConnectionTiming(options)
   }
@@ -155,6 +135,7 @@ export class GrpcReplicationTransport implements ReplicationTransport {
     this.localPrimaryTerm = config.primaryTerm
     this.localProtocolVersion = config.protocolVersion
     this.localEncrypted = config.encrypted === true
+    this.maxChangeBytes = config.maxChangeBytes
     this.connected = true
 
     if (this.localRole === 'primary' || config.groupId) {
@@ -298,51 +279,6 @@ export class GrpcReplicationTransport implements ReplicationTransport {
   async refusePeer(peerId: string, error: SirannonError): Promise<void> {
     if (!this.connected || !this.runtime) return
     this.runtime.refusePeerStreams(this, peerId, error)
-  }
-
-  /** Registers the handler that applies incoming change batches. */
-  onBatchReceived(handler: BatchHandler): void {
-    this.batchHandler = handler
-  }
-
-  /** Registers the handler that records incoming acknowledgements. */
-  onAckReceived(handler: AckHandler): void {
-    this.ackHandler = handler
-  }
-
-  /** Registers the handler that executes a write that a replica forwards. */
-  onForwardReceived(handler: ForwardHandler): void {
-    this.forwardHandler = handler
-  }
-
-  /** Registers the handler that serves a first-sync request. */
-  onSyncRequested(handler: SyncRequestHandler): void {
-    this.syncRequestHandler = handler
-  }
-
-  /** Registers the handler that stores an incoming first-sync page. */
-  onSyncBatchReceived(handler: SyncBatchHandler): void {
-    this.syncBatchHandler = handler
-  }
-
-  /** Registers the handler that finishes first sync and verifies the manifests. */
-  onSyncCompleteReceived(handler: SyncCompleteHandler): void {
-    this.syncCompleteHandler = handler
-  }
-
-  /** Registers the handler that records first-sync page acknowledgements. */
-  onSyncAckReceived(handler: SyncAckHandler): void {
-    this.syncAckHandler = handler
-  }
-
-  /** Registers the handler that the transport calls when a peer connects. */
-  onPeerConnected(handler: PeerConnectedHandler): void {
-    this.peerConnectedHandler = handler
-  }
-
-  /** Registers the handler that the transport calls when a peer disconnects. */
-  onPeerDisconnected(handler: PeerDisconnectedHandler): void {
-    this.peerDisconnectedHandler = handler
   }
 
   /** Returns every connected peer, keyed by node ID. */

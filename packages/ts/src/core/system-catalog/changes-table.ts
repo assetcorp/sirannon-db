@@ -5,6 +5,7 @@ import { ensureMetaTable } from './meta-table.js'
 import { selectTableExists } from './sqlite-catalog.js'
 
 const SQLITE_SEQUENCE_TABLE = 'sqlite_sequence'
+export const WIDE_CHANGE_TEXT_BYTES = 8192
 
 const DDL_CHANGE_ROW_TABLE = '__ddl__'
 
@@ -15,6 +16,28 @@ const DDL_CHANGE_ROW_TABLE = '__ddl__'
  */
 export const CHANGE_LOG_COLUMNS =
   'seq, table_name, operation, row_id, changed_at, old_data, new_data, node_id, tx_id, hlc'
+
+export function selectChangePageSql(table: string, query: string): string {
+  const size = '128 + coalesce(length(CAST(old_data AS BLOB)),0) + coalesce(length(CAST(new_data AS BLOB)),0)'
+  const candidates = query.replace(CHANGE_LOG_COLUMNS, `seq, ${size} AS bytes`)
+  return `WITH sizes AS MATERIALIZED (${candidates}),
+  positions AS (SELECT seq,coalesce(sum(bytes) OVER (ORDER BY seq ROWS BETWEEN UNBOUNDED PRECEDING AND 1 PRECEDING),0) AS prior FROM sizes),
+  page AS MATERIALIZED (SELECT seq, prior >= ? AS lookahead FROM positions)
+  SELECT c.seq,c.table_name,c.operation,c.row_id,c.changed_at,
+    CASE WHEN NOT p.lookahead THEN c.old_data END AS old_data,
+    CASE WHEN NOT p.lookahead THEN c.new_data END AS new_data,
+    c.node_id,c.tx_id,c.hlc,p.lookahead
+  FROM page AS p JOIN "${table}" AS c ON c.seq=p.seq
+  WHERE NOT p.lookahead OR p.seq=(SELECT min(seq) FROM page WHERE lookahead)
+  ORDER BY c.seq`
+}
+
+export async function selectMaxWideChangeSeq(conn: SQLiteConnection, table: string): Promise<bigint> {
+  const stmt = await conn.prepare(
+    `SELECT max(seq) AS seq FROM "${table}" WHERE coalesce(length(CAST(old_data AS BLOB)),0) + coalesce(length(CAST(new_data AS BLOB)),0) > ?`,
+  )
+  return seqFromColumn((await stmt.get<{ seq: number | bigint | null }>(WIDE_CHANGE_TEXT_BYTES))?.seq)
+}
 
 /**
  * Returns a change sequence as SQLite returned it from a column, as a `bigint`.
@@ -78,7 +101,7 @@ export function selectNodeChangesAfterSeqSql(tableName: string): string {
  * @internal
  */
 export function selectOutboundChangesSql(tableName: string, excludeDdl: boolean): string {
-  const ddlFilter = excludeDdl ? "AND operation != 'DDL'" : ''
+  const ddlFilter = excludeDdl ? "AND operation NOT IN ('DDL', 'MIGRATION')" : ''
   return `SELECT ${CHANGE_LOG_COLUMNS} FROM "${tableName}"
           WHERE seq > ? AND node_id = ? ${ddlFilter}
           ORDER BY seq ASC LIMIT ?`
@@ -101,7 +124,7 @@ export async function selectCountOutboundChanges(
   nodeId: string,
 ): Promise<number> {
   const stmt = await conn.prepare(
-    `SELECT COUNT(*) AS pending FROM "${tableName}" WHERE seq > ? AND node_id = ? AND operation != 'DDL'`,
+    `SELECT COUNT(*) AS pending FROM "${tableName}" WHERE seq > ? AND node_id = ? AND operation NOT IN ('DDL', 'MIGRATION')`,
   )
   const row = (await stmt.get(afterSeq.toString(), nodeId)) as { pending: number | bigint }
   return Number(row.pending)
@@ -126,6 +149,18 @@ export async function insertDdlChange(
      VALUES ('${DDL_CHANGE_ROW_TABLE}', 'DDL', '', ?, ?, ?, ?)`,
   )
   await stmt.run(JSON.stringify({ ddlStatement: entry.ddlStatement }), entry.nodeId, entry.txId, entry.hlc)
+}
+
+export async function insertMigrationChange(
+  conn: SQLiteConnection,
+  tableName: string,
+  history: Record<string, unknown>,
+  stamp: { nodeId: string; txId: string; hlc: string },
+): Promise<void> {
+  const stmt = await conn.prepare(
+    `INSERT INTO "${tableName}" (table_name,operation,row_id,new_data,node_id,tx_id,hlc) VALUES ('__migration__','MIGRATION','',?,?,?,?)`,
+  )
+  await stmt.run(JSON.stringify(history), stamp.nodeId, stamp.txId, stamp.hlc)
 }
 
 /**

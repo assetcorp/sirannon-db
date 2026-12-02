@@ -1,11 +1,19 @@
 import type { ChangeTracker } from '../../core/cdc/change-tracker.js'
 import type { SQLiteConnection } from '../../core/driver/types.js'
 import { CHANGES_TABLE } from '../../core/internal-tables.js'
-import { BatchApplier } from '../../core/sync/batch-applier.js'
+import { type ApplyStagedGroupOptions, BatchApplier } from '../../core/sync/batch-applier.js'
 import type { BatchApplierOptions } from '../../core/sync/batch-applier-options.js'
 import { BatchReader } from '../../core/sync/batch-reader.js'
+import {
+  BATCH_TARGET_BYTES,
+  changeBytes,
+  changeSizeBound,
+  checkChangeBytes,
+  DEFAULT_MAX_CHANGE_BYTES,
+} from '../../core/sync/change-bytes.js'
 import { DumpOps } from '../../core/sync/dump.js'
 import type { HLC } from '../../core/sync/hlc.js'
+import { loggedChange } from '../../core/sync/logged-change.js'
 import { PkResolver } from '../../core/sync/pk.js'
 import { StampOps } from '../../core/sync/stamp-ops.js'
 import type { ApplyResult, ConflictResolver, ReplicationBatch, SyncPhase, SyncTableManifest } from '../types.js'
@@ -41,6 +49,7 @@ export class ReplicationLog {
     private readonly localNodeId: string,
     hlc: HLC,
     options: Omit<BatchApplierOptions, 'beforeApply'> = {},
+    private readonly maxChangeBytes = DEFAULT_MAX_CHANGE_BYTES,
   ) {
     const changesTable = options.changesTable ?? CHANGES_TABLE
     this.changesTable = changesTable
@@ -56,24 +65,45 @@ export class ReplicationLog {
       fromNodeId => this.state.getLastAppliedSeq(fromNodeId),
       { ...options, changesTable },
     )
-    this.stampOps = new StampOps(localNodeId, hlc, changesTable)
+    this.stampOps = new StampOps(localNodeId, hlc, changesTable, row => {
+      this.batchReader.noteLogged(row)
+      if (changeSizeBound(row) <= this.maxChangeBytes) return
+      return loggedChange(row, this.pkResolver).then(change =>
+        checkChangeBytes(changeBytes(change), this.maxChangeBytes, row.table_name),
+      )
+    })
     this.dump = new DumpOps(conn, this.pkResolver)
   }
 
-  ensureReplicationTables(): Promise<void> {
-    return this.schema.ensureReplicationTables()
+  async ensureReplicationTables(): Promise<void> {
+    await this.schema.ensureReplicationTables()
+    await this.batchReader.recoverReadBounds()
+  }
+  recoverReadBounds(): Promise<void> {
+    return this.batchReader.recoverReadBounds()
   }
 
-  readBatch(afterSeq: bigint, batchSize: number, origins?: readonly string[]): Promise<ReplicationBatch | null> {
-    return this.batchReader.readBatch(afterSeq, batchSize, origins)
+  readBatch(
+    afterSeq: bigint,
+    batchSize: number,
+    origins?: readonly string[],
+    describeTransactions = false,
+  ): Promise<ReplicationBatch | null> {
+    return this.batchReader.readBatch(
+      afterSeq,
+      batchSize,
+      origins,
+      describeTransactions,
+      Math.min(BATCH_TARGET_BYTES, this.maxChangeBytes),
+    )
   }
 
   stampChanges(tx: SQLiteConnection, afterSeq: bigint, txId: string): Promise<void> {
     return this.stampOps.stampChanges(tx, afterSeq, txId)
   }
 
-  updateColumnVersions(tx: SQLiteConnection, afterSeq: bigint): Promise<void> {
-    return this.stampOps.updateColumnVersions(tx, afterSeq)
+  updateColumnVersions(tx: SQLiteConnection, afterSeq: bigint, through?: bigint): Promise<void> {
+    return this.stampOps.updateColumnVersions(tx, afterSeq, through)
   }
 
   applyBatch(
@@ -81,6 +111,10 @@ export class ReplicationLog {
     resolver: ConflictResolver | ((table: string) => ConflictResolver),
   ): Promise<ApplyResult> {
     return this.batchApplier.applyBatch(batch, resolver)
+  }
+
+  applyStream(options: ApplyStagedGroupOptions) {
+    return this.batchApplier.applyStagedGroup(options)
   }
 
   getLastAppliedSeq(fromNodeId: string): Promise<bigint> {

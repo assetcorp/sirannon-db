@@ -51,12 +51,16 @@ export function computeNodeHealth(engine: ReplicationEngine): NodeHealth {
     return { state: 'unavailable', reason: 'not-member', canRead: false, canWrite: false }
   }
   const canRead = phase === 'ready' && !isSidelined(state, nodeId)
-  const canWrite = canRead && engine.coordinatorAuthority
+  const session = engine.host?.liveLease
+  const proved =
+    !engine.host || (!!session && state.inSyncSessionLeases?.[nodeId] === session && !engine.inSync.restartProof)
+  const canWrite = canRead && engine.coordinatorAuthority && proved
 
   if (state.repairingNodeIds.includes(nodeId)) {
     return { state: 'repairing', reason: 'repairing', canRead, canWrite }
   }
-  if (engine.coordinatorAuthority && !canWrite) {
+  if (engine.host && !session) return { state: 'degraded', reason: 'coordinator-unreachable', canRead, canWrite }
+  if ((engine.coordinatorAuthority || (engine.host && state.currentPrimary?.nodeId === nodeId)) && !canWrite) {
     return { state: 'failing_over', reason: excludingReason(state, nodeId), canRead, canWrite }
   }
   if (!canRead) {

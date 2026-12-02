@@ -13,7 +13,9 @@ import type {
   QueryWithColumnsResult,
 } from '../../core/types.js'
 import type { CoordinatorWatchDisposer, ReplicationGroupState } from '../coordinator/types.js'
-import { ReplicationLog } from '../log.js'
+import type { ReplicationLog } from '../log.js'
+import type { NodeSession } from '../node/node-session.js'
+import { privateWriter } from '../node/pooled-writer.js'
 import { generateNodeId } from '../node-id.js'
 import { PeerTracker } from '../peer-tracker.js'
 import type {
@@ -32,9 +34,10 @@ import {
   getForwardingPrimaryPeerId,
   verifyPrimaryAuthority,
 } from './coordinator-authority.js'
-import { assertCoordinatorModeConfig } from './coordinator-lifecycle.js'
+import { assertCoordinatorModeConfig } from './coordinator-config.js'
 import { markCoordinatorSyncReady } from './coordinator-membership.js'
 import { execute, executeBatch, executeTransaction, forwardStatements, query, transaction } from './data-api.js'
+import { createEngineLog } from './engine-log.js'
 import { InSyncState } from './in-sync-state.js'
 import { type CoordinatorStampedMessage, initialSyncState } from './internal-types.js'
 import { LocalExecutor } from './local-executor.js'
@@ -173,20 +176,24 @@ export class ReplicationEngine extends EventEmitter {
   /** @internal */
   readonly senderLoop: SenderLoop
 
-  constructor(database: Database, writerConn: SQLiteConnection, config: ReplicationConfig) {
+  /**
+   * Holds the shared coordinator session when a replication node hosts this group.
+   *
+   * @internal
+   */
+  readonly host?: NodeSession
+
+  constructor(database: Database, writerConn: SQLiteConnection, config: ReplicationConfig, host?: NodeSession) {
     super()
+    this.host = host
     this.database = database
-    this.writerConn = writerConn
+    this.writerConn = host ? writerConn : privateWriter(writerConn)
     this.config = config
     assertCoordinatorModeConfig(config)
     this.nodeId = config.nodeId ?? generateNodeId()
     this.hlc = new HLC(this.nodeId)
     this.tracker = config.changeTracker
-    this.log = new ReplicationLog(writerConn, this.nodeId, this.hlc, {
-      tracker: this.tracker,
-      appliedSchemaChanges: config.coordinator ? 'logged' : 'unlogged',
-      triggerGuards: 'received',
-    })
+    this.log = createEngineLog(this)
     this.defaultResolver = config.defaultConflictResolver ?? new LWWResolver()
     const settings = engineSettings(config)
     this.batchSize = settings.batchSize

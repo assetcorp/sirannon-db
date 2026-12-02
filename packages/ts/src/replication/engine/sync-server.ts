@@ -1,15 +1,19 @@
 import { createHash } from 'node:crypto'
-import type { SQLiteConnection } from '../../core/driver/types.js'
+import { maxChangeBytes } from '../../core/sync/change-bytes.js'
 import { SyncError } from '../errors.js'
+import { snapshotPageRows } from '../log/snapshot-bytes.js'
 import { canonicaliseForChecksum } from '../log.js'
-import type { SyncAck, SyncBatch, SyncRequest, SyncTableManifest } from '../types.js'
+import type { SyncAck, SyncRequest, SyncTableManifest } from '../types.js'
 import { IDENTIFIER_RE } from './constants.js'
+import { openCopySnapshot } from './copy-snapshot.js'
 import { encryptionRequired, refusePlaintextPeer, withholdsDataFrom } from './encryption-refusal.js'
 import type { ReplicationEngine } from './engine.js'
-import type { ActiveSyncSession, SyncAckWaiter } from './internal-types.js'
+import type { ActiveSyncSession } from './internal-types.js'
 import { groupReplaysSchemaObjects } from './schema-statement.js'
+import { SyncBatchAcks } from './sync-batch-acks.js'
+import { copyPageChecksum, sendMigrationHistory } from './sync-migrations.js'
 import { advanceStreamDigest } from './sync-verification.js'
-import { answerSyncFromHistory, ensurePrimaryTermStart, selectCopyHistoryPoint } from './term-history.js'
+import { answerSyncFromHistory, ensurePrimaryTermStart } from './term-history.js'
 
 /**
  * Answers a joining node's first-sync request by streaming the schema, then each table's rows in batches, and last a
@@ -19,9 +23,12 @@ import { answerSyncFromHistory, ensurePrimaryTermStart, selectCopyHistoryPoint }
  */
 export class SyncServer {
   private readonly activeSyncs = new Map<string, ActiveSyncSession>()
-  private readonly syncAckWaiters = new Map<string, SyncAckWaiter>()
+  private readonly acks: SyncBatchAcks
+  private readonly opening = new Map<string, { peer: string }>()
 
-  constructor(private readonly engine: ReplicationEngine) {}
+  constructor(private readonly engine: ReplicationEngine) {
+    this.acks = new SyncBatchAcks(engine)
+  }
 
   private async rejectSyncRequest(fromPeerId: string, request: SyncRequest, error: string): Promise<void> {
     await this.engine.config.transport.sendSyncAck(
@@ -40,7 +47,7 @@ export class SyncServer {
   async handleSyncRequest(request: SyncRequest, fromPeerId: string): Promise<void> {
     const engine = this.engine
     const knownPeers = engine.config.transport.peers()
-    if (!knownPeers.has(fromPeerId)) return
+    if (!knownPeers.has(fromPeerId) || request.joinerNodeId !== fromPeerId) return
 
     if (withholdsDataFrom(engine, knownPeers.get(fromPeerId))) {
       const refusal = encryptionRequired(fromPeerId)
@@ -65,12 +72,12 @@ export class SyncServer {
       return
     }
 
-    if (this.activeSyncs.has(request.requestId)) {
+    if (this.activeSyncs.has(request.requestId) || this.opening.has(request.requestId)) {
       await this.rejectSyncRequest(fromPeerId, request, 'Duplicate requestId')
       return
     }
 
-    if (this.activeSyncs.size >= engine.maxConcurrentSyncs) {
+    if (this.activeSyncs.size + this.opening.size >= engine.maxConcurrentSyncs) {
       await this.rejectSyncRequest(fromPeerId, request, 'Sync capacity reached, retry later')
       return
     }
@@ -87,10 +94,14 @@ export class SyncServer {
       }
     }
 
-    let readConn: SQLiteConnection
+    const reservation = { peer: fromPeerId }
+    this.opening.set(request.requestId, reservation)
+    let snapshot: Awaited<ReturnType<typeof openCopySnapshot>>
     try {
-      readConn = await engine.snapshotConnectionFactory()
+      snapshot = await openCopySnapshot(engine, engine.snapshotConnectionFactory)
     } catch (err) {
+      if (this.opening.get(request.requestId) !== reservation) return
+      this.opening.delete(request.requestId)
       await this.rejectSyncRequest(
         fromPeerId,
         request,
@@ -99,17 +110,14 @@ export class SyncServer {
       return
     }
 
-    const snapshotSeq = await engine.log.getLocalSeq()
-
-    await readConn.exec('BEGIN')
-    const lockStmt = await readConn.prepare('SELECT 1 FROM sqlite_master LIMIT 1')
-    await lockStmt.get()
-    const historyPoint = await selectCopyHistoryPoint(engine, readConn)
-
+    if (this.opening.get(request.requestId) !== reservation) {
+      await snapshot.readConn.close()
+      return
+    }
+    this.opening.delete(request.requestId)
+    const { snapshotSeq, readConn, historyPoint, allTables } = snapshot
     engine.log.registerActiveSyncSeq(snapshotSeq)
-
-    const allTables = await engine.log.getTablesInFkOrder(readConn)
-    const completedSet = new Set(request.completedTables)
+    const completedSet = new Set((engine.coordinatorState?.featureLevel ?? 0) >= 4 ? [] : request.completedTables)
     const tables = allTables.filter(t => !completedSet.has(t))
 
     const timeoutTimer = setTimeout(
@@ -144,13 +152,7 @@ export class SyncServer {
   }
 
   handleSyncAckReceived(ack: SyncAck): void {
-    const key = `${ack.requestId}:${ack.table}:${ack.batchIndex}`
-    const waiter = this.syncAckWaiters.get(key)
-    if (waiter) {
-      this.syncAckWaiters.delete(key)
-      clearTimeout(waiter.timer)
-      waiter.resolve(ack)
-    }
+    this.acks.received(ack)
   }
 
   private abortSyncSession(requestId: string): void {
@@ -159,20 +161,7 @@ export class SyncServer {
 
     session.aborted = true
 
-    for (const [key, waiter] of this.syncAckWaiters) {
-      if (key.startsWith(`${requestId}:`)) {
-        this.syncAckWaiters.delete(key)
-        clearTimeout(waiter.timer)
-        waiter.resolve({
-          requestId,
-          joinerNodeId: session.joinerNodeId,
-          table: '',
-          batchIndex: -1,
-          success: false,
-          error: 'Session aborted',
-        })
-      }
-    }
+    this.acks.abort(requestId)
 
     try {
       session.readConn.close().catch((err: unknown) => {
@@ -199,59 +188,19 @@ export class SyncServer {
   }
 
   abortAll(): void {
+    this.opening.clear()
     for (const [requestId] of this.activeSyncs) {
       this.abortSyncSession(requestId)
     }
   }
 
   abortSessionsForPeer(peerId: string): void {
+    for (const [id, reservation] of this.opening) if (reservation.peer === peerId) this.opening.delete(id)
     for (const [requestId, session] of this.activeSyncs) {
       if (session.joinerNodeId === peerId) {
         this.abortSyncSession(requestId)
       }
     }
-  }
-
-  private waitForSyncAck(requestId: string, table: string, batchIndex: number): Promise<SyncAck> {
-    return new Promise((resolve, reject) => {
-      const key = `${requestId}:${table}:${batchIndex}`
-      const timer = setTimeout(() => {
-        this.syncAckWaiters.delete(key)
-        reject(new SyncError(`Sync ack timeout for ${table} batch ${batchIndex}`, requestId))
-      }, this.engine.syncAckTimeoutMs) as ReturnType<typeof setTimeout> & { unref?: () => void }
-      timer.unref?.()
-      this.syncAckWaiters.set(key, {
-        resolve: (ack: SyncAck) => {
-          resolve(ack)
-        },
-        timer,
-      })
-    })
-  }
-
-  private async sendSyncBatchAndWaitForAck(peerId: string, batch: SyncBatch): Promise<SyncAck> {
-    const ackPromise = this.waitForSyncAck(batch.requestId, batch.table, batch.batchIndex)
-    try {
-      await this.engine.config.transport.sendSyncBatch(peerId, this.engine.decorate(batch))
-    } catch (err: unknown) {
-      const key = `${batch.requestId}:${batch.table}:${batch.batchIndex}`
-      const waiter = this.syncAckWaiters.get(key)
-      if (waiter) {
-        this.syncAckWaiters.delete(key)
-        clearTimeout(waiter.timer)
-        waiter.resolve({
-          requestId: batch.requestId,
-          joinerNodeId: peerId,
-          table: batch.table,
-          batchIndex: batch.batchIndex,
-          success: false,
-          error: err instanceof Error ? err.message : String(err),
-        })
-      }
-      await ackPromise
-      throw err
-    }
-    return ackPromise
   }
 
   private refreshSessionDeadline(session: ActiveSyncSession): void {
@@ -268,9 +217,10 @@ export class SyncServer {
     const engine = this.engine
     const schemaDdl = await engine.log.dumpSchema(session.readConn)
     if (groupReplaysSchemaObjects(engine)) schemaDdl.push(...(await engine.log.dumpViewsAndTriggers(session.readConn)))
-    const schemaChecksum = createHash('sha256').update(canonicaliseForChecksum(schemaDdl)).digest('hex')
+    const manifests: SyncTableManifest[] = []
+    const schemaChecksum = copyPageChecksum(schemaDdl)
 
-    const schemaAck = await this.sendSyncBatchAndWaitForAck(session.joinerNodeId, {
+    const schemaAck = await this.acks.send(session.joinerNodeId, {
       requestId: session.requestId,
       table: '__schema__',
       batchIndex: 0,
@@ -285,6 +235,16 @@ export class SyncServer {
       return
     }
     this.refreshSessionDeadline(session)
+    const migrationManifest = await sendMigrationHistory(engine, session, async page => {
+      const ack = await this.acks.send(session.joinerNodeId, page)
+      if (!ack.success) {
+        this.abortSyncSession(session.requestId)
+        return false
+      }
+      this.refreshSessionDeadline(session)
+      return true
+    })
+    if (migrationManifest) manifests.push(migrationManifest)
 
     for (const table of session.tables) {
       if (session.aborted) return
@@ -293,11 +253,16 @@ export class SyncServer {
       for await (const { rows, checksum, isLast } of engine.log.dumpTableOnConnection(
         session.readConn,
         table,
-        engine.syncBatchSize,
+        await snapshotPageRows(
+          session.readConn,
+          table,
+          maxChangeBytes(engine.config.maxChangeBytes),
+          engine.syncBatchSize,
+        ),
       )) {
         if (session.aborted) return
 
-        const ack = await this.sendSyncBatchAndWaitForAck(session.joinerNodeId, {
+        const ack = await this.acks.send(session.joinerNodeId, {
           requestId: session.requestId,
           table,
           batchIndex,
@@ -317,7 +282,7 @@ export class SyncServer {
 
       if (batchIndex === 0) {
         const emptyChecksum = createHash('sha256').update(canonicaliseForChecksum([])).digest('hex')
-        const emptyAck = await this.sendSyncBatchAndWaitForAck(session.joinerNodeId, {
+        const emptyAck = await this.acks.send(session.joinerNodeId, {
           requestId: session.requestId,
           table,
           batchIndex: 0,
@@ -338,7 +303,6 @@ export class SyncServer {
 
     if (session.aborted) return
 
-    const manifests: SyncTableManifest[] = []
     for (const table of session.tables) {
       if (session.streamVerification) {
         const streamDigest = session.tableDigests.get(table)

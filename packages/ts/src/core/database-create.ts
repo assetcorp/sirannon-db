@@ -124,7 +124,7 @@ export async function createDatabaseRuntime(
       readPoolSize: options?.readPoolSize ?? 4,
       connectionIdleTimeout: options?.connectionIdleTimeout,
       ...(closesIdleWriter ? { closeIdleWriterExclusively } : {}),
-      keepsWriterOpen: () => replicationEngines.active || backups.copying,
+      keepsWriterOpen: () => (replicationEngines.active && !replicationEngines.pooled) || backups.copying,
       walMode: options?.walMode ?? true,
       synchronous: options?.synchronous,
       ...(options?.backups ? { walAutoCheckpoint: 0 } : {}),
@@ -228,7 +228,10 @@ export async function createDatabaseRuntime(
     stamper: () => cdc.activeStamper,
   })
 
-  if (options?.backups && !readOnly) backups.startCycle(options.backups)
+  if (options?.backups && !readOnly) {
+    if (options.replicated) backups.defer(options.backups)
+    else backups.startCycle(options.backups)
+  }
 
   fileConnections.hold({ release: () => cdc.releaseLiveConnection(), reopen: async () => {} })
   const encryption = new DatabaseEncryptionController({
@@ -260,7 +263,13 @@ export async function createDatabaseRuntime(
     sync,
     groupCommitter,
     writes,
-    reads: { pool, writerLock, observer, executionTimeouts: driver.capabilities.executionTimeouts === true },
+    reads: {
+      pool,
+      writerLock,
+      observer,
+      replicationEngines,
+      executionTimeouts: driver.capabilities.executionTimeouts === true,
+    },
     migrations,
     loadExtension: extensionPath =>
       writerLock.run(() => pool.whileConnectionsOpen(() => extensions.load(() => pool.connections(), extensionPath))),
@@ -275,6 +284,9 @@ export async function closeDatabaseRuntime(
   runtime.backups.cancelAll()
 
   const releaseSteps = [
+    async () => {
+      await runtime.replicationEngines.writes?.stop()
+    },
     () => runtime.encryption.cancel(),
     () => runtime.cdc.closeLiveConnection(),
     () => runtime.writes.drain(),
@@ -291,7 +303,7 @@ export async function closeDatabaseRuntime(
     }
   }
 
-  for (const fn of closeListeners) {
+  for (const fn of [...closeListeners]) {
     try {
       await fn()
     } catch {}

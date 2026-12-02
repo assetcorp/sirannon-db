@@ -84,6 +84,9 @@ export function groupReplaysSchemaObjects(engine: ReplicationEngine): boolean {
  * @internal
  */
 export function assertGroupReplaysSchemaChange(engine: ReplicationEngine, change: SchemaChange): void {
+  const table = change.kind === 'create-table' ? change.table : change.kind === 'rename-table' ? change.to : undefined
+  if (engine.host && table && ['__schema__', '__migrations__'].includes(table.toLowerCase()))
+    throw new ReplicationError(`The table '${table}' uses a reserved first-sync page name`)
   if (!SCHEMA_OBJECT_KINDS.has(change.kind) || groupReplaysSchemaObjects(engine)) return
   throw new ReplicationError(
     `This node refuses the ${change.kind.replace('-', ' ')}, because replication group members replay triggers, views, renames, and column drops only from feature level ${REPLICATED_SCHEMA_OBJECTS_FEATURE_LEVEL}; raise the group's feature level once every member supports it`,

@@ -1,10 +1,11 @@
 import { IN_SYNC_ACKNOWLEDGEMENT_FEATURE_LEVEL, majorityOf } from '../coordinator/group-rules.js'
 import type { ReplicationGroupState } from '../coordinator/types.js'
-import { CoordinatorError, StalePrimaryError } from '../errors.js'
+import { StalePrimaryError } from '../errors.js'
 import { DEFAULT_WRITE_CONCERN_TIMEOUT_MS } from './constants.js'
-import { errorDetails, hasCurrentPrimaryAuthorityFor, refreshCoordinatorState } from './coordinator-authority.js'
+import { errorDetails, throwNotCurrentPrimary } from './coordinator-authority.js'
 import type { ReplicationEngine } from './engine.js'
 import { assertPrimaryInTerm, updateInSyncSetFromCurrent } from './in-sync-updates.js'
+import type { PrimarySchemaWrite } from './primary-schema.js'
 import { ensurePrimaryTermStart } from './term-history.js'
 
 const WRITE_PROGRESS_PURPOSE = 'the progress of a write that it acknowledges'
@@ -46,24 +47,18 @@ function noteAcknowledged(engine: ReplicationEngine, seq: bigint): void {
   if (seq > engine.inSync.acknowledgedSeq) engine.inSync.acknowledgedSeq = seq
 }
 
-function stillPrimaryIn(engine: ReplicationEngine, term: bigint): ReplicationGroupState | null {
-  const state = engine.coordinatorState
-  if (!state || state.primaryTerm !== term || !hasCurrentPrimaryAuthorityFor(engine, state)) return null
-  return state
-}
-
 async function waitForVoters(
   engine: ReplicationEngine,
   seq: bigint,
   level: 'majority' | 'all',
-  term: bigint,
+  write: PrimarySchemaWrite,
   deadline: number,
 ): Promise<void> {
   const holdsAt = level === 'majority' ? inSyncVotersHold : eligibleVotersHold
   const description = level === 'majority' ? 'every in-sync voter' : 'every voter'
   await engine.peerTracker.waitUntil(
     () => {
-      const state = stillPrimaryIn(engine, term)
+      const state = write.currentPrimaryState
       if (!state) return true
       if (!holdsAt(engine, seq, state)) return false
       noteAcknowledged(engine, seq)
@@ -103,6 +98,7 @@ export async function waitForWriteConcern(
   engine: ReplicationEngine,
   seq: bigint,
   wc: { level: string; timeoutMs?: number },
+  write: PrimarySchemaWrite,
 ): Promise<void> {
   const timeoutMs = wc.timeoutMs ?? DEFAULT_WRITE_CONCERN_TIMEOUT_MS
 
@@ -115,10 +111,8 @@ export async function waitForWriteConcern(
     return
   }
 
-  const state = engine.coordinatorState ?? (await refreshCoordinatorState(engine))
-  if (!state) {
-    throw new CoordinatorError('Cannot satisfy write concern without replication-group state')
-  }
+  const state = write.currentPrimaryState
+  if (!state) throwNotCurrentPrimary(engine)
   if (engine.history.termStartTerm !== state.primaryTerm) await ensurePrimaryTermStart(engine)
   const level = wc.level
   if (level !== 'majority' && level !== 'all') return
@@ -134,13 +128,13 @@ export async function waitForWriteConcern(
   const deadline = Date.now() + timeoutMs
   const holdsAt = level === 'majority' ? inSyncVotersHold : eligibleVotersHold
   for (;;) {
-    await waitForVoters(engine, seq, level, term, deadline)
-    const current = engine.coordinatorState ?? state
-    assertPrimaryInTerm(engine, current, term, WRITE_PROGRESS_PURPOSE)
+    await waitForVoters(engine, seq, level, write, deadline)
+    const current = write.currentPrimaryState
+    if (!current) throwNotCurrentPrimary(engine)
     if (current.featureLevel >= IN_SYNC_ACKNOWLEDGEMENT_FEATURE_LEVEL) return
     await raiseDurabilityPointForWrite(engine, seq, term)
-    const recorded = engine.coordinatorState ?? current
-    assertPrimaryInTerm(engine, recorded, term, WRITE_PROGRESS_PURPOSE)
+    const recorded = write.currentPrimaryState
+    if (!recorded) throwNotCurrentPrimary(engine)
     if (holdsAt(engine, seq, recorded)) return
   }
 }

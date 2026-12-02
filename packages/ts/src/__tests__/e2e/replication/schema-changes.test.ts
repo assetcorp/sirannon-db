@@ -83,7 +83,7 @@ describe('schema changes on a replicating primary', () => {
     expect(seen.every(event => event.origin === PRIMARY)).toBe(true)
   })
 
-  it('drop a table on the replica, stop capturing it, and capture its replacement only once it is watched again', async () => {
+  it('drop a table on the replica and capture its replacement from the first insert', async () => {
     const { primary, replica } = await inventoryPair([ACCOUNTS_SCHEMA], ['accounts'])
     await primary.engine.execute("INSERT INTO inventory (id, sku) VALUES (1, 'before-drop')")
     await caughtUp(replica, primary)
@@ -94,17 +94,16 @@ describe('schema changes on a replicating primary', () => {
       await tx.execute("INSERT INTO accounts (id, holder, balance) VALUES (1, 'amara', 500)")
     })
     await primary.engine.execute('CREATE TABLE inventory (id INTEGER PRIMARY KEY, label TEXT, qty INTEGER)')
-    await primary.engine.execute("INSERT INTO inventory (id, label, qty) VALUES (1, 'unwatched', 1)")
+    await primary.engine.execute("INSERT INTO inventory (id, label, qty) VALUES (1, 'replacement stock', 1)")
     await caughtUp(replica, primary)
 
     expect(columnNames(replica.dbPath, 'inventory')).toEqual(['id', 'label', 'qty'])
-    expect(tableRows(replica.dbPath, 'inventory')).toEqual([])
+    expect(tableRows(replica.dbPath, 'inventory')).toEqual([{ id: 1, label: 'replacement stock', qty: 1 }])
     await converged(primary, [replica], 'accounts', [{ id: 1, holder: 'amara', balance: 500 }])
 
-    await primary.tracker.watch(primary.conn, 'inventory')
-    await primary.engine.execute("INSERT INTO inventory (id, label, qty) VALUES (2, 'watched again', 2)")
+    await primary.engine.execute("INSERT INTO inventory (id, label, qty) VALUES (2, 'new stock', 2)")
     await primary.engine.execute('DELETE FROM inventory WHERE id = 1')
-    await converged(primary, [replica], 'inventory', [{ id: 2, label: 'watched again', qty: 2 }])
+    await converged(primary, [replica], 'inventory', [{ id: 2, label: 'new stock', qty: 2 }])
     expect(errorsOf(replica)).toEqual([])
   })
 

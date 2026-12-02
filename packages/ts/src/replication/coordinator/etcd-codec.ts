@@ -131,6 +131,8 @@ const SERIALIZED_GROUP_STATE_SCHEMA = v.object({
   primaryTerm: SEQUENCE_SCHEMA,
   durabilityPointSeq: v.optional(SEQUENCE_SCHEMA),
   inSyncNodeIds: NODE_IDS_SCHEMA,
+  inSyncSessionLeases: v.optional(v.record(v.string(), v.string())),
+  retiredToClusterId: v.optional(v.pipe(v.string(), v.minLength(1))),
   drainingNodeIds: NODE_IDS_SCHEMA,
   repairingNodeIds: NODE_IDS_SCHEMA,
   faultedNodeIds: v.optional(NODE_IDS_SCHEMA),

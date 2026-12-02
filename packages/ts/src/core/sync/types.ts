@@ -17,7 +17,7 @@ export interface ReplicationChange {
   /** The table that the change modifies. */
   table: string
   /** The row operation, or `'ddl'` for a schema statement. */
-  operation: 'insert' | 'update' | 'delete' | 'ddl'
+  operation: 'insert' | 'update' | 'delete' | 'ddl' | 'migration'
   /** The primary key of the changed row, encoded as a string. */
   rowId: string
   /** The primary key of the changed row, keyed by column. */

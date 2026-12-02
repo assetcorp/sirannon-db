@@ -116,6 +116,7 @@ export class SirannonServer<Identity = unknown> {
   private readonly operations: OperationSets<Identity>
   private readonly registryDigest: string | undefined
   private readonly resolveExecutionTarget: ServerExecutionTargetResolver | undefined
+  private readonly getReplicationNode: Parameters<typeof handleReadiness>[2]
   private readonly getReplicationStatus: (() => ReplicationStatusInfo | null) | undefined
   private readonly getClusterStatus: ((databaseId: string) => ClusterStatusInfo | null) | undefined
   private readonly authorizeClusterStatus: ClusterStatusAuthorizer | undefined
@@ -138,9 +139,11 @@ export class SirannonServer<Identity = unknown> {
     assertDeviceSyncAuthenticated(this.acceptDeviceSync, this.authenticateHook !== undefined)
     this.operations = { registry: options?.operations, shared: options?.sharedOperations }
     this.registryDigest = operationRegistryDigest(this.operations.registry, this.operations.shared)
-    this.resolveExecutionTarget = options?.resolveExecutionTarget
+    const replicationNode = options?.replicationNode
+    this.getReplicationNode = replicationNode?.status.bind(replicationNode)
+    this.resolveExecutionTarget = options?.resolveExecutionTarget ?? replicationNode?.database.bind(replicationNode)
     this.getReplicationStatus = options?.getReplicationStatus
-    this.getClusterStatus = options?.getClusterStatus
+    this.getClusterStatus = options?.getClusterStatus ?? replicationNode?.getClusterStatus.bind(replicationNode)
     this.authorizeClusterStatus = options?.authorizeClusterStatus
     this.maxBodyBytes = resolveMaxBodyBytes(options?.maxBodyBytes)
     this.maxWsBackpressureBytes = resolveWsBackpressure(options?.maxWebSocketBackpressureBytes, this.maxBodyBytes)
@@ -273,7 +276,10 @@ export class SirannonServer<Identity = unknown> {
       ),
     )
     routes.get('/health', this.withCors(handleLiveness()))
-    routes.get('/health/ready', this.withCors(handleReadiness(this.sirannon, this.getReplicationStatus)))
+    routes.get(
+      '/health/ready',
+      this.withCors(handleReadiness(this.sirannon, this.getReplicationStatus, this.getReplicationNode)),
+    )
     routes.get(
       '/db/:id/cluster',
       this.wrapDbGetRoute(handleClusterStatus(this.getClusterStatus, this.authorizeClusterStatus)),

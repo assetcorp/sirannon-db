@@ -88,6 +88,18 @@ export class DatabaseBackupController {
   private cycleCheckpoints = 0
   private lastCycleCheckpoint: CheckpointResult | undefined
   private copiesInFlight = 0
+  private admit: <T>(work: () => Promise<T>) => Promise<T> = work => work()
+  private phase = 0
+
+  share(limit: <T>(work: () => Promise<T>) => Promise<T>, phase: number): void {
+    this.admit = limit
+    this.phase = phase
+    if (this.cycleOptions && !this.cycle) this.startCycle(this.cycleOptions)
+  }
+
+  defer(options: BackupCycleOptions): void {
+    this.cycleOptions = options
+  }
 
   constructor(
     private readonly runExclusive: RunExclusive,
@@ -140,15 +152,21 @@ export class DatabaseBackupController {
 
   async backup(destPath: string): Promise<BackupFileReport> {
     const engine = this.require()
-    const copy = await this.countCopy(
-      startCopyWithoutHoldingWriter(this.copies.runAdmitted, onFirstStep =>
-        engine.backup(this.copyWriter, destPath, onFirstStep),
+    const copy = await this.admit(() =>
+      this.countCopy(
+        startCopyWithoutHoldingWriter(this.copies.runAdmitted, onFirstStep =>
+          engine.backup(this.copyWriter, destPath, onFirstStep),
+        ),
       ),
     )
     return { ...copy, databaseId: this.databaseId, sourcePath: this.sourcePath }
   }
 
   backupTo(options: BackupToDestinationOptions): Promise<BackupRunReport> {
+    return this.admit(() => this.copyToDestination(options))
+  }
+
+  private copyToDestination(options: BackupToDestinationOptions): Promise<BackupRunReport> {
     const engine = this.require()
     return this.countCopy(
       startCopyWithoutHoldingWriter(this.copies.runAdmitted, onFirstStep =>
@@ -179,6 +197,7 @@ export class DatabaseBackupController {
         databaseId: this.databaseId,
         sourcePath: this.sourcePath,
         runExclusive: this.copies.runAdmitted,
+        admitCopy: work => this.admit(work),
       }),
     )
   }
@@ -198,7 +217,9 @@ export class DatabaseBackupController {
       sourcePath: this.sourcePath,
       runExclusive: this.runExclusive,
       acquireWriter: this.acquireWriter,
-      fullCopy: copyOptions => this.backupTo(copyOptions),
+      fullCopy: copyOptions => this.copyToDestination(copyOptions),
+      admitTurn: work => this.admit(work),
+      intervalPhase: () => this.phase,
       keyId: this.keyId,
       onCheckpoint: result => this.recordCycleCheckpoint(result),
     })

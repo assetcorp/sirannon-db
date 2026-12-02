@@ -115,6 +115,10 @@
       "types": "./dist/replication/index.d.ts",
       "import": "./dist/replication/index.mjs"
     },
+    "./replication/node": {
+      "types": "./dist/replication/node.d.ts",
+      "import": "./dist/replication/node.mjs"
+    },
     "./replication/coordinator/etcd": {
       "types": "./dist/replication/coordinator/etcd.d.ts",
       "import": "./dist/replication/coordinator/etcd.mjs"
@@ -230,6 +234,7 @@
     "react-dom": "19.2.6",
     "react-native": "0.86.3",
     "selfsigned": "5.5.0",
+    "sirannon-db-before-hosting": "npm:@delali/sirannon-db@0.4.7",
     "sirannon-db-released": "npm:@delali/sirannon-db@0.4.0",
     "ts-proto": "2.11.6",
     "tsup": "8.5.1",

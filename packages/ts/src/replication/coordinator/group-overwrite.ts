@@ -1,16 +1,34 @@
 import type { SetReplicationGroupStateInput } from './group-inputs.js'
+import { buildReplicationGroupState, FIRST_FEATURE_LEVEL, groupMemberIds, isGroupMember } from './group-rules.js'
+import type { ReplicationGroupState } from './types.js'
 
-/**
- * Returns the input of an operator's overwrite of a group's state with the in-sync majority term set to the term
- * being written when the input omits it, so that a restarted primary assumes that the term may hold acknowledged
- * writes and proves its copy before it keeps its duty.
- *
- * @param input - The group state that the operator writes.
- * @returns `input` with `inSyncMajorityTerm` filled in.
- *
- * @internal
- */
-export function overwriteGroupInput(input: SetReplicationGroupStateInput): SetReplicationGroupStateInput {
-  if (input.inSyncMajorityTerm !== undefined) return input
-  return { ...input, inSyncMajorityTerm: input.primaryTerm ?? 0n }
+export function prepareGroupOverwrite(
+  input: SetReplicationGroupStateInput,
+  current: ReplicationGroupState | null,
+  now: number,
+): { state: ReplicationGroupState; membersToCheck: string[] } {
+  const previous = current?.featureLevel ?? FIRST_FEATURE_LEVEL
+  const featureLevel = input.featureLevel ?? previous
+  if (featureLevel < previous)
+    throw new RangeError(
+      `Replication group '${input.groupId}' is at feature level ${previous}, and a feature level is never lowered`,
+    )
+  const state = buildReplicationGroupState(
+    {
+      ...input,
+      featureLevel,
+      inSyncMajorityTerm: input.inSyncMajorityTerm ?? input.primaryTerm ?? 0n,
+    },
+    now,
+  )
+  const members = groupMemberIds(state)
+  if (featureLevel === previous) {
+    const added = current && featureLevel > FIRST_FEATURE_LEVEL ? members.filter(id => !isGroupMember(current, id)) : []
+    return { state, membersToCheck: added }
+  }
+  if (current) {
+    if (state.inSyncMajorityTerm < state.primaryTerm) state.inSyncMajorityTerm = state.primaryTerm
+    if (state.inSyncMajorityTerm < current.inSyncMajorityTerm) state.inSyncMajorityTerm = current.inSyncMajorityTerm
+  }
+  return { state, membersToCheck: current ? [...new Set([...groupMemberIds(current), ...members])] : members }
 }

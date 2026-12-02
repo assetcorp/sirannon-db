@@ -20,7 +20,8 @@ const DENIED_FUNCTION_WORDS = new Set([
  * @internal
  */
 export type SchemaChange =
-  | { readonly kind: 'create-table' | 'add-column' | 'create-index' | 'drop-index' }
+  | { readonly kind: 'create-table'; readonly table: string }
+  | { readonly kind: 'add-column' | 'create-index' | 'drop-index' }
   | { readonly kind: 'drop-table'; readonly table: string }
   | { readonly kind: 'rename-table'; readonly table: string; readonly to: string }
   | { readonly kind: 'rename-column'; readonly table: string; readonly column: string; readonly to: string }
@@ -213,5 +214,7 @@ function checkTableOrIndex(sql: string, tokens: readonly SqlToken[]): SchemaChan
   if (!validateDdlSafety(sql)) {
     return { refusal: 'it is not a schema change that replicas replay, or it holds a SELECT or a reserved name' }
   }
-  return { change: { kind: isKeyword(tokens[1], 'table') ? 'create-table' : 'create-index' } }
+  if (!isKeyword(tokens[1], 'table')) return { change: { kind: 'create-index' } }
+  const named = nameAt(tokens, afterIfClause(tokens, 2, ['if', 'not', 'exists']))
+  return named ? { change: { kind: 'create-table', table: named.name } } : { refusal: 'the table has no name' }
 }

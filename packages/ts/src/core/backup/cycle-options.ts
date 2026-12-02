@@ -137,6 +137,8 @@ export interface BackupCycleOptions {
  * @internal
  */
 export interface BackupCycleRequest extends BackupCycleOptions {
+  admitTurn?: <T>(work: () => Promise<T>) => Promise<T>
+  intervalPhase?: () => number
   /** The identifier of the database to capture from. */
   databaseId: string
   /** The path of its file. */

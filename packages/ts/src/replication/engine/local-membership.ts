@@ -2,13 +2,9 @@ import { selectMaxAssignedChangeSeq, selectPrimaryTermStart } from '../../core/s
 import { isGroupMember } from '../coordinator/group-rules.js'
 import type { ReplicationGroupState } from '../coordinator/types.js'
 import { CoordinatorError, TopologyError } from '../errors.js'
-import {
-  applyCoordinatorState,
-  errorDetails,
-  hasCurrentPrimaryAuthorityFor,
-  isOlderGroupState,
-} from './coordinator-authority.js'
+import { applyCoordinatorState, errorDetails, hasCurrentPrimaryAuthorityFor } from './coordinator-authority.js'
 import type { ReplicationEngine } from './engine.js'
+import { acceptsGroupState, assertSupportedFeatureLevel } from './group-state-version.js'
 import { updateInSyncSetFromCurrent } from './in-sync-updates.js'
 
 /**
@@ -48,7 +44,7 @@ export function isLocalNodeRemoved(engine: ReplicationEngine): boolean {
  * @internal
  */
 export function keepCoordinatorState(engine: ReplicationEngine, state: ReplicationGroupState): void {
-  if (isOlderGroupState(state, engine.coordinatorState)) return
+  if (!acceptsGroupState(engine, state)) return
   engine.coordinatorState = state
   engine.coordinatorAuthority = hasCurrentPrimaryAuthorityFor(engine, state)
 }
@@ -148,6 +144,7 @@ export async function applyCoordinatorRestartRules(
   engine: ReplicationEngine,
   state: ReplicationGroupState,
 ): Promise<ReplicationGroupState> {
+  assertSupportedFeatureLevel(engine, state)
   const nodeId = engine.nodeId
   if (!isGroupMember(state, nodeId)) return state
   if (state.currentPrimary?.nodeId === nodeId) {

@@ -15,6 +15,11 @@ import { ensurePrimaryTermStart, historyOrigins } from './term-history.js'
  * @internal
  */
 export class SenderLoop {
+  private pruneDirty = true
+  noteAck(): void {
+    this.pruneDirty = true
+  }
+
   private senderTimer: ReturnType<typeof setTimeout> | null = null
 
   constructor(private readonly engine: ReplicationEngine) {}
@@ -38,9 +43,12 @@ export class SenderLoop {
       }
 
       try {
-        engine.lastSentSeq = await engine.log.getLocalSeq()
-        await this.sendPendingBatches()
-        await this.updatePruneBoundary()
+        engine.lastSentSeq = engine.host ? engine.lastLocalSeq : await engine.log.getLocalSeq()
+        if (!engine.host || engine.coordinatorAuthority) await this.sendPendingBatches()
+        if (!engine.host || this.pruneDirty) {
+          this.pruneDirty = false
+          await this.updatePruneBoundary()
+        }
       } catch (err: unknown) {
         const wrappedErr = err instanceof Error ? err : new Error(String(err))
         engine.emitError({ error: wrappedErr, operation: 'sender-loop', recoverable: true })
@@ -108,7 +116,13 @@ export class SenderLoop {
   ): Promise<boolean> {
     const engine = this.engine
     const fromSeq = peerState?.lastSentSeq ?? engine.lastSentSeq
-    const rawBatch = await engine.log.readBatch(fromSeq, engine.batchSize, origins)
+    if (engine.host && fromSeq >= engine.lastLocalSeq) return false
+    const rawBatch = await engine.log.readBatch(
+      fromSeq,
+      engine.batchSize,
+      origins,
+      (engine.coordinatorState?.featureLevel ?? 0) >= 4,
+    )
     if (!rawBatch) return false
     const batch = engine.decorate({ ...rawBatch, afterSeq: fromSeq })
 

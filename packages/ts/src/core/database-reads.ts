@@ -7,6 +7,7 @@ import type { QueryOutcomeMeasure } from './metrics/collector.js'
 import { columnReadOutcome, readOneOutcome, readOutcome } from './metrics/outcomes.js'
 import { queryWithColumnsMetered, readLimitsFrom } from './query-columns.js'
 import { query, queryForWire, queryMetered, queryOne, queryOneMetered, queryRowsForWire } from './query-executor.js'
+import type { RegisteredReplicationEngines } from './replication-engines.js'
 import type { Params, QueryOptions, QueryWithColumnsOptions, QueryWithColumnsResult } from './types.js'
 import type { WriterLock } from './writer-lock.js'
 
@@ -15,6 +16,8 @@ export interface DatabaseReadDeps {
   writerLock: WriterLock
   observer: DatabaseObserver
   executionTimeouts: boolean
+  replicationEngines?: RegisteredReplicationEngines
+  transactionReader?: SQLiteConnection
 }
 
 /**
@@ -36,6 +39,11 @@ export function readRows<T>(
   params?: Params,
   options?: QueryOptions,
 ): Promise<T[]> {
+  const authorize = deps.replicationEngines?.writes?.authorizeRead
+  if (authorize)
+    return authorize(options?.readConcern?.level).then(transactionReader =>
+      readRows<T>({ ...deps, replicationEngines: undefined, transactionReader }, sql, params, options),
+    )
   const limit = executionTimeoutOf(options, deps.executionTimeouts)
   if (readsUnobserved(deps)) {
     return onLeasedReader(deps, limit, (conn, remaining) => query<T>(conn, sql, params, deps.pool, remaining))
@@ -70,6 +78,11 @@ export function readWireRows(
   params?: Params,
   options?: QueryOptions,
 ): Promise<unknown[]> {
+  const authorize = deps.replicationEngines?.writes?.authorizeRead
+  if (authorize)
+    return authorize(options?.readConcern?.level).then(transactionReader =>
+      readWireRows({ ...deps, replicationEngines: undefined, transactionReader }, sql, params, options),
+    )
   const limit = executionTimeoutOf(options, deps.executionTimeouts)
   if (readsUnobserved(deps)) {
     return onLeasedReader(deps, limit, (conn, remaining) => queryRowsForWire(conn, sql, params, deps.pool, remaining))
@@ -104,6 +117,11 @@ export function readOneRow<T>(
   params?: Params,
   options?: QueryOptions,
 ): Promise<T | undefined> {
+  const authorize = deps.replicationEngines?.writes?.authorizeRead
+  if (authorize)
+    return authorize(options?.readConcern?.level).then(transactionReader =>
+      readOneRow<T>({ ...deps, replicationEngines: undefined, transactionReader }, sql, params, options),
+    )
   const limit = executionTimeoutOf(options, deps.executionTimeouts)
   if (readsUnobserved(deps)) {
     return onLeasedReader(deps, limit, (conn, remaining) => queryOne<T>(conn, sql, params, deps.pool, remaining))
@@ -140,6 +158,11 @@ export function readColumnRows(
   options: QueryWithColumnsOptions | undefined,
   rawIntegers: boolean,
 ): Promise<QueryWithColumnsResult> {
+  const authorize = deps.replicationEngines?.writes?.authorizeRead
+  if (authorize)
+    return authorize(options?.readConcern?.level).then(transactionReader =>
+      readColumnRows({ ...deps, replicationEngines: undefined, transactionReader }, sql, params, options, rawIntegers),
+    )
   const limits = readLimitsFrom(options, rawIntegers)
   const limit = executionTimeoutOf(options, deps.executionTimeouts)
   if (readsUnobserved(deps)) {
@@ -169,6 +192,15 @@ async function onReadConnection<T>(
   measure: QueryOutcomeMeasure<Metered<T>>,
   limit: number | undefined,
 ): Promise<T> {
+  const held = deps.transactionReader
+  if (held)
+    return (
+      await deps.observer.track(
+        sql,
+        () => withReadDeadline(deps, limit, remaining => op(held, undefined, remaining)),
+        measure,
+      )
+    ).value
   const refusal = deps.pool.readerCount === 0 ? deps.writerLock.callerRefusal() : null
   if (refusal !== null) throw refusal
   if (deps.pool.readerCount === 0) {
@@ -196,6 +228,8 @@ function onLeasedReader<T>(
   limit: number | undefined,
   read: (conn: SQLiteConnection, timeLimitMs: number | undefined) => Promise<T>,
 ): Promise<T> {
+  const held = deps.transactionReader
+  if (held) return withReadDeadline(deps, limit, remaining => read(held, remaining))
   const call = () => withReadDeadline(deps, limit, remaining => read(deps.pool.leaseReader(), remaining))
   const opening = deps.pool.readerReady()
   return opening === null ? call() : opening.then(call)

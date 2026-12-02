@@ -525,8 +525,8 @@ type ClusterStatusResponse struct {
 	CurrentPrimary Nullable[ClusterStatusResponseCurrentPrimaryObject] `json:"currentPrimary,omitzero"`
 	// Every node that a client can read from, with the read concerns that each one meets.
 	ReadEndpoints []ClusterReadEndpointInfo `json:"readEndpoints,omitzero"`
-	// What this node can do now. One of `degraded`, `failing_over`, `unavailable`, `repairing`, `syncing`,
-	// `healthy`.
+	// What this node can do now. One of `healthy`, `degraded`, `failing_over`, `repairing`, `syncing`,
+	// `unavailable`.
 	Health string `json:"health"`
 	// The condition behind that health state. One of `repairing`, `in-sync`, `lagging`,
 	// `coordinator-unreachable`, `draining`, `faulted`, `not-member`, `sync-pending`, `no-group-state`.
@@ -834,14 +834,41 @@ const (
 // ReadinessResponse: The body of `GET /health/ready`, with whether the node can serve reads and
 // writes.
 type ReadinessResponse struct {
+	ReplicationNode *ReplicationNodeStatus `json:"replicationNode,omitempty"`
 	// What the node can do now: `ok` when it is healthy, `degraded` when a database has closed, and the
-	// replication health state otherwise. One of `ok`, `degraded`, `failing_over`, `unavailable`,
-	// `repairing`, `syncing`.
+	// replication health state otherwise. One of `ok`, `degraded`, `failing_over`, `repairing`, `syncing`,
+	// `unavailable`.
 	Status string `json:"status"`
 	// One entry for each database that the registry holds open.
 	Databases []DatabaseStatus `json:"databases"`
 	// The replication state of this node, which the server reports when replication is on.
 	Replication *ReplicationReadiness `json:"replication,omitempty"`
+}
+
+// ReplicationNodeStatus: Reports the machine's coordinator session and the health of its attached
+// groups.
+type ReplicationNodeStatus struct {
+	// Identifies the machine in the coordinator cluster.
+	NodeID string `json:"nodeId"`
+	// Reports whether this process holds the machine's session lease.
+	Connected bool `json:"connected"`
+	// Reports whether this node holds the cluster controller lease or is waiting for it. One of `active`,
+	// `standby`, `disabled`, `lost`.
+	Controller string `json:"controller"`
+	// Reports whether the controller lease holder supports a feature level below 4.
+	IncompatibleController bool `json:"incompatibleController"`
+	// Counts the attached groups in each health state.
+	Groups ReplicationNodeStatusGroups `json:"groups"`
+}
+
+// ReplicationNodeStatusGroups: Counts the attached groups in each health state.
+type ReplicationNodeStatusGroups struct {
+	Healthy     float64 `json:"healthy"`
+	Degraded    float64 `json:"degraded"`
+	FailingOver float64 `json:"failing_over"`
+	Repairing   float64 `json:"repairing"`
+	Syncing     float64 `json:"syncing"`
+	Unavailable float64 `json:"unavailable"`
 }
 
 // ReplicationReadiness: The replication state of one node, as the server reports it in `GET
@@ -891,8 +918,8 @@ type ReplicationReadinessCoordinator struct {
 
 // ReplicationReadinessController: The state of this node's failover controller.
 type ReplicationReadinessController struct {
-	// Whether the controller is off, waiting, leading the group, or has lost its lease. One of `disabled`,
-	// `standby`, `active`, `lost`.
+	// Whether the controller is off, waiting, leading the group, or has lost its lease. One of `active`,
+	// `standby`, `disabled`, `lost`.
 	State string `json:"state"`
 }
 

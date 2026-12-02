@@ -1,12 +1,20 @@
 import { loadPersistedHlc } from '../../core/sync/hlc-store.js'
-import { selectMaxAppliedSourceSeqByNode, setForeignKeysEnabled } from '../../core/system-catalog/index.js'
-import { SyncError } from '../errors.js'
+import {
+  selectMaxAppliedSourceSeqByNode,
+  selectMaxAssignedChangeSeq,
+  setForeignKeysEnabled,
+} from '../../core/system-catalog/index.js'
+import { ReplicationError, SyncError } from '../errors.js'
 import { startCoordinatorMode, stopCoordinatorMode, stopCoordinatorTimers } from './coordinator-lifecycle.js'
 import { prepareCoordinatorRejoinIfNeeded } from './coordinator-membership.js'
+import { validateExistingRows } from './copy-snapshot.js'
 import type { ReplicationEngine } from './engine.js'
 import { refreshMemberAddresses } from './member-addresses.js'
+import { applyRegistryMigrations, databaseWrites } from './replicated-migrations.js'
 import { reportEngineError } from './report-error.js'
 import { loadTermHistory } from './term-history.js'
+import { activeTransaction } from './transaction-context.js'
+import { abortTransactionStream } from './transaction-stream.js'
 import { wireTransportHandlers } from './transport-wiring.js'
 
 async function loadAppliedSeqs(engine: ReplicationEngine): Promise<void> {
@@ -39,18 +47,24 @@ export async function recoverHlcFromDurableState(engine: ReplicationEngine): Pro
 const databaseRegistrations = new WeakMap<ReplicationEngine, () => void>()
 
 export async function startEngine(engine: ReplicationEngine): Promise<void> {
+  await stopping.get(engine)
   if (engine.running) return
-  databaseRegistrations.set(engine, engine.database.registerReplicationEngine())
+  databaseRegistrations.set(engine, engine.database.registerReplicationEngine(databaseWrites(engine), !!engine.host))
   engine.running = true
   engine.history.active = false
   await startEngineSteps(engine)
   engine.history.active = true
+  await applyRegistryMigrations(engine)
 }
 
 async function startEngineSteps(engine: ReplicationEngine): Promise<void> {
   await engine.log.ensureReplicationTables()
+  const tables = await validateExistingRows(engine)
+  if (engine.host) for (const table of tables) await engine.tracker?.watch(engine.writerConn, table)
   await recoverHlcFromDurableState(engine)
-  engine.lastSentSeq = await engine.log.getLocalSeq()
+  engine.lastSentSeq = engine.host
+    ? await selectMaxAssignedChangeSeq(engine.writerConn)
+    : await engine.log.getLocalSeq()
   engine.lastLocalSeq = engine.lastSentSeq
   await loadAppliedSeqs(engine)
   await startCoordinatorMode(engine)
@@ -66,6 +80,7 @@ async function startEngineSteps(engine: ReplicationEngine): Promise<void> {
     protocolVersion:
       engine.config.coordinator?.compatibility?.protocolVersion ?? engine.config.transportConfig?.protocolVersion,
     encrypted: engine.database.encryptedFile,
+    maxChangeBytes: engine.config.maxChangeBytes,
   }
   await engine.config.transport.connect(engine.nodeId, transportConfig)
   await refreshMemberAddresses(engine).catch((err: unknown) =>
@@ -137,9 +152,25 @@ async function startEngineSteps(engine: ReplicationEngine): Promise<void> {
   engine.senderLoop.start()
 }
 
-export async function stopEngine(engine: ReplicationEngine): Promise<void> {
+const stopping = new WeakMap<ReplicationEngine, Promise<void>>()
+
+export function stopEngine(engine: ReplicationEngine): Promise<void> {
+  if (activeTransaction(engine))
+    return Promise.reject(
+      new ReplicationError('Stop the group after its write callback returns', 'WRITER_HELD_BY_CALLBACK'),
+    )
+  const pending = stopping.get(engine)
+  if (pending) return pending
+  if (!engine.running) return Promise.resolve()
+  const done = stopRegisteredEngine(engine).finally(() => stopping.delete(engine))
+  stopping.set(engine, done)
+  return done
+}
+
+async function stopRegisteredEngine(engine: ReplicationEngine): Promise<void> {
   if (!engine.running) return
   engine.running = false
+  engine.peerTracker.recheckWaiters()
   try {
     await stopEngineSteps(engine)
   } finally {
@@ -149,6 +180,7 @@ export async function stopEngine(engine: ReplicationEngine): Promise<void> {
 }
 
 async function stopEngineSteps(engine: ReplicationEngine): Promise<void> {
+  await abortTransactionStream(engine)
   stopCoordinatorTimers(engine)
 
   engine.syncJoiner.stopTimers()

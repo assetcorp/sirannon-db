@@ -122,6 +122,7 @@ DatabaseOptions {
   writerWorker?:    boolean or WriterWorkerOptions (default: off)
   backups?:         BackupCycleOptions (default: off)
   encryption?:      EncryptionOptions (default: off)
+  replicated?:      boolean          (default: false)  -- see Replicated Migrations
 }
 
 ExecuteResult { changes: number, lastInsertRowId: number or bigint }
@@ -143,6 +144,7 @@ QueryWithColumnsResult  { columns: List<ColumnDetail>, rows: List<List<any>>, tr
 - **watch**, **unwatch**, and **on** match the table name against the schema in any ASCII letter case, as SQLite does, and the triggers record each change under the name that the schema stores. `watch` must fail with `CDC_ERROR` when the name matches no ordinary table, so a view and a virtual table both fail. `watch` and `unwatch` must fail with `CDC_ERROR`, naming the trigger and its tables, when the call would leave a trigger writing to both watched and unwatched tables, or when the database holds a trigger whose body Sirannon cannot read (see [Triggers During Apply](03-replication.md#triggers-during-apply)).
 - **live** returns a query result that change events keep current; see [Live Queries](#live-queries).
 - **encryptionStatus** and **changeEncryption** report and change how the file is encrypted; see [Encryption](#encryption).
+- While a replication engine is attached, `execute`, `executeBatch`, `executeTransaction`, `transaction`, `migrate`, and `rollback` must run through that engine, and the engine must run a write from outside a `transaction` callback only while the writer holds no open transaction. Inside the callback, a call through the database must join the callback's transaction, a failing statement that the callback catches must undo only its own writes and change-log entries, and a read must return the callback's uncommitted writes.
 - **query options** carry `writeConcern` and `readConcern`. The core layer passes them to hooks and, for a replication execution target, to the replication engine, which enforces their meaning (see [03-replication.md](03-replication.md)). Plain core execution does not otherwise act on them.
 - **executionTimeoutMs** in the options of `query`, `queryOne`, `queryWithColumns`, `execute`, `executeBatch`, `executeTransaction`, `transaction`, and `bulkLoad` limits how long the call executes; see [Execution Time Limits](#execution-time-limits).
 - **close** stops CDC polling, cancels scheduled backups, drains pending grouped writes, captures the change log a final time, closes the pool, and runs close listeners. Afterwards every method fails with `DATABASE_CLOSED`. While a device-sync snapshot load is in progress, reads and writes fail with `SNAPSHOT_IN_PROGRESS` (see [08-device-sync.md](08-device-sync.md)).
@@ -501,6 +503,14 @@ A migration marked `baseline: { through }` squashes history up to `through`. `th
 A registry may declare one migration set in `SirannonOptions.migrations`, so an operator hosting many databases (for example one file per tenant) rolls out schema changes without opening each file. The rollout is pull-based: each database applies the pending set the next time it opens, through a direct `open` or the lifecycle resolver.
 
 The set is a list or a function returning a list. The registry calls the function at most once, on the first open that needs it, and caches the result. A function that throws fails that open with the error that it threw; a non-list result fails with `MIGRATION_SOURCE_INVALID`; either way the registry leaves the database unregistered, and the next open retries. `open` applies every pending migration after creating the connections and before registering the database. A migration failure closes the database, leaves it unregistered, and rethrows the migration error unchanged; any other failure of the step throws `DATABASE_OPEN_FAILED`. A read-only open skips the set, because a read-only connection cannot create the tracking table. When no set is declared, `open` runs no migration step and creates no tracking table.
+
+### Replicated Migrations
+
+A database opened with `replicated: true` must apply the registry set once in each primary term, after it holds coordinator primary authority and is ready, and must retry a failed application. While a replication engine is attached, `migrate` and `rollback` must run only on the primary, each in a separate transaction (see [03-replication.md](03-replication.md#replicated-migrations)).
+
+- A call inside an active transaction, or in coordinator mode below feature level 4, must fail with `REPLICATION_ERROR`.
+- A call on a replica must fail with `STALE_PRIMARY` in coordinator mode and with `TOPOLOGY_ERROR` in static mode.
+- A failed migration must report `MIGRATION_ERROR` or `MIGRATION_ROLLBACK_ERROR` with its version.
 
 ### Rollback
 

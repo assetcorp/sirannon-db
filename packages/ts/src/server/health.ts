@@ -1,4 +1,5 @@
 import type { HttpRequest, HttpResponse } from 'uWebSockets.js'
+import type { ReplicationNodeStatus } from '../core/server-options.js'
 import type { Sirannon } from '../core/sirannon.js'
 import type { NodeHealthReason, ReplicationStatusInfo } from '../core/types.js'
 import { endResponseWithBody } from './connection-drain.js'
@@ -33,6 +34,7 @@ export interface DatabaseStatus {
  * @public
  */
 export interface ReadinessResponse {
+  replicationNode?: ReplicationNodeStatus
   /**
    * What the node can do now: `ok` when it is healthy, `degraded` when a database has closed, and the replication
    * health state otherwise.
@@ -101,6 +103,7 @@ export function handleLiveness(): (res: HttpResponse, req: HttpRequest) => void 
 export function handleReadiness(
   sirannon: Sirannon,
   getReplicationStatus?: () => ReplicationStatusInfo | null,
+  getReplicationNode?: () => ReplicationNodeStatus,
 ): (res: HttpResponse, req: HttpRequest) => void {
   return res => {
     const dbs = sirannon.databases()
@@ -122,6 +125,17 @@ export function handleReadiness(
       databases,
     }
 
+    if (getReplicationNode) {
+      const node = getReplicationNode()
+      body.replicationNode = node
+      if (!node.connected || node.incompatibleController) body.status = 'unavailable'
+      else
+        for (const state of ['unavailable', 'failing_over', 'repairing', 'syncing', 'degraded'] as const)
+          if (node.groups[state]) {
+            body.status = state
+            break
+          }
+    }
     if (getReplicationStatus) {
       const replStatus = getReplicationStatus()
       if (replStatus) {

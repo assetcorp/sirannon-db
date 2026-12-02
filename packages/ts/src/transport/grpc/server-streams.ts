@@ -21,14 +21,14 @@ import type {
 import { ReplicationService } from './generated/replication.js'
 import { buildServerCreds } from './grpc-credentials.js'
 import { localHello, peerHelloFields } from './hello.js'
-import { SERVICE_NAME } from './options.js'
+import { grpcMessageLimits, SERVICE_NAME } from './options.js'
 import type { PeerStreamEntry } from './peer-streams.js'
 import { registerPeer, removePeer, restartPeerConnection } from './peer-streams.js'
 import { bindEveryAddress } from './server-bind.js'
 import type { GrpcReplicationTransport } from './transport.js'
 
 export async function startServer(t: GrpcReplicationTransport): Promise<void> {
-  const server = new Server()
+  const server = new Server(grpcMessageLimits(t.maxChangeBytes))
   t.server = server
 
   const healthImpl = new HealthImplementation({

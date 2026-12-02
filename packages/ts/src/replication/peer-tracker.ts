@@ -1,5 +1,6 @@
 import { HLC } from '../core/sync/hlc.js'
 import { WriteConcernError } from './errors.js'
+import { acknowledgeBatch } from './peer-progress.js'
 import type { InFlightBatch, PeerState } from './types.js'
 
 interface Waiter {
@@ -79,27 +80,31 @@ export class PeerTracker {
    * @param nodeId - The peer's node ID.
    */
   forgetConnectionAcks(nodeId: string): void {
+    const peer = this.peers.get(nodeId)
+    if (peer) {
+      peer.stagedSeq = undefined
+      peer.stagedAtMs = undefined
+    }
     this.connectionAcks.delete(nodeId)
   }
 
-  onAckReceived(nodeId: string, ackedSeq: bigint, credited = true): void {
+  onAckReceived(nodeId: string, ackedSeq: bigint, credited = true, batchId?: string): void {
     const connectionAcked = this.connectionAcks.get(nodeId)
     const peer = this.peers.get(nodeId)
     if (credited && peer?.connected && (connectionAcked === undefined || ackedSeq > connectionAcked)) {
       this.connectionAcks.set(nodeId, ackedSeq)
     }
-    if (peer && ackedSeq > peer.lastAckedSeq) {
-      peer.lastAckedSeq = ackedSeq
-      const ackedCount = peer.inFlightBatches.filter(b => b.toSeq <= ackedSeq).length
-      peer.inFlightBatches = peer.inFlightBatches.filter(b => b.toSeq > ackedSeq)
-      peer.pendingBatches = Math.max(0, peer.pendingBatches - Math.max(1, ackedCount))
-    }
+    if (peer) acknowledgeBatch(peer, ackedSeq, credited ? batchId : undefined)
     this.checkWaiters()
   }
 
   resumeFrom(nodeId: string, appliedSeq: bigint): void {
     const peer = this.peers.get(nodeId)
     if (!peer) return
+    peer.stagedSeq = undefined
+    peer.stagedAtMs = undefined
+    peer.lastAckedSeq = appliedSeq
+    if (this.connectionAcks.has(nodeId)) this.connectionAcks.set(nodeId, appliedSeq)
     peer.lastSentSeq = appliedSeq
     peer.inFlightBatches = []
     peer.pendingBatches = 0
@@ -109,6 +114,8 @@ export class PeerTracker {
     this.connectionAcks.clear()
     for (const peer of this.peers.values()) {
       peer.lastAckedSeq = 0n
+      peer.stagedSeq = undefined
+      peer.stagedAtMs = undefined
       peer.lastSentSeq = sentSeq
       peer.inFlightBatches = []
       peer.pendingBatches = 0

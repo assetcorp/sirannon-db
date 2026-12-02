@@ -189,8 +189,9 @@ export class EtcdClusterStore {
     )
       return false
     const compare = this.root.if(oldKey, 'Mod', '==', state.version.toString()).and(newKey, 'Version', '==', 0)
-    const sessions = await compareMemberSessions(this.root, destination, state, compare)
-    for (const id of groupMemberIds(state)) {
+    const members = groupMemberIds(state)
+    const sessions = await compareMemberSessions(this.root, destination, members, compare)
+    for (const id of members) {
       const session = sessions.get(id)
       if (!session || supportedFeatureLevel(session) < SHARED_NODE_FEATURE_LEVEL) return false
       compare.and(nodeSessionKey(this.clusterId, id), 'Version', '==', 0)

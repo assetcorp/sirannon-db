@@ -4,6 +4,8 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { DatabaseSync } from 'node:sqlite'
 import { setTimeout as delay } from 'node:timers/promises'
+import { InterceptingCall, type Interceptor } from '@grpc/grpc-js'
+import type { ITxnRequest } from 'etcd3'
 import { afterAll, beforeAll, describe, expect, it } from 'vitest'
 import { ChangeTracker } from '../../core/cdc/change-tracker.js'
 import { Sirannon } from '../../core/sirannon.js'
@@ -351,6 +353,125 @@ describe('databases on a shared replication node', () => {
       inSyncNodeIds: [ids[0]],
     })
   })
+  it('rolls back a private primary write when its watch receives an unsupported group level', async () => {
+    const clusterId = 'single-database'
+    const groupId = 'receivables'
+    const nodeId = ids[0]
+    const coordinator = coordinators[0]
+    const oracle = new EtcdOracle(endpoints, namespace, clusterId, groupId)
+    const driver = nodeSqlite()
+    const registry = new Sirannon({ driver })
+    const path = join(directory, nodeId + '-' + groupId + '.sqlite')
+    const db = await registry.open(groupId, path)
+    const writer = await driver.open(path)
+    const engine = new ReplicationEngine(db, writer, {
+      nodeId,
+      topology: new PrimaryReplicaTopology('primary'),
+      transport: new GrpcReplicationTransport({ host: '127.0.0.1', insecure: true }),
+      coordinator: { clusterId, groupId, coordinator, votingDataBearingNodeIds: [nodeId], controller: false },
+    })
+    const refusals: Error[] = []
+    engine.on('replication-error', event => {
+      if (event.operation === 'coordinator-group-state') refusals.push(event.error)
+    })
+    try {
+      await engine.start()
+      const state = await coordinator.getReplicationGroupState(clusterId, groupId)
+      const record = await oracle.groupRecord(groupId)
+      if (!state || !record) throw new Error('Missing replication group')
+      expect(record.featureLevel).toBe(3)
+      await expect(coordinator.setReplicationGroupState({ ...state, featureLevel: 4 })).rejects.toThrow(
+        'supports feature level 3',
+      )
+      expect(await oracle.groupRecord(groupId)).toEqual(record)
+      await engine.execute('CREATE TABLE invoices(id INTEGER PRIMARY KEY)')
+      await engine.execute('INSERT INTO invoices VALUES (1)')
+      const mismatch = {
+        code: 'PROTOCOL_VERSION_MISMATCH',
+        details: { supportedFeatureLevel: 3, groupFeatureLevel: 4 },
+      }
+      await expect(
+        engine.transaction(async tx => {
+          await tx.execute('INSERT INTO invoices VALUES (2)')
+          await oracle.writeGroupRecord(groupId, JSON.stringify({ ...record, featureLevel: 4 }))
+          await until(() => refusals.length > 0, 'The group watch must refuse the higher level')
+          expect(refusals[0]).toMatchObject(mismatch)
+          expect(engine.status().health.canWrite).toBe(false)
+        }),
+      ).rejects.toMatchObject({ code: 'STALE_PRIMARY' })
+      await expect(engine.execute('INSERT INTO invoices VALUES (3)')).rejects.toMatchObject(mismatch)
+      expect(rows(0, groupId, 'SELECT id FROM invoices ORDER BY id')).toEqual([{ id: 1 }])
+    } finally {
+      await engine.stop()
+      await writer.close()
+      await registry.shutdown()
+    }
+  })
+  it('refuses an upgrade when a pending voter replaces its session during the group overwrite', async () => {
+    const clusterId = 'warehouse'
+    const groupId = 'settlements'
+    const pending = 'settlement-storage'
+    const coordinator = coordinators[0]
+    const oracle = new EtcdOracle(endpoints, namespace, clusterId, groupId)
+    const key = namespace + '/clusters/' + clusterId + '/groups/' + groupId
+    let held = false
+    let resume: (() => void) | undefined
+    const intercept: Interceptor = (options, nextCall) =>
+      new InterceptingCall(nextCall(options), {
+        sendMessage(request: ITxnRequest, forward) {
+          if (
+            held ||
+            !options.method_definition.path.endsWith('/Txn') ||
+            !request.success?.some(op => op.request_put?.key?.toString() === key)
+          )
+            return forward(request)
+          held = true
+          resume = () => forward(request)
+        },
+      })
+    const operator = createEtcdCoordinator({
+      hosts: endpoints,
+      keyPrefix: namespace,
+      allowInsecure: true,
+      grpcOptions: { interceptors: [intercept] },
+    })
+    const join = (featureLevel: number) =>
+      coordinator.registerNodeSession({ clusterId, nodeId: pending, ttlMs: 10000, featureLevel })
+    try {
+      const { state } = await coordinator.createReplicationGroupState({
+        clusterId,
+        groupId,
+        votingDataBearingNodeIds: ids,
+        pendingVoterNodeIds: [pending],
+        featureLevel: 3,
+        currentPrimary: { nodeId: ids[0] },
+        inSyncNodeIds: [ids[0]],
+        primaryTerm: 8n,
+      })
+      if (!state) throw new Error('Missing replication group')
+      const earlier = await oracle.groupRecord(groupId)
+      await join(4)
+      const overwrite = { ...state, featureLevel: 4 }
+      const result = operator.setReplicationGroupState(overwrite).then(
+        () => null,
+        (error: unknown) => error,
+      )
+      await until(() => held, 'The operator must read the member sessions before it writes the group')
+      await join(3)
+      resume?.()
+      resume = undefined
+      expect(await result).toMatchObject({ message: expect.stringContaining('supports feature level 3') })
+      expect(await oracle.groupRecord(groupId)).toEqual(earlier)
+      await join(4)
+      await operator.setReplicationGroupState(overwrite)
+      expect(await oracle.groupRecord(groupId)).toMatchObject({ featureLevel: 4, inSyncMajorityTerm: '8' })
+      await expect(operator.setReplicationGroupState(state)).rejects.toThrow('never lowered')
+    } finally {
+      resume?.()
+      await operator.close()
+      await coordinator.deregisterNodeSession(clusterId, pending)
+    }
+  })
   it('refuses a move until every destination member supports it and keeps earlier session bindings', async () => {
     const coordinator = coordinators[0]
     const source = 'archive'
@@ -360,6 +481,7 @@ describe('databases on a shared replication node', () => {
     const register = (clusterId: string, nodeId: string, featureLevel: number) =>
       coordinator.registerNodeSession({ clusterId, nodeId, ttlMs: 10000, featureLevel })
     const old = await register(source, ids[0], 4)
+    await register(source, pending, 4)
     const group = await coordinator.setReplicationGroupState({
       clusterId: source,
       groupId,
@@ -374,6 +496,7 @@ describe('databases on a shared replication node', () => {
     })
     try {
       await coordinator.deregisterNodeSession(source, ids[0])
+      await coordinator.deregisterNodeSession(source, pending)
       expect(await nodes[0].moveGroup(source, groupId)).toBe(false)
       await register(destination, pending, 3)
       expect(await nodes[0].moveGroup(source, groupId)).toBe(false)

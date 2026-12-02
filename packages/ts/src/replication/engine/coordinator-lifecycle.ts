@@ -1,5 +1,5 @@
 import type { CoordinatorWatchDisposer, ReplicationGroupState } from '../coordinator/types.js'
-import { CoordinatorError, ProtocolVersionMismatchError, TopologyError } from '../errors.js'
+import { CoordinatorError } from '../errors.js'
 import type { CoordinatorModeConfig } from '../types.js'
 import { reportPositionForAdmission } from './admission-report.js'
 import {
@@ -12,7 +12,6 @@ import {
 import { startControllerLoop, stopControllerLeaseWatch } from './controller-loop.js'
 import {
   applyCoordinatorState,
-  errorDetails,
   hasCurrentPrimaryAuthorityFor,
   noteCoordinatorContact,
 } from './coordinator-authority.js'
@@ -24,6 +23,7 @@ import {
   startCoordinatorRejoinSyncIfReady,
 } from './coordinator-membership.js'
 import type { ReplicationEngine } from './engine.js'
+import { acceptsGroupState, assertSupportedFeatureLevel } from './group-state-version.js'
 import { keepTermHistoryCurrent } from './history-anchor.js'
 import { removeLaggingReplicas } from './in-sync-lag.js'
 import { applyCoordinatorRestartRules } from './local-membership.js'
@@ -45,23 +45,6 @@ const MEMBER_ADDRESS_REFRESH_INTERVAL_MS = 5_000
 function localCoordinatorPrimary(engine: ReplicationEngine): { nodeId: string; endpoint?: string } {
   const endpoint = engine.config.coordinator?.endpoint
   return endpoint ? { nodeId: engine.nodeId, endpoint } : { nodeId: engine.nodeId }
-}
-
-function assertSupportedFeatureLevel(engine: ReplicationEngine, state: ReplicationGroupState): void {
-  const supported = engine.host ? 4 : SUPPORTED_FEATURE_LEVEL
-  if (state.featureLevel <= supported) {
-    if (state.retiredToClusterId !== undefined)
-      throw new TopologyError(`Replication group moved to cluster '${state.retiredToClusterId}'`)
-    return
-  }
-  throw new ProtocolVersionMismatchError(
-    `Replication group '${state.groupId}' runs at feature level ${state.featureLevel}, and this node supports levels up to ${supported}`,
-    {
-      ...errorDetails(engine, state),
-      groupFeatureLevel: state.featureLevel,
-      supportedFeatureLevel: supported,
-    },
-  )
 }
 
 async function openReplicationGroup(
@@ -106,12 +89,12 @@ export async function startCoordinatorMode(engine: ReplicationEngine): Promise<v
     startInSyncReconcileLoop(engine)
     return
   }
-  assertSupportedFeatureLevel(engine, opened.state)
+  if (engine.host) opened.state = engine.host.project(opened.state)
+  if (!acceptsGroupState(engine, opened.state) && engine.coordinatorState) opened.state = engine.coordinatorState
   if (!opened.created) await forgetUnheldFirstPrimaryTermStart(engine, opened.state)
   noteCoordinatorContact(engine)
   if (engine.host && opened.state.featureLevel !== 4)
     throw new CoordinatorError('A shared node requires a feature level 4 group')
-  if (engine.host) opened.state = engine.host.project(opened.state)
   engine.coordinatorState = opened.state
   engine.coordinatorAuthority = hasCurrentPrimaryAuthorityFor(engine, opened.state)
   const state = opened.created ? opened.state : await applyCoordinatorRestartRules(engine, opened.state)
@@ -203,9 +186,18 @@ function keepMemberSessionsCurrent(engine: ReplicationEngine): void {
 }
 
 function handleCoordinatorStateUpdate(engine: ReplicationEngine, next: ReplicationGroupState): void {
-  recordQuarantine(engine, next)
-  engine.memberAddresses.noteGroupState(next)
-  if (applyCoordinatorState(engine, next)) return
+  let demoted: boolean
+  try {
+    demoted = applyCoordinatorState(engine, next)
+  } catch (error) {
+    reportEngineError(engine, error, 'coordinator-group-state', true)
+    return
+  }
+  const accepted = engine.coordinatorState
+  if (!accepted) return
+  recordQuarantine(engine, accepted)
+  engine.memberAddresses.noteGroupState(accepted)
+  if (demoted) return
   keepTermHistoryCurrent(engine)
   keepRejoinCurrent(engine)
 }

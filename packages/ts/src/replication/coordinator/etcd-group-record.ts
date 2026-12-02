@@ -2,8 +2,9 @@ import type { Namespace } from 'etcd3'
 import { CoordinatorError, TopologyError } from '../errors.js'
 import { parseGroupState, parseNodeSession, serializeGroupState } from './etcd-codec.js'
 import { nodeSessionKey, replicationGroupKey } from './etcd-connection.js'
-import { groupMemberIds } from './group-rules.js'
-import type { CoordinatorNodeSession, ReplicationGroupState } from './types.js'
+import { assertMemberFeatureLevels } from './feature-level-rules.js'
+import { prepareGroupOverwrite } from './group-overwrite.js'
+import type { CoordinatorNodeSession, ReplicationGroupState, SetReplicationGroupStateInput } from './types.js'
 
 export function assertActiveGroup(state: ReplicationGroupState): void {
   if (state.retiredToClusterId !== undefined)
@@ -18,27 +19,29 @@ export async function readGroupRecord(namespace: Namespace, key: string) {
   return { raw, state: parseGroupState(raw, { version: BigInt(kv.mod_revision), storeId: response.header.cluster_id }) }
 }
 
-export async function overwriteGroupRecord(namespace: Namespace, state: ReplicationGroupState) {
-  const key = replicationGroupKey(state.clusterId, state.groupId)
+export async function overwriteGroupRecord(namespace: Namespace, input: SetReplicationGroupStateInput) {
+  const key = replicationGroupKey(input.clusterId, input.groupId)
   for (let attempt = 0; attempt < 5; attempt++) {
     const current = await readGroupRecord(namespace, key)
     if (current) assertActiveGroup(current.state)
-    const result = await namespace
-      .if(key, 'Mod', '==', current?.state.version.toString() ?? '0')
-      .then(namespace.put(key).value(serializeGroupState(state)))
-      .commit()
-    if (result.succeeded) return result
+    const { state, membersToCheck } = prepareGroupOverwrite(input, current?.state ?? null, Date.now())
+    const compare = namespace.if(key, 'Mod', '==', current?.state.version.toString() ?? '0')
+    if (membersToCheck.length) {
+      const sessions = await compareMemberSessions(namespace, input.clusterId, membersToCheck, compare)
+      assertMemberFeatureLevels(membersToCheck, state.featureLevel, id => sessions.get(id) ?? null)
+    }
+    const response = await compare.then(namespace.put(key).value(serializeGroupState(state))).commit()
+    if (response.succeeded) return { state, response }
   }
-  throw new CoordinatorError(`Replication group '${state.groupId}' changed during its overwrite`)
+  throw new CoordinatorError(`Replication group '${input.groupId}' or a member session changed during its overwrite`)
 }
 
 export async function compareMemberSessions(
   namespace: Namespace,
   clusterId: string,
-  state: ReplicationGroupState,
+  members: readonly string[],
   compare: ReturnType<Namespace['if']>,
 ) {
-  const members = groupMemberIds(state)
   const keys = members.map(id => nodeSessionKey(clusterId, id))
   const result = await namespace.kv.txn({ success: await Promise.all(keys.map(key => namespace.get(key).op())) })
   const sessions = new Map<string, CoordinatorNodeSession>()

@@ -14,16 +14,11 @@ import {
 import type { ConflictResolver, ReplicationStatus, TopologyRole } from '../types.js'
 import { DEFAULT_COORDINATOR_SESSION_TTL_MS } from './constants.js'
 import type { ReplicationEngine } from './engine.js'
+import { acceptsGroupState, errorDetails } from './group-state-version.js'
 import { readPrivateGroup } from './private-authority.js'
 import { abortTransactionStream } from './transaction-stream.js'
 
-export function errorDetails(engine: ReplicationEngine, state: ReplicationGroupState | null): Record<string, unknown> {
-  return {
-    currentPrimary: state?.currentPrimary ?? null,
-    primaryTerm: state?.primaryTerm.toString(),
-    replicationGroupId: engine.config.coordinator?.groupId,
-  }
-}
+export { errorDetails } from './group-state-version.js'
 
 export function hasCurrentPrimaryAuthorityFor(engine: ReplicationEngine, state: ReplicationGroupState): boolean {
   return state.currentPrimary?.nodeId === engine.nodeId
@@ -66,7 +61,7 @@ export function applyCoordinatorState(engine: ReplicationEngine, next: Replicati
   const previous = engine.coordinatorState
   const wasPrimary = previous ? hasCurrentPrimaryAuthorityFor(engine, previous) : engine.coordinatorAuthority
   noteCoordinatorContact(engine)
-  if (isOlderGroupState(next, previous)) return false
+  if (!acceptsGroupState(engine, next)) return false
   if (next?.primaryTerm !== previous?.primaryTerm || next?.storeId !== previous?.storeId)
     void abortTransactionStream(engine)
   engine.coordinatorState = next
@@ -76,26 +71,6 @@ export function applyCoordinatorState(engine: ReplicationEngine, next: Replicati
   if (next.primaryTerm <= (previous?.primaryTerm ?? 0n)) return false
   engine.coordinatorDemotionHandler?.(next)
   return true
-}
-
-/**
- * Returns true when the engine holds a group state from the same store as `next` with a higher version, which means
- * that the coordinator produced `next` before the state that the engine holds. A state from another store, such as a
- * restored or new etcd cluster, is never older, so the engine follows that store from its first state.
- *
- * @param next - A group state that the coordinator returned, or null when it holds no state for the group.
- * @param held - The group state that the engine holds, or null when it holds none.
- * @returns True when both states exist, come from the same store, and `next` has the lower version.
- *
- * @internal
- */
-export function isOlderGroupState(next: ReplicationGroupState | null, held: ReplicationGroupState | null): boolean {
-  return (
-    next !== null &&
-    held !== null &&
-    next.storeId === held.storeId &&
-    (next.observedRevision ?? next.version) < (held.observedRevision ?? held.version)
-  )
 }
 
 /**
@@ -111,12 +86,9 @@ export function isOlderGroupState(next: ReplicationGroupState | null, held: Repl
 export async function refreshCoordinatorState(engine: ReplicationEngine): Promise<ReplicationGroupState | null> {
   const config = engine.config.coordinator
   if (!config) return null
+  let state: ReplicationGroupState | null
   try {
-    const state = engine.host
-      ? await engine.host.authority.read(config.groupId)
-      : await readPrivateGroup(engine, config)
-    applyCoordinatorState(engine, state)
-    return engine.coordinatorState
+    state = engine.host ? await engine.host.authority.read(config.groupId) : await readPrivateGroup(engine, config)
   } catch (err: unknown) {
     engine.coordinatorAuthority = false
     if (err instanceof AuthorityError) throw err
@@ -125,6 +97,8 @@ export async function refreshCoordinatorState(engine: ReplicationEngine): Promis
       cause: err instanceof Error ? err.message : String(err),
     })
   }
+  applyCoordinatorState(engine, state)
+  return engine.coordinatorState
 }
 
 export function resolverFor(engine: ReplicationEngine, table?: string): ConflictResolver {

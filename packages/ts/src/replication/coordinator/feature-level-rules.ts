@@ -48,6 +48,27 @@ export function supportedFeatureLevel(session: CoordinatorNodeSession): number {
   return session.featureLevel ?? FIRST_FEATURE_LEVEL
 }
 
+export function assertMemberFeatureLevels(
+  members: readonly string[],
+  level: number,
+  sessionFor: (nodeId: string) => CoordinatorNodeSession | null,
+): void {
+  for (const nodeId of members) {
+    const session = sessionFor(nodeId)
+    if (!session) {
+      throw new RangeError(
+        `Node '${nodeId}' holds no live session, so the coordinator cannot show that it supports feature level ${level}`,
+      )
+    }
+    const supported = supportedFeatureLevel(session)
+    assertFeatureLevel(supported)
+    if (supported < level)
+      throw new RangeError(
+        `Node '${nodeId}' supports feature level ${supported}, lower than the requested level ${level}`,
+      )
+  }
+}
+
 /**
  * Returns the group state after a raise of its feature level, which needs a live session from every member that
  * supports the new level. The raise also records the current term as one in which the in-sync set held a majority,
@@ -74,20 +95,7 @@ export function nextFeatureLevelState(
     )
   }
   if (input.featureLevel === state.featureLevel) return state
-  for (const nodeId of groupMemberIds(state)) {
-    const session = sessionFor(nodeId)
-    if (!session) {
-      throw new RangeError(
-        `Node '${nodeId}' holds no live session, so the coordinator cannot show that it supports feature level ${input.featureLevel}`,
-      )
-    }
-    const supported = supportedFeatureLevel(session)
-    if (supported < input.featureLevel) {
-      throw new RangeError(
-        `Node '${nodeId}' supports feature level ${supported}, lower than the requested level ${input.featureLevel}`,
-      )
-    }
-  }
+  assertMemberFeatureLevels(groupMemberIds(state), input.featureLevel, sessionFor)
   const inSyncMajorityTerm = state.inSyncMajorityTerm > state.primaryTerm ? state.inSyncMajorityTerm : state.primaryTerm
   return { ...state, featureLevel: input.featureLevel, inSyncMajorityTerm, updatedAtMs: nowMs }
 }

@@ -6,7 +6,6 @@ import { assertActiveGroup, compareMemberSessions, overwriteGroupRecord, readGro
 import { proveInSyncMajority } from './etcd-majority.js'
 import { assertReadFromWatchedCluster, connectEtcdWatch, type EtcdWatchers, followEtcdCluster } from './etcd-watches.js'
 import { assertRaiseFeatureLevelInput, nextFeatureLevelState } from './feature-level-rules.js'
-import { overwriteGroupInput } from './group-overwrite.js'
 import {
   assertNonEmpty,
   assertNonNegativeSeq,
@@ -14,6 +13,7 @@ import {
   assertPrimaryInGroup,
   buildReplicationGroupState,
   cloneReplicationGroupState,
+  groupMemberIds,
   isEligiblePromotionSession,
   MIN_AUTOMATIC_FAILOVER_VOTERS,
   nextAdmittedInSyncState,
@@ -84,8 +84,7 @@ export class EtcdGroupStore {
   ) {}
 
   async setReplicationGroupState(input: SetReplicationGroupStateInput): Promise<ReplicationGroupState> {
-    const state = buildReplicationGroupState(overwriteGroupInput(input))
-    const response = await overwriteGroupRecord(this.namespace, state)
+    const { state, response } = await overwriteGroupRecord(this.namespace, input)
     return storedAt(state, response)
   }
 
@@ -120,7 +119,7 @@ export class EtcdGroupStore {
     return (
       await this.transitionGroupState(input.clusterId, input.groupId, async (state, compare) => {
         if (state.featureLevel === input.featureLevel) return state
-        const sessions = await compareMemberSessions(this.namespace, input.clusterId, state, compare)
+        const sessions = await compareMemberSessions(this.namespace, input.clusterId, groupMemberIds(state), compare)
         return nextFeatureLevelState(state, input, id => sessions.get(id) ?? null, Date.now())
       })
     ).state

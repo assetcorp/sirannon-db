@@ -1,3 +1,16 @@
+## 0.4.11 (2026-12-02)
+
+### 🩹 Fixes
+
+- **cdc:** recover the last assigned change sequence when reopening a feed ([0a40edc](https://github.com/assetcorp/sirannon-db/commit/0a40edc))
+- **ci:** accept mixed-case npm names and YAML separator tabs ([44e1639](https://github.com/assetcorp/sirannon-db/commit/44e1639))
+- **deps:** allow exact release exclusions and update cross-spawn to 7.1.2 ([74eefaa](https://github.com/assetcorp/sirannon-db/commit/74eefaa))
+- **server:** resume device snapshots from the last assigned change sequence ([5908440](https://github.com/assetcorp/sirannon-db/commit/5908440))
+
+### ❤️ Thank You
+
+- assetcorp @assetcorp
+
 ## 0.4.10 (2026-12-01)
 
 ### 🩹 Fixes

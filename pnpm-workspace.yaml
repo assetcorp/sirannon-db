@@ -5,9 +5,9 @@ packages:
   - native/sqlite/npm/sirannon-sqlite
 
 onlyBuiltDependencies:
+  - '@bufbuild/buf'
   - better-sqlite3
   - esbuild
-  - grpc-tools
   - nx
   - protobufjs
 
@@ -25,10 +25,10 @@ hoistPattern:
   - '!@delali/sirannon-vfs-*'
 
 allowBuilds:
+  '@bufbuild/buf': true
   better-sqlite3: true
   better-sqlite3-multiple-ciphers: false
   esbuild: true
-  grpc-tools: true
   msw: false
   nx: true
   protobufjs: true

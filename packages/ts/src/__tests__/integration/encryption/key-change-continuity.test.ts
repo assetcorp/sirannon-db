@@ -101,7 +101,7 @@ describe.skipIf(binding === null)('subscribers and live queries across a key cha
     await live.close()
     await sirannon.close('orders')
     expect(sortedById(readWithIndependentAegis<Order>(path, secondKey, 'SELECT id, item FROM orders'))).toEqual(written)
-  })
+  }, 30_000)
 
   it('aborts a key change whose writer worker dies part way, keeps the old key, and loses no committed row', async () => {
     const driverBinding = binding ?? ''

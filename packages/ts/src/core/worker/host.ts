@@ -1,6 +1,7 @@
 import { Worker } from 'node:worker_threads'
 import type { DatabaseCopyStep, DriverWorkerEntry, OpenOptions, SQLiteConnection } from '../driver/types.js'
 import { SirannonError } from '../errors.js'
+import { rollbackAfterError } from '../writer-transaction.js'
 import { workerHostConnection } from './host-connection.js'
 import { LateReplies } from './late-replies.js'
 import {
@@ -327,9 +328,7 @@ export class WriterWorker {
             if (!this.beginPending) await conn.exec('COMMIT')
             return result
           } catch (err) {
-            try {
-              if (!this.beginPending) await conn.exec('ROLLBACK')
-            } catch {}
+            if (!this.beginPending) await rollbackAfterError(conn, err)
             throw err
           } finally {
             this.transactionOpen = false

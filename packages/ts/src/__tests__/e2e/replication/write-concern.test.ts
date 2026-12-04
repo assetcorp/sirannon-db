@@ -58,7 +58,7 @@ describe('the write concern of a primary with three replicas', () => {
     const primary = await handle.scene.primary(PRIMARY, {
       schema: [ORDERS_SCHEMA],
       watch: ['orders'],
-      config: { batchIntervalMs: HELD_MS },
+      config: { batchIntervalMs: HELD_MS, batchSize: 1, maxPendingBatches: 2 },
     })
     const replica = await handle.scene.replica(REPLICA, { port: primary.port })
     await ready(replica)

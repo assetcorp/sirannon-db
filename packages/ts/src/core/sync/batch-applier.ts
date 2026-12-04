@@ -116,28 +116,33 @@ export class BatchApplier {
   private async applyRowsTogether(source: string, groups: PlannedGroup[], resolver: ApplyGroupOptions['resolver']) {
     let retrySeparately = false
     try {
-      return await this.scope.run(this.conn, async tx => {
-        const keys = await tx.prepare(
-          "SELECT 1 FROM main.sqlite_schema WHERE type = 'table' AND instr(upper(sql), 'REFERENCES') > 0 LIMIT 1",
-        )
-        if (await keys.get()) return null
-        const total = { applied: 0, skipped: 0, conflicts: 0 }
-        try {
-          for (const group of groups) {
-            const result = await this.applyWithin(tx, this.groupOptions(source, group, resolver), {
-              undo: [],
-              droppedTables: [],
-            })
-            total.applied += result.applied
-            total.skipped += result.skipped
-            total.conflicts += result.conflicts
+      return await this.scope.run(
+        this.conn,
+        async tx => {
+          const total = { applied: 0, skipped: 0, conflicts: 0 }
+          try {
+            for (const group of groups) {
+              const result = await this.applyWithin(tx, this.groupOptions(source, group, resolver), {
+                undo: [],
+                droppedTables: [],
+              })
+              total.applied += result.applied
+              total.skipped += result.skipped
+              total.conflicts += result.conflicts
+            }
+          } catch (error) {
+            retrySeparately = true
+            throw error
           }
-        } catch (error) {
-          retrySeparately = true
-          throw error
-        }
-        return total
-      })
+          return total
+        },
+        async tx => {
+          const keys = await tx.prepare(
+            "SELECT 1 FROM main.sqlite_schema WHERE type = 'table' AND instr(upper(sql), 'REFERENCES') > 0 LIMIT 1",
+          )
+          return !(await keys.get())
+        },
+      )
     } catch (error) {
       if (!retrySeparately) throw error
       return null

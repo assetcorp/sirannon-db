@@ -133,6 +133,14 @@ describe.skipIf(binding === null && !SIRANNON_SQLITE_REQUIRED)(
           { status: 'rejected', reason: { code: 'EXECUTION_TIMEOUT' } },
           { status: 'fulfilled' },
         ])
+        await expect(
+          db.transaction(async tx => {
+            await tx.execute(INSERT_SQL, ['cancelled'])
+            await expect(db.query(MEDIUM_COUNT_SQL, undefined, { executionTimeoutMs: 5 })).rejects.toMatchObject({
+              code: 'EXECUTION_TIMEOUT',
+            })
+          }),
+        ).rejects.toMatchObject({ code: 'EXECUTION_TIMEOUT' })
         expect(fileLedger(path)).toEqual([...seededEntries(), 'first', 'last'])
       } finally {
         await engine.stop()

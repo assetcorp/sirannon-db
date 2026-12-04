@@ -4,6 +4,7 @@ import { executionTimeoutOf } from '../../core/execution-deadline.js'
 import type { Transaction } from '../../core/transaction.js'
 import type { ExecuteResult, Params, QueryOptions } from '../../core/types.js'
 import { SyncError, TopologyError } from '../errors.js'
+import { withReplicationLease } from '../node/pooled-writer.js'
 import type { ForwardedTransactionResult } from '../types.js'
 import {
   assertReadConcern,
@@ -55,8 +56,11 @@ export async function query<T>(
   options?: QueryOptions,
 ): Promise<T[]> {
   const held = activeTransaction(engine)
-  if (held) return held.tx.query<T>(sql, params)
-  if (!engine.usesDatabaseWriter) {
+  if (held)
+    return options?.executionTimeoutMs === undefined
+      ? held.tx.query<T>(sql, params)
+      : joinTransaction(held, tx => tx.query<T>(sql, params), options)
+  if (!engine.usesDatabaseWriter || !engine.running) {
     assertReadyPhase(engine, 'serve reads')
     await assertReadConcern(engine, options?.readConcern?.level)
   }
@@ -125,7 +129,14 @@ export async function executeTransaction(
       options,
     )
   const owned = statements.map(statement => ({ sql: statement.sql, params: statement.params }))
-  if (owned.length === 0) return []
+  if (owned.length === 0) {
+    if (executionTimeoutOf(options, true) !== undefined) {
+      await withReplicationLease(engine.writerConn, async conn => {
+        executionTimeoutOf(options, !!(await conn.prepare('SELECT 1')).withTimeLimit)
+      })
+    }
+    return []
+  }
 
   if (!(await canAcceptLocalWrite(engine))) {
     if (engine.config.writeForwarding) {

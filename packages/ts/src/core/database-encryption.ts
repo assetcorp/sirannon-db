@@ -129,7 +129,8 @@ export class DatabaseEncryption extends DatabaseChangeFeeds {
    * @internal
    */
   withReplicationWriter<T>(operation: (writer: SQLiteConnection) => Promise<T>): Promise<T> {
-    return this.admitReplicationWrite(lease => lease(operation))
+    const { writerLock, pool } = this.runtime
+    return writerLock.runWithoutChangeSignal(() => operation(pool.acquireWriter()))
   }
 
   /**

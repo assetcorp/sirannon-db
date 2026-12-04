@@ -11,6 +11,7 @@ import { assertSqlAllowed } from '../../core/sql-guard.js'
 import { insertMigrationChange } from '../../core/system-catalog/changes-table.js'
 import { selectUserTableNames } from '../../core/system-catalog/sqlite-catalog.js'
 import { ReplicationError } from '../errors.js'
+import { withReplicationLease } from '../node/pooled-writer.js'
 import { assertReadConcern, canAcceptLocalWrite, throwNotCurrentPrimary } from './coordinator-authority.js'
 import { assertReadyPhase } from './data-api.js'
 import type { ReplicationEngine } from './engine.js'
@@ -133,7 +134,7 @@ export function databaseWrites(engine: ReplicationEngine): ReplicatedWrites {
   const exclusive = <T>(fn: () => Promise<T>) => {
     if (activeTransaction(engine))
       return Promise.reject(new ReplicationError('Migrations require a separate transaction on the primary'))
-    return engine.usesDatabaseWriter ? engine.database.withReplicationWriter(fn) : fn()
+    return withReplicationLease(engine.writerConn, fn)
   }
   return {
     execute: engine.execute.bind(engine),
@@ -142,15 +143,15 @@ export function databaseWrites(engine: ReplicationEngine): ReplicatedWrites {
     transaction: engine.transaction.bind(engine),
     stop: () => engine.stop(),
     inTransaction: () => !!activeTransaction(engine),
-    authorizeRead: engine.usesDatabaseWriter
-      ? async level => {
-          const held = activeTransaction(engine)
-          if (held) return held.conn
-          assertReadyPhase(engine, 'serve reads')
-          await assertReadConcern(engine, level)
-          return undefined
-        }
-      : undefined,
+    authorizeRead: async level => {
+      const held = activeTransaction(engine)
+      if (held) return { conn: held.conn, deadline: held.tx.executionDeadline }
+      if (engine.usesDatabaseWriter) {
+        assertReadyPhase(engine, 'serve reads')
+        await assertReadConcern(engine, level)
+      }
+      return undefined
+    },
     migrate: (set: Migration[]): Promise<MigrationResult> =>
       exclusive(() => apply(engine, (conn, steps) => MigrationRunner.run(conn, set, steps))),
     rollback: (set: Migration[], version?: number): Promise<RollbackResult> =>

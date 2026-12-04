@@ -1,3 +1,4 @@
+import type { ColumnRead } from '../driver/column-reads.js'
 import type {
   BatchSummary,
   Counted,
@@ -68,6 +69,8 @@ function hostStatement(
       request({ kind: 'get', sql, params, ...limit }) as Promise<T | undefined>,
     run: (...params: unknown[]) => request({ kind: 'run', sql, params, ...limit }) as Promise<RunResult>,
     allRaw: <T = unknown>(...params: unknown[]) => request({ kind: 'allRaw', sql, params, ...limit }) as Promise<T[]>,
+    allWithColumns: (limits, ...params) =>
+      request({ kind: 'allWithColumns', sql, limits, params, ...limit }) as Promise<ColumnRead>,
     ...(features.countsRows ? countedCalls(request, sql, limit) : {}),
   }
   if (features.limitsTime && limit.timeLimitMs === undefined) {

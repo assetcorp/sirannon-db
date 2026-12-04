@@ -143,6 +143,12 @@ async function dispatch(req: WorkerRequest): Promise<WorkerResult> {
       return (await limitedStatementFor(req.sql, req.timeLimitMs)).get(...req.params)
     case 'all':
       return (await limitedStatementFor(req.sql, req.timeLimitMs)).all(...req.params)
+    case 'allWithColumns': {
+      const stmt = await limitedStatementFor(req.sql, req.timeLimitMs)
+      if (!stmt.allWithColumns)
+        throw new SirannonError('The writer driver cannot return column details', 'COLUMN_DETAILS_UNSUPPORTED')
+      return stmt.allWithColumns(req.limits, ...req.params)
+    }
     case 'allRaw': {
       const stmt = await limitedStatementFor(req.sql, req.timeLimitMs)
       return stmt.allRaw ? stmt.allRaw(...req.params) : stmt.all(...req.params)

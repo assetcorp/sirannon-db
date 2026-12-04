@@ -17,7 +17,7 @@ export interface DatabaseReadDeps {
   observer: DatabaseObserver
   executionTimeouts: boolean
   replicationEngines?: RegisteredReplicationEngines
-  transactionReader?: SQLiteConnection
+  transactionReader?: { conn: SQLiteConnection; deadline: ExecutionDeadline | null }
 }
 
 /**
@@ -182,7 +182,7 @@ export function readColumnRows(
 }
 
 function readsUnobserved(deps: DatabaseReadDeps): boolean {
-  return deps.pool.readerCount > 0 && !deps.observer.observesQueries
+  return !deps.transactionReader && deps.pool.readerCount > 0 && !deps.observer.observesQueries
 }
 
 async function onReadConnection<T>(
@@ -197,7 +197,7 @@ async function onReadConnection<T>(
     return (
       await deps.observer.track(
         sql,
-        () => withReadDeadline(deps, limit, remaining => op(held, undefined, remaining)),
+        () => withReadDeadline(deps, limit, remaining => op(held.conn, undefined, remaining)),
         measure,
       )
     ).value
@@ -228,8 +228,6 @@ function onLeasedReader<T>(
   limit: number | undefined,
   read: (conn: SQLiteConnection, timeLimitMs: number | undefined) => Promise<T>,
 ): Promise<T> {
-  const held = deps.transactionReader
-  if (held) return withReadDeadline(deps, limit, remaining => read(held, remaining))
   const call = () => withReadDeadline(deps, limit, remaining => read(deps.pool.leaseReader(), remaining))
   const opening = deps.pool.readerReady()
   return opening === null ? call() : opening.then(call)
@@ -240,6 +238,6 @@ function withReadDeadline<T>(
   limit: number | undefined,
   read: (timeLimitMs: number | undefined) => Promise<T>,
 ): Promise<T> {
-  const enclosing = deps.writerLock.callbackDeadline()
+  const enclosing = deps.transactionReader?.deadline ?? deps.writerLock.callbackDeadline()
   return enclosing === null ? read(limit) : new ExecutionDeadline(limit, enclosing).run(read)
 }

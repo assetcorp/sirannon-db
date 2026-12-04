@@ -45,18 +45,31 @@ export class ApplyScope {
    * @throws Whatever `apply` throws, after SQLite rolls the transaction back, and a `ReplicationError` when a local
    * guard decision finds a trigger that writes to watched and unwatched tables.
    */
-  async run<T>(conn: SQLiteConnection, apply: (tx: SQLiteConnection) => Promise<T>): Promise<T> {
+  run<T>(conn: SQLiteConnection, apply: (tx: SQLiteConnection) => Promise<T>): Promise<T>
+  run<T>(
+    conn: SQLiteConnection,
+    apply: (tx: SQLiteConnection) => Promise<T>,
+    eligible: (tx: SQLiteConnection) => Promise<boolean>,
+  ): Promise<T | null>
+  async run<T>(
+    conn: SQLiteConnection,
+    apply: (tx: SQLiteConnection) => Promise<T>,
+    eligible?: (tx: SQLiteConnection) => Promise<boolean>,
+  ): Promise<T | null> {
     let reconciled: bigint | null = null
+    let applied = false
     const result = await conn.transaction(async tx => {
+      if (eligible && !(await eligible(tx))) return null
+      applied = true
       if (!this.silenceTableReady) await ensureTriggerSilenceTable(tx)
       if (this.guards === 'local') reconciled = await this.reconcileGuards(tx)
       await tx.exec('PRAGMA defer_foreign_keys = ON')
       const silenced = await insertTriggerSilence(tx)
-      const applied = await apply(tx)
+      const value = await apply(tx)
       if (silenced) await deleteTriggerSilence(tx)
-      return applied
+      return value
     })
-    this.silenceTableReady = true
+    if (applied) this.silenceTableReady = true
     if (reconciled !== null) this.reconciledSchemaVersion = reconciled
     return result
   }

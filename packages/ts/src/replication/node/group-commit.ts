@@ -1,5 +1,7 @@
 import type { SQLiteConnection } from '../../core/driver/types.js'
+import { SirannonError } from '../../core/errors.js'
 import { DEFAULT_MAX_GROUP_SIZE } from '../../core/group-committer.js'
+import { confirmedRollback } from '../../core/writer-transaction.js'
 
 type Transaction = <T>(work: (conn: SQLiteConnection) => Promise<T>) => Promise<T>
 type Lease = <T>(work: (transaction: Transaction) => Promise<T>) => Promise<T>
@@ -56,7 +58,8 @@ export class ReplicationGroupCommitter {
   private async commit(transaction: Transaction, units: Unit[]): Promise<void> {
     let firstRunsAlone = false
     if (units.length > 1) {
-      let refusedUnit = false
+      let refusedUnit: Unit | undefined
+      let refusal: unknown
       try {
         const publish = await transaction(async tx => {
           if (await requiresSeparateCommits(tx)) {
@@ -64,11 +67,28 @@ export class ReplicationGroupCommitter {
             return [await units[0].execute(tx)]
           }
           const done = []
-          try {
-            for (const unit of units) done.push(await unit.execute(tx))
-          } catch (error) {
-            refusedUnit = true
-            throw error
+          for (const unit of units) {
+            try {
+              done.push(await unit.execute(tx))
+            } catch (error) {
+              if (
+                error instanceof SirannonError &&
+                ['QUERY_ERROR', 'FORBIDDEN_SQL', 'REPLICATION_ERROR'].includes(error.code)
+              ) {
+                try {
+                  await tx.exec('ROLLBACK')
+                  refusedUnit = unit
+                } catch (rollbackError) {
+                  if (
+                    rollbackError instanceof Error &&
+                    rollbackError.message === 'cannot rollback - no transaction is active'
+                  )
+                    refusedUnit = unit
+                }
+              }
+              refusal = error
+              throw error
+            }
           }
           return done
         })
@@ -76,7 +96,10 @@ export class ReplicationGroupCommitter {
         if (!firstRunsAlone) return
       } catch (error) {
         if (firstRunsAlone) units[0].reject(error)
-        else if (!refusedUnit) throw error
+        else if (refusedUnit) {
+          refusedUnit.reject(refusal)
+          units = units.filter(unit => unit !== refusedUnit)
+        } else if (refusal !== undefined || !confirmedRollback(error)) throw error
       }
     }
 

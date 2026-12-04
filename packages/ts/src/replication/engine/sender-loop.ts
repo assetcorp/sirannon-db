@@ -52,7 +52,7 @@ export class SenderLoop {
     this.pruneDirty = true
     const peer = this.engine.peerTracker.getPeerState(peerId)
     if (
-      previousPending >= this.engine.maxPendingBatches &&
+      previousPending > (peer?.pendingBatches ?? 0) &&
       peer?.connected &&
       peer.lastSentSeq < this.engine.lastLocalSeq &&
       peer.pendingBatches < this.engine.maxPendingBatches

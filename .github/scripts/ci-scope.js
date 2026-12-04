@@ -84,19 +84,40 @@ function isReleaseOnly(before, after) {
   return !files.includes(RELEASED_MANIFEST) || versionless(before) === versionless(after)
 }
 
-function needsPlatformChecks(binary, base, head) {
-  const scope = PLATFORM_CHECKS[binary]
-  if (scope === undefined) throw new Error(`no platform checks are called ${JSON.stringify(binary)}`)
+function pullRequestFiles() {
+  const { BASE: base, HEAD: head } = process.env
   requireCommit('BASE', base)
   requireCommit('HEAD', head)
   const mergeBase = git(['merge-base', base, head]).trim()
   const files = changedFiles(mergeBase, head)
   console.log(`Changed files:\n${quoted(files)}`)
+  return files
+}
+
+function isMarkdown(path) {
+  return /\.(?:md|markdown)$/i.test(path)
+}
+
+function isTestVector(path) {
+  return path.startsWith('packages/spec/test-vectors/')
+}
+
+function isBenchmarkPage(path) {
+  return (
+    path === 'README.md' ||
+    path === 'BENCHMARKS.md' ||
+    /^benchmarks\/server\/results\/runs\/[^/]+\/comparison\.md$/.test(path)
+  )
+}
+
+function needsPlatformChecks(binary, files) {
+  const scope = PLATFORM_CHECKS[binary]
+  if (scope === undefined) throw new Error(`no platform checks are called ${JSON.stringify(binary)}`)
   return files.some(
     path =>
       scope.paths.some(prefix => path === prefix || (prefix.endsWith('/') && path.startsWith(prefix))) &&
       !scope.except.some(prefix => path.startsWith(prefix)) &&
-      !(path.startsWith('packages/ts/') && path.endsWith('.md')),
+      !isMarkdown(path),
   )
 }
 
@@ -112,21 +133,26 @@ function main() {
     writeOutput('release_only', String(releaseOnly))
     return
   }
-  if (mode === '--platform-checks' && binary !== undefined) {
-    if (process.env.EVENT_NAME !== 'pull_request') {
-      writeOutput('run', 'true')
+  if (mode === '--pr-suites' || (mode === '--platform-checks' && binary !== undefined)) {
+    let files = []
+    if (process.env.EVENT_NAME === 'pull_request') {
+      try {
+        files = pullRequestFiles()
+      } catch (error) {
+        console.log(`Running all checks because the changed paths are unavailable: ${error.message}`)
+      }
+    }
+    if (mode === '--platform-checks') {
+      writeOutput('run', files.length === 0 || needsPlatformChecks(binary, files))
       return
     }
-    let run = true
-    try {
-      run = needsPlatformChecks(binary, process.env.BASE, process.env.HEAD)
-    } catch (error) {
-      console.log(`Running every platform check, because ${error instanceof Error ? error.message : error}`)
-    }
-    writeOutput('run', String(run))
+    const fullSuites = files.length === 0 || files.some(path => !isMarkdown(path) && !isTestVector(path))
+    writeOutput('full_suites', fullSuites)
+    writeOutput('node_suites', fullSuites || files.some(isTestVector))
+    writeOutput('benchmark_writeup', fullSuites || files.some(isBenchmarkPage))
     return
   }
-  console.error('Usage: ci-scope.js --release-only | --platform-checks <vfs|sqlite>')
+  console.error('Usage: ci-scope.js --release-only | --pr-suites | --platform-checks <vfs|sqlite>')
   process.exit(2)
 }
 

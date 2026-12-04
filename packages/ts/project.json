@@ -54,6 +54,11 @@
     },
     "test": {
       "executor": "nx:run-commands",
+      "inputs": [
+        "default",
+        "^default",
+        "{workspaceRoot}/packages/spec/test-vectors/**/*"
+      ],
       "options": {
         "command": "pnpm vitest run",
         "cwd": "packages/ts"
@@ -68,6 +73,11 @@
     },
     "test:e2e": {
       "executor": "nx:run-commands",
+      "inputs": [
+        "default",
+        "^default",
+        "{workspaceRoot}/packages/spec/test-vectors/**/*"
+      ],
       "options": {
         "command": "pnpm vitest run --config vitest.e2e.config.ts",
         "cwd": "packages/ts"

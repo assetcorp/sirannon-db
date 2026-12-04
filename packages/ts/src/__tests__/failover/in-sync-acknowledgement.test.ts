@@ -17,6 +17,7 @@ import {
   startNode,
 } from './gate-environment.js'
 import { useFailoverEnvironment } from './gate-lifecycle.js'
+import { readinessOf } from './gate-observations.js'
 import { itemRow, postSql, writeItemMajority } from './gate-public-api.js'
 import { startCluster } from './gate-scenarios.js'
 import { type ItemRow, readItems } from './sqlite-oracle.js'
@@ -65,6 +66,7 @@ describe('restarting the last in-sync copy of a group', () => {
 
     const primary = await startNode(env, NODE_A, { dialTargets: [] })
     await expectGroupHolds(env, NODE_A, group.primaryTerm, 2 * DEFAULT_GATE_SESSION_TTL_MS)
+    expect((await readinessOf(env, NODE_A)).replication?.writeAvailability).toBe('unavailable')
     await expectRejectsWith(writeItemMajority(primary, itemRow(3, NODE_A, 'before-the-proof')), ['AUTHORITY_LOST'])
 
     await Promise.all(REPLICAS.map(id => startNode(env, id)))
@@ -75,6 +77,7 @@ describe('restarting the last in-sync copy of a group', () => {
       'the restarted primary in a new term',
     )
     await waitForInSyncSet(env, NODE_IDS, 15_000)
+    expect((await readinessOf(env, NODE_A)).replication?.writeAvailability).toBe('available')
     const after = itemRow(4, NODE_A, 'after-recovery')
     const answer = await postSql(env, NODE_A, 'execute', {
       sql: 'INSERT INTO failover_items (id, owner, value, note) VALUES (?, ?, ?, ?)',

@@ -9,6 +9,8 @@ export interface RestartProof {
   highestAssignedSeq: bigint
   /** Holds the report deadline in milliseconds since the Unix epoch, or null until the session watch shows another in-sync voter. */
   deadlineMs: number | null
+  /** Lists the voters whose in-sync membership the primary is checking after a session notification. */
+  readonly checkingVoters: Set<string>
   /** Holds the latest applied sequence of this node's log that each other voter has reported. */
   readonly reports: Map<string, bigint>
   /** Is true while the node writes the outcome of the proof to the coordinator. */

@@ -150,20 +150,21 @@ export async function applyCoordinatorRestartRules(
   assertSupportedFeatureLevel(engine, state)
   const nodeId = engine.nodeId
   if (!isGroupMember(state, nodeId)) return state
-  if (state.currentPrimary?.nodeId === nodeId) {
-    if (await fileReachesDurabilityPoint(engine, state)) return state
-    return markLocalNodeRepairing(engine, state)
+  if (state.currentPrimary?.nodeId !== nodeId) {
+    const outOfService = state.repairingNodeIds.includes(nodeId) || state.faultedNodeIds.includes(nodeId)
+    if (!outOfService && engine.initialSync && !(await engine.log.isSyncCompleted())) {
+      return markLocalNodeRepairing(engine, state)
+    }
+    state = await removeLocalNodeFromInSyncSet(
+      engine,
+      state,
+      'its departure from the in-sync set when it restarts',
+      !engine.host,
+    )
+    if (state.currentPrimary?.nodeId !== nodeId) return state
   }
-  const outOfService = state.repairingNodeIds.includes(nodeId) || state.faultedNodeIds.includes(nodeId)
-  if (!outOfService && engine.initialSync && !(await engine.log.isSyncCompleted())) {
-    return markLocalNodeRepairing(engine, state)
-  }
-  return removeLocalNodeFromInSyncSet(
-    engine,
-    state,
-    'its departure from the in-sync set when it restarts',
-    !engine.host,
-  )
+  if (await fileReachesDurabilityPoint(engine, state)) return state
+  return markLocalNodeRepairing(engine, state)
 }
 
 /**

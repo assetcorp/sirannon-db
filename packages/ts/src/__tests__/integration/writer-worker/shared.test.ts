@@ -75,6 +75,17 @@ it('preserves transactions on other files while a shared writer waits for a lock
   expect(columnRaw(peer.path, 'SELECT value FROM entries')).toEqual([1n])
 })
 
+it('releases a pooled writer when a damaged database cannot finish opening', async () => {
+  const path = workspace.path('damaged.db')
+  const raw = new BetterSqlite3(path)
+  raw.exec('CREATE TABLE _sirannon_meta (unexpected TEXT)')
+  raw.close()
+  const registry = workspace.registry({ writerPoolSize: 1 })
+  await registry.open('peer', workspace.path('peer.db'))
+  await expect(registry.open('damaged', path)).rejects.toMatchObject({ code: 'DATABASE_OPEN_FAILED' })
+  expect(connectionsHeldOn(path)).toBe(false)
+})
+
 it.each([
   false,
   true,

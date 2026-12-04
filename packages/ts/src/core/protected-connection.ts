@@ -1,7 +1,14 @@
 import { rowCountsOf, withRowCounts } from './driver/row-counts.js'
-import type { SQLiteConnection, SQLiteStatement, TimeLimitedBatches } from './driver/types.js'
+import type {
+  GroupRunOutcome,
+  GroupRunStatement,
+  SQLiteConnection,
+  SQLiteStatement,
+  TimeLimitedBatches,
+} from './driver/types.js'
 import { ForbiddenSqlError, SirannonError } from './errors.js'
 import { isKeyword, tokenizeSql } from './live/sql-tokens.js'
+import { assertSqlAllowed } from './sql-guard.js'
 import { busyTimeoutWriters, setBusyTimeout } from './system-catalog/busy-timeout.js'
 
 interface TransactionState {
@@ -25,14 +32,26 @@ function checkSettings(sql: string, managed: ReadonlySet<string>): void {
 }
 
 function sqliteFull(error: unknown): boolean {
-  if (!(error instanceof Error) || error instanceof SirannonError) return false
-  const native = error as Error & { code?: unknown; errcode?: unknown }
+  if (typeof error !== 'object' || error === null || error instanceof SirannonError) return false
+  const native = error as { message?: unknown; code?: unknown; errcode?: unknown }
   return (
     native.code === 'SQLITE_FULL' ||
     native.code === 13 ||
     native.errcode === 13 ||
-    /database or disk is full/i.test(native.message)
+    (typeof native.message === 'string' && /database or disk is full/i.test(native.message))
   )
+}
+
+function sizeLimitError(limit: number): SirannonError {
+  return new SirannonError(
+    `SQLite could not allocate another page. The database limit is ${limit} bytes`,
+    'DATABASE_SIZE_LIMIT',
+  )
+}
+
+function checkGroupStatement(statement: GroupRunStatement, managed: ReadonlySet<string>): void {
+  if (!statement.trusted) assertSqlAllowed(statement.sql)
+  checkSettings(statement.sql, managed)
 }
 
 /**
@@ -65,13 +84,7 @@ function wrapConnection(
       return await call()
     } catch (error) {
       if (limit === undefined || !sqliteFull(error)) throw error
-      const full = withRowCounts(
-        new SirannonError(
-          `SQLite could not allocate another page. The database limit is ${limit} bytes`,
-          'DATABASE_SIZE_LIMIT',
-        ),
-        rowCountsOf(error),
-      )
+      const full = withRowCounts(sizeLimitError(limit), rowCountsOf(error))
       if (tx) tx.aborted = full
       throw full
     }
@@ -165,6 +178,36 @@ function wrapConnection(
       })
     },
   }
+  const runGroup = conn.runGroup?.bind(conn)
+  if (runGroup)
+    secured.runGroup = async (units, opening) => {
+      if (opening) checkGroupStatement(opening, managed)
+      const refused = new Map<number, GroupRunOutcome>()
+      for (const [index, unit] of units.entries()) {
+        try {
+          for (const statement of unit.statements) checkGroupStatement(statement, managed)
+        } catch (error) {
+          if (!(error instanceof ForbiddenSqlError)) throw error
+          refused.set(index, { ok: false, error: { code: error.code, name: error.name, message: error.message } })
+        }
+      }
+      const allowed = refused.size ? units.filter((_, index) => !refused.has(index)) : units
+      const raw = allowed.length ? await checked(() => runGroup(allowed, opening)) : []
+      const outcomes =
+        limit === undefined
+          ? raw
+          : raw.map(outcome => {
+              if (outcome.ok || !sqliteFull(outcome.error)) return outcome
+              const error = sizeLimitError(limit)
+              return {
+                ...outcome,
+                error: { ...outcome.error, code: error.code, name: error.name, message: error.message },
+              }
+            })
+      if (!refused.size) return outcomes
+      let position = 0
+      return units.map((_, index) => refused.get(index) ?? outcomes[position++])
+    }
   if (managed.has('busy_timeout')) busyTimeoutWriters.set(secured, ms => setBusyTimeout(conn, ms))
   const runBatch = conn.runBatch?.bind(conn)
   const runBatchSummary = conn.runBatchSummary?.bind(conn)

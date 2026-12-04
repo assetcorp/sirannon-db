@@ -35,6 +35,7 @@ function startSlot(slots: Set<Slot>, shared: boolean): Slot {
   let failure: Error | undefined
   thread.on('error', error => {
     failure = error instanceof Error ? error : new Error(String(error))
+    slot.stopping ??= thread.terminate()
   })
   thread.once('exit', code => {
     slots.delete(slot)
@@ -83,21 +84,27 @@ export async function acquireWriterChannel(
   return {
     port,
     async release(close) {
-      if (close) {
-        selected.closing++
-        boundLastClose(selected)
-        await close.catch(() => {})
-        selected.closing--
+      let confirmed = close === undefined
+      try {
+        if (close) {
+          selected.closing++
+          boundLastClose(selected)
+          await close
+          confirmed = true
+        }
+      } finally {
+        if (close) selected.closing--
+        selected.clients.delete(fail)
+        port.off('message', receive)
+        channel?.port1.close()
+        if (slots.has(selected)) {
+          if (selected.clients.size === 0) {
+            clearTimeout(selected.closeTimer)
+            selected.stopping ??= selected.thread.terminate()
+            if (confirmed) await selected.stopping
+          } else boundLastClose(selected)
+        }
       }
-      selected.clients.delete(fail)
-      port.off('message', receive)
-      channel?.port1.close()
-      if (!slots.has(selected)) return
-      if (selected.clients.size === 0) {
-        clearTimeout(selected.closeTimer)
-        selected.stopping ??= selected.thread.terminate()
-        await selected.stopping
-      } else boundLastClose(selected)
     },
   }
 }

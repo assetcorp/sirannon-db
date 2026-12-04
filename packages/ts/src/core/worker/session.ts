@@ -24,6 +24,11 @@ import {
 
 const STATEMENT_CACHE_CAPACITY = 128
 
+interface RunningCopy {
+  aborted: boolean
+  finished?: Promise<unknown>
+}
+
 /**
  * Serves one writer connection on its message port.
  *
@@ -134,7 +139,18 @@ export function serveWriter(port: MessagePort): void {
     return member.bind(conn) as NonNullable<SQLiteConnection[K]>
   }
 
-  const runningCopies = new Map<number, { aborted: boolean }>()
+  const runningCopies = new Map<number, RunningCopy>()
+
+  async function closeConnection(): Promise<void> {
+    const copies = Array.from(runningCopies.values(), copy => {
+      copy.aborted = true
+      return copy.finished
+    })
+    await Promise.allSettled(copies)
+    if (connection) await connection.close()
+    connection = null
+    statements.clear()
+  }
 
   async function dispatch(req: WorkerRequest): Promise<WorkerResult> {
     switch (req.kind) {
@@ -210,10 +226,10 @@ export function serveWriter(port: MessagePort): void {
             'BACKUP_UNSUPPORTED',
           )
         }
-        const copy = { aborted: false }
+        const copy: RunningCopy = { aborted: false }
         runningCopies.set(req.id, copy)
         try {
-          return await conn.copyDatabase({
+          copy.finished = conn.copyDatabase({
             destPath: req.destPath,
             pagesPerStep: req.pagesPerStep,
             onStep: step => {
@@ -224,6 +240,7 @@ export function serveWriter(port: MessagePort): void {
               return req.pagesPerStep
             },
           })
+          return await copy.finished
         } finally {
           runningCopies.delete(req.id)
         }
@@ -237,10 +254,7 @@ export function serveWriter(port: MessagePort): void {
         await captureCall('stopChangeCapture')()
         return undefined
       case 'close':
-        if (connection) await connection.close()
-        connection = null
-        statements.clear()
-        return undefined
+        return closeConnection()
     }
   }
 
@@ -288,7 +302,7 @@ export function serveWriter(port: MessagePort): void {
   let tail: Promise<void> = Promise.resolve()
   port.once('close', () => {
     for (const copy of runningCopies.values()) copy.aborted = true
-    void tail.then(() => connection?.close()).catch(() => undefined)
+    void tail.then(closeConnection).catch(() => undefined)
   })
   port.on('message', (msg: WorkerRequest | WorkerCancel) => {
     if (msg.kind === 'cancel') {

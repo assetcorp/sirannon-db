@@ -45,6 +45,7 @@ export class WriterWorker {
   private ready: Promise<void> = Promise.resolve()
   private starting = true
   private closed = false
+  private closing?: Promise<void>
   private fatal: Error | null = null
   private transactionOpen = false
   private beginPending = false
@@ -89,7 +90,7 @@ export class WriterWorker {
     try {
       await worker.ready
     } catch (err) {
-      await worker.close()
+      await worker.close().catch(() => undefined)
       throw err
     }
     worker.starting = false
@@ -279,7 +280,8 @@ export class WriterWorker {
       this.beginCarrier = id
     }
     const message = (carriesBegin ? { ...request, id, begin: true } : { ...request, id }) as WorkerRequest
-    const deadlineMs = request.kind === 'close' ? 0 : (copyStallDeadline(request) ?? this.timeoutMs)
+    const closeDeadline = this.timeoutMs || DEFAULT_WRITE_TIMEOUT_MS
+    const deadlineMs = request.kind === 'close' ? closeDeadline : (copyStallDeadline(request) ?? this.timeoutMs)
     return new Promise<unknown>((resolve, reject) => {
       let timer: NodeJS.Timeout | null = null
       if (deadlineMs > 0) {
@@ -358,16 +360,24 @@ export class WriterWorker {
     return conn
   }
 
-  async close(): Promise<void> {
-    if (this.closed) return
+  close(): Promise<void> {
+    this.closing ??= this.closeChannel()
+    return this.closing
+  }
+
+  private async closeChannel(): Promise<void> {
     this.closed = true
-    if (this.worker) await this.release?.(this.send({ kind: 'close' }))
-    this.late.abandonAll()
-    this.worker = null
-    for (const entry of this.pending.values()) {
-      clearPendingTimers(entry)
-      entry.reject(new SirannonError('Writer worker is closed', 'WRITER_WORKER_CLOSED'))
+    try {
+      if (this.worker) await this.release?.(this.send({ kind: 'close' }))
+    } finally {
+      this.late.abandonAll()
+      this.release = undefined
+      this.worker = null
+      for (const entry of this.pending.values()) {
+        clearPendingTimers(entry)
+        entry.reject(new SirannonError('Writer worker is closed', 'WRITER_WORKER_CLOSED'))
+      }
+      this.pending.clear()
     }
-    this.pending.clear()
   }
 }

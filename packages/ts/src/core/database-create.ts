@@ -124,6 +124,16 @@ export async function createDatabaseRuntime(
   }
   let opening = true
   let pool: ConnectionPool
+  const writerLock = new WriterLock(driver.createWriterContext?.(), () => pool.writerReady())
+  const backups = new DatabaseBackupController(
+    op => writerLock.run(op),
+    () => pool.acquireWriter(),
+    driver.capabilities,
+    id,
+    path,
+    driver.createBackupEngine?.(driver),
+    () => keyring.keyId,
+  )
   try {
     pool = await ConnectionPool.create({
       driver,
@@ -145,144 +155,132 @@ export async function createDatabaseRuntime(
   } catch (err) {
     throw interrupted === null ? err : explainKeyAfterInterruptedChange(err, interrupted)
   }
-  if (keyring.encrypted && !readOnly) {
-    try {
-      await writeKeyId(pool.acquireWriter(), keyring.keyId)
-    } catch (err) {
-      await pool.close().catch(() => undefined)
-      throw err
+  try {
+    if (keyring.encrypted && !readOnly) await writeKeyId(pool.acquireWriter(), keyring.keyId)
+
+    const writeGate = new WriteGate(writerWorker.enabled ? writerWorker.maxPendingWrites : 0, writerWorker.retryAfterMs)
+    const hookRegistry = new HookRegistry()
+    const observer = new DatabaseObserver(
+      id,
+      hookRegistry,
+      internals?.parentHooks ?? null,
+      internals?.metrics ?? null,
+      driver.capabilities.rowCounts === true,
+    )
+    const canOpenSnapshotConnection = driver.capabilities.multipleConnections && path !== ':memory:'
+    const fileConnections = new DatabaseFileConnections(driver, path, keyring, extensions)
+    const openSnapshotConnection = () => fileConnections.open({ readonly: true, walMode: false })
+    const watchFile = driver.watchDatabaseFile
+    const changeSignal = new DatabaseChangeSignal(
+      watchFile === undefined ? null : (onChange, onLost) => watchFile(path, onChange, onLost),
+      path !== IN_MEMORY_PATH,
+      operation => writerLock.detached(operation),
+    )
+    writerLock.onRelease(changeSignal.notify)
+    const readChangeLog = <T>(read: (conn: SQLiteConnection) => Promise<T>): Promise<T> =>
+      pool.readerCount > 0 && !pool.suspended
+        ? pool.withReader(read)
+        : writerLock.runWithoutChangeSignal(() => read(pool.acquireWriter()))
+    const cdc = new DatabaseCdcController({
+      runExclusive: op => writerLock.run(op),
+      runWithoutChangeSignal: op => writerLock.runWithoutChangeSignal(op),
+      readChangeLog,
+      acquireWriter: () => pool.acquireWriter(),
+      signal: changeSignal,
+      pollInterval: options?.cdcPollInterval ?? DEFAULT_CDC_POLL_INTERVAL_MS,
+      retention: options?.cdcRetention ?? 3_600_000,
+      openSnapshotConnection: canOpenSnapshotConnection ? openSnapshotConnection : null,
+      deviceRetention: resolveDeviceRetentionPolicy(options),
+      onDispatched: internals?.metrics?.observeDispatch(id),
+    })
+    const sync = new DatabaseSyncController(
+      op => writeGate.run(() => writerLock.run(op)),
+      () => pool.acquireWriter(),
+      cdc,
+    )
+    if (!readOnly && (await snapshotLoadPending(pool.acquireWriter()))) {
+      sync.seedSnapshotGate()
     }
-  }
+    const groupCommitter = new GroupCommitter(writerLock, {
+      acquireWriter: () => pool.acquireWriter(),
+      afterCommit: (writer, sql) => applyDdlSideEffectsIfRelevant(cdc.changeTracker, writer, sql),
+      runUngroupable: (writer, sql, run) => executeAllowingColumnDrop(cdc.changeTracker, writer, sql, run),
+      stampStatements: stampOptions => cdc.stampStatements(stampOptions),
+      stampOpening: () => cdc.stampOpening(),
+      stamps: () => cdc.stamps,
+    })
 
-  const writeGate = new WriteGate(writerWorker.enabled ? writerWorker.maxPendingWrites : 0, writerWorker.retryAfterMs)
-  const writerLock = new WriterLock(driver.createWriterContext?.(), () => pool.writerReady())
-  const hookRegistry = new HookRegistry()
-  const observer = new DatabaseObserver(
-    id,
-    hookRegistry,
-    internals?.parentHooks ?? null,
-    internals?.metrics ?? null,
-    driver.capabilities.rowCounts === true,
-  )
-  const backups = new DatabaseBackupController(
-    op => writerLock.run(op),
-    () => pool.acquireWriter(),
-    driver.capabilities,
-    id,
-    path,
-    driver.createBackupEngine?.(driver),
-    () => keyring.keyId,
-  )
-  const canOpenSnapshotConnection = driver.capabilities.multipleConnections && path !== ':memory:'
-  const fileConnections = new DatabaseFileConnections(driver, path, keyring, extensions)
-  const openSnapshotConnection = () => fileConnections.open({ readonly: true, walMode: false })
-  const watchFile = driver.watchDatabaseFile
-  const changeSignal = new DatabaseChangeSignal(
-    watchFile === undefined ? null : (onChange, onLost) => watchFile(path, onChange, onLost),
-    path !== IN_MEMORY_PATH,
-    operation => writerLock.detached(operation),
-  )
-  writerLock.onRelease(changeSignal.notify)
-  const readChangeLog = <T>(read: (conn: SQLiteConnection) => Promise<T>): Promise<T> =>
-    pool.readerCount > 0 && !pool.suspended
-      ? pool.withReader(read)
-      : writerLock.runWithoutChangeSignal(() => read(pool.acquireWriter()))
-  const cdc = new DatabaseCdcController({
-    runExclusive: op => writerLock.run(op),
-    runWithoutChangeSignal: op => writerLock.runWithoutChangeSignal(op),
-    readChangeLog,
-    acquireWriter: () => pool.acquireWriter(),
-    signal: changeSignal,
-    pollInterval: options?.cdcPollInterval ?? DEFAULT_CDC_POLL_INTERVAL_MS,
-    retention: options?.cdcRetention ?? 3_600_000,
-    openSnapshotConnection: canOpenSnapshotConnection ? openSnapshotConnection : null,
-    deviceRetention: resolveDeviceRetentionPolicy(options),
-    onDispatched: internals?.metrics?.observeDispatch(id),
-  })
-  const sync = new DatabaseSyncController(
-    op => writeGate.run(() => writerLock.run(op)),
-    () => pool.acquireWriter(),
-    cdc,
-  )
-  if (!readOnly && (await snapshotLoadPending(pool.acquireWriter()))) {
-    sync.seedSnapshotGate()
-  }
-  const groupCommitter = new GroupCommitter(writerLock, {
-    acquireWriter: () => pool.acquireWriter(),
-    afterCommit: (writer, sql) => applyDdlSideEffectsIfRelevant(cdc.changeTracker, writer, sql),
-    runUngroupable: (writer, sql, run) => executeAllowingColumnDrop(cdc.changeTracker, writer, sql, run),
-    stampStatements: stampOptions => cdc.stampStatements(stampOptions),
-    stampOpening: () => cdc.stampOpening(),
-    stamps: () => cdc.stamps,
-  })
+    const writes = new DatabaseWriteController({
+      pool,
+      writeGate,
+      writerLock,
+      groupCommitter,
+      cdc,
+      observer,
+      synchronous: options?.synchronous ?? DEFAULT_SYNCHRONOUS,
+      walMode: options?.walMode ?? true,
+      capturesChangeLog: options?.backups !== undefined && !readOnly,
+      executionTimeouts: driver.capabilities.executionTimeouts === true,
+    })
 
-  const writes = new DatabaseWriteController({
-    pool,
-    writeGate,
-    writerLock,
-    groupCommitter,
-    cdc,
-    observer,
-    synchronous: options?.synchronous ?? DEFAULT_SYNCHRONOUS,
-    walMode: options?.walMode ?? true,
-    capturesChangeLog: options?.backups !== undefined && !readOnly,
-    executionTimeouts: driver.capabilities.executionTimeouts === true,
-  })
-
-  const migrations = new DatabaseMigrationController({
-    pool,
-    writerLock,
-    changeTracker: () => cdc.changeTracker,
-    stamper: () => cdc.activeStamper,
-  })
-
-  if (options?.backups && !readOnly) {
-    if (options.replicated) backups.defer(options.backups)
-    else backups.startCycle(options.backups)
-  }
-
-  fileConnections.hold({ release: () => cdc.releaseLiveConnection(), reopen: async () => {} })
-  const encryption = new DatabaseEncryptionController({
-    databaseId: id,
-    readOnly,
-    replicationEngines,
-    path,
-    driver,
-    keyring,
-    pool,
-    writerLock,
-    fileConnections,
-    cdc,
-    backups,
-    onKeyChanged: internals?.onEncryptionChanged,
-  })
-
-  opening = false
-  return {
-    driver,
-    fileConnections,
-    encryption,
-    replicationEngines,
-    pool,
-    writeGate,
-    writerLock,
-    hookRegistry,
-    observer,
-    backups,
-    cdc,
-    sync,
-    groupCommitter,
-    writes,
-    reads: {
+    const migrations = new DatabaseMigrationController({
       pool,
       writerLock,
-      observer,
+      changeTracker: () => cdc.changeTracker,
+      stamper: () => cdc.activeStamper,
+    })
+
+    fileConnections.hold({ release: () => cdc.releaseLiveConnection(), reopen: async () => {} })
+    const encryption = new DatabaseEncryptionController({
+      databaseId: id,
+      readOnly,
       replicationEngines,
-      executionTimeouts: driver.capabilities.executionTimeouts === true,
-    },
-    migrations,
-    loadExtension: extensionPath =>
-      writerLock.run(() => pool.whileConnectionsOpen(() => extensions.load(() => pool.connections(), extensionPath))),
+      path,
+      driver,
+      keyring,
+      pool,
+      writerLock,
+      fileConnections,
+      cdc,
+      backups,
+      onKeyChanged: internals?.onEncryptionChanged,
+    })
+
+    if (options?.backups && !readOnly) {
+      if (options.replicated) backups.defer(options.backups)
+      else backups.startCycle(options.backups)
+    }
+    opening = false
+    return {
+      driver,
+      fileConnections,
+      encryption,
+      replicationEngines,
+      pool,
+      writeGate,
+      writerLock,
+      hookRegistry,
+      observer,
+      backups,
+      cdc,
+      sync,
+      groupCommitter,
+      writes,
+      reads: {
+        pool,
+        writerLock,
+        observer,
+        replicationEngines,
+        executionTimeouts: driver.capabilities.executionTimeouts === true,
+      },
+      migrations,
+      loadExtension: extensionPath =>
+        writerLock.run(() => pool.whileConnectionsOpen(() => extensions.load(() => pool.connections(), extensionPath))),
+    }
+  } catch (error) {
+    await backups.stopCycle().catch(() => undefined)
+    await pool.close().catch(() => undefined)
+    throw error
   }
 }
 

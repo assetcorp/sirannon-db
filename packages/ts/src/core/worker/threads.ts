@@ -34,7 +34,8 @@ function startSlot(slots: Set<Slot>, shared: boolean): Slot {
   slots.add(slot)
   let failure: Error | undefined
   thread.on('error', error => {
-    failure = error instanceof Error ? error : new Error(String(error))
+    failure = new SirannonError(error instanceof Error ? error.message : String(error), 'WRITER_WORKER_EXIT')
+    failure.cause = error
     slot.stopping ??= thread.terminate()
   })
   thread.once('exit', code => {

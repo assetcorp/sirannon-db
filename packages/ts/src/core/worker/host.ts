@@ -3,6 +3,7 @@ import type { ConnectionPolicy } from '../connection-settings.js'
 import type { DatabaseCopyStep, DriverWorkerEntry, OpenOptions, SQLiteConnection } from '../driver/types.js'
 import { SirannonError } from '../errors.js'
 import { busyTimeoutWriters } from '../system-catalog/busy-timeout.js'
+import { rollbackAfterError } from '../writer-transaction.js'
 import { workerHostConnection } from './host-connection.js'
 import { LateReplies } from './late-replies.js'
 import {
@@ -221,9 +222,8 @@ export class WriterWorker {
     entry.graceTimer.unref?.()
   }
 
-  private fault(errLike: unknown): void {
+  private fault(err: Error): void {
     if (this.fatal) return
-    const err = errLike instanceof Error ? errLike : new SirannonError(String(errLike), 'WRITER_WORKER_ERROR')
     const release = this.release
     this.release = undefined
     this.worker = null
@@ -343,9 +343,7 @@ export class WriterWorker {
             if (!this.beginPending) await conn.exec('COMMIT')
             return result
           } catch (err) {
-            try {
-              if (!this.beginPending) await conn.exec('ROLLBACK')
-            } catch {}
+            if (!this.beginPending) await rollbackAfterError(conn, err)
             throw err
           } finally {
             this.transactionOpen = false

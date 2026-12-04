@@ -8,6 +8,7 @@ import { bindableParams, narrowRowIntegers, narrowRowsIntegers, narrowSafeBigInt
 import { refuseEncryptedOpen } from '../../core/encryption/errors.js'
 import { ExtensionError } from '../../core/errors.js'
 import { WriterWorker } from '../../core/worker/host.js'
+import { rollbackAfterError } from '../../core/writer-transaction.js'
 import { asyncLocalWriterContext } from '../async-local-writer-context.js'
 import { watchNodeDatabaseFile } from '../node-file-watch.js'
 import { nodeBackupEngine, nodeResolveExtensionPath, nodeStreamingSupport } from '../node-runtime.js'
@@ -172,9 +173,7 @@ export function nodeSqlite(driverOptions?: NodeSqliteOptions): SQLiteDriver {
             await conn.exec('COMMIT')
             return result
           } catch (err) {
-            try {
-              await conn.exec('ROLLBACK')
-            } catch {}
+            await rollbackAfterError(conn, err)
             throw err
           }
         },

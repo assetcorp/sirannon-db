@@ -89,6 +89,18 @@ export class BatchApplier {
 
     const plan = await planBatch(this.conn, batch, seqs, lastApplied)
     const total: ApplyResult = { applied: 0, skipped: plan.skipped, conflicts: 0, droppedTables: [] }
+    if (
+      this.options.groupReplicationWrites &&
+      plan.groups.length > 1 &&
+      plan.groups.every(group => group.kind === 'apply') &&
+      batch.changes.every(change => change.operation !== 'ddl' && change.operation !== 'migration')
+    ) {
+      const grouped = await this.applyRowsTogether(batch.sourceNodeId, plan.groups, resolver)
+      if (grouped) {
+        await this.mergeHlc(batch.hlcRange.max)
+        return { ...grouped, skipped: grouped.skipped + plan.skipped, droppedTables: [] }
+      }
+    }
     for (const group of plan.groups) {
       const result = await this.applyPlannedGroup(batch.sourceNodeId, group, resolver)
       total.applied += result.applied
@@ -102,6 +114,61 @@ export class BatchApplier {
     return total
   }
 
+  private async applyRowsTogether(source: string, groups: PlannedGroup[], resolver: ApplyGroupOptions['resolver']) {
+    let retrySeparately = false
+    try {
+      return await this.scope.run(
+        this.conn,
+        async tx => {
+          const total = { applied: 0, skipped: 0, conflicts: 0 }
+          try {
+            for (const group of groups) {
+              const result = await this.applyWithin(tx, this.groupOptions(source, group, resolver), {
+                undo: [],
+                droppedTables: [],
+              })
+              total.applied += result.applied
+              total.skipped += result.skipped
+              total.conflicts += result.conflicts
+            }
+          } catch (error) {
+            retrySeparately = true
+            throw error
+          }
+          return total
+        },
+        async tx => {
+          const keys = await tx.prepare(
+            "SELECT 1 FROM main.sqlite_schema WHERE type = 'table' AND instr(upper(sql), 'REFERENCES') > 0 LIMIT 1",
+          )
+          return !(await keys.get())
+        },
+      )
+    } catch (error) {
+      if (!retrySeparately) throw error
+      return null
+    }
+  }
+
+  private groupOptions(
+    sourceNodeId: string,
+    group: PlannedGroup,
+    resolver: ApplyGroupOptions['resolver'],
+  ): ApplyGroupOptions {
+    return {
+      sourceNodeId,
+      txId: group.txId,
+      resolver,
+      changes: group.entries.map(entry => entry.change),
+      withinTx: tx =>
+        recordAppliedSeqs(
+          tx,
+          sourceNodeId,
+          group.entries.flatMap(entry => entry.seqs),
+        ),
+    }
+  }
+
   private async applyPlannedGroup(
     sourceNodeId: string,
     group: PlannedGroup,
@@ -111,51 +178,47 @@ export class BatchApplier {
       await stagePushedChanges(this.conn, sourceNodeId, group.entries)
       return { applied: 0, skipped: 0, conflicts: 0, droppedTables: [] }
     }
-    const seqs = group.entries.flatMap(entry => entry.seqs)
     if (group.kind === 'complete') {
+      const seqs = group.entries.flatMap(entry => entry.seqs)
       return this.applyStagedGroup({
         source: new StagedPushSource(this.conn, sourceNodeId, group.entries),
         resolver,
         withinTx: tx => completeStagedPush(tx, sourceNodeId, seqs),
       })
     }
-    return this.applyGroup({
-      sourceNodeId,
-      txId: group.txId,
-      changes: group.entries.map(entry => entry.change),
-      resolver,
-      withinTx: tx => recordAppliedSeqs(tx, sourceNodeId, seqs),
-    })
+    return this.applyGroup(this.groupOptions(sourceNodeId, group, resolver))
   }
 
   async applyGroup(options: ApplyGroupOptions): Promise<ApplyResult> {
-    const { sourceNodeId, txId, changes, resolver, withinTx } = options
     const effects: SchemaChangeEffects = { undo: [], droppedTables: [] }
 
     try {
-      const result = await this.scope.run(this.conn, async tx => {
-        const seqBefore = await this.selectMaxChangeSeq(tx)
-        if (this.options.beforeApply) {
-          await this.options.beforeApply(tx)
-        }
-        const tally: ApplyTally = { applied: 0, skipped: 0, conflicts: 0, writtenRows: new Set() }
-        for (const change of changes) {
-          await this.applyChange(tx, sourceNodeId, change, effects, tally, resolver)
-        }
-
-        await this.stampAppliedEcho(tx, seqBefore, sourceNodeId, txId, changes)
-
-        if (withinTx) {
-          await withinTx(tx)
-        }
-
-        return { applied: tally.applied, skipped: tally.skipped, conflicts: tally.conflicts }
-      })
+      const result = await this.scope.run(this.conn, tx => this.applyWithin(tx, options, effects))
       return { ...result, droppedTables: effects.droppedTables }
     } catch (err) {
       undoSchemaChangeEffects(effects)
       throw err
     }
+  }
+
+  private async applyWithin(tx: SQLiteConnection, options: ApplyGroupOptions, effects: SchemaChangeEffects) {
+    const { sourceNodeId, txId, changes, resolver, withinTx } = options
+    const seqBefore = await this.selectMaxChangeSeq(tx)
+    if (this.options.beforeApply) {
+      await this.options.beforeApply(tx)
+    }
+    const tally: ApplyTally = { applied: 0, skipped: 0, conflicts: 0, writtenRows: new Set() }
+    for (const change of changes) {
+      await this.applyChange(tx, sourceNodeId, change, effects, tally, resolver)
+    }
+
+    await this.stampAppliedEcho(tx, seqBefore, sourceNodeId, txId, changes)
+
+    if (withinTx) {
+      await withinTx(tx)
+    }
+
+    return { applied: tally.applied, skipped: tally.skipped, conflicts: tally.conflicts }
   }
 
   private async applyChange(

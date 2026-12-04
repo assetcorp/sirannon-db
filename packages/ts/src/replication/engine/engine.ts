@@ -1,4 +1,3 @@
-import { EventEmitter } from 'node:events'
 import type { ChangeTracker } from '../../core/cdc/change-tracker.js'
 import type { Database } from '../../core/database.js'
 import type { SQLiteConnection } from '../../core/driver/types.js'
@@ -15,7 +14,7 @@ import type {
 import type { CoordinatorWatchDisposer, ReplicationGroupState } from '../coordinator/types.js'
 import type { ReplicationLog } from '../log.js'
 import type { NodeSession } from '../node/node-session.js'
-import { privateWriter } from '../node/pooled-writer.js'
+import { pooledWriter, privateWriter } from '../node/pooled-writer.js'
 import { generateNodeId } from '../node-id.js'
 import { PeerTracker } from '../peer-tracker.js'
 import type {
@@ -44,6 +43,7 @@ import { LocalExecutor } from './local-executor.js'
 import { MemberAddresses } from './member-addresses.js'
 import { nodeStatus } from './node-health.js'
 import { RejoinState } from './rejoin-state.js'
+import { ReplicationProgress } from './replication-progress.js'
 import { SenderLoop } from './sender-loop.js'
 import { engineSettings } from './settings.js'
 import { startEngine, stopEngine } from './startup.js'
@@ -60,11 +60,13 @@ import { TermHistory } from './term-history.js'
  *
  * @public
  */
-export class ReplicationEngine extends EventEmitter {
+export class ReplicationEngine extends ReplicationProgress {
   /** @internal */
   readonly database: Database
   /** @internal */
   readonly writerConn: SQLiteConnection
+  /** @internal */
+  readonly usesDatabaseWriter: boolean
   /** @internal */
   readonly config: ReplicationConfig
   /**
@@ -153,14 +155,6 @@ export class ReplicationEngine extends EventEmitter {
   /** @internal */
   readonly inSync = new InSyncState()
   /** @internal */
-  lastSentSeq = 0n
-  /** @internal */
-  lastLocalSeq = 0n
-  /** @internal */
-  highestSourceSeqSeen = 0n
-  /** @internal */
-  readonly appliedSeqByPeer = new Map<string, bigint>()
-  /** @internal */
   readonly expectedBatchIndex = new Map<string, number>()
   /** @internal */
   readonly syncTableDigests = new Map<string, TableStreamDigest>()
@@ -183,16 +177,31 @@ export class ReplicationEngine extends EventEmitter {
    */
   readonly host?: NodeSession
 
-  constructor(database: Database, writerConn: SQLiteConnection, config: ReplicationConfig, host?: NodeSession) {
+  /**
+   * Replicates writes through the database writer, including its worker thread when enabled.
+   * @param database - The open database to replicate.
+   * @param config - The topology, transport, and replication settings.
+   */
+  constructor(database: Database, config: ReplicationConfig)
+  constructor(database: Database, writerConn: SQLiteConnection, config: ReplicationConfig, host?: NodeSession)
+  constructor(
+    database: Database,
+    writer: SQLiteConnection | ReplicationConfig,
+    explicitConfig?: ReplicationConfig,
+    host?: NodeSession,
+  ) {
     super()
     this.host = host
     this.database = database
-    this.writerConn = host ? writerConn : privateWriter(writerConn)
+    const config = 'topology' in writer ? writer : explicitConfig
+    if (!config) throw new TypeError('A replication configuration is required')
+    this.writerConn = 'topology' in writer ? pooledWriter(database) : host ? writer : privateWriter(writer)
+    this.usesDatabaseWriter = 'topology' in writer || !!host
     this.config = config
     assertCoordinatorModeConfig(config)
     this.nodeId = config.nodeId ?? generateNodeId()
     this.hlc = new HLC(this.nodeId)
-    this.tracker = config.changeTracker
+    this.tracker = config.changeTracker ?? ('topology' in writer ? database.replicationTracker : undefined)
     this.log = createEngineLog(this)
     this.defaultResolver = config.defaultConflictResolver ?? new LWWResolver()
     const settings = engineSettings(config)
@@ -245,25 +254,6 @@ export class ReplicationEngine extends EventEmitter {
    */
   status(): ReplicationStatus {
     return nodeStatus(this)
-  }
-
-  /**
-   * Returns the highest position in this node's local change log.
-   *
-   * @returns That position, which a caller can wait for a replica to reach.
-   */
-  getCurrentSeq(): bigint {
-    return this.lastLocalSeq
-  }
-
-  /**
-   * Returns the highest applied position from one peer's change log.
-   *
-   * @param peerId - The peer's node ID.
-   * @returns That position, or `0n` before this node applies any change from that peer.
-   */
-  getAppliedSeq(peerId: string): bigint {
-    return this.appliedSeqByPeer.get(peerId) ?? 0n
   }
 
   /**

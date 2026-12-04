@@ -702,6 +702,8 @@ export interface DatabaseCopyStep {
 // @public
 export class DatabaseEncryption extends DatabaseChangeFeeds {
     // @internal
+    admitReplicationWrite<T>(operation: (lease: <R>(work: (conn: SQLiteConnection) => Promise<R>) => Promise<R>) => Promise<T>): Promise<T>;
+    // @internal
     assertNoReplicationEngine(operation: string): void;
     changeEncryption(change: EncryptionChange): Promise<EncryptionStatus>;
     // @internal

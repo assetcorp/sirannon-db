@@ -475,12 +475,11 @@ export interface ReplicationConfig {
 }
 
 // @public
-export class ReplicationEngine extends EventEmitter {
+export class ReplicationEngine extends ReplicationProgress {
+    constructor(database: Database, config: ReplicationConfig);
     constructor(database: Database, writerConn: SQLiteConnection, config: ReplicationConfig, host?: NodeSession);
     // @internal (undocumented)
     readonly ackTimeoutMs: number;
-    // @internal (undocumented)
-    readonly appliedSeqByPeer: Map<string, bigint>;
     // @internal (undocumented)
     readonly batchIntervalMs: number;
     // @internal (undocumented)
@@ -527,14 +526,10 @@ export class ReplicationEngine extends EventEmitter {
         sql: string;
         params?: Params;
     }>, options?: QueryOptions): Promise<ForwardedTransactionResult>;
-    getAppliedSeq(peerId: string): bigint;
     // @internal (undocumented)
     getCurrentPrimaryPeerId(): string | null;
-    getCurrentSeq(): bigint;
     // @internal (undocumented)
     readonly groupStateRefresh: GroupStateRefresh;
-    // @internal (undocumented)
-    highestSourceSeqSeen: bigint;
     // @internal (undocumented)
     readonly history: TermHistory;
     // @internal (undocumented)
@@ -547,10 +542,6 @@ export class ReplicationEngine extends EventEmitter {
     readonly inSync: InSyncState;
     // @internal (undocumented)
     isCoordinatorMode(): boolean;
-    // @internal (undocumented)
-    lastLocalSeq: bigint;
-    // @internal (undocumented)
-    lastSentSeq: bigint;
     // @internal (undocumented)
     liveNodeIds: string[] | null;
     // @internal (undocumented)
@@ -612,6 +603,8 @@ export class ReplicationEngine extends EventEmitter {
     // @internal (undocumented)
     readonly tracker: ChangeTracker | undefined;
     transaction<T>(fn: (tx: Transaction) => Promise<T>, options?: QueryOptions): Promise<T>;
+    // @internal (undocumented)
+    readonly usesDatabaseWriter: boolean;
     // @internal (undocumented)
     verifyPrimaryAuthority(): Promise<ReplicationGroupState>;
     // @internal (undocumented)

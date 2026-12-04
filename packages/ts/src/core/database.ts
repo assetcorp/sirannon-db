@@ -5,6 +5,7 @@ import { readOneRow, readRows, readWireRows } from './database-reads.js'
 import type { DeviceSyncPort } from './database-sync.js'
 import type { SQLiteDriver } from './driver/types.js'
 import { SirannonError } from './errors.js'
+import { executionTimeoutOf } from './execution-deadline.js'
 import type { HookDispose } from './hooks/types.js'
 import { openLiveQuery } from './live/database-live.js'
 import type { LiveQuery, LiveQueryOptions } from './live/types.js'
@@ -209,7 +210,13 @@ export class Database extends DatabaseColumnQueries {
     options?: QueryOptions,
   ): Promise<ExecuteResult[]> {
     this.ensureWritable()
-    if (statements.length === 0) return []
+    if (statements.length === 0) {
+      if (options?.executionTimeoutMs === undefined) return []
+      if (!this.runtime.replicationEngines.writes) {
+        executionTimeoutOf(options, this.runtime.reads.executionTimeouts)
+        return []
+      }
+    }
     return (this.runtime.replicationEngines.writes ?? this.runtime.writes).executeTransaction(statements, options)
   }
 

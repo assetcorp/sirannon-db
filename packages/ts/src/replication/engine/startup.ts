@@ -195,7 +195,7 @@ async function stopEngineSteps(engine: ReplicationEngine): Promise<void> {
     }
   }
 
-  engine.senderLoop.stop()
+  await engine.senderLoop.stop()
   engine.database.holdChangeLogPruning('replication', null)
   if (engine.tracker) {
     engine.tracker.clearPruneBoundary('replication')

@@ -1,4 +1,5 @@
 import type { ConnectionPolicy } from '../connection-settings.js'
+import type { ColumnReadLimits } from '../driver/column-reads.js'
 import { rowCountsOf, withRowCounts } from '../driver/row-counts.js'
 import type {
   BatchSummary,
@@ -45,6 +46,14 @@ type WorkerRequestKinds =
   | { id: number; kind: 'run'; sql: string; params: unknown[]; timeLimitMs?: number }
   | { id: number; kind: 'get'; sql: string; params: unknown[]; timeLimitMs?: number }
   | { id: number; kind: 'all'; sql: string; params: unknown[]; timeLimitMs?: number }
+  | {
+      id: number
+      kind: 'allWithColumns'
+      sql: string
+      limits: ColumnReadLimits
+      params: unknown[]
+      timeLimitMs?: number
+    }
   | { id: number; kind: 'allRaw'; sql: string; params: unknown[]; timeLimitMs?: number }
   | { id: number; kind: 'allCounted'; sql: string; params: unknown[]; timeLimitMs?: number }
   | { id: number; kind: 'getCounted'; sql: string; params: unknown[]; timeLimitMs?: number }
@@ -79,6 +88,7 @@ const KINDS_THAT_CARRY_BEGIN = new Set<WorkerRequestKinds['kind']>([
   'get',
   'all',
   'allRaw',
+  'allWithColumns',
   'allCounted',
   'getCounted',
   'allRawCounted',

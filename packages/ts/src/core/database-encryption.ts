@@ -139,8 +139,21 @@ export class DatabaseEncryption extends DatabaseChangeFeeds {
    * @internal
    */
   withReplicationWriter<T>(operation: (writer: SQLiteConnection) => Promise<T>): Promise<T> {
+    const { writerLock, pool } = this.runtime
+    return writerLock.runWithoutChangeSignal(() => operation(pool.acquireWriter()))
+  }
+
+  /**
+   * Admits one caller through the write gate and supplies the lock that a group of admitted callers can share.
+   * @param operation - The admitted work, which can acquire the writer through its argument.
+   * @returns The value of the operation.
+   * @internal
+   */
+  admitReplicationWrite<T>(
+    operation: (lease: <R>(work: (conn: SQLiteConnection) => Promise<R>) => Promise<R>) => Promise<T>,
+  ): Promise<T> {
     const { writeGate, writerLock, pool } = this.runtime
-    return writeGate.run(() => writerLock.run(() => operation(pool.acquireWriter())))
+    return writeGate.run(() => operation(work => writerLock.run(() => work(pool.acquireWriter()))))
   }
 
   /**

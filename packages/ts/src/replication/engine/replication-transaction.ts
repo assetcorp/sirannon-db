@@ -1,4 +1,5 @@
 import type { SQLiteConnection } from '../../core/driver/types.js'
+import { ExecutionDeadline } from '../../core/execution-deadline.js'
 import { Transaction } from '../../core/transaction.js'
 import type { ExecuteResult, Params } from '../../core/types.js'
 import { ReplicationError } from '../errors.js'
@@ -33,8 +34,10 @@ export class ReplicationTransaction extends Transaction {
   constructor(
     txConn: SQLiteConnection,
     private readonly hooks: ReplicationTransactionHooks,
+    readonly executionDeadline = new ExecutionDeadline(undefined),
   ) {
     super(txConn)
+    this.withDeadline(executionDeadline)
   }
 
   async execute(sql: string, params?: Params): Promise<ExecuteResult> {
@@ -44,9 +47,9 @@ export class ReplicationTransaction extends Transaction {
     return this.hooks.runSchemaChange(planned, statement => super.execute(statement, params))
   }
 
-  nested(conn: SQLiteConnection): ReplicationTransaction {
+  nested(conn: SQLiteConnection, deadline = this.executionDeadline): ReplicationTransaction {
     this.assertOpen()
-    return new ReplicationTransaction(conn, this.hooks)
+    return new ReplicationTransaction(conn, this.hooks, deadline)
   }
 
   async executeBatch(sql: string, paramsBatch: Params[]): Promise<ExecuteResult[]> {

@@ -23,12 +23,12 @@ concurrency:
 jobs:
   changes:
     name: Decide whether this push changes more than a release
-    if: github.event_name == 'push'
+    if: github.event_name != 'workflow_dispatch'
     runs-on: ubuntu-latest
     timeout-minutes: 5
     outputs:
       release_only: ${{ steps.scope.outputs.release_only }}
-      native_cache: ${{ steps.scope.outputs.native_cache }}
+      native_cache: ${{ steps.cache.outputs.allowed }}
 
     steps:
       - name: Checkout
@@ -36,7 +36,12 @@ jobs:
         with:
           fetch-depth: 0
 
+      - name: Check whether pnpm hooks require a source build
+        id: cache
+        uses: ./.github/actions/native-cache-policy
+
       - name: Compare the push with the commit before it
+        if: github.event_name == 'push'
         id: scope
         env:
           BEFORE: ${{ github.event.before }}
@@ -98,19 +103,19 @@ jobs:
         uses: ./.github/actions/native-binary
         with:
           binary: vfs
-          from-source: ${{ github.event_name == 'workflow_dispatch' || (github.event_name == 'push' && needs.changes.outputs.native_cache != 'true') }}
+          from-source: ${{ github.event_name == 'workflow_dispatch' || needs.changes.outputs.native_cache != 'true' }}
 
       - name: Restore or build Sirannon's SQLite for this runner
         uses: ./.github/actions/native-binary
         with:
           binary: sqlite
-          from-source: ${{ github.event_name == 'workflow_dispatch' || (github.event_name == 'push' && needs.changes.outputs.native_cache != 'true') }}
+          from-source: ${{ github.event_name == 'workflow_dispatch' || needs.changes.outputs.native_cache != 'true' }}
 
       - name: Restore or build the SQLCipher that expo-sqlite vendors, for the Expo tests
         uses: ./.github/actions/native-binary
         with:
           binary: expo-sqlcipher
-          from-source: ${{ github.event_name == 'workflow_dispatch' || (github.event_name == 'push' && needs.changes.outputs.native_cache != 'true') }}
+          from-source: ${{ github.event_name == 'workflow_dispatch' || needs.changes.outputs.native_cache != 'true' }}
 
       - name: Lint
         run: pnpm lint
@@ -226,7 +231,7 @@ jobs:
         uses: ./.github/actions/native-binary
         with:
           binary: sqlite
-          from-source: ${{ github.event_name == 'workflow_dispatch' || (github.event_name == 'push' && needs.changes.outputs.native_cache != 'true') }}
+          from-source: ${{ github.event_name == 'workflow_dispatch' || needs.changes.outputs.native_cache != 'true' }}
 
       - name: Replication E2E
         run: pnpm nx run sirannon-ts:test:e2e
@@ -265,7 +270,7 @@ jobs:
         uses: ./.github/actions/native-binary
         with:
           binary: vfs
-          from-source: ${{ github.event_name == 'workflow_dispatch' || (github.event_name == 'push' && needs.changes.outputs.native_cache != 'true') }}
+          from-source: ${{ github.event_name == 'workflow_dispatch' || needs.changes.outputs.native_cache != 'true' }}
 
       - name: Copies larger than 1 GiB
         run: pnpm nx run sirannon-ts:test:large

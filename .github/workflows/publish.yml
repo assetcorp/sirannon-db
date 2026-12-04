@@ -34,7 +34,6 @@ jobs:
     timeout-minutes: 5
     outputs:
       release_only: ${{ steps.scope.outputs.release_only }}
-      native_cache: ${{ steps.scope.outputs.native_cache }}
 
     steps:
       - name: Checkout
@@ -118,7 +117,7 @@ jobs:
       actions: read
     uses: ./.github/workflows/streaming-extension.yml
     with:
-      from-source: ${{ github.event_name == 'workflow_dispatch' || (github.event_name == 'push' && needs.changes.outputs.native_cache != 'true') }}
+      from-source: ${{ github.event_name == 'workflow_dispatch' }}
       reuse-checks-from-run: ${{ needs.release-proof.outputs.vfs_platform_run }}
       binary-bundle: ${{ needs.release-proof.outputs.vfs_bundle }}
 
@@ -131,7 +130,7 @@ jobs:
       actions: read
     uses: ./.github/workflows/sirannon-sqlite.yml
     with:
-      from-source: ${{ github.event_name == 'workflow_dispatch' || (github.event_name == 'push' && needs.changes.outputs.native_cache != 'true') }}
+      from-source: ${{ github.event_name == 'workflow_dispatch' }}
       reuse-checks-from-run: ${{ needs.release-proof.outputs.sqlite_platform_run }}
       binary-bundle: ${{ needs.release-proof.outputs.sqlite_bundle }}
 

@@ -1,6 +1,5 @@
 const { execFileSync } = require('node:child_process')
-const { appendFileSync, existsSync } = require('node:fs')
-const { hasNativeBuildHooks, hookPaths } = require('./native-build-hooks.js')
+const { appendFileSync } = require('node:fs')
 
 const COMMIT = /^[0-9a-f]{40}$/
 const MISSING_COMMIT = /^0{40}$/
@@ -20,6 +19,7 @@ const SHARED_PLATFORM_CHECK_INPUTS = [
   'tsconfig.json',
   '.github/actions/',
   '.github/scripts/ci-scope.js',
+  '.github/scripts/native-build-hooks.js',
   '.github/scripts/native-build-key.mjs',
   '.github/scripts/native-binary-match.js',
   '.github/scripts/proven-suite-runs.js',
@@ -101,8 +101,6 @@ function needsPlatformChecks(binary, base, head) {
 function main() {
   const [mode, binary] = process.argv.slice(2)
   if (mode === '--release-only') {
-    const scripts = require('../../packages/ts/package.json').scripts
-    writeOutput('native_cache', String(!hasNativeBuildHooks(scripts) && !hookPaths.some(path => existsSync(path))))
     let releaseOnly = false
     try {
       releaseOnly = isReleaseOnly(process.env.BEFORE, process.env.AFTER)

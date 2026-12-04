@@ -1,5 +1,7 @@
-import { afterEach, beforeEach, describe, expect, it } from 'vitest'
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
+import { downloadDatabaseSnapshot } from '../../../client/index.js'
 import type { Database } from '../../../core/database.js'
+import { specChecksum, wireRow } from '../../e2e/lib/device-sync-oracle.js'
 import { changeLog, createWorkspace, metaValue, pulled, readRaw, stagedCount, type Workspace } from './harness.js'
 
 const FILES_DDL = 'CREATE TABLE files (id INTEGER PRIMARY KEY, label TEXT, payload BLOB, size INTEGER)'
@@ -21,6 +23,34 @@ async function expectRefusedWhileLoading(db: Database): Promise<void> {
 }
 
 describe('loading a snapshot onto a device', () => {
+  it('accepts a Node snapshot checksum for BLOB rows on a device without Buffer', async () => {
+    const db = await workspace.open('blobs')
+    const bytes = Uint8Array.from({ length: 16_384 }, (_, index) => index % 256)
+    const rows = [0, 1, 2, 3, bytes.length].map((length, id) => ({ id, payload: bytes.subarray(0, length) }))
+    const manifest = {
+      startSeq: '5',
+      epoch: 'a'.repeat(32),
+      tables: [{ name: 'files', rowCount: rows.length }],
+      schema: [FILES_DDL],
+      migrations: [],
+    }
+    const page = { rows: rows.map(wireRow), checksum: specChecksum(rows), done: true, nextKey: null }
+    vi.stubGlobal('fetch', async (url: string) => ({
+      ok: true,
+      json: async () => (url.endsWith('/snapshot/page') ? page : manifest),
+    }))
+    vi.stubGlobal('Buffer', undefined)
+    try {
+      await downloadDatabaseSnapshot(db.deviceSync(), { url: 'https://snapshot.test', databaseId: 'blobs' })
+    } finally {
+      vi.unstubAllGlobals()
+    }
+
+    expect(await db.query('SELECT id, hex(payload) AS hex FROM files ORDER BY id')).toEqual(
+      rows.map(({ id, payload }) => ({ id, hex: Buffer.from(payload).toString('hex').toUpperCase() })),
+    )
+  })
+
   it('replaces the tables without writing to the change log, refuses use meanwhile, and captures writes again after', async () => {
     const db = await workspace.open('replaced')
     const file = workspace.path('replaced')

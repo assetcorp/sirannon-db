@@ -28,9 +28,9 @@ An implementation provides a base error type carrying a `code` string. When an e
 | `DATABASE_OPEN_FAILED` | A database could not be opened. |
 | `READ_ONLY` | A write was attempted on a read-only database. |
 | `INVALID_SIZE_LIMIT` | A caller set `maxSizeBytes` to a value other than an integer from 1 to 2^53 - 1. |
-| `DATABASE_SIZE_LIMIT` | A statement needed a page beyond `maxSizeBytes`, so its write, or the whole transaction that held it, committed nothing, or a writable open found that the limit cannot hold one page of an empty file. |
-| `DATABASE_OVERSIZED` | A writable connection found the file larger than `maxSizeBytes`; at open, the database opens read-only in its place. |
-| `INVALID_CONNECTION_SETTINGS` | `connectionSettings` is not an object, holds a field beyond `secureDelete`, `cacheSizeKiB`, and `busyTimeoutMs`, holds a value outside the range of its field, or SQLite held a different value after Sirannon applied it. |
+| `DATABASE_SIZE_LIMIT` | A write would have taken the file past `maxSizeBytes`, so the implementation committed none of it, or the limit is smaller than one page of an empty file. |
+| `DATABASE_OVERSIZED` | The file was larger than `maxSizeBytes` when a writable connection opened it. |
+| `INVALID_CONNECTION_SETTINGS` | `connectionSettings` failed validation, or SQLite returned a different value after the implementation applied a setting. |
 | `QUERY_ERROR` | SQLite failed to prepare or execute a statement. |
 | `INVALID_READ_LIMIT` | A caller passed `queryWithColumns` a `maxRows` or `maxBytes` other than an integer from 0 to 2^53 - 1. |
 | `COLUMN_DETAILS_UNSUPPORTED` | A caller called `queryWithColumns` on a driver that reports no column details, or set a limit on a driver that steps through rows only by column name, for a result whose column names repeat. |

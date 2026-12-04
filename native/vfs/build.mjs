@@ -50,7 +50,7 @@ function sourceFiles() {
 function commandFor(target, outputPath) {
   const positionIndependent = target.zigTriple?.includes('windows') ? [] : ['-fPIC']
   const shared = [
-    '-O2',
+    '-Os',
     '-shared',
     ...positionIndependent,
     '-I',

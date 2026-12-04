@@ -120,7 +120,7 @@ function compileObjects(engine, target, inputs, workDirectory, sqliteDirectory) 
   run(c.command, [
     ...c.args,
     '-c',
-    '-O3',
+    '-Os',
     ...linkTimeOptimisation(target),
     '-std=c99',
     '-w',

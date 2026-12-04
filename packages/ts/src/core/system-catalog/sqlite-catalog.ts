@@ -84,7 +84,11 @@ export interface TableColumnRow extends TableInfoRow {
  * @internal
  */
 export async function tableColumnsWithGenerated(conn: SQLiteConnection, table: string): Promise<TableColumnRow[]> {
-  const stmt = await trustedStatement(conn, 'SELECT * FROM pragma_table_xinfo(?) ORDER BY cid')
+  const stmt = await trustedStatement(
+    conn,
+    `SELECT name AS name, type AS type, pk AS pk, dflt_value AS dflt_value, hidden AS hidden
+     FROM pragma_table_xinfo(?) ORDER BY cid`,
+  )
   return ((await stmt.all(table)) as TableColumnRow[]).map(row => ({ ...row, hidden: Number(row.hidden) }))
 }
 
@@ -135,7 +139,7 @@ export async function tablePkColumns(conn: SQLiteConnection, table: string): Pro
  * @internal
  */
 export async function selectTableSql(conn: SQLiteConnection, table: string): Promise<string | null> {
-  const stmt = await trustedStatement(conn, "SELECT sql FROM sqlite_master WHERE type = 'table' AND name = ?")
+  const stmt = await trustedStatement(conn, "SELECT sql AS sql FROM sqlite_master WHERE type = 'table' AND name = ?")
   const row = (await stmt.get(table)) as { sql?: string | null } | undefined
   return row?.sql ?? null
 }
@@ -148,7 +152,7 @@ export async function selectTableSql(conn: SQLiteConnection, table: string): Pro
  * @returns The stored statement, or `null` when no trigger has that name.
  */
 export async function selectTriggerSql(conn: SQLiteConnection, trigger: string): Promise<string | null> {
-  const stmt = await trustedStatement(conn, "SELECT sql FROM sqlite_master WHERE type = 'trigger' AND name = ?")
+  const stmt = await trustedStatement(conn, "SELECT sql AS sql FROM sqlite_master WHERE type = 'trigger' AND name = ?")
   const row = (await stmt.get(trigger)) as { sql?: string | null } | undefined
   return row?.sql ?? null
 }
@@ -170,7 +174,7 @@ export async function selectCapturedTableNames(
 ): Promise<string[]> {
   const stmt = await trustedStatement(
     conn,
-    "SELECT tbl_name, sql FROM sqlite_master WHERE type = 'trigger' AND name = ? || tbl_name || '_insert'",
+    "SELECT tbl_name AS tbl_name, sql AS sql FROM sqlite_master WHERE type = 'trigger' AND name = ? || tbl_name || '_insert'",
   )
   const rows = (await stmt.all(triggerPrefix)) as Array<{ tbl_name: string; sql: string | null }>
   return rows.filter(row => row.sql !== null && insertsInto(row.sql, changesTable)).map(row => row.tbl_name)
@@ -322,7 +326,7 @@ export interface IndexListRow {
  * @internal
  */
 export async function selectIndexSql(conn: SQLiteConnection, index: string): Promise<string | null> {
-  const stmt = await trustedStatement(conn, "SELECT sql FROM sqlite_master WHERE type = 'index' AND name = ?")
+  const stmt = await trustedStatement(conn, "SELECT sql AS sql FROM sqlite_master WHERE type = 'index' AND name = ?")
   const row = (await stmt.get(index)) as { sql?: string | null } | undefined
   return row?.sql ?? null
 }
@@ -338,7 +342,8 @@ export async function selectIndexSql(conn: SQLiteConnection, index: string): Pro
 export async function tableIndexList(conn: SQLiteConnection, table: string): Promise<IndexListRow[]> {
   const stmt = await trustedStatement(
     conn,
-    'SELECT name, "unique", origin, partial FROM pragma_index_list(?) ORDER BY seq',
+    `SELECT name AS name, "unique" AS "unique", origin AS origin, partial AS partial
+     FROM pragma_index_list(?) ORDER BY seq`,
   )
   const rows = (await stmt.all(table)) as Array<{
     name: string
@@ -375,7 +380,10 @@ export interface IndexColumnRow {
  * @internal
  */
 export async function indexColumns(conn: SQLiteConnection, index: string): Promise<IndexColumnRow[]> {
-  const stmt = await trustedStatement(conn, 'SELECT cid, name, coll, "key" FROM pragma_index_xinfo(?) ORDER BY seqno')
+  const stmt = await trustedStatement(
+    conn,
+    'SELECT cid AS cid, name AS name, coll AS coll, "key" AS "key" FROM pragma_index_xinfo(?) ORDER BY seqno',
+  )
   const rows = (await stmt.all(index)) as Array<{
     cid: number | bigint
     name: string | null

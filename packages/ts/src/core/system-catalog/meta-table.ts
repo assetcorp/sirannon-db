@@ -1,5 +1,6 @@
 import type { SQLiteConnection } from '../driver/types.js'
 import { META_TABLE } from '../internal-tables.js'
+import { trustedStatement } from '../prepared-statements.js'
 
 /**
  * Creates the key and value table that holds Sirannon's settings for a database, where the table is missing.
@@ -104,6 +105,6 @@ export function upsertMetaValueAndMaxChangeSeqSql(changesTable: string): string 
  * @internal
  */
 export async function upsertMetaValue(conn: SQLiteConnection, key: string, value: string): Promise<void> {
-  const stmt = await conn.prepare(UPSERT_META_VALUE_SQL)
+  const stmt = await trustedStatement(conn, UPSERT_META_VALUE_SQL)
   await stmt.run(key, value)
 }

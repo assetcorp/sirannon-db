@@ -14,7 +14,7 @@ const RESERVED_NAME_PATTERNS = ['\\_sirannon%', 'sqlite\\_%'] as const
 export async function selectOrdinaryTableName(conn: SQLiteConnection, table: string): Promise<string | null> {
   const stmt = await trustedStatement(
     conn,
-    `SELECT name FROM sqlite_master
+    `SELECT name AS name FROM sqlite_master
      WHERE type = 'table' AND name = ? COLLATE NOCASE AND sql NOT LIKE 'CREATE VIRTUAL TABLE%'`,
   )
   const row = (await stmt.get(table)) as { name?: unknown } | undefined
@@ -64,7 +64,7 @@ async function selectUserRoutines(
 ): Promise<SchemaRoutineRow[]> {
   const stmt = await trustedStatement(
     conn,
-    `SELECT type, name, tbl_name, sql FROM main.sqlite_schema
+    `SELECT type AS type, name AS name, tbl_name AS tbl_name, sql AS sql FROM main.sqlite_schema
      WHERE ${typeFilter} AND sql IS NOT NULL
        AND name NOT LIKE ? ESCAPE '\\' AND name NOT LIKE ? ESCAPE '\\'
        AND tbl_name NOT LIKE ? ESCAPE '\\' AND tbl_name NOT LIKE ? ESCAPE '\\'

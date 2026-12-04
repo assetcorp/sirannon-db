@@ -262,7 +262,7 @@ export async function selectMinChangedAt(conn: SQLiteConnection, tableName: stri
  * @internal
  */
 export async function selectMaxChangeSeq(conn: SQLiteConnection, tableName: string = CHANGES_TABLE): Promise<bigint> {
-  const stmt = await conn.prepare(`SELECT COALESCE(MAX(seq), 0) AS seq FROM "${tableName}"`)
+  const stmt = await trustedStatement(conn, `SELECT COALESCE(MAX(seq), 0) AS seq FROM "${tableName}"`)
   const row = (await stmt.get()) as { seq?: unknown } | undefined
   return seqFromColumn(row?.seq)
 }

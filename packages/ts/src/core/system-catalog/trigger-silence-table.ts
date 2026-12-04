@@ -1,5 +1,6 @@
 import type { SQLiteConnection } from '../driver/types.js'
 import { TRIGGER_SILENCE_TABLE } from '../internal-tables.js'
+import { trustedStatement } from '../prepared-statements.js'
 
 const SILENCED_ROW = 1
 
@@ -25,7 +26,7 @@ export async function ensureTriggerSilenceTable(conn: SQLiteConnection): Promise
  * @internal
  */
 export async function insertTriggerSilence(conn: SQLiteConnection): Promise<boolean> {
-  const stmt = await conn.prepare(`INSERT OR IGNORE INTO "${TRIGGER_SILENCE_TABLE}" (silenced) VALUES (?)`)
+  const stmt = await trustedStatement(conn, `INSERT OR IGNORE INTO "${TRIGGER_SILENCE_TABLE}" (silenced) VALUES (?)`)
   const result = await stmt.run(SILENCED_ROW)
   return result.changes > 0
 }
@@ -38,6 +39,6 @@ export async function insertTriggerSilence(conn: SQLiteConnection): Promise<bool
  * @internal
  */
 export async function deleteTriggerSilence(conn: SQLiteConnection): Promise<void> {
-  const stmt = await conn.prepare(`DELETE FROM "${TRIGGER_SILENCE_TABLE}" WHERE silenced = ?`)
+  const stmt = await trustedStatement(conn, `DELETE FROM "${TRIGGER_SILENCE_TABLE}" WHERE silenced = ?`)
   await stmt.run(SILENCED_ROW)
 }

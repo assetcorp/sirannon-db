@@ -16,12 +16,12 @@ concurrency:
 
 jobs:
   changes:
-    name: Decide whether this push changes more than a release
-    if: github.event_name == 'push'
+    name: Decide which checks to run
+    if: github.event_name != 'workflow_dispatch'
     runs-on: ubuntu-latest
     timeout-minutes: 5
     outputs:
-      release_only: ${{ steps.scope.outputs.release_only }}
+      skip_full_suites: ${{ steps.scope.outputs.release_only == 'true' || steps.pr.outputs.full_suites == 'false' }}
 
     steps:
       - name: Checkout
@@ -30,16 +30,26 @@ jobs:
           fetch-depth: 0
 
       - name: Compare the push with the commit before it
+        if: github.event_name == 'push'
         id: scope
         env:
           BEFORE: ${{ github.event.before }}
           AFTER: ${{ github.sha }}
         run: node .github/scripts/ci-scope.js --release-only
 
+      - name: Select checks for the changed files
+        if: github.event_name == 'pull_request'
+        id: pr
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          BASE: ${{ github.event.pull_request.base.sha }}
+          HEAD: ${{ github.event.pull_request.head.sha }}
+        run: node .github/scripts/ci-scope.js --pr-suites
+
   failover:
     name: Coordinator failover (Node 24), part ${{ matrix.part }} of 2
     needs: changes
-    if: ${{ !cancelled() && needs.changes.outputs.release_only != 'true' }}
+    if: ${{ !cancelled() && needs.changes.outputs.skip_full_suites != 'true' }}
     runs-on: ubuntu-latest
     timeout-minutes: 45
     strategy:

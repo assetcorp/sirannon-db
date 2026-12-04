@@ -29,7 +29,9 @@
   "devDependencies": {
     "@biomejs/biome": "2.4.4",
     "@nx/js": "24.0.7",
+    "npm": "11.19.1",
     "nx": "24.0.7",
+    "semver": "7.8.6",
     "yaml": "2.9.1"
   }
 }

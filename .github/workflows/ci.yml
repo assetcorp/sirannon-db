@@ -22,12 +22,13 @@ concurrency:
 
 jobs:
   changes:
-    name: Decide whether this push changes more than a release
+    name: Decide which checks to run
     if: github.event_name != 'workflow_dispatch'
     runs-on: ubuntu-latest
     timeout-minutes: 5
     outputs:
-      release_only: ${{ steps.scope.outputs.release_only }}
+      skip_node_suites: ${{ steps.scope.outputs.release_only == 'true' || steps.pr.outputs.node_suites == 'false' }}
+      skip_full_suites: ${{ steps.scope.outputs.release_only == 'true' || steps.pr.outputs.full_suites == 'false' }}
       native_cache: ${{ steps.cache.outputs.allowed }}
 
     steps:
@@ -35,10 +36,6 @@ jobs:
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           fetch-depth: 0
-
-      - name: Check whether pnpm hooks require a source build
-        id: cache
-        uses: ./.github/actions/native-cache-policy
 
       - name: Compare the push with the commit before it
         if: github.event_name == 'push'
@@ -48,40 +45,47 @@ jobs:
           AFTER: ${{ github.sha }}
         run: node .github/scripts/ci-scope.js --release-only
 
-  ci:
-    name: Node ${{ matrix.node-major }}
+      - name: Select checks for the changed files
+        if: github.event_name == 'pull_request'
+        id: pr
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          BASE: ${{ github.event.pull_request.base.sha }}
+          HEAD: ${{ github.event.pull_request.head.sha }}
+        run: node .github/scripts/ci-scope.js --pr-suites
+
+      - name: Check whether pnpm hooks require a source build
+        if: steps.pr.outputs.node_suites != 'false'
+        id: cache
+        uses: ./.github/actions/native-cache-policy
+
+  ci-22:
+    name: Node 22
     needs: changes
-    if: ${{ !cancelled() && needs.changes.outputs.release_only != 'true' && (!inputs.suites || contains(format(',{0},', inputs.suites), ',ci-node,')) }}
+    if: &run-node ${{ !cancelled() && needs.changes.outputs.skip_node_suites != 'true' && (!inputs.suites || contains(format(',{0},', inputs.suites), ',ci-node,')) }}
     runs-on: ubuntu-latest
     timeout-minutes: 30
-    strategy:
-      fail-fast: false
-      matrix:
-        include:
-          - node-major: 22
-            node-version: 22.20.0
-            python-version: '3.11'
-          - node-major: 24
-            node-version: 24
-            python-version: '3.14'
+    env:
+      NODE_VERSION: '22.20.0'
+      PYTHON_VERSION: '3.11'
 
-    steps:
+    steps: &node-steps
       - name: Checkout
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
       - name: Setup pnpm
         uses: pnpm/action-setup@73e46992e05b19abd31f2f3c20e0e7370d762115 # v6.1.1
 
-      - name: Setup Node.js ${{ matrix.node-version }}
+      - name: Setup Node.js ${{ env.NODE_VERSION }}
         uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
         with:
-          node-version: ${{ matrix.node-version }}
+          node-version: ${{ env.NODE_VERSION }}
           cache: pnpm
 
-      - name: Setup Python ${{ matrix.python-version }} for the Python client
+      - name: Setup Python ${{ env.PYTHON_VERSION }} for the Python client
         uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0
         with:
-          python-version: ${{ matrix.python-version }}
+          python-version: ${{ env.PYTHON_VERSION }}
 
       - name: Setup Go for the Go client
         uses: actions/setup-go@b7ad1dad31e06c5925ef5d2fc7ad053ef454303e
@@ -158,10 +162,21 @@ jobs:
           SIRANNON_REQUIRE_SIRANNON_SQLITE: '1'
           SIRANNON_REQUIRE_EXPO_SQLCIPHER: '1'
 
+  ci-24:
+    name: Node 24
+    needs: changes
+    if: *run-node
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    env:
+      NODE_VERSION: '24'
+      PYTHON_VERSION: '3.14'
+    steps: *node-steps
+
   benchmarks-writeup:
     name: Benchmarks writeup drift
     needs: changes
-    if: ${{ !cancelled() && needs.changes.outputs.release_only != 'true' && (!inputs.suites || contains(format(',{0},', inputs.suites), ',ci-benchmarks,')) }}
+    if: ${{ !cancelled() && needs.changes.outputs.skip_full_suites != 'true' && (!inputs.suites || contains(format(',{0},', inputs.suites), ',ci-benchmarks,')) }}
     runs-on: ubuntu-latest
     timeout-minutes: 10
 
@@ -175,7 +190,7 @@ jobs:
   benchmarks-harness:
     name: Benchmarks harness tests
     needs: changes
-    if: ${{ !cancelled() && needs.changes.outputs.release_only != 'true' && (!inputs.suites || contains(format(',{0},', inputs.suites), ',ci-benchmarks,')) }}
+    if: ${{ !cancelled() && needs.changes.outputs.skip_full_suites != 'true' && (!inputs.suites || contains(format(',{0},', inputs.suites), ',ci-benchmarks,')) }}
     runs-on: ubuntu-latest
     timeout-minutes: 10
 
@@ -191,32 +206,26 @@ jobs:
         working-directory: benchmarks/server
         run: python3 -m pytest -q
 
-  e2e:
-    name: Replication E2E (Node ${{ matrix.node-major }})
+  e2e-22:
+    name: Replication E2E (Node 22)
     needs: changes
-    if: ${{ !cancelled() && needs.changes.outputs.release_only != 'true' && (!inputs.suites || contains(format(',{0},', inputs.suites), ',ci-e2e,')) }}
+    if: &run-e2e ${{ !cancelled() && needs.changes.outputs.skip_node_suites != 'true' && (!inputs.suites || contains(format(',{0},', inputs.suites), ',ci-e2e,')) }}
     runs-on: ubuntu-latest
     timeout-minutes: 30
-    strategy:
-      fail-fast: false
-      matrix:
-        include:
-          - node-major: 22
-            node-version: 22.20.0
-          - node-major: 24
-            node-version: 24
+    env:
+      NODE_VERSION: '22.20.0'
 
-    steps:
+    steps: &e2e-steps
       - name: Checkout
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
       - name: Setup pnpm
         uses: pnpm/action-setup@73e46992e05b19abd31f2f3c20e0e7370d762115 # v6.1.1
 
-      - name: Setup Node.js ${{ matrix.node-version }}
+      - name: Setup Node.js ${{ env.NODE_VERSION }}
         uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
         with:
-          node-version: ${{ matrix.node-version }}
+          node-version: ${{ env.NODE_VERSION }}
           cache: pnpm
 
       - name: Install dependencies
@@ -238,10 +247,20 @@ jobs:
         env:
           SIRANNON_REQUIRE_SIRANNON_SQLITE: '1'
 
+  e2e-24:
+    name: Replication E2E (Node 24)
+    needs: changes
+    if: *run-e2e
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    env:
+      NODE_VERSION: '24'
+    steps: *e2e-steps
+
   large-backups:
     name: Backups past the pending byte page
     needs: changes
-    if: ${{ !cancelled() && needs.changes.outputs.release_only != 'true' && (!inputs.suites || contains(format(',{0},', inputs.suites), ',ci-large-backups,')) }}
+    if: ${{ !cancelled() && needs.changes.outputs.skip_full_suites != 'true' && (!inputs.suites || contains(format(',{0},', inputs.suites), ',ci-large-backups,')) }}
     runs-on: ubuntu-latest
     timeout-minutes: 30
 

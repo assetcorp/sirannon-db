@@ -39,11 +39,7 @@ jobs:
       - name: Checkout
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
-          fetch-depth: ${{ github.event_name == 'pull_request' && 0 || 1 }}
-
-      - name: Check whether pnpm hooks require a source build
-        id: cache
-        uses: ./.github/actions/native-cache-policy
+          fetch-depth: ${{ github.event_name == 'pull_request' && '0' || '1' }}
 
       - name: Compare the change with the paths that the streamed backup checks read
         id: scope
@@ -52,6 +48,11 @@ jobs:
           BASE: ${{ github.event.pull_request.base.sha }}
           HEAD: ${{ github.event.pull_request.head.sha }}
         run: node .github/scripts/ci-scope.js --platform-checks vfs
+
+      - name: Check whether pnpm hooks require a source build
+        if: steps.scope.outputs.run != 'false'
+        id: cache
+        uses: ./.github/actions/native-cache-policy
 
   build:
     name: Build ${{ matrix.target }}

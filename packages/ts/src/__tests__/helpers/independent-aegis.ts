@@ -1,7 +1,10 @@
+import { execFileSync } from 'node:child_process'
 import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import { createRequire } from 'node:module'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
+import { fileURLToPath } from 'node:url'
+import { deserialize } from 'node:v8'
 import type StockDatabase from 'better-sqlite3'
 import sodium from 'libsodium-wrappers'
 
@@ -140,14 +143,7 @@ export function readWithIndependentAegis<T>(path: string, key: Uint8Array | null
 }
 
 export function readWithMultipleCiphersAegis<T>(path: string, key: Uint8Array, sql: string): T[] {
-  const Reader = require('better-sqlite3-multiple-ciphers') as typeof StockDatabase
-  const db = new Reader(path, { readonly: true })
-  try {
-    db.pragma("cipher = 'aegis'")
-    db.pragma("algorithm = 'aegis-256'")
-    db.pragma(`key = "x'${Buffer.from(key).toString('hex')}'"`)
-    return db.prepare(sql).all() as T[]
-  } finally {
-    db.close()
-  }
+  const reader = fileURLToPath(new URL('./multiple-ciphers-reader.mjs', import.meta.url))
+  const rows = execFileSync(process.execPath, [reader, path, sql], { input: key })
+  return deserialize(rows) as T[]
 }

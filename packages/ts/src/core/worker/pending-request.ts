@@ -83,6 +83,43 @@ export function withinWorkerDeadline<T>(
 }
 
 /**
+ * Shares one worker close across callers. After a deadline, the next caller can wait again for the same close.
+ *
+ * @param drained - Settles once the worker releases its channel.
+ * @param timeoutMs - How long to wait, in milliseconds, or zero to wait until the worker finishes.
+ * @param expired - Settles outstanding write reports when a wait expires.
+ * @returns A function that waits for the close.
+ * @internal
+ */
+export function waitForWorkerClose(
+  drained: Promise<void>,
+  timeoutMs: number,
+  expired: () => void,
+): () => Promise<void> {
+  if (timeoutMs === 0) return () => drained
+  let result: Promise<void> | undefined
+  let notify: ((outcome: Promise<void>) => void) | undefined
+  const finish = () => {
+    result = drained
+    notify?.(drained)
+    notify = undefined
+  }
+  void drained.then(finish, finish)
+  return () => {
+    if (result) return result
+    const waiting = new Promise<void>(resolve => {
+      notify = resolve
+    })
+    result = withinWorkerDeadline(waiting, timeoutMs, 'close', () => {
+      result = undefined
+      notify = undefined
+      expired()
+    })
+    return result
+  }
+}
+
+/**
  * Returns the error that the host gives a caller when the writer worker sends no reply within the deadline.
  *
  * @param waitedMs - How long the host waited, in milliseconds.

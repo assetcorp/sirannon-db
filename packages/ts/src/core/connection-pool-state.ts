@@ -79,13 +79,32 @@ export async function closeConnections(connections: readonly (SQLiteConnection |
 }
 
 /**
- * Returns a promise that settles once both closes settle, so that a pool can wait for every idle close under way.
+ * Waits for an idle writer to close before its pool replaces it. A worker that exited has released its connection.
  *
- * @param previous - The close already under way, or `null`.
- * @param next - The close that starts now.
- * @returns The promise of both.
+ * @param writer - The connection that the pool is retiring.
+ * @returns A promise that resolves when the connection has closed or its worker has exited.
  * @internal
  */
-export function bothClosed(previous: Promise<void> | null, next: Promise<void>): Promise<void> {
-  return Promise.all([previous, next]).then(() => undefined)
+export async function finishIdleWriterClose(writer: SQLiteConnection): Promise<void> {
+  try {
+    await writer.close()
+  } catch (error) {
+    if (!(error instanceof SirannonError && error.code === 'WRITER_WORKER_EXIT')) throw error
+  }
+}
+
+/**
+ * Tracks the idle connections that a pool is closing.
+ * @internal
+ */
+export class IdleConnectionCloses {
+  pending: Promise<void> | null = null
+
+  track(closing: Promise<void>): void {
+    const tracked = Promise.all([this.pending, closing]).then(() => undefined)
+    this.pending = tracked
+    void tracked.finally(() => {
+      if (this.pending === tracked) this.pending = null
+    })
+  }
 }

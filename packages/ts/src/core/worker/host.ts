@@ -13,6 +13,7 @@ import {
   failedReplyError,
   type PendingRequest,
   unresponsiveError,
+  waitForWorkerClose,
   withinWorkerDeadline,
 } from './pending-request.js'
 import {
@@ -48,7 +49,7 @@ export class WriterWorker {
   private ready: Promise<void> = Promise.resolve()
   private starting = true
   private closed = false
-  private closing?: Promise<void>
+  private waitForClose?: () => Promise<void>
   private fatal: Error | null = null
   private transactionOpen = false
   private beginPending = false
@@ -361,11 +362,12 @@ export class WriterWorker {
   }
 
   close(): Promise<void> {
-    this.closing ??= withinWorkerDeadline(this.closeChannel(), this.timeoutMs, 'close', () => {
+    this.worker?.ref()
+    this.waitForClose ??= waitForWorkerClose(this.closeChannel(), this.timeoutMs, () => {
       this.late.abandonAll()
       this.worker?.unref()
     })
-    return this.closing
+    return this.waitForClose()
   }
 
   private async closeChannel(): Promise<void> {

@@ -82,6 +82,10 @@ await engine.start()
 
 The engine records and applies changes through the writer connection. `snapshotConnectionFactory` opens a read-only connection, so a joining node can copy a consistent snapshot while the primary keeps accepting writes.
 
+To keep reads responsive during a disk flush, open the database with `writerWorker: true` and pass the database and replication settings to `new ReplicationEngine(db, config)`. The engine then uses the database's writer worker. Use `await db.watch('orders')` to capture changes to the orders table.
+
+A commit wakes the sender. The sender also checks for missed changes and expired acknowledgements every `batchIntervalMs`. Concurrent inserts, updates, deletes, and replacements can share a disk flush. Each caller waits for its requested write concern. A write with an execution time limit commits separately on the primary.
+
 ## Point a replica at the primary
 
 The replica opens a separate file and dials the primary at the address in `transportConfig.endpoints`. In static mode, a replica opens no listening port, so its transport takes only the certificate paths. During first sync, the replica calls `watch` on each table that it copies, so `replica.ts` needs no `watch` call:

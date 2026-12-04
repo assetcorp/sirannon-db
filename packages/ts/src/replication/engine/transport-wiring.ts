@@ -34,7 +34,6 @@ async function reportAppliedPosition(engine: ReplicationEngine, peer: NodeInfo, 
 }
 
 function persistAckProgress(engine: ReplicationEngine, nodeId: string, ackedSeq: bigint, credited = true): void {
-  engine.senderLoop.noteAck()
   engine.log
     .setLastAppliedSeq(nodeId, ackedSeq)
     .then(() => (credited ? handleCoordinatorAckProgress(engine, nodeId, ackedSeq) : undefined))
@@ -158,8 +157,10 @@ export function wireTransportHandlers(engine: ReplicationEngine): void {
         })
         return
       }
+      const pending = engine.peerTracker.getPeerState(fromPeerId)?.pendingBatches ?? 0
       if (isPositionReport(ack)) engine.peerTracker.resumeFrom(ack.nodeId, ack.ackedSeq)
       engine.peerTracker.onAckReceived(ack.nodeId, ack.ackedSeq)
+      engine.senderLoop.noteAck(fromPeerId, isPositionReport(ack) ? 0 : pending)
       persistAckProgress(engine, ack.nodeId, ack.ackedSeq)
       return
     }
@@ -177,9 +178,11 @@ export function wireTransportHandlers(engine: ReplicationEngine): void {
           )
             return
         }
+        const pending = engine.peerTracker.getPeerState(fromPeerId)?.pendingBatches ?? 0
         if (isPositionReport(ack)) engine.peerTracker.resumeFrom(ack.nodeId, ack.ackedSeq)
         const credited = creditsAcknowledgement(engine, ack)
         engine.peerTracker.onAckReceived(ack.nodeId, ack.ackedSeq, credited, ack.batchId)
+        engine.senderLoop.noteAck(fromPeerId, isPositionReport(ack) ? 0 : pending)
         persistAckProgress(engine, ack.nodeId, ack.ackedSeq, credited)
       })
       .catch((err: unknown) => {

@@ -2,29 +2,61 @@ import { AsyncLocalStorage } from 'node:async_hooks'
 import type { Database } from '../../core/database.js'
 import type { SQLiteConnection, SQLiteStatement } from '../../core/driver/types.js'
 import { WriterLock } from '../../core/writer-lock.js'
-import { runInSavepoint } from '../../core/writer-transaction.js'
+import { runInSavepoint, runWriterTransaction } from '../../core/writer-transaction.js'
+import { ReplicationGroupCommitter } from './group-commit.js'
 
 type WithConnection = <T>(work: (conn: SQLiteConnection) => Promise<T>) => Promise<T>
+type Admission = <T>(work: (lease: WithConnection) => Promise<T>) => Promise<T>
+const groups = new WeakMap<
+  SQLiteConnection,
+  <T>(size: number, work: (tx: SQLiteConnection) => Promise<T>) => Promise<T>
+>()
+
+/**
+ * Commits a caller's statements with the other writes waiting for this writer.
+ * @param conn - The replication writer.
+ * @param size - The number of statements from this caller.
+ * @param work - The statements and their replication bookkeeping.
+ * @returns The value of the committed write.
+ * @internal
+ */
+export function commitReplicatedWrite<T>(
+  conn: SQLiteConnection,
+  size: number,
+  work: (tx: SQLiteConnection) => Promise<T>,
+): Promise<T> {
+  const submit = groups.get(conn)
+  return submit ? submit(size, work) : runWriterTransaction(conn, work)
+}
 
 export function pooledWriter(db: Database): SQLiteConnection {
-  return leasedWriter(work => db.withReplicationWriter(work))
+  return leasedWriter(work => db.admitReplicationWrite(work))
 }
 
 export function privateWriter(conn: SQLiteConnection): SQLiteConnection {
   const lock = new WriterLock()
   return leasedWriter(
-    work => lock.runWithoutChangeSignal(() => work(conn)),
+    work => work(op => lock.runWithoutChangeSignal(() => op(conn))),
     () => conn.close(),
   )
 }
 
-function leasedWriter(withConnection: WithConnection, close: () => Promise<void> = async () => {}): SQLiteConnection {
+function leasedWriter(admit: Admission, close: () => Promise<void> = async () => {}): SQLiteConnection {
   const context = new AsyncLocalStorage<{ conn: SQLiteConnection; active: boolean }>()
+  async function scoped<T>(conn: SQLiteConnection, fn: (conn: SQLiteConnection) => Promise<T>): Promise<T> {
+    const scope = { conn, active: true }
+    try {
+      return await context.run(scope, fn, conn)
+    } finally {
+      scope.active = false
+    }
+  }
+  let group: ReplicationGroupCommitter | undefined
   function borrow<T>(op: (conn: SQLiteConnection) => Promise<T>): Promise<T> {
     const held = context.getStore()
-    return held?.active ? op(held.conn) : withConnection(op)
+    return held?.active ? op(held.conn) : admit(lease => lease(op))
   }
-  return {
+  const writer: SQLiteConnection = {
     exec: sql => borrow(conn => conn.exec(sql)),
     prepare: async sql => {
       const cache = new WeakMap<SQLiteConnection, Promise<SQLiteStatement>>()
@@ -47,19 +79,18 @@ function leasedWriter(withConnection: WithConnection, close: () => Promise<void>
     transaction: fn => {
       const held = context.getStore()
       if (held?.active) return runInSavepoint(held.conn, fn)
-      return borrow(conn =>
-        conn.transaction(tx => {
-          const scope = { conn: tx, active: true }
-          return context.run(scope, async () => {
-            try {
-              return await fn(tx)
-            } finally {
-              scope.active = false
-            }
-          })
-        }),
-      )
+      group?.seal()
+      return borrow(conn => conn.transaction(tx => scoped(tx, fn)))
     },
     close,
   }
+  groups.set(writer, (size, work) =>
+    admit(lease => {
+      group ??= new ReplicationGroupCommitter(run =>
+        lease(conn => run(fn => runWriterTransaction(conn, tx => scoped(tx, fn)))),
+      )
+      return group.submit(size, work)
+    }),
+  )
+  return writer
 }

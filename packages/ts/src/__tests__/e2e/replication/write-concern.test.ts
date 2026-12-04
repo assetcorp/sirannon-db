@@ -54,6 +54,51 @@ function connectedReplicas(primary: ManagedNode): number {
 }
 
 describe('the write concern of a primary with three replicas', () => {
+  it('acknowledges concurrent writes before the fallback tick and rolls back only the failed caller', async () => {
+    const primary = await handle.scene.primary(PRIMARY, {
+      schema: [ORDERS_SCHEMA],
+      watch: ['orders'],
+      config: { batchIntervalMs: HELD_MS },
+    })
+    const replica = await handle.scene.replica(REPLICA, { port: primary.port })
+    await ready(replica)
+    const options = { writeConcern: { level: 'majority' as const, timeoutMs: LONG_TIMEOUT_MS } }
+    const outcomes = await Promise.allSettled([
+      primary.engine.execute(INSERT_ORDER, [1, 'accepted', 10], options),
+      primary.engine.executeTransaction(
+        [
+          { sql: INSERT_ORDER, params: [2, 'cancelled', 20] },
+          { sql: 'INSERT OR ROLLBACK INTO orders VALUES (?, ?, ?)', params: [1, 'duplicate', 30] },
+        ],
+        options,
+      ),
+      primary.engine.executeBatch(
+        INSERT_ORDER,
+        [
+          [3, 'accepted', 40],
+          [4, 'accepted', 50],
+        ],
+        options,
+      ),
+    ])
+    expect(outcomes).toMatchObject([
+      { status: 'fulfilled', value: { changes: 1, lastInsertRowId: 1 } },
+      { status: 'rejected', reason: { code: 'QUERY_ERROR' } },
+      {
+        status: 'fulfilled',
+        value: [
+          { changes: 1, lastInsertRowId: 3 },
+          { changes: 1, lastInsertRowId: 4 },
+        ],
+      },
+    ])
+    await converged(primary, [replica], 'orders', [
+      order(1, 'accepted', 10),
+      order(3, 'accepted', 40),
+      order(4, 'accepted', 50),
+    ])
+  })
+
   it('meets majority with two of three replicas acknowledging, and fails it with one', async () => {
     const { primary, direct, second, third, secondLink, thirdLink } = await fourNodes()
 

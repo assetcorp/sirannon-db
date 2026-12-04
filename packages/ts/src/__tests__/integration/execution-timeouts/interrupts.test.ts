@@ -10,6 +10,8 @@ import { Sirannon } from '../../../core/sirannon.js'
 import type { DatabaseOptions } from '../../../core/types.js'
 import { betterSqlite3 } from '../../../drivers/better-sqlite3/index.js'
 import { nodeSqlite } from '../../../drivers/node/index.js'
+import { PrimaryReplicaTopology, ReplicationEngine } from '../../../replication/index.js'
+import { InMemoryTransport, MemoryBus } from '../../../transport/memory/index.js'
 import { readWithMultipleCiphersAegis } from '../../helpers/independent-aegis.js'
 import { builtSirannonSqliteBindingPath, SIRANNON_SQLITE_REQUIRED } from '../../helpers/sirannon-sqlite.js'
 
@@ -105,6 +107,37 @@ describe.skipIf(binding === null && !SIRANNON_SQLITE_REQUIRED)(
       })
       return { db, path, delivered }
     }
+
+    it('commits the other replicated writes when one caller exceeds its SQLite execution limit', async () => {
+      const { db, path } = await openLedger({ writerWorker: true })
+      const engine = new ReplicationEngine(db, {
+        nodeId: 'ledger-primary',
+        topology: new PrimaryReplicaTopology('primary'),
+        transport: new InMemoryTransport(new MemoryBus()),
+      })
+      await engine.start()
+      try {
+        const outcomes = await Promise.allSettled([
+          db.execute(INSERT_SQL, ['first']),
+          db.executeTransaction(
+            [
+              { sql: INSERT_SQL, params: ['interrupted'] },
+              { sql: SLOW_STAMP_SQL, params: [1] },
+            ],
+            { executionTimeoutMs: LIMIT_MS },
+          ),
+          db.execute(INSERT_SQL, ['last']),
+        ])
+        expect(outcomes).toMatchObject([
+          { status: 'fulfilled' },
+          { status: 'rejected', reason: { code: 'EXECUTION_TIMEOUT' } },
+          { status: 'fulfilled' },
+        ])
+        expect(fileLedger(path)).toEqual([...seededEntries(), 'first', 'last'])
+      } finally {
+        await engine.stop()
+      }
+    })
 
     for (const writerWorker of [false, true]) {
       it(`rolls back a transaction interrupted on its second statement and takes the next write at once, with the writer worker set to ${writerWorker}`, async () => {

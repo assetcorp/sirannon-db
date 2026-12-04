@@ -133,7 +133,7 @@ export function databaseWrites(engine: ReplicationEngine): ReplicatedWrites {
   const exclusive = <T>(fn: () => Promise<T>) => {
     if (activeTransaction(engine))
       return Promise.reject(new ReplicationError('Migrations require a separate transaction on the primary'))
-    return engine.host ? engine.database.withReplicationWriter(fn) : fn()
+    return engine.usesDatabaseWriter ? engine.database.withReplicationWriter(fn) : fn()
   }
   return {
     execute: engine.execute.bind(engine),
@@ -142,7 +142,7 @@ export function databaseWrites(engine: ReplicationEngine): ReplicatedWrites {
     transaction: engine.transaction.bind(engine),
     stop: () => engine.stop(),
     inTransaction: () => !!activeTransaction(engine),
-    authorizeRead: engine.host
+    authorizeRead: engine.usesDatabaseWriter
       ? async level => {
           const held = activeTransaction(engine)
           if (held) return held.conn

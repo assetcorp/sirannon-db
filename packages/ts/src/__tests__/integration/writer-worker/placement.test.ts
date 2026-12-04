@@ -3,6 +3,8 @@ import { afterEach, beforeEach, describe, expect, it } from 'vitest'
 import type { Database } from '../../../core/database.js'
 import { WriteOverloadError } from '../../../core/errors.js'
 import type { DatabaseOptions, SirannonOptions } from '../../../core/types.js'
+import { PrimaryReplicaTopology, ReplicationEngine } from '../../../replication/index.js'
+import { InMemoryTransport, MemoryBus } from '../../../transport/memory/index.js'
 import { heldSql, releaseHeldWrite, sleepingDriver } from '../../helpers/fault-drivers/sleeping-driver.js'
 import { EXECUTING_THREAD_ID, threadRecordingDriver } from '../../helpers/fault-drivers/thread-recording-driver.js'
 import { columnRaw, createWorkspace, nextTurn, readRaw, type Workspace } from './harness.js'
@@ -41,6 +43,25 @@ function writerThreadOf(path: string, via: string): bigint {
 }
 
 describe('where the writer worker executes statements', () => {
+  it('executes replicated writes on the worker and reads on the serving thread', async () => {
+    const { db, path } = await openRecorder('replicated', {}, { writerWorker: true })
+    await db.watch('placements')
+    const engine = new ReplicationEngine(db, {
+      nodeId: 'primary',
+      topology: new PrimaryReplicaTopology('primary'),
+      transport: new InMemoryTransport(new MemoryBus()),
+    })
+    await engine.start()
+    try {
+      await Promise.all(Array.from({ length: BURST }, () => db.execute(RECORD_THREAD, ['replicated'])))
+      expect(writerThreadOf(path, 'replicated')).not.toBe(CALLING_THREAD)
+      expect(await engine.query(SELECT_THREAD)).toEqual([{ thread: threadId }])
+      expect(columnRaw(path, 'SELECT count(*) FROM placements')).toEqual([BigInt(BURST)])
+    } finally {
+      await engine.stop()
+    }
+  })
+
   it('executes every kind of write on one worker thread, and every read outside a transaction on the calling thread', async () => {
     const { db, path } = await openRecorder('every-write', {}, { writerWorker: true })
 

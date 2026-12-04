@@ -56,6 +56,8 @@ export interface StagedGroupResult extends ApplyResult {
  * @internal
  */
 export interface BatchApplierOptions {
+  /** Allows complete row transactions from one peer to share a flush when the engine uses its built-in resolver. */
+  groupReplicationWrites?: boolean
   watchCreated?: () => boolean
   /** Holds the change tracker whose triggers the applier refreshes after a schema change. */
   tracker?: ChangeTracker

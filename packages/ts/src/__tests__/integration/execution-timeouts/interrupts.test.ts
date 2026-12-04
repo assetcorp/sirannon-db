@@ -171,9 +171,7 @@ describe.skipIf(binding === null && !SIRANNON_SQLITE_REQUIRED)(
             },
           ]),
         ).rejects.toMatchObject({ code: 'EXECUTION_TIMEOUT' })
-        await db.migrate([
-          { version: 1, name: 'adjustment', up: "INSERT INTO ledger (entry) VALUES ('adjusted')" },
-        ])
+        await db.migrate([{ version: 1, name: 'adjustment', up: "INSERT INTO ledger (entry) VALUES ('adjusted')" }])
         expect(fileLedger(path)).toEqual([...seededEntries(), 'adjusted'])
       } finally {
         await engine.stop()

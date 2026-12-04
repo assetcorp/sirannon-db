@@ -1,3 +1,28 @@
+## 0.4.14 (2026-12-04)
+
+### 🚀 Features
+
+- **release:** reuse verified native binaries from main ([b2173d3](https://github.com/assetcorp/sirannon-db/commit/b2173d3))
+- **release:** stage npm packages for maintainer approval ([d6889cd](https://github.com/assetcorp/sirannon-db/commit/d6889cd))
+- **replication:** send at commit and share flushes across concurrent writes ([9f6e357](https://github.com/assetcorp/sirannon-db/commit/9f6e357))
+
+### 🩹 Fixes
+
+- **ci:** bypass native caches for configured build hooks ([60916bf](https://github.com/assetcorp/sirannon-db/commit/60916bf))
+- **ci:** select pull request checks from changed files ([390fedd](https://github.com/assetcorp/sirannon-db/commit/390fedd))
+- **ci:** run all suites for checked Markdown inputs ([ab30a56](https://github.com/assetcorp/sirannon-db/commit/ab30a56))
+- **release:** bind verified binaries to the selected upload ([214ef34](https://github.com/assetcorp/sirannon-db/commit/214ef34))
+- **release:** build from source for nested pnpm workspaces ([7b8c2e0](https://github.com/assetcorp/sirannon-db/commit/7b8c2e0))
+- **release:** verify the source and tarballs before retrying a release ([bb548db](https://github.com/assetcorp/sirannon-db/commit/bb548db))
+- **replication:** preserve deferred keys on the first queued transaction ([22eeee9](https://github.com/assetcorp/sirannon-db/commit/22eeee9))
+- **replication:** preserve caller limits and recover only rolled-back writes ([ab9e259](https://github.com/assetcorp/sirannon-db/commit/ab9e259))
+- **replication:** roll back timed out migrations and report worker exits ([cfce98e](https://github.com/assetcorp/sirannon-db/commit/cfce98e))
+- **replication:** preserve grouped writes on shared writer threads ([bc7bb56](https://github.com/assetcorp/sirannon-db/commit/bc7bb56))
+
+### ❤️ Thank You
+
+- assetcorp @assetcorp
+
 ## 0.4.13 (2026-12-04)
 
 ### 🚀 Features

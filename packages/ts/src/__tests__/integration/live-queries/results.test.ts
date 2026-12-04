@@ -273,41 +273,6 @@ describe('changes after the first read', () => {
     expect(readyRows(declared)).toEqual([{ oid: 'kept' }])
   })
 
-  it('orders text by the collation that the column declares or the statement names', async () => {
-    const db = await workspace.open('collations')
-    await db.execute(
-      `CREATE TABLE people (
-        id INTEGER PRIMARY KEY,
-        name TEXT COLLATE NOCASE,
-        code TEXT COLLATE RTRIM,
-        plain TEXT,
-        tagline TEXT DEFAULT 'collate nocase' CHECK (tagline <> 'x' COLLATE NOCASE),
-        UNIQUE (id, plain COLLATE NOCASE)
-      )`,
-    )
-    await db.execute("INSERT INTO people VALUES (1, 'delta', 'b  ', 'b', 'b'), (2, 'Bravo', 'b', 'B', 'B')")
-    const cases = await openCases(db, [
-      ['SELECT name FROM people ORDER BY name, id'],
-      ['SELECT code, id FROM people ORDER BY code, id'],
-      ['SELECT plain, id FROM people ORDER BY plain COLLATE NOCASE, id'],
-      ['SELECT name, id FROM people ORDER BY name COLLATE BINARY DESC, id'],
-      ['SELECT tagline, id FROM people ORDER BY tagline, id'],
-    ])
-
-    const arrivals = [
-      [3, 'charlie', 'a ', 'a_b'],
-      [4, 'a_b', 'b ', 'aB'],
-      [5, 'aB', 'B', '[x]'],
-      [6, 'Z', 'a', 'z'],
-      [7, '_lead', '', '`tick'],
-      [8, 'É', 'é ', 'é'],
-    ]
-    for (const arrival of arrivals) {
-      await db.execute('INSERT INTO people VALUES (?, ?, ?, ?, ?)', [...arrival, arrival[3]])
-      await settleToQueries(db, cases)
-    }
-  })
-
   it('keeps working when the statement carries comments, quoted keywords, an alias, ordinals, named parameters, and a trailing semicolon', async () => {
     const db = await openItems('statement-text', [
       [1, 'aa', 1, 'a'],

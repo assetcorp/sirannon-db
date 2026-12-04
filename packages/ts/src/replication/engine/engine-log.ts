@@ -9,6 +9,7 @@ export function createEngineLog(engine: ReplicationEngine): ReplicationLog {
     engine.hlc,
     {
       tracker: engine.tracker,
+      groupReplicationWrites: !engine.config.conflictResolvers && !engine.config.defaultConflictResolver,
       appliedSchemaChanges: engine.config.coordinator ? 'logged' : 'unlogged',
       triggerGuards: 'received',
       watchCreated: () => !engine.isCoordinatorMode() || (engine.coordinatorState?.featureLevel ?? 0) >= 4,

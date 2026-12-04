@@ -1,6 +1,33 @@
 import type { SQLiteConnection } from './driver/types.js'
 import { SirannonError, TransactionError } from './errors.js'
 
+const rolledBack = new WeakSet<object>()
+
+/**
+ * Rolls back a failed transaction and records when SQLite confirms the rollback.
+ * @param conn - The connection holding the transaction.
+ * @param error - The error from the statement or commit.
+ * @internal
+ */
+export async function rollbackAfterError(conn: SQLiteConnection, error: unknown): Promise<void> {
+  try {
+    await conn.exec('ROLLBACK')
+    if (error instanceof Error) rolledBack.add(error)
+  } catch {}
+}
+
+/**
+ * Returns whether the driver confirmed a rollback after the refused commit.
+ * @param error - The error from the transaction.
+ * @returns Whether another transaction can safely retry its writes.
+ * @internal
+ */
+export function confirmedRollback(error: unknown): boolean {
+  return (
+    error instanceof Error && (rolledBack.has(error) || (error.cause instanceof Error && rolledBack.has(error.cause)))
+  )
+}
+
 /**
  * Returns the error that Sirannon raises when SQLite refuses to commit a transaction, with the error that SQLite raised as the cause.
  *

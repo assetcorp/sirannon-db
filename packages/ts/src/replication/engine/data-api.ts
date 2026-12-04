@@ -1,7 +1,10 @@
 import { randomUUID } from 'node:crypto'
+import { SirannonError } from '../../core/errors.js'
+import { executionTimeoutOf } from '../../core/execution-deadline.js'
 import type { Transaction } from '../../core/transaction.js'
 import type { ExecuteResult, Params, QueryOptions } from '../../core/types.js'
 import { SyncError, TopologyError } from '../errors.js'
+import { withReplicationLease } from '../node/pooled-writer.js'
 import type { ForwardedTransactionResult } from '../types.js'
 import {
   assertReadConcern,
@@ -53,8 +56,11 @@ export async function query<T>(
   options?: QueryOptions,
 ): Promise<T[]> {
   const held = activeTransaction(engine)
-  if (held) return held.tx.query<T>(sql, params)
-  if (!engine.host) {
+  if (held)
+    return options?.executionTimeoutMs === undefined
+      ? held.tx.query<T>(sql, params)
+      : joinTransaction(held, tx => tx.query<T>(sql, params), options)
+  if (!engine.usesDatabaseWriter || !engine.running) {
     assertReadyPhase(engine, 'serve reads')
     await assertReadConcern(engine, options?.readConcern?.level)
   }
@@ -68,7 +74,7 @@ export async function execute(
   options?: QueryOptions,
 ): Promise<ExecuteResult> {
   const held = activeTransaction(engine)
-  if (held) return joinTransaction(held, tx => tx.execute(sql, params))
+  if (held) return joinTransaction(held, tx => tx.execute(sql, params), options)
   assertReadyPhase(engine, 'accept operations')
 
   if (!(await canAcceptLocalWrite(engine))) {
@@ -90,7 +96,7 @@ export async function executeBatch(
   options?: QueryOptions,
 ): Promise<ExecuteResult[]> {
   const held = activeTransaction(engine)
-  if (held) return joinTransaction(held, tx => tx.executeBatch(sql, paramsBatch))
+  if (held) return joinTransaction(held, tx => tx.executeBatch(sql, paramsBatch), options)
   assertReadyPhase(engine, 'accept operations')
 
   if (!(await canAcceptLocalWrite(engine))) {
@@ -113,13 +119,24 @@ export async function executeTransaction(
   assertReadyPhase(engine, 'accept operations')
   const held = activeTransaction(engine)
   if (held)
-    return joinTransaction(held, async tx => {
-      const results: ExecuteResult[] = []
-      for (const stmt of statements) results.push(await tx.execute(stmt.sql, stmt.params))
-      return results
-    })
+    return joinTransaction(
+      held,
+      async tx => {
+        const results: ExecuteResult[] = []
+        for (const stmt of statements) results.push(await tx.execute(stmt.sql, stmt.params))
+        return results
+      },
+      options,
+    )
   const owned = statements.map(statement => ({ sql: statement.sql, params: statement.params }))
-  if (owned.length === 0) return []
+  if (owned.length === 0) {
+    if (executionTimeoutOf(options, true) !== undefined) {
+      await withReplicationLease(engine.writerConn, async conn => {
+        executionTimeoutOf(options, !!(await conn.prepare('SELECT 1')).withTimeLimit)
+      })
+    }
+    return []
+  }
 
   if (!(await canAcceptLocalWrite(engine))) {
     if (engine.config.writeForwarding) {
@@ -129,7 +146,7 @@ export async function executeTransaction(
     throwNotCurrentPrimary(engine)
   }
 
-  return engine.localExecutor.executeStatementsLocally(owned, options?.writeConcern)
+  return engine.localExecutor.executeStatementsLocally(owned, options)
 }
 
 export async function transaction<T>(
@@ -138,7 +155,7 @@ export async function transaction<T>(
   options?: QueryOptions,
 ): Promise<T> {
   const held = activeTransaction(engine)
-  if (held) return joinTransaction(held, fn)
+  if (held) return joinTransaction(held, fn, options)
   assertReadyPhase(engine, 'accept operations')
   if (!(await canAcceptLocalWrite(engine))) {
     throw new TopologyError('This node cannot accept writes in transaction mode')
@@ -154,11 +171,16 @@ export async function forwardStatements(
   assertGroupMember(engine)
   const writeConcern = options?.writeConcern
   if (await canAcceptLocalWrite(engine)) {
-    return engine.localExecutor.executeForwardedLocally(statements, writeConcern)
+    return engine.localExecutor.executeForwardedLocally(statements, writeConcern, options?.executionTimeoutMs)
   }
 
   if (engine.host && statements.some(statement => replicatedSchemaChangeOf(statement.sql)))
     throwNotCurrentPrimary(engine)
+  if (executionTimeoutOf(options, true) !== undefined)
+    throw new SirannonError(
+      'Forwarded writes with an execution time limit must execute on the primary',
+      'EXECUTION_TIMEOUT_UNSUPPORTED',
+    )
   const primaryPeerId = getForwardingPrimaryPeerId(engine)
 
   if (primaryPeerId === null) {

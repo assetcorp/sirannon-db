@@ -7,6 +7,7 @@ import { bindableParams, narrowRowIntegers, narrowRowsIntegers, narrowSafeBigInt
 import { EncryptionError } from '../../core/encryption/errors.js'
 import { reportEncryptedPageFailures } from '../../core/encryption/page-errors.js'
 import { WriterWorker } from '../../core/worker/host.js'
+import { rollbackAfterError } from '../../core/writer-transaction.js'
 import { asyncLocalWriterContext } from '../async-local-writer-context.js'
 import { watchNodeDatabaseFile } from '../node-file-watch.js'
 import { nodeDatabaseFiles } from '../node-files.js'
@@ -166,9 +167,7 @@ function createConnection(opened: OpenedDatabase): SQLiteConnection {
         await conn.exec('COMMIT')
         return result
       } catch (err) {
-        try {
-          await conn.exec('ROLLBACK')
-        } catch {}
+        await rollbackAfterError(conn, err)
         throw err
       }
     },

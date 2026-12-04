@@ -7,6 +7,7 @@ import { synchronousPragmaValue } from '../../core/driver/synchronous.js'
 import type { SQLiteConnection, SQLiteDriver, SQLiteStatement } from '../../core/driver/types.js'
 import { bindableParams, narrowRowIntegers, narrowRowsIntegers, narrowSafeBigInt } from '../../core/driver/values.js'
 import { refuseEncryptedOpen } from '../../core/encryption/errors.js'
+import { rollbackAfterError } from '../../core/writer-transaction.js'
 import { asyncLocalWriterContext } from '../async-local-writer-context.js'
 import { watchNodeDatabaseFile } from '../node-file-watch.js'
 import { readWithColumns } from './column-reads.js'
@@ -103,9 +104,7 @@ export function bunSqlite(driverOptions?: BunSqliteOptions): SQLiteDriver {
             await conn.exec('COMMIT')
             return result
           } catch (err) {
-            try {
-              await conn.exec('ROLLBACK')
-            } catch {}
+            await rollbackAfterError(conn, err)
             throw err
           }
         },

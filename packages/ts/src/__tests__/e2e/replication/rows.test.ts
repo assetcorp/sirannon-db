@@ -36,6 +36,30 @@ function ledgerRow(values: unknown[]): Row {
 }
 
 describe('rows that a primary writes', () => {
+  it('can reference a parent inserted later in the same deferred transaction while another caller writes', async () => {
+    const primary = await handle.scene.primary(PRIMARY, {
+      schema: [
+        'CREATE TABLE invoices (id INTEGER PRIMARY KEY)',
+        'CREATE TABLE items (id INTEGER PRIMARY KEY, invoice_id INTEGER REFERENCES invoices(id))',
+      ],
+      watch: ['invoices', 'items'],
+      config: { batchIntervalMs: 60_000 },
+    })
+    const replica = await handle.scene.replica(REPLICA, { port: primary.port })
+    await ready(replica)
+    await primary.conn.exec('PRAGMA foreign_keys = ON')
+    await primary.conn.exec('PRAGMA defer_foreign_keys = ON')
+    await Promise.all([
+      primary.engine.executeTransaction([
+        { sql: 'INSERT INTO items VALUES (1, 10)' },
+        { sql: 'INSERT INTO invoices VALUES (10)' },
+      ]),
+      primary.engine.execute('INSERT INTO invoices VALUES (20)'),
+    ])
+    await converged(primary, [replica], 'items', [{ id: 1, invoice_id: 10 }])
+    await converged(primary, [replica], 'invoices', [{ id: 10 }, { id: 20 }])
+  })
+
   it('reach a replica unchanged for every SQLite value type, through the first copy and the live stream alike', async () => {
     const { scene } = handle
     const primary = await scene.primary(PRIMARY, { schema: [LEDGER_SCHEMA], watch: ['ledger'] })

@@ -8,6 +8,7 @@ import type {
 } from './driver/types.js'
 import { ForbiddenSqlError, SirannonError } from './errors.js'
 import { isKeyword, tokenizeSql } from './live/sql-tokens.js'
+import { prepareTrusted, trustedStatement } from './prepared-statements.js'
 import { assertSqlAllowed } from './sql-guard.js'
 import { busyTimeoutWriters, setBusyTimeout } from './system-catalog/busy-timeout.js'
 
@@ -150,6 +151,12 @@ function wrapConnection(
       checkSettings(sql, managed)
       return statement(await checked(() => conn.prepare(sql)))
     },
+    ...(scope && {
+      async [prepareTrusted](sql: string) {
+        checkSettings(sql, managed)
+        return statement(await checked(() => Promise.resolve(trustedStatement(conn, sql))))
+      },
+    }),
     async exec(sql) {
       checkSettings(sql, managed)
       if (sql === 'ROLLBACK') {

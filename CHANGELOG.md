@@ -1,3 +1,27 @@
+## 0.4.13 (2026-12-04)
+
+### 🚀 Features
+
+- **core:** cap database size and share writer threads across databases ([cfe8351](https://github.com/assetcorp/sirannon-db/commit/cfe8351))
+
+### 🩹 Fixes
+
+- **cdc:** reuse schema statements during replica replay ([bdc3aad](https://github.com/assetcorp/sirannon-db/commit/bdc3aad))
+- **core:** preserve transaction and connection guarantees under database limits ([8b085a5](https://github.com/assetcorp/sirannon-db/commit/8b085a5))
+- **core:** release failed opens and report pooled writer close failures ([91f9bb9](https://github.com/assetcorp/sirannon-db/commit/91f9bb9))
+- **encryption:** batch schema writes during key changes ([1524a0f](https://github.com/assetcorp/sirannon-db/commit/1524a0f))
+- **replication:** bound replay across transactions and preserve capture columns ([4c3be07](https://github.com/assetcorp/sirannon-db/commit/4c3be07))
+- **sync:** preserve blob checksums on devices without Buffer ([71311d9](https://github.com/assetcorp/sirannon-db/commit/71311d9))
+- **sync:** reuse native statements across size-limited replay transactions ([b93e79e](https://github.com/assetcorp/sirannon-db/commit/b93e79e))
+
+### 🔥 Performance
+
+- **sync:** use native base64 for Node snapshot checksums ([0fb3f5e](https://github.com/assetcorp/sirannon-db/commit/0fb3f5e))
+
+### ❤️ Thank You
+
+- assetcorp @assetcorp
+
 ## 0.4.12 (2026-12-04)
 
 ### 🚀 Features

@@ -27,13 +27,17 @@ An implementation provides a base error type carrying a `code` string. When an e
 | `DATABASE_CLOSED` | An operation was attempted on a closed database. |
 | `DATABASE_OPEN_FAILED` | A database could not be opened. |
 | `READ_ONLY` | A write was attempted on a read-only database. |
+| `INVALID_SIZE_LIMIT` | A caller set `maxSizeBytes` to a value other than an integer from 1 to 2^53 - 1. |
+| `DATABASE_SIZE_LIMIT` | A write would have taken the file past `maxSizeBytes`, so the implementation committed none of it, or the limit is smaller than one page of an empty file. |
+| `DATABASE_OVERSIZED` | The file was larger than `maxSizeBytes` when a writable connection opened it. |
+| `INVALID_CONNECTION_SETTINGS` | `connectionSettings` failed validation, or SQLite returned a different value after the implementation applied a setting. |
 | `QUERY_ERROR` | SQLite failed to prepare or execute a statement. |
 | `INVALID_READ_LIMIT` | A caller passed `queryWithColumns` a `maxRows` or `maxBytes` other than an integer from 0 to 2^53 - 1. |
 | `COLUMN_DETAILS_UNSUPPORTED` | A caller called `queryWithColumns` on a driver that reports no column details, or set a limit on a driver that steps through rows only by column name, for a result whose column names repeat. |
-| `FORBIDDEN_SQL` | A statement reached a reserved `_sirannon` table, modified the `sqlite_` catalogue, used `ATTACH`, `DETACH`, or `VACUUM INTO`, named the `writable_schema`, `temp_store_directory`, `data_store_directory`, or `wal_checkpoint` pragma, opened, ended, or marked a transaction with `BEGIN`, `COMMIT`, `END`, `ROLLBACK`, `SAVEPOINT`, or `RELEASE`, or created or dropped a temporary table, view, index, or trigger. |
+| `FORBIDDEN_SQL` | A statement reached a reserved `_sirannon` table, modified the `sqlite_` catalogue, used `ATTACH`, `DETACH`, or `VACUUM INTO`, named the `writable_schema`, `temp_store_directory`, `data_store_directory`, or `wal_checkpoint` pragma, opened, ended, or marked a transaction with `BEGIN`, `COMMIT`, `END`, `ROLLBACK`, `SAVEPOINT`, or `RELEASE`, created or dropped a temporary table, view, index, or trigger, or assigned a pragma that `maxSizeBytes` or `connectionSettings` controls. |
 | `INVALID_EXECUTION_TIMEOUT` | A caller set `executionTimeoutMs` to a value other than an integer from 1 to 2,147,483,647. |
 | `EXECUTION_TIMEOUT` | A call ran past its `executionTimeoutMs`, so SQLite stopped its statement or the implementation refused its next statement or its commit, and the implementation rolled back the call's transaction. The outcome is definite: the call wrote nothing. |
-| `EXECUTION_TIMEOUT_UNSUPPORTED` | A caller set `executionTimeoutMs` on a driver that does not report `executionTimeouts`, or a driver that reports it found at `open` that its engine cannot interrupt a statement. |
+| `EXECUTION_TIMEOUT_UNSUPPORTED` | A caller set `executionTimeoutMs` on a driver that does not report `executionTimeouts`, a driver that reports it found at `open` that its engine cannot interrupt a statement, or a replica was asked to forward a write that sets `executionTimeoutMs`. |
 | `TRANSACTION_ERROR` | SQLite refuses to commit a transaction whose statements all succeed. |
 | `TRANSACTION_CLOSED` | A call reached a `Transaction` after its callback returned or threw. |
 | `WRITER_HELD_BY_CALLBACK` | A call through the database needed the writer while a `transaction` callback held it, on a runtime that cannot tell the calls that the callback makes apart from other callers. |
@@ -68,11 +72,11 @@ An implementation provides a base error type carrying a `code` string. When an e
 
 | Code | Description |
 |------|-------------|
-| `INVALID_WRITER_WORKER` | Writer-worker configuration failed validation. |
+| `INVALID_WRITER_WORKER` | Writer-worker configuration or the registry's `writerPoolSize` failed validation. |
 | `WRITER_WORKER_UNSUPPORTED` | The writer worker was enabled with a driver that cannot run the writer this way. |
 | `WRITE_OVERLOADED` | A write was shed before starting; definite outcome, safe to retry, carries a retry-after hint. |
 | `WRITER_WORKER_TIMEOUT` | The writer gave no outcome within twice the write deadline; indeterminate, reconcile before retrying a non-idempotent write. |
-| `WRITER_WORKER_EXIT` | The writer crashed or exited and the in-flight write, or a later statement of the transaction that the crash rolled back, was rejected. |
+| `WRITER_WORKER_EXIT` | The writer, or the shared thread that runs it, crashed or exited and the in-flight write, or a later statement of the transaction that the crash rolled back, was rejected. |
 | `WRITER_WORKER_FATAL` | The writer exceeded its restart budget; writes fail permanently. |
 | `WRITER_WORKER_UNAVAILABLE` | A write was sent while no writer was available. |
 | `WRITER_WORKER_CLOSED` | A write was sent after the writer was closed. |

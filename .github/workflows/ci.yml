@@ -29,7 +29,6 @@ jobs:
     outputs:
       skip_node_suites: ${{ steps.scope.outputs.release_only == 'true' || steps.pr.outputs.node_suites == 'false' }}
       skip_full_suites: ${{ steps.scope.outputs.release_only == 'true' || steps.pr.outputs.full_suites == 'false' }}
-      skip_benchmark_writeup: ${{ steps.scope.outputs.release_only == 'true' || steps.pr.outputs.benchmark_writeup == 'false' }}
       native_cache: ${{ steps.cache.outputs.allowed }}
 
     steps:
@@ -177,7 +176,7 @@ jobs:
   benchmarks-writeup:
     name: Benchmarks writeup drift
     needs: changes
-    if: ${{ !cancelled() && needs.changes.outputs.skip_benchmark_writeup != 'true' && (!inputs.suites || contains(format(',{0},', inputs.suites), ',ci-benchmarks,')) }}
+    if: ${{ !cancelled() && needs.changes.outputs.skip_full_suites != 'true' && (!inputs.suites || contains(format(',{0},', inputs.suites), ',ci-benchmarks,')) }}
     runs-on: ubuntu-latest
     timeout-minutes: 10
 

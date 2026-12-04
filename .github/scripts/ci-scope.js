@@ -102,11 +102,17 @@ function isTestVector(path) {
   return path.startsWith('packages/spec/test-vectors/')
 }
 
-function isBenchmarkPage(path) {
+function isCheckedMarkdown(path) {
+  if (!isMarkdown(path)) return false
   return (
+    /\.api\.md$/i.test(path) ||
     path === 'README.md' ||
     path === 'BENCHMARKS.md' ||
-    /^benchmarks\/server\/results\/runs\/[^/]+\/comparison\.md$/.test(path)
+    path === 'benchmarks/server/README.md' ||
+    path === 'packages/python/README.md' ||
+    /^benchmarks\/server\/results\/runs\/[^/]+\/comparison\.md$/.test(path) ||
+    path.startsWith('native/vfs/') ||
+    (path.startsWith('native/sqlite/') && !path.startsWith('native/sqlite/npm/'))
   )
 }
 
@@ -142,14 +148,14 @@ function main() {
         console.log(`Running all checks because the changed paths are unavailable: ${error.message}`)
       }
     }
+    const requireAllChecks = files.length === 0 || files.some(isCheckedMarkdown)
     if (mode === '--platform-checks') {
-      writeOutput('run', files.length === 0 || needsPlatformChecks(binary, files))
+      writeOutput('run', requireAllChecks || needsPlatformChecks(binary, files))
       return
     }
-    const fullSuites = files.length === 0 || files.some(path => !isMarkdown(path) && !isTestVector(path))
+    const fullSuites = requireAllChecks || files.some(path => !isMarkdown(path) && !isTestVector(path))
     writeOutput('full_suites', fullSuites)
     writeOutput('node_suites', fullSuites || files.some(isTestVector))
-    writeOutput('benchmark_writeup', fullSuites || files.some(isBenchmarkPage))
     return
   }
   console.error('Usage: ci-scope.js --release-only | --pr-suites | --platform-checks <vfs|sqlite>')

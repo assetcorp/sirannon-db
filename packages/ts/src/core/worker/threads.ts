@@ -1,0 +1,81 @@
+import { MessageChannel, type MessagePort, Worker } from 'node:worker_threads'
+import { SirannonError } from '../errors.js'
+import type { WorkerResponse } from './protocol.js'
+import { resolveWorkerScript } from './resolve-entry.js'
+
+interface Slot {
+  thread: Worker
+  clients: Set<(error: Error) => void>
+  stopping?: Promise<number>
+}
+
+interface WriterChannel {
+  port: Worker | MessagePort
+  release(force: boolean): Promise<void>
+}
+
+const pools = new WeakMap<object, Set<Slot>>()
+
+function startSlot(slots: Set<Slot>, shared: boolean): Slot {
+  const script = resolveWorkerScript()
+  const thread = new Worker(script.url, { execArgv: script.execArgv, workerData: { shared } })
+  const slot: Slot = { thread, clients: new Set() }
+  slots.add(slot)
+  let failure: Error | undefined
+  thread.on('error', error => {
+    failure = error instanceof Error ? error : new Error(String(error))
+  })
+  thread.once('exit', code => {
+    slots.delete(slot)
+    const error = failure ?? new SirannonError(`Writer worker exited with code ${code}`, 'WRITER_WORKER_EXIT')
+    for (const notify of [...slot.clients]) notify(error)
+    slot.clients.clear()
+  })
+  return slot
+}
+
+/**
+ * Opens a private request channel on a dedicated thread or a thread from the registry's pool.
+ *
+ * @param pool - The registry's thread limit, or undefined for a dedicated thread.
+ * @param receive - Handles replies for this connection.
+ * @param fail - Handles a thread exit.
+ * @returns The channel and the function that releases it.
+ * @internal
+ */
+export async function acquireWriterChannel(
+  pool: { size: number } | undefined,
+  receive: (reply: WorkerResponse) => void,
+  fail: (error: Error) => void,
+): Promise<WriterChannel> {
+  const slots = (pool && pools.get(pool)) ?? new Set<Slot>()
+  if (pool) pools.set(pool, slots)
+  let slot: Slot | undefined
+  while (!slot) {
+    if (slots.size < (pool?.size ?? 1)) slot = startSlot(slots, pool !== undefined)
+    else {
+      for (const candidate of slots) {
+        if (!candidate.stopping && (!slot || candidate.clients.size < slot.clients.size)) slot = candidate
+      }
+      if (!slot) await Promise.race(Array.from(slots, candidate => candidate.stopping))
+    }
+  }
+  const selected = slot
+  const channel = pool ? new MessageChannel() : undefined
+  if (channel) selected.thread.postMessage(channel.port2, [channel.port2])
+  const port = channel?.port1 ?? selected.thread
+  port.on('message', receive)
+  selected.clients.add(fail)
+  return {
+    port,
+    async release(force) {
+      selected.clients.delete(fail)
+      port.off('message', receive)
+      channel?.port1.close()
+      if (slots.has(selected) && (force || selected.clients.size === 0)) {
+        selected.stopping ??= selected.thread.terminate()
+        await selected.stopping
+      }
+    },
+  }
+}

@@ -1,4 +1,5 @@
 import type { EncryptionKeySource } from './encryption/key.js'
+import { SirannonError } from './errors.js'
 import type { DatabaseOptions, SirannonOptions } from './types.js'
 
 /**
@@ -18,11 +19,37 @@ export function rememberEncryptionKey(
   opened.options = key === null ? rest : { ...rest, encryption: { key } }
 }
 
+/**
+ * Returns the registry's thread limit for a new pool.
+ *
+ * @param size - The maximum number of writer threads.
+ * @returns The pool identity, or undefined when workers use dedicated threads.
+ * @internal
+ */
+export function registryWriterPool(size: number | undefined): { size: number } | undefined {
+  if (size === undefined) return undefined
+  if (!Number.isSafeInteger(size) || size < 1)
+    throw new SirannonError('writerPoolSize must be a positive safe integer', 'INVALID_WRITER_WORKER')
+  return Object.freeze({ size })
+}
+
 export function withRegistryDefaults(
   registry: SirannonOptions,
   options?: DatabaseOptions,
 ): DatabaseOptions | undefined {
   const defaults: DatabaseOptions = {}
+  if (options?.maxSizeBytes !== undefined) defaults.maxSizeBytes = options.maxSizeBytes
+  const settings = options?.connectionSettings
+  if (settings !== undefined) {
+    if (
+      settings === null ||
+      typeof settings !== 'object' ||
+      (Object.getPrototypeOf(settings) !== null && Object.getPrototypeOf(settings) !== Object.prototype)
+    ) {
+      throw new SirannonError('connectionSettings must be an object of SQLite settings', 'INVALID_CONNECTION_SETTINGS')
+    }
+    defaults.connectionSettings = { ...settings }
+  }
   if (registry.writerWorker !== undefined && options?.writerWorker === undefined) {
     defaults.writerWorker = registry.writerWorker
   }

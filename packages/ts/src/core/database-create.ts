@@ -3,6 +3,7 @@ import { executeAllowingColumnDrop } from './cdc/column-drop.js'
 import { applyDdlSideEffectsIfRelevant } from './cdc/ddl-handler.js'
 import { resolveDeviceRetentionPolicy } from './cdc/device-retention.js'
 import { ConnectionPool } from './connection-pool.js'
+import { configuredDriver, connectionPolicy } from './connection-settings.js'
 import { assertChangeLogCaptureSupported, DatabaseBackupController } from './database-backup.js'
 import { DatabaseCdcController } from './database-cdc.js'
 import { DatabaseMigrationController } from './database-migrations.js'
@@ -40,12 +41,14 @@ function isPlainFilePath(path: string): boolean {
 }
 
 export interface DatabaseInternals {
+  writerPool?: { size: number }
   parentHooks?: HookRegistry
   metrics?: MetricsCollector
   onEncryptionChanged?: (key: EncryptionKeySource | null) => void
 }
 
 export interface DatabaseRuntime {
+  driver: SQLiteDriver
   fileConnections: DatabaseFileConnections
   encryption: DatabaseEncryptionController
   replicationEngines: RegisteredReplicationEngines
@@ -89,7 +92,11 @@ export async function createDatabaseRuntime(
   options?: DatabaseOptions,
   internals?: DatabaseInternals,
 ): Promise<DatabaseRuntime> {
-  const writerWorker = resolveWriterWorkerConfig(options?.writerWorker)
+  const policy = connectionPolicy(options)
+  if (policy) driver = configuredDriver(driver, policy)
+  const writerWorker = resolveWriterWorkerConfig(options?.writerWorker ?? internals?.writerPool !== undefined)
+  writerWorker.host.policy = policy
+  writerWorker.host.pool = internals?.writerPool
   const readOnly = options?.readOnly ?? false
   if (writerWorker.enabled && !readOnly && !driver.startWriterHost) {
     throw new SirannonError(
@@ -109,12 +116,13 @@ export async function createDatabaseRuntime(
   const closesIdleWriter =
     !readOnly &&
     options?.backups === undefined &&
-    !writerWorker.enabled &&
+    (!writerWorker.enabled || internals?.writerPool !== undefined) &&
     driver.capabilities.multipleConnections &&
     isPlainFilePath(path)
   const closeIdleWriterExclusively = (close: () => Promise<void>): void => {
     void writerLock.detached(() => writerLock.runWithoutChangeSignal(close)).catch(() => undefined)
   }
+  let opening = true
   let pool: ConnectionPool
   try {
     pool = await ConnectionPool.create({
@@ -124,7 +132,7 @@ export async function createDatabaseRuntime(
       readPoolSize: options?.readPoolSize ?? 4,
       connectionIdleTimeout: options?.connectionIdleTimeout,
       ...(closesIdleWriter ? { closeIdleWriterExclusively } : {}),
-      keepsWriterOpen: () => (replicationEngines.active && !replicationEngines.pooled) || backups.copying,
+      keepsWriterOpen: () => opening || (replicationEngines.active && !replicationEngines.pooled) || backups.copying,
       walMode: options?.walMode ?? true,
       synchronous: options?.synchronous,
       ...(options?.backups ? { walAutoCheckpoint: 0 } : {}),
@@ -249,7 +257,9 @@ export async function createDatabaseRuntime(
     onKeyChanged: internals?.onEncryptionChanged,
   })
 
+  opening = false
   return {
+    driver,
     fileConnections,
     encryption,
     replicationEngines,

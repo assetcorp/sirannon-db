@@ -1,0 +1,152 @@
+import { rowCountsOf, withRowCounts } from './driver/row-counts.js'
+import type { SQLiteConnection, SQLiteStatement, TimeLimitedBatches } from './driver/types.js'
+import { ForbiddenSqlError, SirannonError } from './errors.js'
+import { isKeyword, tokenizeSql } from './live/sql-tokens.js'
+
+function checkSettings(sql: string, managed: ReadonlySet<string>): void {
+  if (!/pragma/i.test(sql)) return
+  const tokens = tokenizeSql(sql).filter(token => token.value !== '\uFEFF' || token.quoted)
+  for (let i = 0; i < tokens.length; i++) {
+    if (!isKeyword(tokens[i], 'pragma')) continue
+    const index = tokens[i + 2]?.value === '.' ? i + 3 : i + 1
+    const token = tokens[index]
+    const assignment = tokens[index + 1]?.value
+    if (!token || (assignment !== '=' && assignment !== '(')) continue
+    const name = token.kind === 'string' ? token.lower.slice(1, -1) : token.lower
+    if (managed.has(name)) throw new ForbiddenSqlError(`Sirannon configures PRAGMA ${name} when the connection opens`)
+  }
+}
+
+function sqliteFull(error: unknown): boolean {
+  if (!(error instanceof Error) || error instanceof SirannonError) return false
+  const native = error as Error & { code?: unknown; errcode?: unknown }
+  return (
+    native.code === 'SQLITE_FULL' ||
+    native.code === 13 ||
+    native.errcode === 13 ||
+    /database or disk is full/i.test(native.message)
+  )
+}
+
+/**
+ * Protects the settings on a connection and reports when SQLite refuses to grow the database.
+ *
+ * @param conn - The configured connection.
+ * @param managed - The pragmas that the database options control.
+ * @param limit - The maximum database size in bytes.
+ * @returns The connection that the database uses for reads and writes.
+ * @internal
+ */
+export function protectConnection(
+  conn: SQLiteConnection,
+  managed: ReadonlySet<string>,
+  limit?: number,
+): SQLiteConnection {
+  let transaction = false
+  let aborted: SirannonError | undefined
+  async function checked<T>(call: () => Promise<T>): Promise<T> {
+    if (aborted) throw aborted
+    try {
+      return await call()
+    } catch (error) {
+      if (limit === undefined || !sqliteFull(error)) throw error
+      const full = withRowCounts(
+        new SirannonError(
+          `SQLite could not allocate another page. The database limit is ${limit} bytes`,
+          'DATABASE_SIZE_LIMIT',
+        ),
+        rowCountsOf(error),
+      )
+      if (transaction) aborted = full
+      throw full
+    }
+  }
+
+  function statement(stmt: SQLiteStatement): SQLiteStatement {
+    const allRaw = stmt.allRaw?.bind(stmt)
+    const allCounted = stmt.allCounted?.bind(stmt)
+    const getCounted = stmt.getCounted?.bind(stmt)
+    const allRawCounted = stmt.allRawCounted?.bind(stmt)
+    const allWithColumns = stmt.allWithColumns?.bind(stmt)
+    const withTimeLimit = stmt.withTimeLimit?.bind(stmt)
+    return {
+      all: (...params) => checked(() => stmt.all(...params)),
+      get: (...params) => checked(() => stmt.get(...params)),
+      run: (...params) => checked(() => stmt.run(...params)),
+      ...(allRaw && { allRaw: <T>(...params: unknown[]) => checked(() => allRaw<T>(...params)) }),
+      ...(allCounted && { allCounted: <T>(...params: unknown[]) => checked(() => allCounted<T>(...params)) }),
+      ...(getCounted && { getCounted: <T>(...params: unknown[]) => checked(() => getCounted<T>(...params)) }),
+      ...(allRawCounted && { allRawCounted: <T>(...params: unknown[]) => checked(() => allRawCounted<T>(...params)) }),
+      ...(allWithColumns && {
+        allWithColumns: (limits, ...params) => checked(() => allWithColumns(limits, ...params)),
+      }),
+      ...(withTimeLimit && { withTimeLimit: ms => statement(withTimeLimit(ms)) }),
+    }
+  }
+
+  function batches(raw: TimeLimitedBatches): TimeLimitedBatches {
+    return {
+      runBatch: (sql, params) => {
+        checkSettings(sql, managed)
+        return checked(() => raw.runBatch(sql, params))
+      },
+      runBatchSummary: (sql, params) => {
+        checkSettings(sql, managed)
+        return checked(() => raw.runBatchSummary(sql, params))
+      },
+    }
+  }
+
+  const secured: SQLiteConnection = {
+    close: () => conn.close(),
+    copyRunsOffCallerThread: conn.copyRunsOffCallerThread,
+    loadExtension: conn.loadExtension?.bind(conn),
+    copyDatabase: conn.copyDatabase?.bind(conn),
+    startChangeCapture: conn.startChangeCapture?.bind(conn),
+    stopChangeCapture: conn.stopChangeCapture?.bind(conn),
+    takeCapturedChanges: conn.takeCapturedChanges?.bind(conn),
+    applyCapturedChanges: conn.applyCapturedChanges?.bind(conn),
+    async prepare(sql) {
+      checkSettings(sql, managed)
+      return statement(await checked(() => conn.prepare(sql)))
+    },
+    async exec(sql) {
+      checkSettings(sql, managed)
+      if (sql === 'ROLLBACK') {
+        aborted = undefined
+        transaction = false
+      }
+      await checked(() => conn.exec(sql))
+      if (sql === 'BEGIN') transaction = true
+      if (sql === 'COMMIT') transaction = false
+    },
+    async transaction(fn) {
+      return conn.transaction(async raw => {
+        transaction = true
+        try {
+          const value = await fn(raw === conn ? secured : protectConnection(raw, managed, limit))
+          if (aborted) throw aborted
+          return value
+        } finally {
+          transaction = false
+          aborted = undefined
+        }
+      })
+    },
+  }
+  const runBatch = conn.runBatch?.bind(conn)
+  const runBatchSummary = conn.runBatchSummary?.bind(conn)
+  if (runBatch)
+    secured.runBatch = (sql, params) => {
+      checkSettings(sql, managed)
+      return checked(() => runBatch(sql, params))
+    }
+  if (runBatchSummary)
+    secured.runBatchSummary = (sql, params) => {
+      checkSettings(sql, managed)
+      return checked(() => runBatchSummary(sql, params))
+    }
+  const timed = conn.withTimeLimit?.bind(conn)
+  if (timed) secured.withTimeLimit = ms => batches(timed(ms))
+  return secured
+}

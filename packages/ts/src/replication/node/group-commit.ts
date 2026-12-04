@@ -54,13 +54,14 @@ export class ReplicationGroupCommitter {
   }
 
   private async commit(transaction: Transaction, units: Unit[]): Promise<void> {
+    let firstRunsAlone = false
     if (units.length > 1) {
       let refusedUnit = false
       try {
         const publish = await transaction(async tx => {
           if (await requiresSeparateCommits(tx)) {
-            refusedUnit = true
-            return []
+            firstRunsAlone = true
+            return [await units[0].execute(tx)]
           }
           const done = []
           try {
@@ -71,16 +72,15 @@ export class ReplicationGroupCommitter {
           }
           return done
         })
-        if (!refusedUnit) {
-          for (const done of publish) done()
-          return
-        }
+        for (const done of publish) done()
+        if (!firstRunsAlone) return
       } catch (error) {
-        if (!refusedUnit) throw error
+        if (firstRunsAlone) units[0].reject(error)
+        else if (!refusedUnit) throw error
       }
     }
 
-    for (const unit of units) {
+    for (const unit of firstRunsAlone ? units.slice(1) : units) {
       try {
         const done = await transaction(unit.execute)
         done()

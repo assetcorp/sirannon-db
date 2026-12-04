@@ -1,0 +1,17 @@
+name: Native build cache policy
+description: Checks whether pnpm hooks require the native build command to run.
+outputs:
+  allowed:
+    description: Whether the build can use the native binary cache
+    value: ${{ steps.cache.outputs.allowed }}
+runs:
+  using: composite
+  steps:
+    - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1
+      with:
+        node-version: 24
+        package-manager-cache: false
+    - uses: pnpm/action-setup@73e46992e05b19abd31f2f3c20e0e7370d762115
+    - id: cache
+      shell: bash
+      run: node .github/scripts/native-build-hooks.js

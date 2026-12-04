@@ -62,8 +62,8 @@ jobs:
       failover: ${{ steps.lookup.outputs.failover }}
       vfs_platform_run: ${{ steps.lookup.outputs.vfs_platform_run }}
       sqlite_platform_run: ${{ steps.lookup.outputs.sqlite_platform_run }}
-      vfs_bundle: ${{ steps.lookup.outputs.vfs_binary_run && 'verified-vfs' || '' }}
-      sqlite_bundle: ${{ steps.lookup.outputs.sqlite_binary_run && 'verified-sqlite' || '' }}
+      vfs_bundle: ${{ steps.vfs.outcome == 'success' && steps.vfs.outputs.artifact-id || '' }}
+      sqlite_bundle: ${{ steps.sqlite.outcome == 'success' && steps.sqlite.outputs.artifact-id || '' }}
 
     steps:
       - name: Checkout
@@ -89,18 +89,22 @@ jobs:
         run: node .github/scripts/proven-suites.js --lookup
 
       - name: Store the verified streaming extensions
+        id: vfs
+        continue-on-error: true
         if: steps.lookup.outputs.vfs_binary_run != ''
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
         with:
-          name: verified-vfs
+          name: verified-vfs-${{ github.run_attempt }}
           path: ${{ runner.temp }}/native-reuse/vfs
           if-no-files-found: error
 
       - name: Store the verified SQLite binaries
+        id: sqlite
+        continue-on-error: true
         if: steps.lookup.outputs.sqlite_binary_run != ''
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
         with:
-          name: verified-sqlite
+          name: verified-sqlite-${{ github.run_attempt }}
           path: ${{ runner.temp }}/native-reuse/sqlite
           if-no-files-found: error
 
@@ -278,18 +282,32 @@ jobs:
             exit 1
           fi
 
-      - name: Download the binaries that this release built
-        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
-        with:
-          pattern: sirannon-*
-          path: ${{ runner.temp }}/release-binaries
-
-      - name: Download the verified binaries from this release
-        if: needs.release-proof.outputs.sqlite_bundle || needs.release-proof.outputs.vfs_bundle
+      - name: Download the vfs source builds
+        if: needs.release-proof.outputs.vfs_bundle == ''
         uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333
         with:
-          pattern: verified-*
-          merge-multiple: true
+          pattern: sirannon-vfs-*
+          path: ${{ runner.temp }}/release-binaries
+
+      - name: Download the verified vfs binaries
+        if: needs.release-proof.outputs.vfs_bundle != ''
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333
+        with:
+          artifact-ids: ${{ needs.release-proof.outputs.vfs_bundle }}
+          path: ${{ runner.temp }}/release-binaries
+
+      - name: Download the sqlite source builds
+        if: needs.release-proof.outputs.sqlite_bundle == ''
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333
+        with:
+          pattern: sirannon-sqlite-*
+          path: ${{ runner.temp }}/release-binaries
+
+      - name: Download the verified sqlite binaries
+        if: needs.release-proof.outputs.sqlite_bundle != ''
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333
+        with:
+          artifact-ids: ${{ needs.release-proof.outputs.sqlite_bundle }}
           path: ${{ runner.temp }}/release-binaries
 
       - name: Require every suite to have passed here or on main's same inputs

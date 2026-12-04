@@ -29,6 +29,7 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 5
     outputs:
+      native_cache: ${{ steps.cache.outputs.allowed }}
       run: ${{ inputs.binary-bundle == '' && steps.scope.outputs.run || 'false' }}
 
     steps:
@@ -36,6 +37,10 @@ jobs:
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           fetch-depth: ${{ github.event_name == 'pull_request' && 0 || 1 }}
+
+      - name: Check whether pnpm hooks require a source build
+        id: cache
+        uses: ./.github/actions/native-cache-policy
 
       - name: Compare the change with the paths that the Sirannon SQLite checks read
         id: scope
@@ -105,7 +110,7 @@ jobs:
         with:
           binary: sqlite
           target: ${{ matrix.target }}
-          from-source: ${{ inputs.from-source == true }}
+          from-source: ${{ inputs.from-source == true || needs.scope.outputs.native_cache != 'true' }}
 
       - name: Upload the binary
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
@@ -135,7 +140,7 @@ jobs:
         if: inputs.reuse-checks-from-run != ''
         uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
-          name: ${{ inputs.binary-bundle }}
+          artifact-ids: ${{ inputs.binary-bundle }}
           pattern: sirannon-sqlite-*
           path: ${{ runner.temp }}/built
 

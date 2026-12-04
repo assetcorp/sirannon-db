@@ -1,6 +1,7 @@
 const { execFileSync } = require('node:child_process')
 const { createHash } = require('node:crypto')
 const { parse } = require('yaml')
+const { configuresHooks, hasNativeBuildHooks, hookPaths } = require('./native-build-hooks.js')
 const { requireCommit } = require('./suite-inputs.js')
 
 const workflows = { vfs: 'streaming-extension.yml', sqlite: 'sirannon-sqlite.yml' }
@@ -34,13 +35,20 @@ function createNativeInputHasher(binary) {
     const workflow = parse(read(workflowPath))
     const caller = parse(read('.github/workflows/publish.yml')).jobs[binary === 'sqlite' ? 'sqlite' : 'extension']
     if (caller?.uses !== `./${workflowPath}`) throw new Error('Unsupported native build workflow')
+    if (configuresHooks(parse(read('pnpm-workspace.yaml'))) || /pnpmfile/i.test(read('.npmrc'))) {
+      throw new Error('Configured pnpm hooks require a source build')
+    }
     const lockId = git(['rev-parse', `${commit}:pnpm-lock.yaml`]).trim()
     if (!dependencies.has(lockId)) {
       const lock = parse(read('pnpm-lock.yaml'))
-      if (lock.patchedDependencies) throw new Error('Unsupported patched package inputs')
+      if (lock.patchedDependencies || lock.pnpmfileChecksum)
+        throw new Error('Custom pnpm inputs require a source build')
       dependencies.set(lockId, packageInputs(lock, binary))
     }
     const manifest = JSON.parse(read('packages/ts/package.json'))
+    if (hasNativeBuildHooks(manifest.scripts) || git(['ls-tree', commit, '--', ...hookPaths])) {
+      throw new Error('Native builds with pnpm hooks require a source build')
+    }
     const tracked = git([
       'ls-tree',
       '-r',
@@ -59,6 +67,9 @@ function createNativeInputHasher(binary) {
     const script = manifest.scripts[`build:${binary}`]
     if (script !== `node ../../native/${binary}/build.mjs` || !workflow.jobs.build)
       throw new Error('Unsupported native build inputs')
+    for (const step of workflow.jobs.build.steps) {
+      if (step.uses === './.github/actions/native-binary') delete step.with['from-source']
+    }
     const inputs = [
       tracked,
       script,

@@ -19,6 +19,7 @@ const SHARED_PLATFORM_CHECK_INPUTS = [
   'tsconfig.json',
   '.github/actions/',
   '.github/scripts/ci-scope.js',
+  '.github/scripts/native-build-hooks.js',
   '.github/scripts/native-build-key.mjs',
   '.github/scripts/native-binary-match.js',
   '.github/scripts/proven-suite-runs.js',

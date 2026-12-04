@@ -42,10 +42,15 @@ async function restoreFrom(run, binary, lookup, root) {
     const builders = jobs.filter(
       item => item.name === build && item.status === 'completed' && item.conclusion === 'success',
     )
-    const matches = artifacts.filter(item => item.name === name)
+    if (builders.length !== 1) return false
+    const matches = artifacts.filter(
+      item =>
+        item.name === name &&
+        Date.parse(item.created_at) >= Date.parse(builders[0].started_at) &&
+        Date.parse(item.created_at) <= Date.parse(builders[0].completed_at),
+    )
     const [artifact] = matches
     if (
-      builders.length !== 1 ||
       matches.length !== 1 ||
       artifact.expired !== false ||
       artifact.workflow_run?.id !== run.id ||
@@ -53,11 +58,7 @@ async function restoreFrom(run, binary, lookup, root) {
       artifact.workflow_run.repository_id !== run.repository.id ||
       artifact.workflow_run.head_repository_id !== run.head_repository.id ||
       !/^sha256:[0-9a-f]{64}$/.test(artifact.digest) ||
-      !(artifact.size_in_bytes > 0 && artifact.size_in_bytes <= MAX_BINARY_BYTES) ||
-      !(
-        Date.parse(artifact.created_at) >= Date.parse(builders[0].started_at) &&
-        Date.parse(artifact.created_at) <= Date.parse(builders[0].completed_at)
-      )
+      !(artifact.size_in_bytes > 0 && artifact.size_in_bytes <= MAX_BINARY_BYTES)
     )
       return false
     const ext = target.startsWith('darwin-') ? 'dylib' : target.startsWith('win32-') ? 'dll' : 'so'

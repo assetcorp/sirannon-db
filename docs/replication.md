@@ -82,9 +82,7 @@ await engine.start()
 
 The engine records and applies changes through the writer connection. `snapshotConnectionFactory` opens a read-only connection, so a joining node can copy a consistent snapshot while the primary keeps accepting writes.
 
-To keep reads responsive during a disk flush, open the database with `writerWorker: true` and pass the database and replication settings to `new ReplicationEngine(db, config)`. The engine then uses the database's writer worker. Use `await db.watch('orders')` to capture changes to the orders table.
-
-A commit wakes the sender. The sender also checks for missed changes and expired acknowledgements every `batchIntervalMs`. Concurrent inserts, updates, deletes, and replacements can share a disk flush. Each caller waits for its requested write concern. A write with an execution time limit commits separately on the primary.
+For group commits and reads during a disk flush, see [Replicated writes](replicated-writes.md).
 
 ## Point a replica at the primary
 
@@ -128,6 +126,8 @@ With `writeForwarding: true`, when you send a write to the replica's `engine.exe
 `engine.executeTransaction` forwards a fixed list of statements in the same way, and the primary executes them in one transaction. `engine.transaction` takes a callback, so it executes only on a node that accepts writes. On the node that executes a statement, Sirannon calls the query hooks and the `onQueryComplete` callback of the registry that opened `db`. A forwarded write therefore reaches the primary's hooks and metrics, while a replica reports only the reads that it serves. To bill rows read and written, open `writerConn` through the same driver as the registry, created with `rowCounts: true`, because Sirannon reports neither count for a write on a connection that counts no rows.
 
 With `initialSync` on, which is the default, a new node copies the whole database before it serves reads. The source streams the schema and the table data in checksummed batches, and then it sends a manifest. The joining node passes through the phases `pending`, `syncing`, `catching-up`, and `ready`, and `engine.status().syncState.phase` gives the current one. For a database that is too large to copy over the network, copy the file yourself, and then start the replica with `initialSync: false` and with `resumeFromSeq` set to the sequence that your copy reached.
+
+Start `primary.ts` before `replica.ts`. When the primary stops, the replica keeps a reconnection timer pending, so the replica's process stays up while the primary is down. The replica's transport dials the primary again after 250 ms and doubles the wait after each failed attempt, up to 5,000 ms.
 
 ## Replicate an encrypted database
 
@@ -190,21 +190,7 @@ Change one node at a time, so that the rest of the group keeps serving while tha
 
 ## Write concerns
 
-Pass a write concern to `engine.execute` in `primary.ts` to set how many replicas must acknowledge the write. A majority write on a primary with no connected replica fails with `WRITE_CONCERN_ERROR` once `timeoutMs` passes, so wait until a replica connects before you send one:
-
-```ts
-while (!engine.status().peers.some(peer => peer.connected)) {
-  await new Promise(resolve => setTimeout(resolve, 500))
-}
-
-await engine.execute('INSERT INTO orders (id, total) VALUES (?, ?)', [1, 4999], {
-  writeConcern: { level: 'majority', timeoutMs: 5000 },
-})
-```
-
-Start `primary.ts` before `replica.ts`. When the primary stops, the replica keeps a reconnection timer pending, so the replica's process stays up while the primary is down. The replica's transport dials the primary again after 250 ms and doubles the wait after each failed attempt, up to 5,000 ms.
-
-In static mode, a write without `writeConcern` returns after the local commit, while in coordinator mode it waits for `'majority'`. In coordinator mode, the engine counts the configured voting nodes towards `'majority'`, including the durable commit on the primary, so a majority write is still present after an automatic failover that loses only the primary.
+To request a majority acknowledgement in `primary.ts`, follow the [write concern example](replicated-writes.md#write-concerns).
 
 ## Read concern
 

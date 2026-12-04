@@ -1,3 +1,27 @@
+## 0.4.12 (2026-12-04)
+
+### 🚀 Features
+
+- **replication:** host database groups on a shared node ([260e890](https://github.com/assetcorp/sirannon-db/commit/260e890))
+
+### 🩹 Fixes
+
+- **deps:** update ws and terser to patched releases ([c1e335f](https://github.com/assetcorp/sirannon-db/commit/c1e335f))
+- **release:** read the Nx release tag pattern ([1826f6d](https://github.com/assetcorp/sirannon-db/commit/1826f6d))
+- **replication:** verify snapshot history and bound streamed changes ([0149422](https://github.com/assetcorp/sirannon-db/commit/0149422))
+- **replication:** serialize independent writes on each connection ([20d249e](https://github.com/assetcorp/sirannon-db/commit/20d249e))
+- **replication:** preserve concurrent authority reads on private engines ([98081c1](https://github.com/assetcorp/sirannon-db/commit/98081c1))
+- **replication:** recover hosted groups independently after a lease change ([ef54f2e](https://github.com/assetcorp/sirannon-db/commit/ef54f2e))
+- **replication:** preserve migration checksums and report fenced primaries ([995e7d2](https://github.com/assetcorp/sirannon-db/commit/995e7d2))
+- **replication:** fence group moves and preserve acknowledged writes ([2d6371e](https://github.com/assetcorp/sirannon-db/commit/2d6371e))
+- **replication:** register a private primary before proving its term ([8798afd](https://github.com/assetcorp/sirannon-db/commit/8798afd))
+- **replication:** recover peer membership and log positions on rejoin ([e7630d9](https://github.com/assetcorp/sirannon-db/commit/e7630d9))
+- **replication:** fence group upgrades against live member versions ([63dc91f](https://github.com/assetcorp/sirannon-db/commit/63dc91f))
+
+### ❤️ Thank You
+
+- assetcorp @assetcorp
+
 ## 0.4.11 (2026-12-02)
 
 ### 🩹 Fixes

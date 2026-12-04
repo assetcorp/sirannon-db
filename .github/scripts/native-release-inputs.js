@@ -1,6 +1,7 @@
 const { execFileSync } = require('node:child_process')
 const { createHash } = require('node:crypto')
 const { parse } = require('yaml')
+const { hasNativeBuildHooks, hookPaths } = require('./native-build-hooks.js')
 const { requireCommit } = require('./suite-inputs.js')
 
 const workflows = { vfs: 'streaming-extension.yml', sqlite: 'sirannon-sqlite.yml' }
@@ -41,6 +42,9 @@ function createNativeInputHasher(binary) {
       dependencies.set(lockId, packageInputs(lock, binary))
     }
     const manifest = JSON.parse(read('packages/ts/package.json'))
+    if (hasNativeBuildHooks(manifest.scripts) || git(['ls-tree', commit, '--', ...hookPaths])) {
+      throw new Error('Native builds with pnpm hooks require a source build')
+    }
     const tracked = git([
       'ls-tree',
       '-r',

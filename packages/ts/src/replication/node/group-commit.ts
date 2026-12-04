@@ -73,7 +73,7 @@ export class ReplicationGroupCommitter {
             } catch (error) {
               if (
                 error instanceof SirannonError &&
-                ['QUERY_ERROR', 'FORBIDDEN_SQL', 'REPLICATION_ERROR'].includes(error.code)
+                ['QUERY_ERROR', 'FORBIDDEN_SQL', 'REPLICATION_ERROR', 'DATABASE_SIZE_LIMIT'].includes(error.code)
               ) {
                 try {
                   await tx.exec('ROLLBACK')

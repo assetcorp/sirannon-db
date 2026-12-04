@@ -91,6 +91,12 @@ async function openWriter(options: ConnectionPoolOptions, keyed: KeyedOpenOption
  * @internal
  */
 export function readerCapacityOf(options: ConnectionPoolOptions): number {
+  if (
+    options.readOnly &&
+    options.workerHostOptions?.policy?.maxSizeBytes !== undefined &&
+    !options.driver.capabilities.multipleConnections
+  )
+    return 1
   return options.driver.capabilities.multipleConnections
     ? Math.max(options.readPoolSize ?? DEFAULT_READ_POOL_SIZE, 1)
     : 0

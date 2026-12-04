@@ -4,6 +4,8 @@ A commit wakes the sender. The sender also checks for missed changes and expired
 
 To keep reads responsive during a disk flush, open the database with `writerWorker: true` and pass the database and replication settings to `new ReplicationEngine(db, config)`. The engine then uses the database's writer worker. Use `await db.watch('orders')` to capture changes to the orders table.
 
+To share writer threads across databases, set `writerPoolSize` on the `Sirannon` registry. With this setting, `new ReplicationEngine(db, config)` uses the pool unless you disable `writerWorker`. If you pass a writer as the second constructor argument, the engine uses that connection.
+
 ## Write concerns
 
 In static mode, a write without `writeConcern` returns after the local commit, while in coordinator mode it waits for `'majority'`. In coordinator mode, the engine counts the configured voting nodes towards `'majority'`, including the durable commit on the primary, so a majority write is still present after an automatic failover that loses only the primary.

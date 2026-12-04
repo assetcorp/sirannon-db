@@ -10,7 +10,7 @@ import {
   permanentReaderCountOf,
   readerCapacityOf,
 } from './connection-pool-open.js'
-import { bothClosed, closeCountingFailures, poolUnavailableError, readsSettleWithin } from './connection-pool-state.js'
+import { bothClosed, closeConnections, poolUnavailableError, readsSettleWithin } from './connection-pool-state.js'
 import type { SQLiteConnection } from './driver/types.js'
 import { EncryptionError } from './encryption/errors.js'
 import { ConnectionPoolError } from './errors.js'
@@ -235,16 +235,17 @@ export class ConnectionPool {
   }
 
   private readonly closeIdleWriter = async (): Promise<void> => {
-    const writer = this.writer
-    if (this.closed || this.isSuspended || writer === null || this.readsInFlight > 0) return
+    if (this.closed || this.isSuspended || this.writer === null || this.readsInFlight > 0) return
     if (this.options.keepsWriterOpen?.() === true || !this.idleClock.readsAndWritesExpired) {
       this.idleClock.checkAgainLater()
       return
     }
     this.retireIdleReaders()
-    this.writer = null
-    this.writerClosedWhileIdle = true
-    const closing = closeAllSilently([writer])
+    const closing = this.closeWriter()
+      .then(() => {
+        this.writerClosedWhileIdle = true
+      })
+      .catch(() => undefined)
     this.trackIdleClose(closing)
     await closing
   }
@@ -339,9 +340,8 @@ export class ConnectionPool {
 
   /** Closes the writer after {@link ConnectionPool.closeReaders}. */
   async closeWriter(): Promise<void> {
-    const writer = this.writer
+    if (this.writer) await this.writer.close()
     this.writer = null
-    if (writer) await writer.close()
   }
 
   /** `true` from {@link ConnectionPool.closeReaders} until {@link ConnectionPool.reopen} returns. */
@@ -358,11 +358,11 @@ export class ConnectionPool {
     if (this.closed || !this.isSuspended) return
     this.generation++
     await this.writerOpening?.catch(() => undefined)
-    await closeAllSilently([...this.readers, this.writer])
-    this.readers = []
-    this.writer = null
     let opened: PoolConnections
     try {
+      await closeConnections([...this.readers, this.writer])
+      this.readers = []
+      this.writer = null
       opened = await openConnections(this.options)
     } catch (err) {
       this.reopenFailure = err
@@ -390,7 +390,6 @@ export class ConnectionPool {
     await this.writerOpening?.catch(() => undefined)
     await this.idleClosing
 
-    const failures = await closeCountingFailures(this.writer ? [...this.readers, this.writer] : this.readers)
-    if (failures > 0) throw new ConnectionPoolError(`Failed to close ${failures} connection(s)`)
+    await closeConnections([...this.readers, this.writer])
   }
 }

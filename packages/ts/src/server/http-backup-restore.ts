@@ -1,6 +1,7 @@
 import { discardStagedChain } from '../core/backup/cycle-capture.js'
 import { restoreBackup } from '../core/backup/restore.js'
 import type { BackupChainLocation } from '../core/database-backup.js'
+import type { SQLiteDriver } from '../core/driver/types.js'
 import type { Sirannon } from '../core/sirannon.js'
 import type { BackupRestoreRequest, UncheckedBody } from './backup-protocol.js'
 import { BACKUP_RESTORE_NOT_ACCEPTED_MESSAGE, restoreRequestValidationError } from './backup-protocol.js'
@@ -15,6 +16,7 @@ function restoreAlreadyRunning(databaseId: string): string {
 }
 
 interface RestoreRequest {
+  driver: SQLiteDriver
   sirannon: Sirannon
   runs: BackupRestoreRuns
   databaseId: string
@@ -31,7 +33,7 @@ async function rebuildDatabase(request: RestoreRequest): Promise<void> {
       return restoreBackup({
         destination: location.destination,
         chainName: location.chainName,
-        driver: sirannon.driver,
+        driver: request.driver,
         destPath,
         ...(encryption === undefined ? {} : { encryption }),
         replaceExisting: true,
@@ -108,6 +110,7 @@ export function handleBackupRestore(sirannon: Sirannon, accepted: boolean, runs:
     }
 
     void rebuildDatabase({
+      driver: database.fileDriver,
       sirannon,
       runs,
       databaseId: dbId,

@@ -25,6 +25,7 @@ import { validateMigrations } from './validation.js'
 function isMigrationStepError(error: unknown, steps: MigrationSteps): boolean {
   return (
     error instanceof MigrationError ||
+    (error instanceof SirannonError && error.code === 'DATABASE_SIZE_LIMIT') ||
     isExecutionTimeout(error) ||
     (steps.execute !== undefined && error instanceof SirannonError && !(error instanceof QueryError))
   )

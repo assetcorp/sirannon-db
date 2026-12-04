@@ -62,6 +62,33 @@ describe('where the writer worker executes statements', () => {
     }
   })
 
+  it('commits the smaller replicated writes when one caller exceeds the database size limit', async () => {
+    const registry = workspace.registry({ writerPoolSize: 1 })
+    const db = await registry.open('orders', workspace.path('orders.db'), { maxSizeBytes: 512 * 1024 })
+    await db.execute('CREATE TABLE orders (id INTEGER PRIMARY KEY, receipt BLOB)')
+    await db.watch('orders')
+    const engine = new ReplicationEngine(db, {
+      topology: new PrimaryReplicaTopology('primary'),
+      transport: new InMemoryTransport(new MemoryBus()),
+    })
+    await engine.start()
+    try {
+      const outcomes = await Promise.allSettled(
+        [16, 1024 * 1024, 32].map((size, index) =>
+          db.execute('INSERT INTO orders VALUES (?, zeroblob(?))', [index + 1, size]),
+        ),
+      )
+      expect(outcomes).toMatchObject([
+        { status: 'fulfilled', value: { changes: 1 } },
+        { status: 'rejected', reason: { code: 'DATABASE_SIZE_LIMIT' } },
+        { status: 'fulfilled', value: { changes: 1 } },
+      ])
+      expect(columnRaw(db.path, 'SELECT id FROM orders ORDER BY id')).toEqual([1n, 3n])
+    } finally {
+      await engine.stop()
+    }
+  })
+
   it('executes every kind of write on one worker thread, and every read outside a transaction on the calling thread', async () => {
     const { db, path } = await openRecorder('every-write', {}, { writerWorker: true })
 

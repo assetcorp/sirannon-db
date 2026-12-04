@@ -86,11 +86,13 @@ Code is one way to help, and it is not the only one. You can improve the documen
 
 A push to `main` builds and uploads the native SQLite and streaming extension binaries. To stage a release, dispatch the [Publish workflow](https://github.com/assetcorp/sirannon-db/actions/workflows/publish.yml) from `main`. Choose `latest` with a stable version or a version increment. For a prerelease, enter an exact version such as `0.5.0-rc.1` and choose `next`. A prerelease uses that version in the package tarballs and leaves the version on `main` unchanged.
 
-The default dry run previews the release. Clear **Dry run** to stage all 14 packages at the selected version with provenance. If a staging job fails, rerun the failed jobs. If the stable release commit exists but the workflow failed before staging, select **republish** to use the version on `main`.
+The default dry run previews the release. Clear **Dry run** to stage all 14 packages at the selected version with provenance. If the workflow creates the stable release but fails before staging, dispatch it from that release's `v<version>` tag with **republish** selected.
 
 Before the first release, configure the GitHub Actions trusted publisher for each package on npmjs.com with repository `assetcorp/sirannon-db`, workflow `publish.yml`, and environment `npm`. Grant only the `npm stage publish` permission. This applies to `@delali/sirannon-db`, `@delali/sirannon-sqlite`, and all six platform packages for each native binary family.
 
-After all staging jobs pass, review the version and dist-tag for each package in **Staged Packages** on npmjs.com. Approve the packages in one batch with two-factor authentication. Each version goes live only after a maintainer approves it.
+If a staging job loses its response from npm, check **Staged Packages** on npmjs.com. Compare the package name, version, dist-tag, and SHASUM with the original staging job's log. Keep a matching entry in the batch. Rerun only the individual jobs for missing packages using the original workflow run. Resolve any checksum or tag mismatch before approval.
+
+Once all 14 entries match the intended release, approve them in one batch with two-factor authentication. Each version goes live only after a maintainer approves it.
 
 ## Licence
 

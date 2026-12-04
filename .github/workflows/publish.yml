@@ -23,7 +23,7 @@ on:
           - latest
           - next
       republish:
-        description: "Stage the stable version already committed on main"
+        description: Stage the current stable version from its release tag
         required: false
         type: boolean
         default: false
@@ -45,6 +45,7 @@ jobs:
       contents: read
       actions: read
     outputs:
+      version: ${{ steps.release.outputs.version }}
       proven: ${{ steps.lookup.outputs.proven }}
       ci_suites: ${{ steps.lookup.outputs.ci_suites }}
       failover: ${{ steps.lookup.outputs.failover }}
@@ -67,6 +68,17 @@ jobs:
 
       - name: Install release lookup dependencies
         run: pnpm --filter sirannon-db install --frozen-lockfile --ignore-scripts
+
+      - name: Validate the release version and source
+        id: release
+        env:
+          RELEASE_VERSION: ${{ inputs.version }}
+          DIST_TAG: ${{ inputs.dist-tag }}
+          REPUBLISH: ${{ inputs.republish }}
+          DRY_RUN: ${{ inputs.dry-run }}
+        run: |
+          node .github/scripts/release-version.js >> "$GITHUB_OUTPUT"
+          node .github/scripts/check-release-ref.js
 
       - name: Look up main's passing push runs on the same inputs
         id: lookup
@@ -125,7 +137,7 @@ jobs:
   ci:
     name: CI
     needs: release-proof
-    if: ${{ !cancelled() && github.event_name == 'workflow_dispatch' && needs.release-proof.outputs.ci_suites != 'none' }}
+    if: ${{ !cancelled() && needs.release-proof.result == 'success' && needs.release-proof.outputs.ci_suites != 'none' }}
     permissions:
       contents: read
     uses: ./.github/workflows/ci.yml
@@ -135,7 +147,7 @@ jobs:
   failover:
     name: Failover
     needs: release-proof
-    if: ${{ !cancelled() && github.event_name == 'workflow_dispatch' && needs.release-proof.outputs.failover != 'true' }}
+    if: ${{ !cancelled() && needs.release-proof.result == 'success' && needs.release-proof.outputs.failover != 'true' }}
     permissions:
       contents: read
     uses: ./.github/workflows/failover.yml
@@ -145,7 +157,6 @@ jobs:
     needs: [release-proof, extension, sqlite, ci, failover]
     if: >-
       ${{ !cancelled() && github.event_name == 'workflow_dispatch'
-      && (inputs.dry-run || github.ref == 'refs/heads/main')
       && needs.release-proof.result == 'success'
       && needs.extension.result == 'success'
       && needs.sqlite.result == 'success'
@@ -166,19 +177,6 @@ jobs:
         with:
           fetch-depth: 0
           persist-credentials: false
-
-      - name: Require the tip of main
-        if: ${{ !inputs.dry-run }}
-        env:
-          RELEASED_COMMIT: ${{ github.sha }}
-          RELEASED_REF: ${{ github.ref }}
-        run: |
-          git fetch --quiet origin main
-          tip="$(git rev-parse origin/main)"
-          if [ "$RELEASED_REF" != 'refs/heads/main' ] || [ "$tip" != "$RELEASED_COMMIT" ]; then
-            echo "A release requires the tip of main, which is $tip, and this run tested $RELEASED_COMMIT on $RELEASED_REF"
-            exit 1
-          fi
 
       - name: Download the vfs source builds
         if: needs.release-proof.outputs.vfs_bundle == ''
@@ -229,21 +227,19 @@ jobs:
       - name: Install dependencies
         run: pnpm install --frozen-lockfile --ignore-scripts
 
-      - name: Resolve the release version
-        id: release
-        env:
-          RELEASE_VERSION: ${{ inputs.version }}
-          DIST_TAG: ${{ inputs.dist-tag }}
-          REPUBLISH: ${{ inputs.republish }}
-        run: node .github/scripts/release-version.js >> "$GITHUB_OUTPUT"
-
       - name: Build
         run: pnpm nx run sirannon-ts:build
+
+      - name: Confirm the release source after the build
+        env:
+          REPUBLISH: ${{ inputs.republish }}
+          DRY_RUN: ${{ inputs.dry-run }}
+        run: node .github/scripts/check-release-ref.js
 
       - name: Create the stable release
         if: inputs.dist-tag == 'latest' && !inputs.republish
         env:
-          RELEASE_VERSION: ${{ steps.release.outputs.version }}
+          RELEASE_VERSION: ${{ needs.release-proof.outputs.version }}
           DRY_RUN: ${{ inputs.dry-run }}
           GH_TOKEN: ${{ !inputs.dry-run && secrets.RELEASE_PAT || github.token }}
         run: |
@@ -264,7 +260,7 @@ jobs:
         id: pack
         env:
           NATIVE_ARTIFACTS: ${{ runner.temp }}/release-binaries
-          RELEASE_VERSION: ${{ steps.release.outputs.version }}
+          RELEASE_VERSION: ${{ needs.release-proof.outputs.version }}
         run: node .github/scripts/pack-release.mjs
 
       - name: Store the release tarballs
@@ -324,6 +320,7 @@ jobs:
             exit 1
           fi
           cd "$RUNNER_TEMP/npm-release"
+          sha1sum -- "$TARBALL"
           args=(stage publish "./$TARBALL" --tag "$DIST_TAG" --access public --provenance)
           if [[ "$DRY_RUN" == true ]]; then args+=(--dry-run); fi
           printf 'npm %s\n' "${args[*]}"

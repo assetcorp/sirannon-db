@@ -62,6 +62,8 @@ jobs:
       failover: ${{ steps.lookup.outputs.failover }}
       vfs_platform_run: ${{ steps.lookup.outputs.vfs_platform_run }}
       sqlite_platform_run: ${{ steps.lookup.outputs.sqlite_platform_run }}
+      vfs_bundle: ${{ steps.lookup.outputs.vfs_binary_run && 'verified-vfs' || '' }}
+      sqlite_bundle: ${{ steps.lookup.outputs.sqlite_binary_run && 'verified-sqlite' || '' }}
 
     steps:
       - name: Checkout
@@ -69,11 +71,38 @@ jobs:
         with:
           fetch-depth: 0
 
+      - uses: pnpm/action-setup@73e46992e05b19abd31f2f3c20e0e7370d762115
+
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1
+        with:
+          node-version: 24
+
+      - name: Install release lookup dependencies
+        run: pnpm --filter sirannon-db install --frozen-lockfile --ignore-scripts
+
       - name: Look up main's passing push runs on the same inputs
         id: lookup
         env:
           GITHUB_TOKEN: ${{ github.token }}
+          GH_TOKEN: ${{ github.token }}
+          NATIVE_REUSE_DIRECTORY: ${{ runner.temp }}/native-reuse
         run: node .github/scripts/proven-suites.js --lookup
+
+      - name: Store the verified streaming extensions
+        if: steps.lookup.outputs.vfs_binary_run != ''
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          name: verified-vfs
+          path: ${{ runner.temp }}/native-reuse/vfs
+          if-no-files-found: error
+
+      - name: Store the verified SQLite binaries
+        if: steps.lookup.outputs.sqlite_binary_run != ''
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          name: verified-sqlite
+          path: ${{ runner.temp }}/native-reuse/sqlite
+          if-no-files-found: error
 
   extension:
     name: Streaming extension
@@ -86,6 +115,7 @@ jobs:
     with:
       from-source: ${{ github.event_name == 'workflow_dispatch' }}
       reuse-checks-from-run: ${{ needs.release-proof.outputs.vfs_platform_run }}
+      binary-bundle: ${{ needs.release-proof.outputs.vfs_bundle }}
 
   sqlite:
     name: Sirannon SQLite
@@ -98,6 +128,7 @@ jobs:
     with:
       from-source: ${{ github.event_name == 'workflow_dispatch' }}
       reuse-checks-from-run: ${{ needs.release-proof.outputs.sqlite_platform_run }}
+      binary-bundle: ${{ needs.release-proof.outputs.sqlite_bundle }}
 
   ci:
     name: CI
@@ -253,6 +284,14 @@ jobs:
           pattern: sirannon-*
           path: ${{ runner.temp }}/release-binaries
 
+      - name: Download the verified binaries from this release
+        if: needs.release-proof.outputs.sqlite_bundle || needs.release-proof.outputs.vfs_bundle
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333
+        with:
+          pattern: verified-*
+          merge-multiple: true
+          path: ${{ runner.temp }}/release-binaries
+
       - name: Require every suite to have passed here or on main's same inputs
         env:
           GH_TOKEN: ${{ github.token }}
@@ -287,29 +326,23 @@ jobs:
 
       - name: Release
         if: ${{ !inputs.republish }}
-        run: pnpm nx release ${{ inputs.version }} ${{ inputs.dry-run && '--dry-run' || '' }} --skip-publish
+        run: pnpm nx release "$RELEASE_VERSION" ${{ inputs.dry-run && '--dry-run' || '' }} --skip-publish
         env:
+          RELEASE_VERSION: ${{ inputs.version }}
           GITHUB_TOKEN: ${{ secrets.RELEASE_PAT }}
 
-      - name: Download the compiled extensions
-        if: ${{ !inputs.dry-run }}
-        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
-        with:
-          pattern: sirannon-vfs-*
-          path: native/artifacts
+      - name: Stage the binaries that passed the release gate
+        env:
+          NATIVE_ARTIFACTS: ${{ runner.temp }}/release-binaries
+        run: |
+          mkdir -p native/artifacts
+          cp -R "$NATIVE_ARTIFACTS"/. native/artifacts/
 
       - name: Version and publish the platform packages
         if: ${{ !inputs.dry-run }}
         run: node .github/scripts/publish-vfs-packages.js "$(node -p "require('./packages/ts/package.json').version")" latest
         env:
           NPM_CONFIG_PROVENANCE: true
-
-      - name: Download the Sirannon SQLite builds
-        if: ${{ !inputs.dry-run }}
-        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
-        with:
-          pattern: sirannon-sqlite-*
-          path: native/artifacts
 
       - name: Version and publish the Sirannon SQLite packages
         if: ${{ !inputs.dry-run }}

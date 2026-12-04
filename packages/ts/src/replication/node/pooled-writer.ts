@@ -32,7 +32,10 @@ function leasedWriter(withConnection: WithConnection, close: () => Promise<void>
         return borrow(async conn => {
           let prepared = cache.get(conn)
           if (!prepared) {
-            prepared = conn.prepare(sql)
+            prepared = conn.prepare(sql).catch(error => {
+              cache.delete(conn)
+              throw error
+            })
             cache.set(conn, prepared)
           }
           return op(await prepared)

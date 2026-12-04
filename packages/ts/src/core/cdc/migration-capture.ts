@@ -203,7 +203,7 @@ export function migrationSchemaConnection(conn: SQLiteConnection): SQLiteConnect
       conn.prepare(
         sql
           .replace(/^PRAGMA (table_info|table_xinfo)\(/, 'PRAGMA main.$1(')
-          .replace(/(pragma_index_list|pragma_index_xinfo)\(\?\)/, "$1(?, 'main')"),
+          .replace(/(pragma_table_xinfo|pragma_index_list|pragma_index_xinfo)\(\?\)/, "$1(?, 'main')"),
       ),
     exec: sql => conn.exec(sql.replace(/^(CREATE TRIGGER IF NOT EXISTS |DROP TRIGGER IF EXISTS )(?=")/, '$1main.')),
   }

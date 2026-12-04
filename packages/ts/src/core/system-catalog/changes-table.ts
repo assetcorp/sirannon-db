@@ -1,5 +1,6 @@
 import type { SQLiteConnection } from '../driver/types.js'
 import { CHANGES_TABLE, META_TABLE } from '../internal-tables.js'
+import { trustedStatement } from '../prepared-statements.js'
 import { assertSafeIdentifier, ensureColumn } from './columns.js'
 import { ensureMetaTable } from './meta-table.js'
 import { selectTableExists } from './sqlite-catalog.js'
@@ -144,7 +145,8 @@ export async function insertDdlChange(
   tableName: string,
   entry: { ddlStatement: string; nodeId: string; txId: string; hlc: string },
 ): Promise<void> {
-  const stmt = await conn.prepare(
+  const stmt = await trustedStatement(
+    conn,
     `INSERT INTO "${tableName}" (table_name, operation, row_id, new_data, node_id, tx_id, hlc)
      VALUES ('${DDL_CHANGE_ROW_TABLE}', 'DDL', '', ?, ?, ?, ?)`,
   )

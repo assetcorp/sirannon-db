@@ -125,6 +125,7 @@ export {
 } from './rolled-back-changes-table.js'
 export {
   type SchemaRoutineRow,
+  selectOrdinaryTableName,
   selectSchemaVersion,
   selectUserTriggers,
   selectUserViewsAndTriggers,
@@ -142,7 +143,6 @@ export {
   selectCapturedTableNames,
   selectCountTableRows,
   selectIndexSql,
-  selectOrdinaryTableName,
   selectTableExists,
   selectTableSql,
   selectTriggerSql,

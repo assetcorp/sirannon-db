@@ -12,7 +12,7 @@ import {
 } from './harness.js'
 
 const SEEDED_ROWS = 20_000
-const PADDED_NAME_LENGTH = 200
+const PADDED_NAME_LENGTH = 800
 const INSERT_ITEM = 'INSERT INTO items (name) VALUES (?)'
 
 let workspace: Workspace
@@ -56,7 +56,7 @@ describe('a backup copy that runs on the writer worker', () => {
     const destination = memoryDestination()
     const report = await db.backupTo({
       destination,
-      pagesPerStep: 8,
+      pagesPerStep: 1,
       stagingDir: workspace.path(''),
       onProgress: progress => {
         if (progress.phase !== 'copy') return

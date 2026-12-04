@@ -102,6 +102,38 @@ describe('the writer queue bound', () => {
 })
 
 describe('the writer worker deadline', () => {
+  it('lets the last pooled writer finish a pending statement during close', async () => {
+    const path = workspace.path('closing.db')
+    const registry = workspace.registry({ driver: sleepingDriver(), writerPoolSize: 1 })
+    const db = await registry.open('closing', path, { writerWorker: { writeTimeoutMs: STALLED_WORKER_DEADLINE_MS } })
+    await db.execute('CREATE TABLE markers (n INTEGER NOT NULL)')
+    const release = workspace.releaseFile('closing')
+    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] })
+    try {
+      const writing = db.execute(heldSql('INSERT INTO markers VALUES (1)', release)).catch(error => error)
+      await vi.waitFor(() => expect(existsSync(`${release}.entered`)).toBe(true), { timeout: 30_000 })
+      await vi.advanceTimersByTimeAsync(STALLED_WORKER_DEADLINE_MS * 2)
+      expect(await writing).toMatchObject({ code: 'WRITER_WORKER_TIMEOUT' })
+
+      const closing = Promise.allSettled([db.close()])
+      await nextTurn()
+      await vi.advanceTimersByTimeAsync(STALLED_WORKER_DEADLINE_MS / 2)
+      releaseHeldWrite(release)
+      expect((await closing).map(codeOf)).toEqual(['ok'])
+      expect(storedMarkers(path)).toEqual([1n])
+    } finally {
+      vi.useRealTimers()
+      releaseHeldWrite(release)
+    }
+  })
+
+  it('opens, writes, and closes with a configured deadline longer than one Node timer can hold', async () => {
+    const { db, path } = await openMarkers('long-deadline', { writeTimeoutMs: 2 ** 31 })
+    await db.execute(INSERT_MARKER, [1])
+    await db.close()
+    expect(storedMarkers(path)).toEqual([1n])
+  })
+
   it('delivers the result of a write that finishes after its deadline but inside the grace window', async () => {
     const { db, path } = await openMarkers('late', { writeTimeoutMs: HELD_WRITE_DEADLINE_MS })
     const release = workspace.releaseFile('late')

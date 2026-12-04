@@ -7,6 +7,7 @@ import { rollbackAfterError } from '../writer-transaction.js'
 import { workerHostConnection } from './host-connection.js'
 import { LateReplies } from './late-replies.js'
 import {
+  armPendingTimer,
   clearPendingTimers,
   copyStallDeadline,
   failedReplyError,
@@ -173,8 +174,7 @@ export class WriterWorker {
     if (!entry) return
     if (entry.timer) {
       clearTimeout(entry.timer)
-      entry.timer = entry.deadlineMs > 0 ? setTimeout(() => this.onDeadline(id), entry.deadlineMs) : null
-      entry.timer?.unref?.()
+      armPendingTimer(entry, 'timer', entry.deadlineMs, () => this.onDeadline(id))
     }
     try {
       entry.onStep?.(step)
@@ -216,10 +216,9 @@ export class WriterWorker {
       this.expirePending(id, entry.deadlineMs)
       return
     }
-    entry.graceTimer = setTimeout(() => {
+    armPendingTimer(entry, 'graceTimer', entry.deadlineMs, () => {
       this.expirePending(id, entry.deadlineMs * 2)
-    }, entry.deadlineMs)
-    entry.graceTimer.unref?.()
+    })
   }
 
   private fault(err: Error): void {
@@ -283,27 +282,24 @@ export class WriterWorker {
     const closeDeadline = this.timeoutMs || DEFAULT_WRITE_TIMEOUT_MS
     const deadlineMs = request.kind === 'close' ? closeDeadline : (copyStallDeadline(request) ?? this.timeoutMs)
     return new Promise<unknown>((resolve, reject) => {
-      let timer: NodeJS.Timeout | null = null
-      if (deadlineMs > 0) {
-        timer = setTimeout(() => this.onDeadline(id), deadlineMs)
-        timer.unref?.()
-      }
       const cancellable = request.kind !== 'open' && request.kind !== 'close' && request.kind !== 'loadExtension'
-      this.pending.set(id, {
+      const entry: PendingRequest = {
         resolve,
         reject,
-        timer,
+        timer: null,
         graceTimer: null,
         deadlineMs,
         cancellable,
         kind: request.kind,
         ...(onStep ? { onStep } : {}),
-      })
+      }
+      if (deadlineMs > 0) armPendingTimer(entry, 'timer', deadlineMs, () => this.onDeadline(id))
+      this.pending.set(id, entry)
       try {
         worker.postMessage(message, transfer)
       } catch (err) {
         this.pending.delete(id)
-        if (timer) clearTimeout(timer)
+        clearPendingTimers(entry)
         const failure = new SirannonError(
           `Failed to hand work to the writer worker: ${err instanceof Error ? err.message : String(err)}`,
           'WRITER_WORKER_POST_FAILED',

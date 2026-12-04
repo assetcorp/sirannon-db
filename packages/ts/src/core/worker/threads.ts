@@ -6,8 +6,6 @@ import { resolveWorkerScript } from './resolve-entry.js'
 interface Slot {
   thread: Worker
   clients: Set<(error: Error) => void>
-  closing: number
-  closeTimer?: NodeJS.Timeout
   stopping?: Promise<number>
 }
 
@@ -17,20 +15,11 @@ interface WriterChannel {
 }
 
 const pools = new WeakMap<object, Set<Slot>>()
-const CLOSE_GRACE_MS = 1_000
-
-function boundLastClose(slot: Slot): void {
-  if (slot.closeTimer || slot.closing === 0 || slot.closing !== slot.clients.size) return
-  slot.closeTimer = setTimeout(() => {
-    slot.stopping ??= slot.thread.terminate()
-  }, CLOSE_GRACE_MS)
-  slot.closeTimer.unref()
-}
 
 function startSlot(slots: Set<Slot>, shared: boolean): Slot {
   const script = resolveWorkerScript()
   const thread = new Worker(script.url, { execArgv: script.execArgv, workerData: { shared } })
-  const slot: Slot = { thread, clients: new Set(), closing: 0 }
+  const slot: Slot = { thread, clients: new Set() }
   slots.add(slot)
   let failure: Error | undefined
   thread.on('error', error => {
@@ -40,7 +29,6 @@ function startSlot(slots: Set<Slot>, shared: boolean): Slot {
   })
   thread.once('exit', code => {
     slots.delete(slot)
-    clearTimeout(slot.closeTimer)
     const error = failure ?? new SirannonError(`Writer worker exited with code ${code}`, 'WRITER_WORKER_EXIT')
     for (const notify of [...slot.clients]) notify(error)
     slot.clients.clear()
@@ -75,8 +63,6 @@ export async function acquireWriterChannel(
     }
   }
   const selected = slot
-  clearTimeout(selected.closeTimer)
-  selected.closeTimer = undefined
   const channel = pool ? new MessageChannel() : undefined
   if (channel) selected.thread.postMessage(channel.port2, [channel.port2])
   const port = channel?.port1 ?? selected.thread
@@ -88,22 +74,16 @@ export async function acquireWriterChannel(
       let confirmed = close === undefined
       try {
         if (close) {
-          selected.closing++
-          boundLastClose(selected)
           await close
           confirmed = true
         }
       } finally {
-        if (close) selected.closing--
         selected.clients.delete(fail)
         port.off('message', receive)
         channel?.port1.close()
-        if (slots.has(selected)) {
-          if (selected.clients.size === 0) {
-            clearTimeout(selected.closeTimer)
-            selected.stopping ??= selected.thread.terminate()
-            if (confirmed) await selected.stopping
-          } else boundLastClose(selected)
+        if (slots.has(selected) && selected.clients.size === 0) {
+          selected.stopping ??= selected.thread.terminate()
+          if (confirmed) await selected.stopping
         }
       }
     },

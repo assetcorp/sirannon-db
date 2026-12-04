@@ -25,6 +25,34 @@ export interface PendingRequest {
   onStep?: (step: DatabaseCopyStep) => void
 }
 
+const MAX_TIMER_DELAY_MS = 2_147_483_647
+
+/**
+ * Schedules a worker deadline, including delays longer than a single Node timer can hold.
+ *
+ * @param entry - The request that holds the active timer so that a reply can cancel it.
+ * @param field - Which deadline to schedule for the request.
+ * @param delayMs - How long to wait, in milliseconds.
+ * @param expire - The callback to invoke when the deadline passes.
+ * @internal
+ */
+export function armPendingTimer(
+  entry: PendingRequest,
+  field: 'timer' | 'graceTimer',
+  delayMs: number,
+  expire: () => void,
+): void {
+  if (delayMs > MAX_TIMER_DELAY_MS) {
+    const start = performance.now()
+    entry[field] = setTimeout(() => {
+      armPendingTimer(entry, field, Math.max(0, delayMs - (performance.now() - start)), expire)
+    }, MAX_TIMER_DELAY_MS)
+  } else {
+    entry[field] = setTimeout(expire, delayMs)
+  }
+  entry[field].unref?.()
+}
+
 /**
  * Returns the error that the host gives a caller when the writer worker sends no reply within the deadline.
  *

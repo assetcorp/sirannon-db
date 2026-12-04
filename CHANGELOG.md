@@ -1,3 +1,18 @@
+## 0.4.15 (2026-12-04)
+
+### 🩹 Fixes
+
+- **core:** let writer connections close before stopping their thread ([c96050a](https://github.com/assetcorp/sirannon-db/commit/c96050a))
+- **core:** drain timed-out writers and bound channel acquisition ([2ea7eca](https://github.com/assetcorp/sirannon-db/commit/2ea7eca))
+- **core:** settle late write reports when close times out ([537cdf4](https://github.com/assetcorp/sirannon-db/commit/537cdf4))
+- **core:** wait for a retiring writer before closing or reopening ([3a5fe10](https://github.com/assetcorp/sirannon-db/commit/3a5fe10))
+- **replication:** let a returning primary wait for offline in-sync voters ([e065b93](https://github.com/assetcorp/sirannon-db/commit/e065b93))
+- **replication:** verify membership and write readiness during restart ([2cfcf6b](https://github.com/assetcorp/sirannon-db/commit/2cfcf6b))
+
+### ❤️ Thank You
+
+- assetcorp @assetcorp
+
 ## 0.4.14 (2026-12-04)
 
 ### 🚀 Features

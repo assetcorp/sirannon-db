@@ -36,8 +36,12 @@ function canonicaliseValue(v: unknown): string {
     return 'null'
   }
   if (typeof v === 'object') {
-    if (v instanceof Uint8Array || (typeof Buffer !== 'undefined' && Buffer.isBuffer(v))) {
-      return `{"__blob":"${base64(v)}"}`
+    if (typeof Buffer !== 'undefined' && Buffer.isBuffer(v)) {
+      return `{"__blob":"${v.toString('base64')}"}`
+    }
+    if (v instanceof Uint8Array) {
+      const encoded = typeof Buffer === 'undefined' ? base64(v) : Buffer.from(v).toString('base64')
+      return `{"__blob":"${encoded}"}`
     }
     if (Array.isArray(v)) {
       return `[${v.map(canonicaliseValue).join(',')}]`

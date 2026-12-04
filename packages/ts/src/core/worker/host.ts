@@ -361,7 +361,10 @@ export class WriterWorker {
   }
 
   close(): Promise<void> {
-    this.closing ??= withinWorkerDeadline(this.closeChannel(), this.timeoutMs, 'close', () => this.worker?.unref())
+    this.closing ??= withinWorkerDeadline(this.closeChannel(), this.timeoutMs, 'close', () => {
+      this.late.abandonAll()
+      this.worker?.unref()
+    })
     return this.closing
   }
 

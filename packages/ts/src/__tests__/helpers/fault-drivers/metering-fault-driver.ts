@@ -1,5 +1,5 @@
 import { existsSync, writeFileSync } from 'node:fs'
-import { isMainThread } from 'node:worker_threads'
+import { isMainThread, threadId } from 'node:worker_threads'
 import { defineDriver } from '../../../core/driver/define.js'
 import type { SQLiteDriver, SQLiteStatement } from '../../../core/driver/types.js'
 import { WriterWorker } from '../../../core/worker/host.js'
@@ -52,7 +52,7 @@ function actAfterSqlite(sql: string): void {
   const releaseFile = sql.match(new RegExp(`${HOLD_MARKER}:(.+?) \\*/`))?.[1]
   if (releaseFile === undefined) return
   refuseMainThread(sql)
-  writeFileSync(`${releaseFile}${REACHED_SUFFIX}`, '')
+  writeFileSync(`${releaseFile}${REACHED_SUFFIX}`, String(threadId))
   while (!existsSync(releaseFile)) pause(HOLD_POLL_MS)
 }
 

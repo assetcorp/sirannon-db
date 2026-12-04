@@ -11,6 +11,7 @@ import type {
 import { SirannonError } from '../errors.js'
 import { timeLimitedBatches, timeLimitedStatement } from '../execution-deadline.js'
 import { executeGroup } from '../group-executor.js'
+import { setBusyTimeout } from '../system-catalog/busy-timeout.js'
 import {
   serializeError,
   WORKER_BEGIN_FAILED_CODE,
@@ -137,6 +138,8 @@ export function serveWriter(port: MessagePort): void {
 
   async function dispatch(req: WorkerRequest): Promise<WorkerResult> {
     switch (req.kind) {
+      case 'setBusyTimeout':
+        return setBusyTimeout(requireConnection(), req.milliseconds)
       case 'open':
         await open(req.entry, req.path, req.options, req.policy)
         return undefined

@@ -1,6 +1,11 @@
 import type { SQLiteConnection } from '../driver/types.js'
 import { SirannonError } from '../errors.js'
 
+/** Sets the timeout on a connection whose SQL interface protects the configured value.
+ * @internal
+ */
+export const busyTimeoutWriters = new WeakMap<SQLiteConnection, (milliseconds: number) => Promise<void>>()
+
 /**
  * Returns how long, in milliseconds, a connection waits on a lock that another connection holds before SQLite reports
  * the database as busy.
@@ -31,5 +36,7 @@ export async function setBusyTimeout(conn: SQLiteConnection, milliseconds: numbe
       'INTERNAL_ERROR',
     )
   }
-  await conn.exec(`PRAGMA busy_timeout = ${milliseconds}`)
+  const write = busyTimeoutWriters.get(conn)
+  if (write) await write(milliseconds)
+  else await conn.exec(`PRAGMA busy_timeout = ${milliseconds}`)
 }

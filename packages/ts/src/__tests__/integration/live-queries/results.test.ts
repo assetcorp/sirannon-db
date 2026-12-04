@@ -73,12 +73,16 @@ function numbered(count: number, firstId: number, label: string): ItemRow[] {
 
 describe('the first read', () => {
   it('holds the rows that the statement matches in its order, and an empty answer as ready with no rows', async () => {
-    const db = await openItems('first-read', [
-      [1, 'kente', 4, 'a'],
-      [2, 'shea', 9, 'b'],
-      [3, 'gari', 1, 'a'],
-      [4, 'cocoa', null, 'a'],
-    ])
+    const db = await workspace.open('first-read', { maxSizeBytes: 1024 * 1024 })
+    await db.execute(ITEMS)
+    await db.executeTransaction(
+      inserts([
+        [1, 'kente', 4, 'a'],
+        [2, 'shea', 9, 'b'],
+        [3, 'gari', 1, 'a'],
+        [4, 'cocoa', null, 'a'],
+      ]),
+    )
     const sql = 'SELECT id, name FROM items WHERE bucket = ? ORDER BY name DESC'
 
     const filtered = await live<{ id: number; name: string }>(db, sql, ['a'])

@@ -16,6 +16,7 @@ const SETTINGS = v.strictObject({
 
 export interface ConnectionPolicy {
   maxSizeBytes?: number
+  readOnly?: boolean
   pragmas: Record<string, number>
 }
 
@@ -41,7 +42,7 @@ export function connectionPolicy(options?: DatabaseOptions): ConnectionPolicy | 
   if (secureDelete !== undefined) pragmas.secure_delete = secureDelete === 'fast' ? 2 : Number(secureDelete)
   if (cacheSizeKiB !== undefined) pragmas.cache_size = -cacheSizeKiB
   if (busyTimeoutMs !== undefined) pragmas.busy_timeout = busyTimeoutMs
-  return { maxSizeBytes: size, pragmas }
+  return { maxSizeBytes: size, readOnly: options?.readOnly, pragmas }
 }
 
 async function pragmaValue(conn: SQLiteConnection, sql: string): Promise<number> {
@@ -51,6 +52,41 @@ async function pragmaValue(conn: SQLiteConnection, sql: string): Promise<number>
     throw new SirannonError(`SQLite returned no integer for ${sql}`, 'INVALID_CONNECTION_SETTINGS')
   }
   return Number(value)
+}
+
+async function pageBudget(conn: SQLiteConnection, limit: number): Promise<{ count: number; pages: number }> {
+  const count = await pragmaValue(conn, 'PRAGMA main.page_count')
+  const pageSize = await pragmaValue(conn, 'PRAGMA main.page_size')
+  if (pageSize < 1) throw new SirannonError('SQLite returned an invalid page size', 'INVALID_SIZE_LIMIT')
+  return { count, pages: Math.min(SQLITE_MAX_PAGES, Math.floor(limit / pageSize)) }
+}
+
+function oversized(): SirannonError {
+  return new SirannonError('The database exceeds maxSizeBytes', 'DATABASE_OVERSIZED')
+}
+
+async function openBeforeJournalSetup(
+  driver: SQLiteDriver,
+  path: string,
+  options: OpenOptions | undefined,
+  limit: number,
+) {
+  const deferred = { ...options, walMode: false }
+  try {
+    return await driver.open(path, deferred)
+  } catch (error) {
+    if (options?.readonly || error instanceof SirannonError) throw error
+    const reader = await driver.open(path, { ...deferred, readonly: true }).catch(() => undefined)
+    if (reader) {
+      try {
+        const { count, pages } = await pageBudget(reader, limit)
+        if (count > pages) throw oversized()
+      } finally {
+        await reader.close()
+      }
+    }
+    throw error
+  }
 }
 
 /**
@@ -69,7 +105,9 @@ export async function openConfigured(
   options: OpenOptions | undefined,
   policy: ConnectionPolicy,
 ): Promise<SQLiteConnection> {
-  const conn = await driver.open(path, options)
+  const limit = policy.maxSizeBytes
+  const conn =
+    limit === undefined ? await driver.open(path, options) : await openBeforeJournalSetup(driver, path, options, limit)
   try {
     const managed = new Set(Object.keys(policy.pragmas))
     for (const [name, value] of Object.entries(policy.pragmas)) {
@@ -77,23 +115,18 @@ export async function openConfigured(
       if ((await pragmaValue(conn, `PRAGMA ${name}`)) !== value)
         throw new SirannonError(`SQLite refused the setting for ${name}`, 'INVALID_CONNECTION_SETTINGS')
     }
-    const limit = policy.maxSizeBytes
     if (limit !== undefined) {
-      const count = await pragmaValue(conn, 'PRAGMA main.page_count')
-      const pageSize = await pragmaValue(conn, 'PRAGMA main.page_size')
-      if (pageSize < 1) throw new SirannonError('SQLite returned an invalid page size', 'INVALID_SIZE_LIMIT')
-      const pages = Math.min(SQLITE_MAX_PAGES, Math.floor(limit / pageSize))
-      if (count > pages && !options?.readonly)
-        throw new SirannonError('The database exceeds maxSizeBytes', 'DATABASE_OVERSIZED')
+      const { count, pages } = await pageBudget(conn, limit)
+      if (count > pages && !options?.readonly) throw oversized()
       if (pages < 1 && count === 0 && !options?.readonly)
         throw new SirannonError('The size limit cannot hold one SQLite page', 'DATABASE_SIZE_LIMIT')
       const applied = await pragmaValue(conn, `PRAGMA main.max_page_count = ${Math.max(1, pages)}`)
-      if (applied > pages && !options?.readonly)
-        throw new SirannonError('The database exceeds maxSizeBytes', 'DATABASE_OVERSIZED')
+      if (applied > pages && !options?.readonly) throw oversized()
+      if (options?.walMode !== false && !options?.readonly) await conn.exec('PRAGMA journal_mode = WAL')
       managed.add('max_page_count')
       managed.add('page_size')
     }
-    if (options?.readonly && limit !== undefined) {
+    if (options?.readonly && limit !== undefined && (policy.readOnly || !driver.capabilities.multipleConnections)) {
       await conn.exec('PRAGMA query_only = ON')
       managed.add('query_only')
     }

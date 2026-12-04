@@ -2,6 +2,7 @@ import type { MessagePort, Worker } from 'node:worker_threads'
 import type { ConnectionPolicy } from '../connection-settings.js'
 import type { DatabaseCopyStep, DriverWorkerEntry, OpenOptions, SQLiteConnection } from '../driver/types.js'
 import { SirannonError } from '../errors.js'
+import { busyTimeoutWriters } from '../system-catalog/busy-timeout.js'
 import { workerHostConnection } from './host-connection.js'
 import { LateReplies } from './late-replies.js'
 import {
@@ -22,7 +23,6 @@ import { acquireWriterChannel } from './threads.js'
 
 export const DEFAULT_WRITE_TIMEOUT_MS = 30_000
 const DEFAULT_MAX_RESTARTS = 5
-const CLOSE_GRACE_MS = 1_000
 
 export interface WorkerHostOptions {
   pool?: { size: number }
@@ -38,7 +38,7 @@ type OpenRequest = Extract<WorkerRequest, { kind: 'open' }>
 
 export class WriterWorker {
   private worker: Worker | MessagePort | null = null
-  private release?: (force: boolean) => Promise<void>
+  private release?: (close?: Promise<unknown>) => Promise<void>
   private readonly pending = new Map<number, PendingRequest>()
   private readonly late = new LateReplies()
   private nextId = 1
@@ -64,6 +64,10 @@ export class WriterWorker {
     private readonly encryptionKey: (() => Promise<Uint8Array>) | undefined,
   ) {
     this.connection = this.makeConnection()
+    if (openRequest.policy?.pragmas.busy_timeout !== undefined)
+      busyTimeoutWriters.set(this.connection, async milliseconds => {
+        await this.request({ kind: 'setBusyTimeout', milliseconds })
+      })
   }
 
   static async start(
@@ -99,7 +103,7 @@ export class WriterWorker {
       error => this.fault(error),
     ).then(async channel => {
       if (this.closed) {
-        await channel.release(false)
+        await channel.release()
         throw new SirannonError('Writer worker is closed', 'WRITER_WORKER_CLOSED')
       }
       this.worker = channel.port
@@ -217,7 +221,7 @@ export class WriterWorker {
   }
 
   private fault(errLike: unknown): void {
-    if (this.closed || this.fatal) return
+    if (this.fatal) return
     const err = errLike instanceof Error ? errLike : new SirannonError(String(errLike), 'WRITER_WORKER_ERROR')
     const release = this.release
     this.release = undefined
@@ -234,7 +238,8 @@ export class WriterWorker {
     }
     this.pending.clear()
     this.late.abandonAll()
-    void release?.(true).catch(() => {})
+    if (this.closed) return
+    void release?.().catch(() => {})
 
     if (this.starting) {
       this.fatal = err
@@ -274,7 +279,7 @@ export class WriterWorker {
       this.beginCarrier = id
     }
     const message = (carriesBegin ? { ...request, id, begin: true } : { ...request, id }) as WorkerRequest
-    const deadlineMs = copyStallDeadline(request) ?? this.timeoutMs
+    const deadlineMs = request.kind === 'close' ? 0 : (copyStallDeadline(request) ?? this.timeoutMs)
     return new Promise<unknown>((resolve, reject) => {
       let timer: NodeJS.Timeout | null = null
       if (deadlineMs > 0) {
@@ -356,21 +361,7 @@ export class WriterWorker {
   async close(): Promise<void> {
     if (this.closed) return
     this.closed = true
-    const worker = this.worker
-    if (worker) {
-      let force = true
-      try {
-        await Promise.race([
-          this.send({ kind: 'close' }),
-          new Promise((_, reject) => {
-            const timer = setTimeout(() => reject(new Error('close timed out')), CLOSE_GRACE_MS)
-            timer.unref?.()
-          }),
-        ])
-        force = false
-      } catch {}
-      await this.release?.(force)
-    }
+    if (this.worker) await this.release?.(this.send({ kind: 'close' }))
     this.late.abandonAll()
     this.worker = null
     for (const entry of this.pending.values()) {

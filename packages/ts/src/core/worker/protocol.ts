@@ -63,6 +63,7 @@ type WorkerRequestKinds =
   | { id: number; kind: 'takeCapturedChanges' }
   | { id: number; kind: 'stopChangeCapture' }
   | { id: number; kind: 'close' }
+  | { id: number; kind: 'setBusyTimeout'; milliseconds: number }
 
 export type WorkerRequest = WorkerRequestKinds & { begin?: true }
 

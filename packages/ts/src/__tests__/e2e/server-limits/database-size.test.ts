@@ -30,6 +30,9 @@ it('refuses growth after compaction over HTTP and WebSocket and opens an oversiz
   expect([http.status, errorCodeOf(http.body)]).toEqual([507, 'DATABASE_SIZE_LIMIT'])
   const socket = await RawSocket.open(served.wsBase + '/db/entries')
   expect((await socket.request({ id: 'full', type: 'execute', sql })).error?.code).toBe('DATABASE_SIZE_LIMIT')
+  await expect(db.migrate([{ version: 1, name: 'fill_entries', up: sql }])).rejects.toMatchObject({
+    code: 'DATABASE_SIZE_LIMIT',
+  })
   await expect(db.transaction(tx => tx.query("PRAGMA main.'max_page_count'(100)"))).rejects.toMatchObject({
     code: 'FORBIDDEN_SQL',
   })

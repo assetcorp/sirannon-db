@@ -55,6 +55,7 @@ export function keepCoordinatorState(engine: ReplicationEngine, state: Replicati
  * @param engine - The replica's engine.
  * @param state - A group state that the replica read, or undefined to read the group first.
  * @param purpose - What the update records, as a phrase that completes 'while this node recorded'.
+ * @param beforeRegistration - Whether the replica must reread the group before it has a session if another voter leaves concurrently.
  * @returns The group state after the update.
  * @throws CoordinatorError when the coordinator holds no state for the group, or when the set changes on every
  * attempt.
@@ -65,10 +66,12 @@ export async function removeLocalNodeFromInSyncSet(
   engine: ReplicationEngine,
   state: ReplicationGroupState | undefined,
   purpose: string,
+  beforeRegistration = false,
 ): Promise<ReplicationGroupState> {
   const next = await updateInSyncSetFromCurrent(engine, {
     purpose,
     known: state,
+    beforeRegistration,
     change: current =>
       current.inSyncNodeIds.includes(engine.nodeId) && current.currentPrimary?.nodeId !== engine.nodeId
         ? { inSyncNodeIds: current.inSyncNodeIds.filter(nodeId => nodeId !== engine.nodeId) }
@@ -155,7 +158,12 @@ export async function applyCoordinatorRestartRules(
   if (!outOfService && engine.initialSync && !(await engine.log.isSyncCompleted())) {
     return markLocalNodeRepairing(engine, state)
   }
-  return removeLocalNodeFromInSyncSet(engine, state, 'its departure from the in-sync set when it restarts')
+  return removeLocalNodeFromInSyncSet(
+    engine,
+    state,
+    'its departure from the in-sync set when it restarts',
+    !engine.host,
+  )
 }
 
 /**

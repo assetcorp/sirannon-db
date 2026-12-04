@@ -1,8 +1,10 @@
 import { copyFileSync, rmSync } from 'node:fs'
 import { DatabaseSync } from 'node:sqlite'
 import { describe, expect, it } from 'vitest'
-import { waitForGroup, waitForInSyncSet } from './gate-cluster-state.js'
+import { expectRejectsWith, waitForItemsOnDisk } from './gate-assertions.js'
+import { expectGroupHolds, waitForGroup, waitForInSyncSet, waitForSessionGone } from './gate-cluster-state.js'
 import {
+  DEFAULT_GATE_SESSION_TTL_MS,
   dbPathFor,
   type GateEnvironment,
   killNode,
@@ -15,7 +17,7 @@ import {
   startNode,
 } from './gate-environment.js'
 import { useFailoverEnvironment } from './gate-lifecycle.js'
-import { itemRow, writeItemMajority } from './gate-public-api.js'
+import { itemRow, postSql, writeItemMajority } from './gate-public-api.js'
 import { startCluster } from './gate-scenarios.js'
 import { type ItemRow, readItems } from './sqlite-oracle.js'
 
@@ -52,6 +54,39 @@ function replaceWithCopy(env: GateEnvironment, nodeId: string, copyPath: string)
 
 describe('restarting the last in-sync copy of a group', () => {
   const environment = useFailoverEnvironment()
+
+  it('resumes majority writes when the primary returns first after all voters stop', async () => {
+    const env = environment()
+    await startCluster(env)
+    const before = await writeRows(env, [1, 2], 'before-the-outage')
+    const group = await waitForInSyncSet(env, NODE_IDS, 15_000)
+    await Promise.all(NODE_IDS.map(id => killNode(env, id)))
+    await Promise.all(NODE_IDS.map(id => waitForSessionGone(env, id, 15_000)))
+
+    const primary = await startNode(env, NODE_A, { dialTargets: [] })
+    await expectGroupHolds(env, NODE_A, group.primaryTerm, 2 * DEFAULT_GATE_SESSION_TTL_MS)
+    await expectRejectsWith(writeItemMajority(primary, itemRow(3, NODE_A, 'before-the-proof')), ['AUTHORITY_LOST'])
+
+    await Promise.all(REPLICAS.map(id => startNode(env, id)))
+    await waitForGroup(
+      env,
+      next => next.currentPrimary?.nodeId === NODE_A && next.primaryTerm > group.primaryTerm,
+      30_000,
+      'the restarted primary in a new term',
+    )
+    await waitForInSyncSet(env, NODE_IDS, 15_000)
+    const after = itemRow(4, NODE_A, 'after-recovery')
+    const answer = await postSql(env, NODE_A, 'execute', {
+      sql: 'INSERT INTO failover_items (id, owner, value, note) VALUES (?, ?, ?, ?)',
+      params: [after.id, after.owner, after.value, after.note],
+      writeConcern: { level: 'majority', timeoutMs: 15_000 },
+    })
+    expect(answer.status).toBe(200)
+    expect(answer.body.changes).toBe(1)
+    const expected = [...before, after]
+    await waitForItemsOnDisk(env, NODE_IDS, expected, 15_000)
+    for (const id of NODE_IDS) expect(readItems(dbPathFor(env, id))).toEqual(expected)
+  })
 
   it('makes a restarted primary that lost acknowledged writes give up its duty, and keeps those writes on the replicas', async () => {
     const env = environment()

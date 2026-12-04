@@ -36,9 +36,9 @@ const MAX_TIMER_DELAY_MS = 2_147_483_647
  * @param expire - The callback to invoke when the deadline passes.
  * @internal
  */
-export function armPendingTimer(
-  entry: PendingRequest,
-  field: 'timer' | 'graceTimer',
+export function armPendingTimer<K extends 'timer' | 'graceTimer'>(
+  entry: Record<K, NodeJS.Timeout | null>,
+  field: K,
   delayMs: number,
   expire: () => void,
 ): void {
@@ -51,6 +51,35 @@ export function armPendingTimer(
     entry[field] = setTimeout(expire, delayMs)
   }
   entry[field].unref?.()
+}
+
+/**
+ * Limits how long the caller waits for a writer connection to open or close.
+ *
+ * @param operation - The work that can finish after the caller's deadline.
+ * @param timeoutMs - The deadline in milliseconds, or zero to wait until the work finishes.
+ * @param kind - The operation whose timeout the caller receives.
+ * @param expired - Releases resources that only the waiting caller needs.
+ * @returns The result of the operation if it finishes within the deadline.
+ * @internal
+ */
+export function withinWorkerDeadline<T>(
+  operation: Promise<T>,
+  timeoutMs: number,
+  kind: 'open' | 'close',
+  expired: () => void,
+): Promise<T> {
+  if (timeoutMs === 0) return operation
+  const clock: { timer: NodeJS.Timeout | null } = { timer: null }
+  const deadline = new Promise<never>((_, reject) => {
+    armPendingTimer(clock, 'timer', timeoutMs, () => {
+      reject(unresponsiveError(timeoutMs, kind))
+      expired()
+    })
+  })
+  return Promise.race([operation, deadline]).finally(() => {
+    if (clock.timer) clearTimeout(clock.timer)
+  })
 }
 
 /**

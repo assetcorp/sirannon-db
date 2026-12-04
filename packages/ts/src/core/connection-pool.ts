@@ -13,7 +13,7 @@ import {
 import { bothClosed, closeConnections, poolUnavailableError, readsSettleWithin } from './connection-pool-state.js'
 import type { SQLiteConnection } from './driver/types.js'
 import { EncryptionError } from './encryption/errors.js'
-import { ConnectionPoolError } from './errors.js'
+import { ConnectionPoolError, SirannonError } from './errors.js'
 
 /**
  * Opens one writer connection and a set of reader connections for a single database file, and returns the readers in rotation.
@@ -241,13 +241,12 @@ export class ConnectionPool {
       return
     }
     this.retireIdleReaders()
-    const closing = this.closeWriter()
-      .then(() => {
-        this.writerClosedWhileIdle = true
-      })
-      .catch(() => undefined)
+    const closing = this.closeWriter().catch(error => {
+      if (error instanceof SirannonError && error.code === 'WRITER_WORKER_TIMEOUT') this.writer = null
+    })
     this.trackIdleClose(closing)
     await closing
+    this.writerClosedWhileIdle = this.writer === null
   }
 
   private trackIdleClose(closing: Promise<void>): void {

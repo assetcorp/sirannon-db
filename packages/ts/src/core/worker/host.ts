@@ -13,6 +13,7 @@ import {
   failedReplyError,
   type PendingRequest,
   unresponsiveError,
+  withinWorkerDeadline,
 } from './pending-request.js'
 import {
   canCarryBegin,
@@ -92,7 +93,8 @@ export class WriterWorker {
     try {
       await worker.ready
     } catch (err) {
-      await worker.close().catch(() => undefined)
+      const cleanup = worker.close().catch(() => undefined)
+      if (!(err instanceof SirannonError && err.code === 'WRITER_WORKER_TIMEOUT')) await cleanup
       throw err
     }
     worker.starting = false
@@ -100,24 +102,28 @@ export class WriterWorker {
   }
 
   private spawn(): void {
-    this.ready = acquireWriterChannel(
+    const opening = new AbortController()
+    const ready = acquireWriterChannel(
       this.pool,
+      opening.signal,
       reply => this.onResponse(reply),
       error => this.fault(error),
     ).then(async channel => {
-      if (this.closed) {
+      if (this.closed || opening.signal.aborted) {
         await channel.release()
         throw new SirannonError('Writer worker is closed', 'WRITER_WORKER_CLOSED')
       }
       this.worker = channel.port
       this.release = channel.release
-      await this.openOnWorker()
-      await this.reloadExtensionsOntoRestartedConnection()
+      await this.openOnWorker(opening.signal)
     })
+    this.ready = withinWorkerDeadline(ready, this.timeoutMs, 'open', () => opening.abort()).then(() =>
+      this.reloadExtensionsOntoRestartedConnection(),
+    )
     this.ready.catch(() => {})
   }
 
-  private async openOnWorker(): Promise<void> {
+  private async openOnWorker(signal: AbortSignal): Promise<void> {
     if (!this.encryptionKey) {
       await this.send(this.openRequest)
       return
@@ -125,7 +131,7 @@ export class WriterWorker {
     const openingWorker = this.worker
     const key = await this.encryptionKey()
     try {
-      if (openingWorker !== this.worker || this.closed)
+      if (openingWorker !== this.worker || this.closed || signal.aborted)
         throw new SirannonError('Writer connection changed during open', 'WRITER_WORKER_EXIT')
       const options = { ...this.openRequest.options, encryption: { key } }
       await this.send({ ...this.openRequest, options }, undefined, [key.buffer as ArrayBuffer])
@@ -279,10 +285,10 @@ export class WriterWorker {
       this.beginCarrier = id
     }
     const message = (carriesBegin ? { ...request, id, begin: true } : { ...request, id }) as WorkerRequest
-    const closeDeadline = this.timeoutMs || DEFAULT_WRITE_TIMEOUT_MS
-    const deadlineMs = request.kind === 'close' ? closeDeadline : (copyStallDeadline(request) ?? this.timeoutMs)
+    const lifecycle = request.kind === 'open' || request.kind === 'close'
+    const deadlineMs = lifecycle ? 0 : (copyStallDeadline(request) ?? this.timeoutMs)
     return new Promise<unknown>((resolve, reject) => {
-      const cancellable = request.kind !== 'open' && request.kind !== 'close' && request.kind !== 'loadExtension'
+      const cancellable = !lifecycle && request.kind !== 'loadExtension'
       const entry: PendingRequest = {
         resolve,
         reject,
@@ -355,7 +361,7 @@ export class WriterWorker {
   }
 
   close(): Promise<void> {
-    this.closing ??= this.closeChannel()
+    this.closing ??= withinWorkerDeadline(this.closeChannel(), this.timeoutMs, 'close', () => this.worker?.unref())
     return this.closing
   }
 

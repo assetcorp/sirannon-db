@@ -102,7 +102,13 @@ describe('the writer queue bound', () => {
 })
 
 describe('the writer worker deadline', () => {
-  it('lets the last pooled writer finish a pending statement during close', async () => {
+  it.each([
+    { expires: false, outcome: 'ok' },
+    { expires: true, outcome: 'WRITER_WORKER_TIMEOUT' },
+  ])('lets the last pooled writer commit a pending statement when close returns $outcome', async ({
+    expires,
+    outcome,
+  }) => {
     const path = workspace.path('closing.db')
     const registry = workspace.registry({ driver: sleepingDriver(), writerPoolSize: 1 })
     const db = await registry.open('closing', path, { writerWorker: { writeTimeoutMs: STALLED_WORKER_DEADLINE_MS } })
@@ -117,14 +123,16 @@ describe('the writer worker deadline', () => {
 
       const closing = Promise.allSettled([db.close()])
       await nextTurn()
-      await vi.advanceTimersByTimeAsync(STALLED_WORKER_DEADLINE_MS / 2)
+      await vi.advanceTimersByTimeAsync(expires ? STALLED_WORKER_DEADLINE_MS : STALLED_WORKER_DEADLINE_MS / 2)
+      if (expires) expect((await closing).map(codeOf)).toEqual([outcome])
       releaseHeldWrite(release)
-      expect((await closing).map(codeOf)).toEqual(['ok'])
-      expect(storedMarkers(path)).toEqual([1n])
+      expect((await closing).map(codeOf)).toEqual([outcome])
     } finally {
       vi.useRealTimers()
       releaseHeldWrite(release)
     }
+    await eventually(() => storedMarkers(path).length === 1, 'the pending statement to commit')
+    expect(storedMarkers(path)).toEqual([1n])
   })
 
   it('opens, writes, and closes with a configured deadline longer than one Node timer can hold', async () => {

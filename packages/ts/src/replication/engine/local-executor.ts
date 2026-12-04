@@ -241,7 +241,6 @@ export class LocalExecutor {
           replicationTx.end()
         }
 
-        deadline.remainingMs()
         await engine.log.stampChanges(tx, seqBefore, txId)
         newSeq = await engine.log.getLocalSeq()
         await engine.log.updateColumnVersions(tx, seqBefore, newSeq)

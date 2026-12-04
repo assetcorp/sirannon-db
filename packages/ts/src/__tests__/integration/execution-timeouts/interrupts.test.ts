@@ -147,6 +147,39 @@ describe.skipIf(binding === null && !SIRANNON_SQLITE_REQUIRED)(
       }
     })
 
+    it('can retry a replicated migration whose callback caught a read timeout', async () => {
+      const { db, path } = await openLedger({ writerWorker: true })
+      const engine = new ReplicationEngine(db, {
+        topology: new PrimaryReplicaTopology('primary'),
+        transport: new InMemoryTransport(new MemoryBus()),
+      })
+      await engine.start()
+      try {
+        await expect(
+          db.migrate([
+            {
+              version: 1,
+              name: 'adjustment',
+              up: async tx => {
+                await tx.execute(INSERT_SQL, ['cancelled'])
+                await expect(
+                  engine.query(MEDIUM_COUNT_SQL, undefined, { executionTimeoutMs: 5 }),
+                ).rejects.toMatchObject({
+                  code: 'EXECUTION_TIMEOUT',
+                })
+              },
+            },
+          ]),
+        ).rejects.toMatchObject({ code: 'EXECUTION_TIMEOUT' })
+        await db.migrate([
+          { version: 1, name: 'adjustment', up: "INSERT INTO ledger (entry) VALUES ('adjusted')" },
+        ])
+        expect(fileLedger(path)).toEqual([...seededEntries(), 'adjusted'])
+      } finally {
+        await engine.stop()
+      }
+    })
+
     for (const writerWorker of [false, true]) {
       it(`rolls back a transaction interrupted on its second statement and takes the next write at once, with the writer worker set to ${writerWorker}`, async () => {
         const { db, path, delivered } = await openLedger({ writerWorker })

@@ -30,6 +30,7 @@ export function withTransaction<T>(
     try {
       const value = await fn(tx)
       await scope.queue
+      tx.executionDeadline.remainingMs()
       return value
     } finally {
       scope.active = false
@@ -58,11 +59,7 @@ export function joinTransaction<T>(
     const nested = scope.tx.nested(scope.conn, deadline)
     const undo = scope.schema.savepoint()
     try {
-      return await runInSavepoint(scope.conn, async conn => {
-        const value = await withTransaction(scope.engine, conn, nested, scope.schema, fn)
-        deadline?.remainingMs()
-        return value
-      })
+      return await runInSavepoint(scope.conn, conn => withTransaction(scope.engine, conn, nested, scope.schema, fn))
     } catch (error) {
       undo()
       throw error

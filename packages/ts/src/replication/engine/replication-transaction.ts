@@ -1,5 +1,5 @@
 import type { SQLiteConnection } from '../../core/driver/types.js'
-import type { ExecutionDeadline } from '../../core/execution-deadline.js'
+import { ExecutionDeadline } from '../../core/execution-deadline.js'
 import { Transaction } from '../../core/transaction.js'
 import type { ExecuteResult, Params } from '../../core/types.js'
 import { ReplicationError } from '../errors.js'
@@ -34,7 +34,7 @@ export class ReplicationTransaction extends Transaction {
   constructor(
     txConn: SQLiteConnection,
     private readonly hooks: ReplicationTransactionHooks,
-    readonly executionDeadline: ExecutionDeadline | null = null,
+    readonly executionDeadline = new ExecutionDeadline(undefined),
   ) {
     super(txConn)
     this.withDeadline(executionDeadline)

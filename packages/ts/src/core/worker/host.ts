@@ -95,7 +95,10 @@ export class WriterWorker {
       if (this.worker === worker) this.onResponse(res)
     })
     worker.on('error', err => {
-      if (this.worker === worker) this.fault(err)
+      if (this.worker !== worker) return
+      const failure = new SirannonError(err instanceof Error ? err.message : String(err), 'WRITER_WORKER_EXIT')
+      failure.cause = err
+      this.fault(failure)
     })
     worker.on('exit', code => {
       if (this.worker === worker && !this.closed) {
@@ -209,9 +212,8 @@ export class WriterWorker {
     entry.graceTimer.unref?.()
   }
 
-  private fault(errLike: unknown): void {
+  private fault(err: SirannonError): void {
     if (this.closed || this.fatal) return
-    const err = errLike instanceof Error ? errLike : new SirannonError(String(errLike), 'WRITER_WORKER_ERROR')
     const dead = this.worker
     this.worker = null
     if (this.transactionOpen) {

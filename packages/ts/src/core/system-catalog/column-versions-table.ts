@@ -1,5 +1,6 @@
 import type { SQLiteConnection } from '../driver/types.js'
 import { COLUMN_VERSIONS_TABLE } from '../internal-tables.js'
+import { trustedStatement } from '../prepared-statements.js'
 
 type PreparedStatement = Awaited<ReturnType<SQLiteConnection['prepare']>>
 
@@ -142,7 +143,7 @@ export function prepareDeleteRowColumnVersionsUpToHlc(conn: SQLiteConnection): P
  * @internal
  */
 export async function updateColumnVersionsTableName(conn: SQLiteConnection, from: string, to: string): Promise<void> {
-  const stmt = await conn.prepare(`UPDATE ${COLUMN_VERSIONS_TABLE} SET table_name = ? WHERE table_name = ?`)
+  const stmt = await trustedStatement(conn, `UPDATE ${COLUMN_VERSIONS_TABLE} SET table_name = ? WHERE table_name = ?`)
   await stmt.run(to, from)
 }
 
@@ -162,7 +163,8 @@ export async function updateColumnVersionsColumnName(
   from: string,
   to: string,
 ): Promise<void> {
-  const stmt = await conn.prepare(
+  const stmt = await trustedStatement(
+    conn,
     `UPDATE ${COLUMN_VERSIONS_TABLE} SET column_name = ? WHERE table_name = ? AND column_name = ? COLLATE NOCASE`,
   )
   await stmt.run(to, table, from)
@@ -183,7 +185,8 @@ export async function deleteColumnVersionsOfColumn(
   table: string,
   column: string,
 ): Promise<void> {
-  const stmt = await conn.prepare(
+  const stmt = await trustedStatement(
+    conn,
     `DELETE FROM ${COLUMN_VERSIONS_TABLE} WHERE table_name = ? AND column_name = ? COLLATE NOCASE`,
   )
   await stmt.run(table, column)

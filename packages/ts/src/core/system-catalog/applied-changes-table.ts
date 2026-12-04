@@ -1,5 +1,6 @@
 import type { SQLiteConnection } from '../driver/types.js'
 import { APPLIED_CHANGES_TABLE, STAGED_PUSH_CHANGES_TABLE } from '../internal-tables.js'
+import { trustedStatement } from '../prepared-statements.js'
 import { seqFromColumn } from './changes-table.js'
 
 type PreparedStatement = Awaited<ReturnType<SQLiteConnection['prepare']>>
@@ -32,8 +33,9 @@ CREATE TABLE IF NOT EXISTS "${APPLIED_CHANGES_TABLE}" (
  * since the Unix epoch.
  * @internal
  */
-export function prepareInsertAppliedChange(conn: SQLiteConnection): Promise<PreparedStatement> {
-  return conn.prepare(
+export async function prepareInsertAppliedChange(conn: SQLiteConnection): Promise<PreparedStatement> {
+  return trustedStatement(
+    conn,
     `INSERT OR IGNORE INTO ${APPLIED_CHANGES_TABLE} (source_node_id, source_seq, applied_at) VALUES (?, ?, ?)`,
   )
 }
@@ -87,7 +89,8 @@ export async function deleteAppliedChangesAfterSeq(
  * @internal
  */
 export async function selectMaxAppliedSourceSeq(conn: SQLiteConnection, sourceNodeId: string): Promise<bigint> {
-  const stmt = await conn.prepare(
+  const stmt = await trustedStatement(
+    conn,
     `SELECT MAX(source_seq) AS max_seq FROM ${APPLIED_CHANGES_TABLE} WHERE source_node_id = ?`,
   )
   const row = (await stmt.get(sourceNodeId)) as { max_seq?: SeqValue } | undefined

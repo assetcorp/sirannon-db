@@ -16,6 +16,16 @@ interface StatementCache {
 
 const statementCaches = new WeakMap<SQLiteConnection, StatementCache>()
 
+/**
+ * Lets a transaction reuse a native statement while binding its operations to that transaction.
+ * @internal
+ */
+export const prepareTrusted = Symbol('prepareTrusted')
+
+type TrustedConnection = SQLiteConnection & {
+  [prepareTrusted]?: (sql: string) => Promise<SQLiteStatement>
+}
+
 function cacheOf(conn: SQLiteConnection): StatementCache {
   let cache = statementCaches.get(conn)
   if (cache === undefined) {
@@ -34,8 +44,8 @@ function lookUp(cache: StatementCache, sql: string): CachedStatement | undefined
   return entry
 }
 
-function prepareInto(cache: StatementCache, conn: SQLiteConnection, sql: string): CachedStatement {
-  const entry: CachedStatement = { pending: conn.prepare(sql), prepared: undefined, passedSqlGuard: false }
+function cachePreparation(cache: StatementCache, sql: string, pending: Promise<SQLiteStatement>): CachedStatement {
+  const entry: CachedStatement = { pending, prepared: undefined, passedSqlGuard: false }
   cache.entries.set(sql, entry)
   cache.newest = sql
   if (cache.entries.size > STATEMENT_CACHE_CAPACITY) {
@@ -67,9 +77,10 @@ function statementOf(entry: CachedStatement): SQLiteStatement | Promise<SQLiteSt
  * @returns The prepared statement once it is ready, and otherwise the promise that resolves to it.
  * @internal
  */
-export function trustedStatement(conn: SQLiteConnection, sql: string): SQLiteStatement | Promise<SQLiteStatement> {
+export function trustedStatement(conn: TrustedConnection, sql: string): SQLiteStatement | Promise<SQLiteStatement> {
   const cache = cacheOf(conn)
-  return statementOf(lookUp(cache, sql) ?? prepareInto(cache, conn, sql))
+  const entry = lookUp(cache, sql) ?? cachePreparation(cache, sql, conn[prepareTrusted]?.(sql) ?? conn.prepare(sql))
+  return statementOf(entry)
 }
 
 /**
@@ -87,7 +98,7 @@ export function guardedStatement(conn: SQLiteConnection, sql: string): SQLiteSta
   const cached = lookUp(cache, sql)
   if (cached?.passedSqlGuard) return statementOf(cached)
   assertSqlAllowed(sql)
-  const entry = cached ?? prepareInto(cache, conn, sql)
+  const entry = cached ?? cachePreparation(cache, sql, conn.prepare(sql))
   entry.passedSqlGuard = true
   return statementOf(entry)
 }

@@ -1,5 +1,6 @@
 import type { SQLiteConnection } from '../driver/types.js'
 import { REPLACED_ROWS_TABLE } from '../internal-tables.js'
+import { trustedStatement } from '../prepared-statements.js'
 
 /**
  * Creates the table that holds each row of a watched table that a pending `REPLACE` is about to delete, and its index by conflict, unless they already exist.
@@ -31,7 +32,7 @@ export async function ensureReplacedRowsTable(conn: SQLiteConnection): Promise<v
  * @internal
  */
 export async function deleteReplacedRowsOfTable(conn: SQLiteConnection, table: string): Promise<void> {
-  const stmt = await conn.prepare(`DELETE FROM "${REPLACED_ROWS_TABLE}" WHERE table_name = ?`)
+  const stmt = await trustedStatement(conn, `DELETE FROM "${REPLACED_ROWS_TABLE}" WHERE table_name = ?`)
   await stmt.run(table)
 }
 

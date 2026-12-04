@@ -37,6 +37,29 @@ function columnsOf(path: string, table: string): string[] {
 }
 
 describe('a column added to a watched table', () => {
+  it('records the new column and the row that a replacement deletes with full result column names', async () => {
+    const db = await workspace.open('column-labels')
+    await db.execute('CREATE TABLE orders (id INTEGER PRIMARY KEY, reference TEXT UNIQUE)')
+    await db.watch('orders')
+    await db.transaction(async tx => {
+      await tx.execute('PRAGMA short_column_names = OFF')
+      await tx.execute('PRAGMA full_column_names = ON')
+      await tx.execute('ALTER TABLE orders ADD COLUMN quantity INTEGER')
+      await tx.execute("INSERT INTO orders VALUES (1, 'reserved', 7)")
+      await tx.execute("INSERT OR REPLACE INTO orders VALUES (2, 'reserved', 8)")
+    })
+
+    const changes = readRaw<{ operation: string; data: string }>(
+      workspace.path('column-labels'),
+      "SELECT operation, coalesce(new_data, old_data) AS data FROM _sirannon_changes WHERE table_name = 'orders' ORDER BY seq",
+    )
+    expect(changes.map(row => [row.operation, JSON.parse(row.data)])).toEqual([
+      ['INSERT', { id: 1, reference: 'reserved', quantity: 7 }],
+      ['DELETE', { id: 1, reference: 'reserved', quantity: 7 }],
+      ['INSERT', { id: 2, reference: 'reserved', quantity: 8 }],
+    ])
+  })
+
   it('appears in later changes whether the ALTER runs alone, omits the COLUMN keyword, or shares a transaction with writes', async () => {
     const db = await openNotes('added')
     const seen = collect(db.on('notes'))

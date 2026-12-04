@@ -1,5 +1,6 @@
 import type { SQLiteConnection } from '../driver/types.js'
 import { CHANGES_TABLE, isReservedIdentifier } from '../internal-tables.js'
+import { trustedStatement } from '../prepared-statements.js'
 import { insertDdlChange, selectMaxChangeSeq, updateChangeStampsAfterSeqSql } from '../system-catalog/index.js'
 import { openStreamedRows } from '../system-catalog/streamed-rows-table.js'
 import { applyMigrationEntry } from './applied-migration.js'
@@ -390,7 +391,7 @@ export class BatchApplier {
     txId: string,
     maxHlc: string,
   ): Promise<void> {
-    const stmt = await tx.prepare(updateChangeStampsAfterSeqSql(this.changesTable))
+    const stmt = await trustedStatement(tx, updateChangeStampsAfterSeqSql(this.changesTable))
     await stmt.run(sourceNodeId, txId, maxHlc, seqBefore)
   }
 }

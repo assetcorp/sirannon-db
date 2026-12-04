@@ -1,5 +1,6 @@
 import type { SQLiteConnection } from '../driver/types.js'
 import { SYNC_STATE_TABLE } from '../internal-tables.js'
+import { trustedStatement } from '../prepared-statements.js'
 
 const SYNC_META_ROW = '__sync_meta__'
 
@@ -30,7 +31,8 @@ export async function upsertSyncTableStatus(
   conn: SQLiteConnection,
   entry: { tableName: string; status: string; rowCount: number; pkHash: string; completedAt: number | null },
 ): Promise<void> {
-  const stmt = await conn.prepare(
+  const stmt = await trustedStatement(
+    conn,
     `INSERT INTO ${SYNC_STATE_TABLE} (table_name, status, row_count, pk_hash, completed_at)
      VALUES (?, ?, ?, ?, ?)
      ON CONFLICT(table_name) DO UPDATE SET

@@ -25,6 +25,100 @@ export interface PendingRequest {
   onStep?: (step: DatabaseCopyStep) => void
 }
 
+const MAX_TIMER_DELAY_MS = 2_147_483_647
+
+/**
+ * Schedules a worker deadline, including delays longer than a single Node timer can hold.
+ *
+ * @param entry - The request that holds the active timer so that a reply can cancel it.
+ * @param field - Which deadline to schedule for the request.
+ * @param delayMs - How long to wait, in milliseconds.
+ * @param expire - The callback to invoke when the deadline passes.
+ * @internal
+ */
+export function armPendingTimer<K extends 'timer' | 'graceTimer'>(
+  entry: Record<K, NodeJS.Timeout | null>,
+  field: K,
+  delayMs: number,
+  expire: () => void,
+): void {
+  if (delayMs > MAX_TIMER_DELAY_MS) {
+    const start = performance.now()
+    entry[field] = setTimeout(() => {
+      armPendingTimer(entry, field, Math.max(0, delayMs - (performance.now() - start)), expire)
+    }, MAX_TIMER_DELAY_MS)
+  } else {
+    entry[field] = setTimeout(expire, delayMs)
+  }
+  entry[field].unref?.()
+}
+
+/**
+ * Limits how long the caller waits for a writer connection to open or close.
+ *
+ * @param operation - The work that can finish after the caller's deadline.
+ * @param timeoutMs - The deadline in milliseconds, or zero to wait until the work finishes.
+ * @param kind - The operation whose timeout the caller receives.
+ * @param expired - Releases resources that only the waiting caller needs.
+ * @returns The result of the operation if it finishes within the deadline.
+ * @internal
+ */
+export function withinWorkerDeadline<T>(
+  operation: Promise<T>,
+  timeoutMs: number,
+  kind: 'open' | 'close',
+  expired: () => void,
+): Promise<T> {
+  if (timeoutMs === 0) return operation
+  const clock: { timer: NodeJS.Timeout | null } = { timer: null }
+  const deadline = new Promise<never>((_, reject) => {
+    armPendingTimer(clock, 'timer', timeoutMs, () => {
+      reject(unresponsiveError(timeoutMs, kind))
+      expired()
+    })
+  })
+  return Promise.race([operation, deadline]).finally(() => {
+    if (clock.timer) clearTimeout(clock.timer)
+  })
+}
+
+/**
+ * Shares one worker close across callers. After a deadline, the next caller can wait again for the same close.
+ *
+ * @param drained - Settles once the worker releases its channel.
+ * @param timeoutMs - How long to wait, in milliseconds, or zero to wait until the worker finishes.
+ * @param expired - Settles outstanding write reports when a wait expires.
+ * @returns A function that waits for the close.
+ * @internal
+ */
+export function waitForWorkerClose(
+  drained: Promise<void>,
+  timeoutMs: number,
+  expired: () => void,
+): () => Promise<void> {
+  if (timeoutMs === 0) return () => drained
+  let result: Promise<void> | undefined
+  let notify: ((outcome: Promise<void>) => void) | undefined
+  const finish = () => {
+    result = drained
+    notify?.(drained)
+    notify = undefined
+  }
+  void drained.then(finish, finish)
+  return () => {
+    if (result) return result
+    const waiting = new Promise<void>(resolve => {
+      notify = resolve
+    })
+    result = withinWorkerDeadline(waiting, timeoutMs, 'close', () => {
+      result = undefined
+      notify = undefined
+      expired()
+    })
+    return result
+  }
+}
+
 /**
  * Returns the error that the host gives a caller when the writer worker sends no reply within the deadline.
  *

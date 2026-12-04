@@ -7,6 +7,7 @@ import { applyCoordinatorState, errorDetails, hasCurrentPrimaryAuthorityFor } fr
 import type { ReplicationEngine } from './engine.js'
 import type { RestartProof } from './in-sync-state.js'
 import { markLocalNodeRepairing } from './local-membership.js'
+import { readPrivateGroup } from './private-authority.js'
 import { reportEngineError } from './report-error.js'
 import { ensurePrimaryTermStart } from './term-history.js'
 
@@ -22,6 +23,60 @@ function holdsPrimaryDuty(engine: ReplicationEngine, state: ReplicationGroupStat
 
 function otherVoterIds(engine: ReplicationEngine, state: ReplicationGroupState): string[] {
   return state.votingDataBearingNodeIds.filter(nodeId => nodeId !== engine.nodeId)
+}
+
+function reportDeadlineMs(engine: ReplicationEngine): number {
+  return Date.now() + (engine.config.coordinator?.sessionTtlMs ?? DEFAULT_COORDINATOR_SESSION_TTL_MS)
+}
+
+async function confirmLiveVoters(
+  engine: ReplicationEngine,
+  proof: RestartProof,
+  observed: ReplicationGroupState,
+  voters: string[],
+  deadlineMs: number,
+): Promise<void> {
+  const config = engine.config.coordinator
+  const session = engine.nodeSessionLeaseId
+  if (!config || !session) return
+  for (const id of voters) proof.checkingVoters.add(id)
+  try {
+    const state = await readPrivateGroup(engine, config)
+    if (!engine.running || engine.inSync.restartProof !== proof || engine.nodeSessionLeaseId !== session) return
+    if (!state || state.storeId !== observed.storeId || engine.coordinatorState?.storeId !== observed.storeId) return
+    applyCoordinatorState(engine, state)
+    const current = engine.coordinatorState
+    if (!current || current.primaryTerm !== observed.primaryTerm || !holdsPrimaryDuty(engine, current)) return
+    if (voters.some(id => current.votingDataBearingNodeIds.includes(id) && current.inSyncNodeIds.includes(id)))
+      proof.deadlineMs = Math.min(proof.deadlineMs ?? deadlineMs, deadlineMs)
+  } catch (error) {
+    if (engine.running && engine.inSync.restartProof === proof)
+      reportEngineError(engine, error, 'restart-proof-membership', true)
+  } finally {
+    for (const id of voters) proof.checkingVoters.delete(id)
+  }
+}
+
+/**
+ * Starts the report deadline when the session watch first shows another in-sync voter during a restart proof.
+ *
+ * @param engine - The restarted primary whose sessions or group membership changed.
+ * @returns Nothing.
+ *
+ * @internal
+ */
+export function observeRestartVoters(engine: ReplicationEngine): void {
+  const proof = engine.inSync.restartProof
+  const state = engine.coordinatorState
+  const live = engine.liveNodeIds
+  if (!proof || proof.settling || proof.deadlineMs !== null || !state || !live) return
+  const voters = otherVoterIds(engine, state).filter(
+    id => state.inSyncNodeIds.includes(id) && live.includes(id) && !proof.checkingVoters.has(id),
+  )
+  if (voters.length === 0) return
+  const deadlineMs = reportDeadlineMs(engine)
+  if (engine.host) proof.deadlineMs = deadlineMs
+  else void confirmLiveVoters(engine, proof, state, voters, deadlineMs)
 }
 
 async function advanceOwnTerm(
@@ -73,7 +128,7 @@ function proofOutcome(engine: ReplicationEngine, state: ReplicationGroupState, p
   if (inSyncVoterIds.length > 0) {
     if (inSyncVoterIds.some(reportsAtOrBelow)) return true
     if (inSyncVoterIds.every(reportsHigher)) return false
-    return Date.now() < proof.deadlineMs ? null : false
+    return proof.deadlineMs !== null && Date.now() >= proof.deadlineMs ? false : null
   }
   const eligibleIds = voterIds.filter(
     nodeId => !state.repairingNodeIds.includes(nodeId) && !state.faultedNodeIds.includes(nodeId),
@@ -123,7 +178,6 @@ async function settleRestartProof(engine: ReplicationEngine): Promise<void> {
  */
 export async function beginRestartProof(engine: ReplicationEngine, state: ReplicationGroupState): Promise<void> {
   if (!holdsPrimaryDuty(engine, state) || state.featureLevel < IN_SYNC_ACKNOWLEDGEMENT_FEATURE_LEVEL) return
-  const ttlMs = engine.config.coordinator?.sessionTtlMs ?? DEFAULT_COORDINATOR_SESSION_TTL_MS
   const sessionLease = engine.host?.liveLease ?? undefined
   const highestAssignedSeq = await selectMaxAssignedChangeSeq(engine.writerConn)
   if (engine.host && (!sessionLease || engine.host.liveLease !== sessionLease))
@@ -131,12 +185,17 @@ export async function beginRestartProof(engine: ReplicationEngine, state: Replic
   const proof: RestartProof = {
     sessionLease,
     highestAssignedSeq,
-    deadlineMs: Date.now() + ttlMs,
+    deadlineMs:
+      engine.host || engine.config.coordinator?.coordinator.watchNodeSessions ? null : reportDeadlineMs(engine),
+    checkingVoters: new Set(),
     reports: new Map(),
     settling: false,
   }
   engine.inSync.restartProof = proof
-  if (state.inSyncMajorityTerm >= state.primaryTerm && otherVoterIds(engine, state).length > 0) return
+  if (state.inSyncMajorityTerm >= state.primaryTerm && otherVoterIds(engine, state).length > 0) {
+    observeRestartVoters(engine)
+    return
+  }
   proof.settling = true
   try {
     await advanceOwnTerm(engine, state, proof)
@@ -168,9 +227,7 @@ export async function noteRestartReport(engine: ReplicationEngine, nodeId: strin
 }
 
 /**
- * Settles this restarted primary's proof against the group state that it holds now, which catches a change in the
- * in-sync set or in which voters can report, and marks the node repairing once other in-sync voters stay silent past
- * the coordinator session's lifetime.
+ * Settles this restarted primary's proof when voter reports establish its position or the report deadline expires.
  *
  * @param engine - The restarted primary's engine.
  * @returns A promise that settles once any outcome is recorded, or at once while the proof stays open.
@@ -178,5 +235,6 @@ export async function noteRestartReport(engine: ReplicationEngine, nodeId: strin
  * @internal
  */
 export async function checkRestartProof(engine: ReplicationEngine): Promise<void> {
+  observeRestartVoters(engine)
   await settleRestartProof(engine)
 }

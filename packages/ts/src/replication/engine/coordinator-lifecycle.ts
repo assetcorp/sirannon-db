@@ -31,7 +31,7 @@ import { refreshMemberAddresses } from './member-addresses.js'
 import { registerPrivateSession } from './private-authority.js'
 import { applyRegistryMigrations } from './replicated-migrations.js'
 import { reportEngineError } from './report-error.js'
-import { beginRestartProof, checkRestartProof } from './restart-proof.js'
+import { beginRestartProof, checkRestartProof, observeRestartVoters } from './restart-proof.js'
 import {
   ensurePrimaryTermStart,
   forgetUnheldFirstPrimaryTermStart,
@@ -123,6 +123,7 @@ export async function startCoordinatorMode(engine: ReplicationEngine): Promise<v
   if (coordinator.watchNodeSessions) {
     engine.nodeSessionWatchDisposer = await coordinator.watchNodeSessions(config.clusterId, liveNodeIds => {
       engine.liveNodeIds = [...liveNodeIds]
+      observeRestartVoters(engine)
       engine.memberAddresses.markStale()
     })
   }
@@ -195,6 +196,7 @@ function handleCoordinatorStateUpdate(engine: ReplicationEngine, next: Replicati
   }
   const accepted = engine.coordinatorState
   if (!accepted) return
+  observeRestartVoters(engine)
   recordQuarantine(engine, accepted)
   engine.memberAddresses.noteGroupState(accepted)
   if (demoted) return

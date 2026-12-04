@@ -1,3 +1,4 @@
+import { MAX_GROUP_VOTERS } from '../coordinator/group-rules.js'
 import type { ReplicationGroupState } from '../coordinator/types.js'
 import { CoordinatorError, StalePrimaryError } from '../errors.js'
 import {
@@ -34,6 +35,8 @@ export interface InSyncUpdate {
   change: (state: ReplicationGroupState) => InSyncChange | null
   /** Holds a group state that this node read for this update, which the first attempt uses before it reads again. */
   known?: ReplicationGroupState
+  /** Is true when a restarting replica must leave the set before it registers its session. */
+  beforeRegistration?: boolean
   /** Holds the primary term under which this node makes the update as primary, so that the coordinator applies it only while this node still holds primary duty in that term. A replica leaves it unset. */
   primaryTerm?: bigint
 }
@@ -67,9 +70,9 @@ export function assertPrimaryInTerm(
  * computes from the group state that the coordinator holds.
  *
  * The coordinator refuses an in-sync set that adds a node. When another writer changes the set between this node's
- * read and its update, this function therefore reads the group again and recomputes the change, for at most three
- * attempts. A primary passes its term, so that the coordinator applies the update only while this node is still the
- * primary in that term.
+ * read and its update, the node rereads the group and recomputes the change. Before registration it allows one
+ * attempt per possible voter because every returning replica can leave the set concurrently. A primary passes
+ * its term so that the coordinator applies the update only while this node holds primary duty in that term.
  *
  * @param engine - The engine of the node that makes the update.
  * @param update - The change to compute, what it records, and the term under which a primary makes it.
@@ -89,9 +92,14 @@ export async function updateInSyncSetFromCurrent(
     throw new CoordinatorError(`This node has no coordinator configured, so it cannot record ${update.purpose}`)
   }
   const term = update.primaryTerm
+  const maxAttempts = update.beforeRegistration ? MAX_GROUP_VOTERS : IN_SYNC_UPDATE_ATTEMPTS
   let known = update.known ?? null
   for (let attempt = 1; ; attempt++) {
-    const base = known ?? (await refreshCoordinatorState(engine))
+    const base =
+      known ??
+      (update.beforeRegistration
+        ? await config.coordinator.getReplicationGroupState(config.clusterId, config.groupId)
+        : await refreshCoordinatorState(engine))
     known = null
     if (!base) {
       throw new CoordinatorError(
@@ -120,7 +128,7 @@ export async function updateInSyncSetFromCurrent(
       return updated
     } catch (err: unknown) {
       if (!(err instanceof RangeError)) throw err
-      if (attempt >= IN_SYNC_UPDATE_ATTEMPTS) {
+      if (attempt >= maxAttempts) {
         throw new CoordinatorError(`The in-sync set kept changing while this node recorded ${update.purpose}`, {
           ...errorDetails(engine, base),
           cause: err.message,

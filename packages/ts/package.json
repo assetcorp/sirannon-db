@@ -52,7 +52,7 @@
     "lint": "biome check --error-on-warnings .",
     "lint:fix": "biome check --write .",
     "format": "biome format --write .",
-    "proto:gen": "grpc_tools_node_protoc --plugin=protoc-gen-ts_proto=./node_modules/.bin/protoc-gen-ts_proto --ts_proto_out=src/transport/grpc/generated --ts_proto_opt=forceLong=bigint --ts_proto_opt=esModuleInterop=true --ts_proto_opt=outputServices=grpc-js --ts_proto_opt=env=node -I src/transport/grpc/proto src/transport/grpc/proto/replication.proto"
+    "proto:gen": "cd src/transport/grpc/proto && buf generate"
   },
   "exports": {
     ".": {
@@ -209,6 +209,7 @@
     }
   },
   "devDependencies": {
+    "@bufbuild/buf": "1.75.0",
     "@bufbuild/protobuf": "2.11.0",
     "@delali/sirannon-sqlite": "workspace:*",
     "@grpc/grpc-js": "1.14.5",
@@ -226,7 +227,6 @@
     "expo-sqlite": "57.0.4",
     "fake-indexeddb": "6.2.5",
     "grpc-health-check": "2.1.0",
-    "grpc-tools": "1.13.1",
     "jsdom": "29.1.1",
     "libsodium-wrappers": "0.8.4",
     "node-api-headers": "1.9.0",

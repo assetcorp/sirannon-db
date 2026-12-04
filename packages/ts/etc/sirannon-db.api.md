@@ -710,6 +710,8 @@ export class DatabaseEncryption extends DatabaseChangeFeeds {
     get encryptedFile(): boolean;
     encryptionStatus(): Promise<EncryptionStatus>;
     // @internal
+    get fileDriver(): SQLiteDriver;
+    // @internal
     holdFileConnection(holder: FileConnectionHolder): () => void;
     // @internal
     get keepsIdleGroup(): boolean;
@@ -782,9 +784,15 @@ export interface DatabaseOptions {
     cdcPollInterval?: number;
     cdcRetention?: number;
     connectionIdleTimeout?: number;
+    connectionSettings?: {
+        secureDelete?: boolean | 'fast';
+        cacheSizeKiB?: number;
+        busyTimeoutMs?: number;
+    };
     deviceCursorRetention?: number;
     encryption?: EncryptionOptions;
     maxChangesHeldForDevice?: number;
+    maxSizeBytes?: number;
     readOnly?: boolean;
     readPoolSize?: number;
     replicated?: boolean;
@@ -1488,6 +1496,7 @@ export interface SirannonOptions {
     maxChangesHeldForDevice?: number;
     metrics?: MetricsConfig;
     migrations?: MigrationSource;
+    writerPoolSize?: number;
     writerWorker?: boolean | WriterWorkerOptions;
 }
 

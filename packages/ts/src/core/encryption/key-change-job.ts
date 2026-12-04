@@ -230,7 +230,7 @@ export class KeyChangeRun {
       driver.open(this.newPath, { walMode: false, synchronous: 'full', ...keyed }),
     )
     await this.targetConn.exec('PRAGMA foreign_keys = OFF')
-    this.triggers = await dropMainSchemaTriggers(this.targetConn)
+    this.triggers = await this.targetConn.transaction(dropMainSchemaTriggers)
     const source = keyring.keySource
     const originalKey = source === null ? undefined : await resolveEncryptionKey(source)
     try {
@@ -282,11 +282,13 @@ export class KeyChangeRun {
     await (await capture.drain(writer)).apply(target)
     this.rounds++
     this.progress.update({ rounds: this.rounds })
-    await capture.finish(target)
-    await copyUncapturedTables(target)
-    await createMainSchemaTriggers(target, this.triggers)
+    await target.transaction(async conn => {
+      await capture.finish(conn)
+      await copyUncapturedTables(conn)
+      await createMainSchemaTriggers(conn, this.triggers)
+      await writeKeyChange(conn, this.targetRing.keyId, Date.now())
+    })
     await detachOriginal(target)
-    await writeKeyChange(target, this.targetRing.keyId, Date.now())
     this.targetConn = null
     await target.close()
     await capture.stop()

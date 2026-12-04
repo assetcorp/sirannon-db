@@ -1,5 +1,5 @@
 import { DatabaseChangeFeeds } from './database-change-feeds.js'
-import type { OpenOptions, SQLiteConnection } from './driver/types.js'
+import type { OpenOptions, SQLiteConnection, SQLiteDriver } from './driver/types.js'
 import type { EncryptionChange, EncryptionStatus } from './encryption/types.js'
 import type { FileConnectionHolder } from './file-connections.js'
 import type { ReplicatedWrites } from './replication-engines.js'
@@ -53,6 +53,16 @@ export class DatabaseEncryption extends DatabaseChangeFeeds {
     this.ensureOpen()
     this.ensureWriterCanWait()
     return this.runtime.encryption.changeKey(change)
+  }
+
+  /**
+   * Returns the driver that applies this database's connection settings during a restore.
+   *
+   * @returns The driver for this database.
+   * @internal
+   */
+  get fileDriver(): SQLiteDriver {
+    return this.runtime.driver
   }
 
   /**

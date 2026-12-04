@@ -173,6 +173,8 @@ export function httpStatusForError(err: SirannonError): number {
     case 'INVALID_EXECUTION_TIMEOUT':
     case 'BATCH_VALIDATION_ERROR':
       return 400
+    case 'DATABASE_SIZE_LIMIT':
+      return 507
     case 'EXECUTION_TIMEOUT':
       return 422
     case 'STALE_PRIMARY':

@@ -56,22 +56,26 @@ export async function readsSettleWithin(
 }
 
 /**
- * Closes each connection in order, and returns how many of the closes failed.
+ * Closes each connection in order and reports any failure after every close has settled.
  *
  * @param connections - The connections to close.
- * @returns The number of failed closes.
+ * @throws The first Sirannon error from a close, or a connection pool error for other failures.
  * @internal
  */
-export async function closeCountingFailures(connections: readonly SQLiteConnection[]): Promise<number> {
+export async function closeConnections(connections: readonly (SQLiteConnection | null)[]): Promise<void> {
   let failures = 0
+  let failure: SirannonError | undefined
   for (const conn of connections) {
+    if (!conn) continue
     try {
       await conn.close()
-    } catch {
+    } catch (error) {
       failures++
+      if (error instanceof SirannonError) failure ??= error
     }
   }
-  return failures
+  if (failure) throw failure
+  if (failures > 0) throw new ConnectionPoolError(`Failed to close ${failures} connection(s)`)
 }
 
 /**

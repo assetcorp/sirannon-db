@@ -1,5 +1,6 @@
 const { execFileSync } = require('node:child_process')
 const { appendFileSync } = require('node:fs')
+const { sourceOnlyPaths } = require('./native-build-hooks.js')
 
 const COMMIT = /^[0-9a-f]{40}$/
 const MISSING_COMMIT = /^0{40}$/
@@ -8,6 +9,7 @@ const RELEASED_MANIFEST = 'packages/ts/package.json'
 const GIT_OUTPUT_LIMIT_BYTES = 64 * 1024 * 1024
 
 const SHARED_PLATFORM_CHECK_INPUTS = [
+  ...sourceOnlyPaths,
   'native/',
   'packages/ts/',
   'pnpm-lock.yaml',
@@ -19,6 +21,7 @@ const SHARED_PLATFORM_CHECK_INPUTS = [
   'tsconfig.json',
   '.github/actions/',
   '.github/scripts/ci-scope.js',
+  '.github/scripts/native-build-hooks.js',
   '.github/scripts/native-build-key.mjs',
   '.github/scripts/native-binary-match.js',
   '.github/scripts/proven-suite-runs.js',

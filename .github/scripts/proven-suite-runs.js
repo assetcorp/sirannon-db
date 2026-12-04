@@ -224,4 +224,4 @@ function createRunLookup(head) {
   return { runsOf, jobsOf, requireUnchanged }
 }
 
-module.exports = { createRunLookup, currentRunJobs, request, trustedRun }
+module.exports = { createRunLookup, currentRunJobs, pagesOf, request, trustedRun }

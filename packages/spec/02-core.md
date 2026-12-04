@@ -35,6 +35,7 @@ SirannonOptions {
   lifecycle?:    LifecycleConfig
   migrations?:   List<Migration> or (() -> List<Migration>, sync or async)
   writerWorker?: boolean or WriterWorkerOptions
+  writerPoolSize?: number
   cdcRetention?:            number
   deviceCursorRetention?:   number
   maxChangesHeldForDevice?: number
@@ -42,6 +43,8 @@ SirannonOptions {
 ```
 
 A `writerWorker`, `cdcRetention`, `deviceCursorRetention`, or `maxChangesHeldForDevice` on the registry is the default for every database it opens; the same field in `DatabaseOptions` overrides it for that database, whether a caller passes those options to `open` or a lifecycle resolver returns them per database.
+
+The registry constructor must fail with `INVALID_WRITER_WORKER` unless `writerPoolSize` is an integer from 1 to 2^53 - 1. While `writerPoolSize` is set, `writerWorker` must default to on (see [Shared Writer Threads](#shared-writer-threads)).
 
 - **open** opens the file at `path` and registers it under `id`. A duplicate `id` (registered or opening) fails with `DATABASE_ALREADY_EXISTS`; a shut-down registry fails with `SHUTDOWN`. `open` creates the connection pool, fires `beforeConnect` then `databaseOpen`, and, when a registry `migrations` set is declared, applies every pending migration before registering the database (see [Registry Migrations](#registry-migrations)). No caller may observe a database through `get`, `resolve`, or `databases()` before its migrations complete.
 - **close** closes the database under `id` and fires `databaseClose`. An unknown `id` fails with `DATABASE_NOT_FOUND`.
@@ -123,6 +126,8 @@ DatabaseOptions {
   backups?:         BackupCycleOptions (default: off)
   encryption?:      EncryptionOptions (default: off)
   replicated?:      boolean          (default: false)  -- see Replicated Migrations
+  maxSizeBytes?:    number           (default: no limit)  -- see Size Limit
+  connectionSettings?: ConnectionSettings (default: SQLite's values)  -- see Connection Settings
 }
 
 ExecuteResult { changes: number, lastInsertRowId: number or bigint }
@@ -153,7 +158,7 @@ QueryWithColumnsResult  { columns: List<ColumnDetail>, rows: List<List<any>>, tr
 
 ## Group Commit
 
-The writer coalesces writes submitted concurrently, so one `fsync` commits many. The writer forms a group from the statements waiting when a commit finishes; the accumulation window is the duration of the previous commit, with no timer. The writer groups only data-modifying statements (`INSERT`, `UPDATE`, `DELETE`, `REPLACE`), and runs DDL, PRAGMA, and every other statement alone. A group holds at most 1000 statements (recommended). The group runs as one transaction, and a savepoint isolates a statement that fails before commit, so only that unit fails. When the commit fails and the transaction stays open, none of the group reaches disk, so the writer rolls the group back and reruns each unit that succeeded in a separate transaction. When only one unit succeeded, the writer fails that unit with the commit error and reruns nothing. When the commit fails and no transaction remains open, the commit may already be on disk, so the writer fails every unit that succeeded and must retry none of them.
+The writer coalesces writes submitted concurrently, so one `fsync` commits many. The writer forms a group from the statements waiting when a commit finishes; the accumulation window is the duration of the previous commit, with no timer. The writer groups only data-modifying statements (`INSERT`, `UPDATE`, `DELETE`, `REPLACE`), and runs DDL, PRAGMA, and every other statement alone. A group holds at most 1000 statements (recommended). The group runs as one transaction, and a savepoint isolates a statement that fails before commit, so only that unit fails. When the commit fails and the transaction stays open, none of the group reaches disk, so the writer rolls the group back and reruns each unit that succeeded in a separate transaction. When only one unit succeeded, the writer fails that unit with the commit error and reruns nothing. When the commit fails and no transaction remains open, the commit may already be on disk, so the writer fails every unit that succeeded and must retry none of them. A replication engine must group its writes as [Grouped Commits](03-replication.md#grouped-commits) requires.
 
 ---
 
@@ -171,13 +176,51 @@ The pool holds one writer connection and a set of reader connections.
 Creation rules:
 
 1. When not read-only, create one writer with WAL mode.
-2. When the driver reports `multipleConnections`, open each reader read-only when a read needs one: on a writable database, open the first reader on the first read and another whenever every open reader is busy, up to `max(readPoolSize, 1)`, and on a read-only database, open the first reader at creation. Otherwise create no readers and route reads through the writer under the writer lock.
+2. When the driver reports `multipleConnections`, open each reader read-only when a read needs one: on a writable database, open the first reader on the first read and another whenever every open reader is busy, up to `max(readPoolSize, 1)`, and on a read-only database, open the first reader at creation. Otherwise create no readers and route reads through the writer under the writer lock, except that a read-only database with `maxSizeBytes` opens one reader at creation.
 
 `acquireReader` returns the next open reader by round-robin, or the writer when the driver does not report `multipleConnections`, and fails with `CONNECTION_POOL_ERROR` when the pool is closed. When the pool holds no open reader, an implementation must open one before it acquires a reader for a read. `acquireWriter` returns the writer and fails with `CONNECTION_POOL_ERROR` when the pool is closed or read-only. `connections` returns the writer and every reader, for work that must apply to the whole pool, and fails with `CONNECTION_POOL_ERROR` when the pool is closed.
 
 A writer lock serialises write work on the writer connection, so grouped writes, transactions, migrations, and extension loads never overlap. A backup takes that lock to start its copy and releases it once the copy's first step completes, so writes made after that step run in the gaps between the steps that follow.
 
-Once `connectionIdleTimeout` passes with no read, the pool must wait for the reads under way to settle and then close every reader that a read opened, while the pool of a read-only database leaves its first reader open. Once the timeout passes with no read and no write, the pool closes the writer as well, but it must leave the writer open while the database has `backups` or `writerWorker`, an in-memory or URI path, an active replication engine, or a backup copy or key change under way. The writer lock must open a closed writer once before the next hold, however many callers ask for the writer at the same time. Subscriptions and device connections remain open while the pool holds no connection, since the pool opens a connection again on the next read, write, or change to the file. A setting that a `PRAGMA` statement changes on a connection lasts until the pool closes that connection.
+Once `connectionIdleTimeout` passes with no read, the pool must wait for the reads under way to settle and then close every reader that a read opened, while the pool of a read-only database leaves its first reader open. Once the timeout passes with no read and no write, the pool closes the writer as well, but it must leave the writer open while the database has `backups` or a writer worker on a dedicated thread, an in-memory or URI path, an active replication engine, or a backup copy or key change under way. The writer lock must open a closed writer once before the next hold, however many callers ask for the writer at the same time. Subscriptions and device connections remain open while the pool holds no connection, since the pool opens a connection again on the next read, write, or change to the file. A setting that a `PRAGMA` statement changes on a connection lasts until the pool closes that connection.
+
+---
+
+## Size Limit
+
+`maxSizeBytes` is the largest size in bytes that the main database file may reach.
+
+- An open must fail with `INVALID_SIZE_LIMIT` before it creates or opens the file unless `maxSizeBytes` is an integer from 1 to 2^53 - 1, and a registry must then release that `id`.
+- An implementation must set `PRAGMA max_page_count` on every connection to `floor(maxSizeBytes / page_size)`, capped at 4,294,967,294, with a minimum of 1.
+- A writable connection must set `max_page_count` before it turns on WAL mode.
+- A writable open of an empty file must fail with `DATABASE_SIZE_LIMIT`, and write no page, when the limit is smaller than one page.
+- A writable open must fail with `DATABASE_OVERSIZED` when the file holds more pages than the limit, including when the driver can open the file only read-only.
+- After `DATABASE_OVERSIZED`, an open that the caller did not make read-only must return the database read-only.
+- A read-only open must leave the journal mode unchanged, and each connection of a read-only database with `maxSizeBytes` must turn on `PRAGMA query_only`.
+- A write that would take the file past the limit must fail with `DATABASE_SIZE_LIMIT` and commit none of its changes, including in a [group commit](#group-commit).
+- After the first `DATABASE_SIZE_LIMIT` in a transaction, every later statement and the commit must fail with that error, even when the callback catches the first one.
+- A migration or a migration rollback that reaches the limit must roll back and fail with `DATABASE_SIZE_LIMIT`.
+- A server must answer `DATABASE_SIZE_LIMIT` with HTTP 507 (see [05-server.md](05-server.md#http-status-codes)).
+
+---
+
+## Connection Settings
+
+```text
+ConnectionSettings {
+  secureDelete?:  boolean or 'fast'
+  cacheSizeKiB?:  number
+  busyTimeoutMs?: number
+}
+```
+
+- An open must fail with `INVALID_CONNECTION_SETTINGS` before it creates or opens the file unless `connectionSettings` is an object with only these fields, and a registry must then release that `id`.
+- `secureDelete` must be a boolean or `'fast'`, `cacheSizeKiB` an integer from 1 to 2,147,483,647, and `busyTimeoutMs` an integer from 0 to 2,147,483,647.
+- An implementation must apply each given setting to every connection before its first use, including a reopened connection and the connection of a restarted writer worker.
+- `secureDelete` must set `PRAGMA secure_delete` to `1`, `0`, or `FAST`, `cacheSizeKiB` must set `PRAGMA cache_size` to the negated value, and `busyTimeoutMs` must set `PRAGMA busy_timeout`.
+- An open must fail with `INVALID_CONNECTION_SETTINGS` when SQLite returns a different value for a setting after the implementation applies it.
+- A `PRAGMA` statement that sets a pragma from `connectionSettings`, or `max_page_count`, `page_size`, or `query_only` while [Size Limit](#size-limit) sets them, must fail with `FORBIDDEN_SQL` in any syntax and with any schema name.
+- A query of one of those pragmas must succeed.
 
 ---
 
@@ -197,7 +240,16 @@ WriterWorkerOptions {
 
 - **Queue bound.** A write that arrives while `maxPendingWrites` writes are in flight fails with `WRITE_OVERLOADED` before it reaches the worker. The rejection is definite (the write never started, so a retry is safe) and carries a retry-after hint (recommended 1000 ms).
 - **Deadline.** An implementation must never terminate the worker or interrupt a statement when the `writeTimeoutMs` deadline expires. It interrupts a statement only when the call's `executionTimeoutMs` passes, so the worker must apply that limit to each statement that it executes for the call. When the deadline expires, exactly one outcome follows: the work had not started, so an implementation skips it and the call fails with `WRITE_OVERLOADED` (definite, retryable); or the result arrives within one further deadline (within twice `writeTimeoutMs`) and an implementation delivers it as a normal completion; or the work is still unresolved and the call fails with `WRITER_WORKER_TIMEOUT` (indeterminate, so a non-idempotent write must be reconciled before retry). A deadline on open or close rejects with `WRITER_WORKER_TIMEOUT`.
-- **Crash and restart.** A crash or exit rejects every in-flight write with `WRITER_WORKER_EXIT` and respawns the worker; a completed write resets the fault count; past `maxRestarts` faults, writes fail with `WRITER_WORKER_FATAL`. A crash inside a `transaction` callback rolls that transaction back, and every later statement of the callback and its commit fail with `WRITER_WORKER_EXIT`, so nothing from that transaction commits. A write with no worker available fails with `WRITER_WORKER_UNAVAILABLE`, after close with `WRITER_WORKER_CLOSED`, and a failed handoff with `WRITER_WORKER_POST_FAILED`.
+- **Crash and restart.** A crash or exit rejects every in-flight write with `WRITER_WORKER_EXIT` and respawns the worker, and an uncaught error on the worker's thread must count as a crash; a completed write resets the fault count; past `maxRestarts` faults, writes fail with `WRITER_WORKER_FATAL`. A crash inside a `transaction` callback rolls that transaction back, and every later statement of the callback and its commit fail with `WRITER_WORKER_EXIT`, so nothing from that transaction commits. A write with no worker available fails with `WRITER_WORKER_UNAVAILABLE`, after close with `WRITER_WORKER_CLOSED`, and a failed handoff with `WRITER_WORKER_POST_FAILED`.
+
+### Shared Writer Threads
+
+- Without `writerPoolSize`, each writer worker must run on a dedicated thread.
+- With `writerPoolSize`, the registry must run every writer worker on at most `writerPoolSize` threads.
+- A database must start a new thread while fewer than `writerPoolSize` threads exist, and otherwise join the thread with the fewest databases.
+- A thread must stop once no database uses it.
+- Each database on a shared thread must keep a separate writer connection, size limit, connection settings, and transaction.
+- When a shared thread crashes or exits, every database on it must reject its in-flight writes with `WRITER_WORKER_EXIT` and restart its worker under its `maxRestarts`.
 
 ---
 
@@ -217,7 +269,7 @@ Before binding, omitted parameters become an empty list, a list passes through, 
 
 ### Execution Time Limits
 
-`executionTimeoutMs` sets the most milliseconds that a call can take on its connection, across every statement of the call's transaction and the time between them. An implementation must fail a call with `INVALID_EXECUTION_TIMEOUT` when `executionTimeoutMs` is anything other than an integer from 1 to 2,147,483,647, and with `EXECUTION_TIMEOUT_UNSUPPORTED` when the call sets a limit on a driver whose `executionTimeouts` capability is `false`, in both cases before it executes any statement. When the limit passes, an implementation must interrupt the statement that is executing, roll back the call's transaction, refuse every later statement and the commit of that transaction, and fail the call with `EXECUTION_TIMEOUT`. A statement that a limited `transaction` callback executes through the database, a read included, must take its limit from the time that the callback has left, and when a write that joined the callback times out, an implementation must roll back the whole transaction of the callback. An implementation must check the time left before each statement and before `COMMIT`, and it must not interrupt `COMMIT`, so that a call that fails with `EXECUTION_TIMEOUT` writes nothing. An implementation must commit a write with a limit alone, outside [group commit](#group-commit).
+`executionTimeoutMs` sets the most milliseconds that a call can take on its connection, across every statement of the call's transaction and the time between them. An implementation must fail a call with `INVALID_EXECUTION_TIMEOUT` when `executionTimeoutMs` is anything other than an integer from 1 to 2,147,483,647, and with `EXECUTION_TIMEOUT_UNSUPPORTED` when the call sets a limit on a driver whose `executionTimeouts` capability is `false`, in both cases before it executes any statement, including for an `executeTransaction` call with no statements. A replication engine must apply the limit to the reads and writes that it executes, and [Write Forwarding](03-replication.md#write-forwarding) covers a forwarded write. When the limit passes, an implementation must interrupt the statement that is executing, roll back the call's transaction, refuse every later statement and the commit of that transaction, and fail the call with `EXECUTION_TIMEOUT`. A statement that a limited `transaction` callback executes through the database, a read included, must take its limit from the time that the callback has left, and when a write that joined the callback times out, an implementation must roll back the whole transaction of the callback. An implementation must check the time left before each statement and before `COMMIT`, and it must not interrupt `COMMIT`, so that a call that fails with `EXECUTION_TIMEOUT` writes nothing. An implementation must commit a write with a limit alone, outside [group commit](#group-commit).
 
 ### Reserved Identifiers
 
@@ -488,7 +540,7 @@ A string `up` migration carries a checksum: the 64-bit FNV-1a hash of the up SQL
 
 ### Execution
 
-An implementation validates migrations (positive integer version within the cap, name matching `^\w+$`, no duplicate versions, non-empty SQL) and sorts them ascending, and each pending migration runs in a separate transaction that executes the `up` and inserts a tracking row with the content checksum. A failure rolls that migration back and fails with `MIGRATION_ERROR` carrying the version, while every migration before it stays applied and recorded; validation failures fail with `MIGRATION_VALIDATION_ERROR` or `MIGRATION_DUPLICATE_VERSION`. A failure at commit, such as a deferred foreign key, also fails with `MIGRATION_ERROR`. An implementation retries a concurrent run once and otherwise fails with `MIGRATION_CONCURRENT`.
+An implementation validates migrations (positive integer version within the cap, name matching `^\w+$`, no duplicate versions, non-empty SQL) and sorts them ascending, and each pending migration runs in a separate transaction that executes the `up` and inserts a tracking row with the content checksum. A failure rolls that migration back and fails with `MIGRATION_ERROR` carrying the version, or with `DATABASE_SIZE_LIMIT` when the migration reaches the [size limit](#size-limit), while every migration before it stays applied and recorded; validation failures fail with `MIGRATION_VALIDATION_ERROR` or `MIGRATION_DUPLICATE_VERSION`. A failure at commit, such as a deferred foreign key, also fails with `MIGRATION_ERROR`. An implementation retries a concurrent run once and otherwise fails with `MIGRATION_CONCURRENT`.
 
 Before it applies any pending migration, an implementation must check the string `up` of every pending migration against the transaction and temporary object rules of [Reserved Identifiers](#reserved-identifiers), and it must fail with `FORBIDDEN_SQL` without applying any of them when one holds a `BEGIN`, `COMMIT`, `END`, `ROLLBACK`, `SAVEPOINT`, or `RELEASE` statement or creates or drops a temporary object. A rollback must check each string `down` that it is about to run in the same way, before it runs any of them. A migration that is already applied is exempt, so that a database whose history holds such a migration goes on opening and migrating. A function migration meets these rules through the `Transaction` that it receives.
 
@@ -510,7 +562,7 @@ A database opened with `replicated: true` must apply the registry set once in ea
 
 - A call inside an active transaction, or in coordinator mode below feature level 4, must fail with `REPLICATION_ERROR`.
 - A call on a replica must fail with `STALE_PRIMARY` in coordinator mode and with `TOPOLOGY_ERROR` in static mode.
-- A failed migration must report `MIGRATION_ERROR` or `MIGRATION_ROLLBACK_ERROR` with its version.
+- A failed migration must report `MIGRATION_ERROR` or `MIGRATION_ROLLBACK_ERROR` with its version, or `DATABASE_SIZE_LIMIT` when it reaches the [size limit](#size-limit).
 
 ### Rollback
 

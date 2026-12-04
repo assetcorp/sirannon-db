@@ -287,13 +287,38 @@ Static mode generates a `nodeId` when none is given; coordinator mode requires a
 
 When a start fails, an implementation must leave the engine stopped, release whatever that start took, and report the failure to its caller, so that a later start opens the transport afresh.
 
+### Writer Connection
+
+- An engine must write through its database's writer or through a writer connection that the caller supplies, and it must hold a separate writer lock on a supplied connection.
+- An implementation must offer an engine that writes through its database's writer, and with `writerWorker` on, that engine's commits must execute on the writer worker.
+
+### Grouped Commits
+
+- The primary must commit concurrent writes in groups.
+- A write must join the open group only when it sets no `executionTimeoutMs`, holds at least one statement, and holds only statements that [Group Commit](02-core.md#group-commit) groups.
+- `execute`, `executeBatch`, `executeTransaction`, and a forwarded write must be able to join a group.
+- Every other write, including a `transaction` callback, must commit alone and close the open group.
+- A group holds at most 1000 statements (recommended), and a write that would pass that limit must start the next group whatever its size.
+- The primary must give each write in a group a separate `txId` and change-log sequences.
+- The primary must return each write's result only after the group commits, and then wait for that write's write concern against that write's sequence.
+- When a write fails with `QUERY_ERROR`, `FORBIDDEN_SQL`, `REPLICATION_ERROR`, or `DATABASE_SIZE_LIMIT`, the primary must roll the group back, fail that write, and commit each other write in a separate transaction.
+- When a write fails with any other error, the primary must fail every write of the group with that error.
+- When the commit fails and the rollback succeeds, the primary must commit each write in a separate transaction.
+- When the commit fails and the rollback fails, the primary must fail every write of the group and retry none of them.
+- While `PRAGMA defer_foreign_keys` is on or a table declares a `DEFERRABLE` constraint, the primary must commit each write in a separate transaction.
+
 ### Sender Loop
 
-Every `batchIntervalMs`, for each peer the topology replicates to (in coordinator mode, every peer while the node holds authority), the sender expires in-flight batches older than `ackTimeoutMs`, then reads batches from the peer's `lastSentSeq` and sends them until `pendingBatches` reaches `maxPendingBatches` or the log holds no further change for the peer, so that a peer that falls behind receives changes faster than new writes arrive. An expired batch rewinds `lastSentSeq` to retransmit from the lost batch.
+The sender must start a pass when a commit raises the local sequence, when an acknowledgement frees a slot of a connected peer that is behind, and every `batchIntervalMs`. Passes must not overlap, and a signal during a pass must start one more pass after it ends. In each pass, for each peer the topology replicates to (in coordinator mode, every peer while the node holds authority), the sender expires in-flight batches older than `ackTimeoutMs`, then reads batches from the peer's `lastSentSeq` and sends them until `pendingBatches` reaches `maxPendingBatches` or the log holds no further change for the peer, so that a peer that falls behind receives changes faster than new writes arrive. An expired batch rewinds `lastSentSeq` to retransmit from the lost batch.
 
 ### Batch Reception
 
 A receiver accepts a batch only while it is `ready` or `catching-up`, and it processes the batches from one sender one at a time, in the order in which they arrive. The receiver checks that `sourceNodeId` matches the sending peer, that the peer is known, that static-mode topology allows the sender, that the coordinator term is current, that `changes` does not exceed `maxBatchChanges`, and that the wall-clock milliseconds of `hlcRange.max` are no more than `maxClockDriftMs` ahead of the local physical clock. A batch whose `hlcRange.max` is earlier than the local physical clock passes the clock check whatever its age. In coordinator mode a replica that has not reconciled its history with the history of the batch's term discards the batch without applying or acknowledging it and starts that reconciliation, while a repairing node that is copying processes the batch, and a faulted node or a repairing node that has not finished its full copy discards it (see [History Reconciliation](09-failover.md#history-reconciliation)). When `afterSeq` exceeds the highest sequence that the receiver has applied from the sender, the receiver discards the batch without applying it and sends that applied sequence as a `ReplicationAck` with an empty `batchId`. Otherwise the receiver applies the batch, prunes tables dropped by replicated DDL, records the applied sequence, and returns a `ReplicationAck`.
+
+- A receiver without a custom conflict resolver may apply a batch in one SQLite transaction when the batch holds more than one whole transaction and no schema change or migration.
+- The receiver must apply each transaction separately when a table declares a foreign key.
+- When that shared apply fails, the receiver must roll it back and apply each transaction separately.
+- Each transaction must keep a separate `txId` in a shared apply.
 
 ### Write Concern
 
@@ -319,7 +344,7 @@ A read concern that cannot be met fails rather than returning a weaker result.
 
 ## Write Forwarding
 
-When `writeForwarding` is enabled on a replica, `execute` and `executeBatch` forward to the primary instead of being rejected; `transaction` is never forwarded and fails with `TOPOLOGY_ERROR` on a non-writable node. The forwarder targets the connected primary (in coordinator mode, the current primary for the group) and sends the statements under the current `groupId` and `primaryTerm`; a receiver that no longer holds the term rejects with `STALE_PRIMARY`. With no primary reachable, forwarding fails with `TOPOLOGY_ERROR`. The forwarder sends the caller's write concern with the statements, and the primary waits for that concern, or for the default that the primary sets when the caller states none, before it replies (see [Write Concern](#write-concern)).
+When `writeForwarding` is enabled on a replica, `execute`, `executeBatch`, and an `executeTransaction` call that holds at least one statement forward to the primary instead of being rejected; `transaction` is never forwarded and fails with `TOPOLOGY_ERROR` on a non-writable node. The forwarder targets the connected primary (in coordinator mode, the current primary for the group) and sends the statements under the current `groupId` and `primaryTerm`; a receiver that no longer holds the term rejects with `STALE_PRIMARY`. With no primary reachable, forwarding fails with `TOPOLOGY_ERROR`. A replica must fail a write that sets a valid `executionTimeoutMs` with `EXECUTION_TIMEOUT_UNSUPPORTED` before it forwards the write. The forwarder sends the caller's write concern with the statements, and the primary waits for that concern, or for the default that the primary sets when the caller states none, before it replies (see [Write Concern](#write-concern)).
 
 ```text
 ForwardedTransaction       { statements: List<{ sql, params? }>, requestId, groupId?, primaryTerm?, writeConcern? }

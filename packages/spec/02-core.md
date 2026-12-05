@@ -320,7 +320,7 @@ CREATE TABLE _sirannon_changes (
 For each watched table, an implementation installs three `AFTER` triggers, named `_sirannon_trg_{table}_insert`, `_sirannon_trg_{table}_update`, and `_sirannon_trg_{table}_delete`, where `{table}` is the name that the schema stores. Each inserts a change row with:
 
 - `operation`: `'INSERT'`, `'UPDATE'`, or `'DELETE'` (stored upper case).
-- `row_id`: the affected row's primary key. With one key column it is that value; with several it is the values joined by `-`; with no primary key it is the SQLite `rowid`. A table that declares columns named `rowid`, `oid`, and `_rowid_` hides its `rowid` from SQL, so for such a table the `row_id` is the value of its column named `rowid`.
+- `row_id`: the affected row's primary key. With one key column it is that value; with several it is the values joined by `-`; with no primary key it is the SQLite `rowid`, or the column named `rowid` in a table that declares columns named `rowid`, `oid`, and `_rowid_`.
 - `new_data`, `old_data`: a JSON object of the row's column values, each value encoded by the [Tagged Value Encoding](#tagged-value-encoding-normative). An implementation fixes the column list when it creates the trigger, so a table altered with `ADD COLUMN` needs its triggers reinstalled.
 - `node_id`, `tx_id`, `hlc`: written empty, and each local write path stamps the rows that it wrote afterwards (see [08-device-sync.md](08-device-sync.md)).
 
@@ -453,7 +453,7 @@ A statement can name the `rowid` as `rowid`, `oid`, or `_rowid_` wherever the ta
 
 ## System Catalogue
 
-Sirannon keeps its internal tables under the `_sirannon_` prefix: `_sirannon_changes` (above), `_sirannon_meta` (a `key TEXT PRIMARY KEY, value TEXT NOT NULL` store), `_sirannon_migrations` (below), `_sirannon_replaced_rows` (the rows that a `REPLACE` is about to delete, described under [Triggers](#triggers)), and the replication and device-sync tables defined in [03-replication.md](03-replication.md) and [08-device-sync.md](08-device-sync.md). The meta table holds `cdc_epoch`, `node_id`, `hlc_clock`, `stamp_floor_seq`, and the device-sync cursor keys. A live query adds one temporary table under the same prefix and drops it when the query closes. A primary that checks a write's change capture for [Write Concern](03-replication.md#write-concern) may add a temporary table under the same prefix to its writer connection, and temporary triggers whose names begin with `_sirannon_trg_`, so that [Row Counts](#row-counts) leaves their work out.
+Sirannon keeps its internal tables under the `_sirannon_` prefix: `_sirannon_changes` (above), `_sirannon_meta` (a `key TEXT PRIMARY KEY, value TEXT NOT NULL` store), `_sirannon_migrations` (below), `_sirannon_replaced_rows` (the rows that a `REPLACE` is about to delete, described under [Triggers](#triggers)), and the replication and device-sync tables defined in [03-replication.md](03-replication.md) and [08-device-sync.md](08-device-sync.md). The meta table holds `cdc_epoch`, `node_id`, `hlc_clock`, `stamp_floor_seq`, and the device-sync cursor keys. A live query adds one temporary table under the same prefix and drops it when the query closes. To check change capture for [Write Concern](03-replication.md#write-concern), a primary may add a temporary table under the same prefix and temporary triggers whose names begin with `_sirannon_trg_`.
 
 ---
 

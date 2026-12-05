@@ -1,5 +1,5 @@
 import type { SQLiteConnection } from '../driver/types.js'
-import { type RowKey, rowKeyPredicate } from './row-identity.js'
+import { type RowKey, rowKeyMatch } from './row-identity.js'
 import { validateIdentifier } from './validators.js'
 
 /**
@@ -18,9 +18,10 @@ export async function findRowByPk(
   key: RowKey,
   sourceData: Record<string, unknown>,
 ): Promise<Record<string, unknown> | undefined> {
+  const match = await rowKeyMatch(tx, key, table)
   const values: unknown[] = []
 
-  for (const col of key.lookupColumns) {
+  for (const col of match.columns) {
     if (!validateIdentifier(col)) return undefined
     if (!(col in sourceData)) return undefined
     values.push(sourceData[col])
@@ -28,7 +29,6 @@ export async function findRowByPk(
 
   if (values.length === 0) return undefined
 
-  const where = await rowKeyPredicate(tx, key, table)
-  const stmt = await tx.prepare(`SELECT * FROM "${table}" WHERE ${where} LIMIT 1`)
+  const stmt = await tx.prepare(`SELECT * FROM "${table}" WHERE ${match.predicate} LIMIT 1`)
   return stmt.get<Record<string, unknown>>(...values)
 }

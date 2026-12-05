@@ -28,11 +28,21 @@ it('refuses majority acknowledgement when only part of a transaction reaches the
     'CREATE TABLE receipts (id INTEGER PRIMARY KEY)',
     'CREATE TABLE local_notes (id INTEGER PRIMARY KEY)',
     'CREATE VIEW receipt_entry AS SELECT id FROM receipts',
+  ])
+  for (const conn of connections) {
+    await conn.exec('CREATE TABLE "Écritures" (id INTEGER PRIMARY KEY)')
+    await conn.exec('CREATE VIRTUAL TABLE receipt_index USING fts5(body)')
+  }
+  await expect(primary.execute('INSERT INTO "ÉCRITURES" VALUES (1)', [], majority)).rejects.toMatchObject({
+    code: 'WRITE_CONCERN_ERROR',
+  })
+  expect(await files('SELECT id FROM "Écritures"')).toEqual([[{ id: 1 }], [], []])
+  for (const statement of [
     'CREATE TRIGGER enter_receipt INSTEAD OF INSERT ON receipt_entry BEGIN INSERT INTO receipts VALUES (NEW.id); END',
     'CREATE TRIGGER redirect_receipt BEFORE INSERT ON receipts WHEN NEW.id = 4 BEGIN INSERT INTO local_notes VALUES (4); SELECT RAISE(IGNORE); END',
     'CREATE TRIGGER enter_note BEFORE INSERT ON local_notes WHEN NEW.id = 2 BEGIN INSERT INTO receipts SELECT max(id) + 10 FROM receipts; END',
   ])
-  for (const conn of connections) await conn.exec('CREATE VIRTUAL TABLE receipt_index USING fts5(body)')
+    await primary.execute(statement)
   await primary.execute(
     "CREATE TRIGGER index_receipt BEFORE INSERT ON receipts WHEN NEW.id = 5 BEGIN INSERT INTO receipt_index(body) VALUES ('indexed'); SELECT RAISE(IGNORE); END",
   )
@@ -73,8 +83,9 @@ it('moves a composite key and records the former identity on every node', async 
   const { primary, files } = await group(
     [
       'CREATE TABLE receipts (account TEXT, number REAL, amount INTEGER, PRIMARY KEY (account COLLATE NOCASE, number) ON CONFLICT REPLACE)',
+      'CREATE TABLE balances (account TEXT, amount INTEGER, PRIMARY KEY (account COLLATE BINARY, account COLLATE NOCASE) ON CONFLICT REPLACE)',
     ],
-    ['receipts'],
+    ['receipts', 'balances'],
     resolver,
   )
   await primary.execute("INSERT INTO receipts VALUES ('draft', 1, 5)", [], majority)
@@ -98,6 +109,14 @@ it('moves a composite key and records the former identity on every node', async 
     retained,
     retained,
   ])
+  await primary.execute("INSERT INTO balances VALUES ('Final', 30), ('final', 10), ('draft', 20)", [], majority)
+  await primary.execute("UPDATE balances SET account = 'final' WHERE account = 'draft'", [], majority)
+  for (const rows of await files('SELECT * FROM balances ORDER BY account COLLATE BINARY')) {
+    expect(rows).toEqual([
+      { account: 'Final', amount: 30 },
+      { account: 'final', amount: 20 },
+    ])
+  }
 })
 
 it('uses the renamed primary key on every copy without restarting a receiver', async () => {

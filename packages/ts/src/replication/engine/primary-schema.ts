@@ -41,10 +41,12 @@ async function selectDirectCounts(tx: SQLiteConnection) {
 async function captureTables(tx: SQLiteConnection): Promise<CaptureTables> {
   const watched = await selectWatchedTableSet(tx, CHANGES_TABLE)
   const tables = await (
-    await tx.prepare("SELECT name, type FROM pragma_table_list WHERE schema = 'main' AND type IN ('table', 'virtual')")
-  ).all<{ name: string; type: string }>()
+    await tx.prepare(
+      "SELECT lower(name) AS name FROM pragma_table_list WHERE schema = 'main' AND type IN ('table', 'virtual')",
+    )
+  ).all<{ name: string }>()
   const unwatched = new Set(
-    tables.map(table => table.name.toLowerCase()).filter(table => !isReservedIdentifier(table) && !watched.has(table)),
+    tables.map(table => table.name).filter(table => !isReservedIdentifier(table) && !watched.has(table)),
   )
   const indirect =
     unwatched.size > 0 &&

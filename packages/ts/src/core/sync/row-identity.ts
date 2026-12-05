@@ -9,12 +9,16 @@ import type { ReplicationChange } from './types.js'
 
 type Row = Record<string, unknown>
 
+interface KeyMatch {
+  columns: string[]
+  predicate: string
+}
+
 /** Describes the columns and SQLite storage types that identify a row in the current schema. @internal */
 export interface RowKey {
   columns: string[]
   aliases: string[]
-  lookupColumns: string[]
-  predicate?: string
+  match?: KeyMatch
   real: Set<string>
 }
 
@@ -40,7 +44,7 @@ export async function declaredKey(tx: SQLiteConnection, table: string, keys?: Ma
       .filter(col => !/INT|CHAR|CLOB|TEXT|BLOB/i.test(col.type) && /REAL|FLOA|DOUB/i.test(col.type))
       .map(col => col.name),
   )
-  const key = { columns, aliases, real, lookupColumns: columns.length ? columns : aliases.slice(0, 1) }
+  const key = { columns, aliases, real }
   keys?.set(table, key)
   return key
 }
@@ -51,28 +55,34 @@ export async function declaredKey(tx: SQLiteConnection, table: string, keys?: Ma
  * @param tx - The writer applying the change.
  * @param key - The key in the current schema.
  * @param table - The table to search.
- * @returns A conjunction with one placeholder for each lookup column.
+ * @returns The predicate and its binding columns in index order, including repeated columns.
  * @internal
  */
-export async function rowKeyPredicate(tx: SQLiteConnection, key: RowKey, table: string): Promise<string> {
-  if (key.predicate !== undefined) return key.predicate
-  const collations = new Map<string, string>()
+export async function rowKeyMatch(tx: SQLiteConnection, key: RowKey, table: string): Promise<KeyMatch> {
+  if (key.match) return key.match
+  let parts: { name: string; coll: string | null }[] = []
   if (key.columns.length) {
     const stmt = await trustedStatement(
       tx,
       `SELECT k.name, k.coll FROM pragma_index_list(?) AS i
-      JOIN pragma_index_xinfo(i.name) AS k WHERE i.origin = 'pk' AND k.key = 1`,
+       JOIN pragma_index_xinfo(i.name) AS k WHERE i.origin = 'pk' AND k.key = 1 ORDER BY k.seqno`,
     )
-    for (const part of await stmt.all<{ name: string; coll: string }>(table)) collations.set(part.name, part.coll)
+    parts = await stmt.all<{ name: string; coll: string }>(table)
   }
-  key.predicate = key.lookupColumns
-    .map(column => {
-      const collation = collations.get(column)
-      const operand = '"' + escId(column) + '"'
-      return collation === undefined ? operand + ' = ?' : operand + ' COLLATE "' + escId(collation) + '" = ?'
-    })
-    .join(' AND ')
-  return key.predicate
+  if (parts.length === 0) {
+    const columns = key.columns.length ? key.columns : key.aliases.slice(0, 1)
+    parts = columns.map(name => ({ name, coll: null }))
+  }
+  key.match = {
+    columns: parts.map(part => part.name),
+    predicate: parts
+      .map(part => {
+        const collation = part.coll === null ? '' : ` COLLATE "${escId(part.coll)}"`
+        return `"${escId(part.name)}"${collation} = ?`
+      })
+      .join(' AND '),
+  }
+  return key.match
 }
 
 /**
@@ -105,11 +115,10 @@ export async function storedRowId(
   image: Row,
 ): Promise<string | null> {
   const source = `"${escId(table)}"`
-  const where = await rowKeyPredicate(tx, key, table)
-  const columns = key.lookupColumns
+  const match = await rowKeyMatch(tx, key, table)
   const existing = await (
-    await tx.prepare(`SELECT CAST(${pkRef(columns, source)} AS TEXT) AS id FROM ${source} WHERE ${where}`)
-  ).get<{ id: string }>(...columns.map(col => image[col]))
+    await tx.prepare(`SELECT CAST(${pkRef(key.columns, source)} AS TEXT) AS id FROM ${source} WHERE ${match.predicate}`)
+  ).get<{ id: string }>(...match.columns.map(col => image[col]))
   return existing?.id ?? null
 }
 

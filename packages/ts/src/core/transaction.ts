@@ -100,6 +100,15 @@ export class Transaction {
     return this.executeCheckedBatch(sql, paramsBatch)
   }
 
+  /**
+   * Executes a batch and lets the replicated transaction check which rows each execution changed.
+   *
+   * @param sql - The statement to execute.
+   * @param paramsBatch - The parameters for each execution, in order.
+   * @param check - The callback that executes one statement and checks its effects.
+   * @returns One result for each set of parameters.
+   * @internal
+   */
   protected async executeCheckedBatch(
     sql: string,
     paramsBatch: Params[],

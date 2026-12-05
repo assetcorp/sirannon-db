@@ -1,74 +1,123 @@
+import { pkRef } from '../cdc/conflict-sql.js'
 import type { SQLiteConnection } from '../driver/types.js'
-import { tablePkColumns } from '../system-catalog/sqlite-catalog.js'
+import { availableRowidAliases, escId } from '../sql-identifiers.js'
+import { primaryKeyColumns, tableColumnsWithGenerated } from '../system-catalog/sqlite-catalog.js'
 import { canonicaliseForChecksum } from './canonicalise.js'
 import { BatchValidationError } from './errors.js'
 import type { ReplicationChange } from './types.js'
 
 type Row = Record<string, unknown>
 
+/** Describes the columns and SQLite storage types that identify a row in the current schema. @internal */
+export interface RowKey {
+  columns: string[]
+  aliases: string[]
+  real: Set<string>
+}
+
 /**
- * Returns a table's declared key in the current transaction.
+ * Reads a table's key through the connection that applies its changes.
  *
- * @param tx - The connection applying the change.
+ * @param tx - The writer connection.
  * @param table - The table to inspect.
- * @param keys - The keys read since the last schema change in this transaction.
- * @returns The key columns in order, or an empty array for an implicit rowid.
+ * @param keys - The keys read since the last schema change.
+ * @returns The key and the aliases through which SQLite exposes a hidden rowid.
  * @internal
  */
-export async function declaredKey(tx: SQLiteConnection, table: string, keys: Map<string, string[]>): Promise<string[]> {
-  const cached = keys.get(table)
+export async function declaredKey(tx: SQLiteConnection, table: string, keys?: Map<string, RowKey>): Promise<RowKey> {
+  const cached = keys?.get(table)
   if (cached) return cached
-  const columns = await tablePkColumns(tx, table)
-  keys.set(table, columns)
-  return columns
+  const info = await tableColumnsWithGenerated(tx, table)
+  const columns = primaryKeyColumns(info)
+  const aliases = columns.length ? [] : availableRowidAliases(info.map(col => col.name))
+  if (!columns.length && !aliases.length)
+    columns.push(info.find(col => col.name.toLowerCase() === 'rowid')?.name ?? 'rowid')
+  const real = new Set(
+    info
+      .filter(col => !/INT|CHAR|CLOB|TEXT|BLOB/i.test(col.type) && /REAL|FLOA|DOUB/i.test(col.type))
+      .map(col => col.name),
+  )
+  const key = { columns, aliases, real }
+  keys?.set(table, key)
+  return key
+}
+
+/**
+ * Compares the declared key values in two row images.
+ *
+ * @param columns - The key columns in schema order.
+ * @param a - The first image.
+ * @param b - The second image.
+ * @returns Whether every key value matches.
+ * @internal
+ */
+export function sameKey(columns: string[], a: Row, b: Row): boolean {
+  return columns.every(col => canonicaliseForChecksum(a[col]) === canonicaliseForChecksum(b[col]))
 }
 
 /**
  * Returns the recorded identity of a row before a key update.
  *
  * @param tx - The connection applying the update.
- * @param columns - The declared key in schema order.
+ * @param key - The key in the schema at the update.
+ * @param table - The changed table.
  * @param before - The old row.
  * @param after - The new row.
  * @param rowId - The identity recorded for the new row.
- * @returns The old identity, or the recorded identity when the key is unchanged.
+ * @param raw - The original JSON image when the primary stamps its log.
+ * @returns The identity that SQLite stores for the old key.
  * @internal
  */
 export async function previousRowId(
   tx: SQLiteConnection,
-  columns: string[],
+  key: RowKey,
+  table: string,
   before: Row | null,
   after: Row | null,
   rowId: string,
+  raw?: string | null,
 ): Promise<string> {
-  if (
-    !before ||
-    !after ||
-    !columns.some(col => canonicaliseForChecksum(before[col]) !== canonicaliseForChecksum(after[col]))
-  )
-    return rowId
-  const terms = columns.map(() => 'CAST(? AS TEXT)').join(" || '-' || ")
-  const values = columns.map(col => {
+  const { columns } = key
+  if (!before || !after || sameKey(columns, before, after)) return rowId
+  if (!raw) {
+    const source = `"${escId(table)}"`
+    const where = columns.map(col => `"${escId(col)}" IS ?`).join(' AND ')
+    const existing = await (
+      await tx.prepare(`SELECT CAST(${pkRef(columns, source)} AS TEXT) AS id FROM ${source} WHERE ${where}`)
+    ).get<{ id: string }>(...columns.map(col => before[col]))
+    if (existing) return existing.id
+  }
+  const values: unknown[] = raw ? [raw] : []
+  const terms = columns.map(col => {
     const value = before[col]
-    return typeof value === 'number' && Number.isSafeInteger(value) ? BigInt(value) : value
+    if (raw && typeof value === 'number') {
+      values.push(`$."${col}"`)
+      return 'CAST(json_extract(image, ?) AS TEXT)'
+    }
+    values.push(typeof value === 'number' && Number.isSafeInteger(value) && !key.real.has(col) ? BigInt(value) : value)
+    return key.real.has(col) && typeof value === 'number' ? 'CAST(CAST(? AS REAL) AS TEXT)' : 'CAST(? AS TEXT)'
   })
-  const record = await (await tx.prepare(`SELECT ${terms} AS id`)).get<{ id: string | null }>(...values)
+  const sql =
+    (raw ? 'WITH original(image) AS (VALUES (?)) ' : '') +
+    `SELECT ${terms.join(" || '-' || ")} AS id` +
+    (raw ? ' FROM original' : '')
+  const record = await (await tx.prepare(sql)).get<{ id: string | null }>(...values)
   return record?.id ?? rowId
 }
 
 /**
- * Returns the key values that identify the row before a change.
+ * Returns the values that identify the row before a change.
  *
  * @param change - The incoming row change.
- * @param columns - The declared primary key.
- * @returns The row image used for lookup, including the implicit rowid for a keyless table.
+ * @param key - The table's key.
+ * @returns The lookup image, including a signed 64-bit rowid for a keyless table.
  * @internal
  */
-export function lookupData(change: ReplicationChange, columns: string[]): Row {
-  if (columns.length) return change.oldData ?? change.newData ?? {}
+export function lookupData(change: ReplicationChange, key: RowKey): Row {
+  if (!key.aliases.length) return change.oldData ?? change.newData ?? {}
   if (!/^-?(?:0|[1-9]\d{0,18})$/.test(change.rowId)) throw new BatchValidationError('Invalid SQLite rowid')
   const rowid = BigInt(change.rowId)
   if (BigInt.asIntN(64, rowid) !== rowid)
     throw new BatchValidationError('SQLite rowid is outside the signed 64-bit range')
-  return { rowid }
+  return { [key.aliases[0]]: rowid }
 }

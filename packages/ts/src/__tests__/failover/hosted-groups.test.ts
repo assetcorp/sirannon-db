@@ -385,6 +385,7 @@ describe('databases on a shared replication node', () => {
       )
       expect(await oracle.groupRecord(groupId)).toEqual(record)
       await engine.execute('CREATE TABLE invoices(id INTEGER PRIMARY KEY)')
+      await db.watch('invoices')
       await engine.execute('INSERT INTO invoices VALUES (1)')
       const mismatch = {
         code: 'PROTOCOL_VERSION_MISMATCH',

@@ -8,7 +8,7 @@ import {
 } from '../system-catalog/index.js'
 import { canonicaliseForChecksum } from './canonicalise.js'
 import { HLC } from './hlc.js'
-import { lookupData } from './row-identity.js'
+import { lookupData, type RowKey } from './row-identity.js'
 import { findRowByPk } from './row-lookup.js'
 import type { ReplicationChange } from './types.js'
 import { IDENTIFIER_RE, validateIdentifier } from './validators.js'
@@ -17,14 +17,19 @@ export const ROW_TOMBSTONE_COLUMN = ''
 
 export class RowWriter {
   constructor(
-    private readonly key: string[],
+    private readonly key: RowKey,
     private readonly changesTable: string,
   ) {}
 
   async findExistingRow(tx: SQLiteConnection, change: ReplicationChange): Promise<Record<string, unknown> | undefined> {
     if (!IDENTIFIER_RE.test(change.table)) return undefined
 
-    return findRowByPk(tx, change.table, this.key.length ? this.key : ['rowid'], lookupData(change, this.key))
+    return findRowByPk(
+      tx,
+      change.table,
+      this.key.columns.length ? this.key.columns : [this.key.aliases[0]],
+      lookupData(change, this.key),
+    )
   }
 
   async getLocalHlcForRow(tx: SQLiteConnection, table: string, rowId: string): Promise<string | null> {
@@ -54,7 +59,9 @@ export class RowWriter {
   async insertRow(tx: SQLiteConnection, change: ReplicationChange): Promise<void> {
     if (!change.newData) return
 
-    const data = this.key.length ? change.newData : { ...change.newData, ...lookupData(change, this.key) }
+    const data = this.key.aliases.length
+      ? { ...this.writableData(change.newData), ...lookupData(change, this.key) }
+      : change.newData
     const columns = Object.keys(data).filter(validateIdentifier)
     if (columns.length === 0) return
 
@@ -66,6 +73,11 @@ export class RowWriter {
     await stmt.run(...values)
   }
 
+  private writableData(data: Record<string, unknown>): Record<string, unknown> {
+    if (!this.key.aliases.length) return data
+    return Object.fromEntries(Object.entries(data).filter(([col]) => !this.key.aliases.includes(col.toLowerCase())))
+  }
+
   async applyRemoteChange(tx: SQLiteConnection, change: ReplicationChange): Promise<void> {
     if (change.operation === 'delete') {
       await this.deleteRow(tx, change)
@@ -74,8 +86,8 @@ export class RowWriter {
 
     if (!change.newData) return
 
-    const pkColumns = this.key.length ? this.key : ['rowid']
-    const sourceData = change.newData
+    const pkColumns = this.key.columns.length ? this.key.columns : [this.key.aliases[0]]
+    const sourceData = this.writableData(change.newData)
     const wherePkSource = lookupData(change, this.key)
 
     const setClauses: string[] = []
@@ -127,16 +139,8 @@ export class RowWriter {
     await this.recordColumnVersions(tx, change, changed)
   }
 
-  async applyMergedData(
-    tx: SQLiteConnection,
-    change: ReplicationChange,
-    mergedData: Record<string, unknown>,
-  ): Promise<void> {
-    await this.applyRemoteChange(tx, { ...change, oldData: change.oldData ?? change.newData, newData: mergedData })
-  }
-
   async deleteRow(tx: SQLiteConnection, change: ReplicationChange): Promise<void> {
-    const pkColumns = this.key.length ? this.key : ['rowid']
+    const pkColumns = this.key.columns.length ? this.key.columns : [this.key.aliases[0]]
     const sourceData = lookupData(change, this.key)
 
     const conditions: string[] = []

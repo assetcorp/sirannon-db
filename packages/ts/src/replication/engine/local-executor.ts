@@ -163,7 +163,7 @@ export class LocalExecutor {
       meter.outcomes.length = 0
       const results: ExecuteResult[] = []
       const deadline = await deadlineFor(tx, limit)
-      const seqBefore = await engine.log.getLocalSeq()
+
       await write.begin(tx)
 
       for (const { sql, params } of statements) {
@@ -177,9 +177,7 @@ export class LocalExecutor {
         results.push(await meter.track(sql, apply, writeOutcome, failedStatementOutcome))
       }
 
-      await engine.log.stampChanges(tx, seqBefore, txId)
-      newSeq = await engine.log.getLocalSeq()
-      await engine.log.updateColumnVersions(tx, seqBefore, newSeq)
+      newSeq = await write.flushRows(tx)
       await write.end(tx)
       deadline?.remainingMs()
       return results
@@ -227,7 +225,7 @@ export class LocalExecutor {
     const userResult = await this.committing(write, () =>
       runWriterTransaction(engine.writerConn, async tx => {
         const deadline = (await deadlineFor(tx, executionTimeoutOf(options, true))) ?? new ExecutionDeadline(undefined)
-        const seqBefore = await engine.log.getLocalSeq()
+
         await write.begin(tx)
 
         const hooks: ReplicationTransactionHooks = {
@@ -247,9 +245,7 @@ export class LocalExecutor {
           replicationTx.end()
         }
 
-        await engine.log.stampChanges(tx, seqBefore, txId)
-        newSeq = await engine.log.getLocalSeq()
-        await engine.log.updateColumnVersions(tx, seqBefore, newSeq)
+        newSeq = await write.flushRows(tx)
         await write.end(tx)
         deadline.remainingMs()
         return result

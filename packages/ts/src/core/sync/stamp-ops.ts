@@ -12,7 +12,7 @@ import { canonicaliseForChecksum } from './canonicalise.js'
 import type { HLC } from './hlc.js'
 import { HLC_CLOCK_META_KEY } from './hlc-store.js'
 import type { ChangeRow } from './internal-types.js'
-import { declaredKey, previousRowId } from './row-identity.js'
+import { declaredKey, previousRowId, type RowKey } from './row-identity.js'
 import { ROW_TOMBSTONE_COLUMN } from './row-writer.js'
 
 export async function recordLocalColumnVersions(
@@ -28,7 +28,7 @@ export async function recordLocalColumnVersions(
   const chunkSize = 256
   const stmt = await tx.prepare(bounded ? selectChangePageSql(changesTable, select + ' LIMIT ?') : select)
   const upsertStmt = await prepareUpsertNewerColumnVersion(tx)
-  const keys = new Map<string, string[]>()
+  const keys = new Map<string, RowKey>()
   let cursor = afterSeq
   for (;;) {
     const rows = await stmt.all<ChangeRow & { lookahead?: number | bigint }>(
@@ -57,7 +57,7 @@ export async function recordLocalColumnVersions(
         }
       } else {
         const key = await declaredKey(tx, row.table_name, keys)
-        const oldId = await previousRowId(tx, key, oldData, newData, String(row.row_id))
+        const oldId = await previousRowId(tx, key, row.table_name, oldData, newData, String(row.row_id), row.old_data)
         if (oldId !== String(row.row_id)) {
           await (await prepareDeleteRowColumnVersions(tx)).run(row.table_name, oldId)
           await upsertStmt.run(row.table_name, oldId, ROW_TOMBSTONE_COLUMN, row.hlc, row.node_id)
@@ -93,8 +93,7 @@ export class StampOps {
     private readonly check?: (row: ChangeRow) => Promise<void> | void,
   ) {}
 
-  async stampChanges(tx: SQLiteConnection, afterSeq: bigint, txId: string): Promise<void> {
-    const hlcValue = this.hlc.now()
+  async stampChanges(tx: SQLiteConnection, afterSeq: bigint, txId: string, hlcValue = this.hlc.now()): Promise<void> {
     const stmt = await tx.prepare(updateChangeStampsAfterSeqSql(this.changesTable))
     await stmt.run(this.localNodeId, txId, hlcValue, afterSeq.toString())
     await upsertMetaValue(tx, HLC_CLOCK_META_KEY, hlcValue)

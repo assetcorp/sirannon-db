@@ -1,6 +1,7 @@
 import { decidedTriggerSql, reconcileTriggerGuards, selectWatchedTableSet } from '../../core/cdc/trigger-guards.js'
+import { refreshMissedCaptureTriggers } from '../../core/cdc/trigger-sql.js'
 import type { SQLiteConnection } from '../../core/driver/types.js'
-import { CHANGES_TABLE } from '../../core/internal-tables.js'
+import { CHANGES_TABLE, isReservedIdentifier } from '../../core/internal-tables.js'
 import { assertSqlAllowed } from '../../core/sql-guard.js'
 import {
   runSchemaChange,
@@ -8,6 +9,11 @@ import {
   undoSchemaChangeEffects,
 } from '../../core/sync/schema-change-run.js'
 import { insertDdlChange, selectSchemaVersion } from '../../core/system-catalog/index.js'
+import {
+  armMissedCapture,
+  ensureMissedCaptureTable,
+  takeMissedCapture,
+} from '../../core/system-catalog/missed-capture-table.js'
 import { runInSavepoint } from '../../core/writer-transaction.js'
 import { throwNotCurrentPrimary } from './coordinator-authority.js'
 import type { ReplicationEngine } from './engine.js'
@@ -18,6 +24,26 @@ import {
 } from './schema-statement.js'
 import { writeTarget } from './statement-operation.js'
 
+interface CaptureTables {
+  ordinary: string[]
+  virtual: Set<string>
+}
+
+async function captureTables(tx: SQLiteConnection): Promise<CaptureTables> {
+  const watched = await selectWatchedTableSet(tx, CHANGES_TABLE)
+  const tables = await (
+    await tx.prepare("SELECT name, type FROM pragma_table_list WHERE schema = 'main' AND type IN ('table', 'virtual')")
+  ).all<{ name: string; type: string }>()
+  const ordinary: string[] = []
+  const virtual = new Set<string>()
+  for (const { name, type } of tables) {
+    if (isReservedIdentifier(name) || watched.has(name.toLowerCase())) continue
+    if (type === 'virtual') virtual.add(name.toLowerCase())
+    else ordinary.push(name)
+  }
+  return { ordinary, virtual }
+}
+
 /**
  * Remembers the schema version at which a primary last brought its triggers' guards in line with its watched tables,
  * so that a write transaction checks the guards again only after the schema changed.
@@ -27,7 +53,7 @@ import { writeTarget } from './statement-operation.js'
 export class PrimaryTriggerGuards {
   /** The schema version after the last committed check, or `null` before the first. */
   reconciledSchemaVersion: bigint | null = null
-  watched: ReadonlySet<string> | null = null
+  tables: CaptureTables | null = null
 }
 
 /**
@@ -42,8 +68,10 @@ export class PrimarySchemaWrite {
   readonly effects: SchemaChangeEffects = { undo: [], droppedTables: [] }
   /** Whether the transaction ran a schema change. */
   sawSchemaChange = false
+  private cursor = 0n
+  private stamp: string | undefined
   missedCapture = false
-  private watched: ReadonlySet<string> | null = null
+  private tables: CaptureTables | null = null
   private schemaVersion: bigint | null = null
   private schemaVersionStale = false
   private readonly term: bigint | undefined
@@ -92,26 +120,38 @@ export class PrimarySchemaWrite {
    * this engine.
    */
   async begin(tx: SQLiteConnection): Promise<void> {
+    this.cursor = await this.engine.log.getLocalSeq()
     if (!groupReplaysSchemaObjects(this.engine) && !this.checkCapture) return
     this.schemaVersion = await selectSchemaVersion(tx)
-    if (this.schemaVersion === this.guards.reconciledSchemaVersion) this.watched = this.guards.watched
+    if (this.schemaVersion === this.guards.reconciledSchemaVersion) this.tables = this.guards.tables
     else if (groupReplaysSchemaObjects(this.engine)) await this.reconcile(tx)
+    await this.startCaptureCheck(tx)
+  }
+
+  private async startCaptureCheck(tx: SQLiteConnection): Promise<void> {
+    if (!this.checkCapture) return
+    this.tables ??= await captureTables(tx)
+    if (!this.tables.ordinary.length) return
+    await ensureMissedCaptureTable(tx)
+    const version =
+      this.schemaVersionStale || this.schemaVersion === null ? await selectSchemaVersion(tx) : this.schemaVersion
+    if (await armMissedCapture(tx, version)) await refreshMissedCaptureTriggers(tx, this.tables.ordinary)
+  }
+
+  private async finishCaptureCheck(tx: SQLiteConnection): Promise<void> {
+    if (!this.checkCapture || !this.tables?.ordinary.length) return
+    if (await takeMissedCapture(tx)) this.missedCapture = true
   }
 
   async checkStatement<T>(tx: SQLiteConnection, sql: string, execute: () => Promise<T>): Promise<T> {
-    if (!this.checkCapture || this.missedCapture) return execute()
-    const table = writeTarget(sql)
-    if (table === null) return execute()
-    this.watched ??= await selectWatchedTableSet(tx, CHANGES_TABLE)
-    if (this.watched.has(table)) return execute()
+    if (!this.checkCapture || !this.tables?.virtual.size || !this.tables.virtual.has(writeTarget(sql) ?? ''))
+      return execute()
     const counter = await tx.prepare('SELECT total_changes() AS n')
     const before = await counter.get<{ n: number | bigint }>()
-    try {
-      return await execute()
-    } finally {
-      const after = await counter.get<{ n: number | bigint }>()
-      if (after?.n !== before?.n) this.missedCapture = true
-    }
+    const result = await execute()
+    const after = await counter.get<{ n: number | bigint }>()
+    if (before?.n !== after?.n) this.missedCapture = true
+    return result
   }
 
   /**
@@ -132,6 +172,8 @@ export class PrimarySchemaWrite {
     execute: (statement: string, trusted: boolean) => Promise<T>,
   ): Promise<T> {
     assertGroupReplaysSchemaChange(this.engine, planned.change)
+    await this.flushRows(tx)
+    await this.finishCaptureCheck(tx)
     const { change } = planned
     const statement =
       change.kind === 'create-trigger'
@@ -154,9 +196,10 @@ export class PrimarySchemaWrite {
     )
     await this.log(tx, statement)
     this.sawSchemaChange = true
-    this.watched = null
+    this.tables = null
     this.schemaVersionStale = true
     if (groupReplaysSchemaObjects(this.engine)) await this.reconcile(tx)
+    await this.startCaptureCheck(tx)
     return result
   }
 
@@ -168,6 +211,7 @@ export class PrimarySchemaWrite {
    */
   async end(tx: SQLiteConnection): Promise<void> {
     if (this.engine.isCoordinatorMode() && !this.currentPrimaryState) throwNotCurrentPrimary(this.engine)
+    await this.finishCaptureCheck(tx)
     if (!this.schemaVersionStale || !groupReplaysSchemaObjects(this.engine)) return
     this.schemaVersion = await selectSchemaVersion(tx)
     this.schemaVersionStale = false
@@ -177,7 +221,7 @@ export class PrimarySchemaWrite {
   committed(): void {
     if (this.schemaVersion !== null && !this.schemaVersionStale) {
       this.guards.reconciledSchemaVersion = this.schemaVersion
-      this.guards.watched = this.watched
+      this.guards.tables = this.tables
     }
   }
 
@@ -202,17 +246,31 @@ export class PrimarySchemaWrite {
 
   savepoint(): () => void {
     const undo = this.effects.undo.length
+    const { cursor, stamp } = this
     const drops = this.effects.droppedTables.slice()
-    const { schemaVersion, schemaVersionStale, sawSchemaChange, missedCapture, watched } = this
+    const { schemaVersion, schemaVersionStale, sawSchemaChange, missedCapture, tables } = this
     return () => {
       for (const revert of this.effects.undo.splice(undo).reverse()) revert()
       this.effects.droppedTables.splice(0, this.effects.droppedTables.length, ...drops)
+      this.cursor = cursor
+      this.stamp = stamp
       this.schemaVersion = schemaVersion
       this.schemaVersionStale = schemaVersionStale
       this.sawSchemaChange = sawSchemaChange
       this.missedCapture = missedCapture
-      this.watched = watched
+      this.tables = tables
     }
+  }
+
+  async flushRows(tx: SQLiteConnection): Promise<bigint> {
+    const through = await this.engine.log.getLocalSeq()
+    if (through !== this.cursor) {
+      this.stamp ??= this.engine.hlc.now()
+      await this.engine.log.stampChanges(tx, this.cursor, this.txId, this.stamp)
+      await this.engine.log.updateColumnVersions(tx, this.cursor, through)
+      this.cursor = through
+    }
+    return through
   }
 
   private async reconcile(tx: SQLiteConnection): Promise<void> {
@@ -222,11 +280,12 @@ export class PrimarySchemaWrite {
   }
 
   private async log(tx: SQLiteConnection, statement: string): Promise<void> {
+    this.stamp ??= this.engine.hlc.now()
     await insertDdlChange(tx, CHANGES_TABLE, {
       ddlStatement: statement,
       nodeId: this.engine.nodeId,
       txId: this.txId,
-      hlc: this.engine.hlc.now(),
+      hlc: this.stamp,
     })
   }
 }

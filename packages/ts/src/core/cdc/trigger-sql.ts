@@ -1,7 +1,8 @@
 import type { SQLiteConnection } from '../driver/types.js'
-import { CDC_TRIGGER_PREFIX, REPLACED_ROWS_TABLE } from '../internal-tables.js'
+import { CDC_TRIGGER_PREFIX, MISSED_CAPTURE_TABLE, REPLACED_ROWS_TABLE } from '../internal-tables.js'
 import { escId } from '../sql-identifiers.js'
 import { selectTriggerSql, selectUserViewsAndTriggers } from '../system-catalog/index.js'
+import { updateMissedCaptureSql } from '../system-catalog/missed-capture-table.js'
 import type { CaptureShape } from './capture-shape.js'
 import {
   type ConflictSql,
@@ -93,8 +94,8 @@ function cdcTriggerDefinitions(changesTable: string, table: string, shape: Captu
   const changes = `INSERT INTO "${changesTable}"`
   const newJson = buildJsonObject(shape.columns, 'NEW')
   const oldJson = buildJsonObject(shape.columns, 'OLD')
-  const newPk = pkRef(shape.pkColumns, 'NEW')
-  const oldPk = pkRef(shape.pkColumns, 'OLD')
+  const newPk = changeKey(shape, 'NEW')
+  const oldPk = changeKey(shape, 'OLD')
   const source = `"${table}"`
   const otherThanOld = ` AND ${rowKey(shape, source)} IS NOT ${rowKey(shape, 'OLD')}`
   const keyChanged = `(${keyChangedCondition(table, shape)})`
@@ -143,6 +144,10 @@ VALUES ('${table}', 'DELETE', ${oldPk}, ${oldJson}${STAMP_VALUES});`,
   ]
 }
 
+function changeKey(shape: CaptureShape, ref: string): string {
+  return shape.pkColumns.length ? pkRef(shape.pkColumns, ref) : rowKey(shape, ref)
+}
+
 function triggerBody(name: string, timing: string, statements: readonly string[]): string {
   return `"${name}"\n${timing}\nBEGIN\n${statements.join('\n')}\nEND`
 }
@@ -159,7 +164,7 @@ function stageReplacedRows(context: TriggerContext, extra: string): string[] {
   const token = context.conflicts.token ?? "''"
   return context.conflicts.matches.map(
     match => `INSERT OR REPLACE INTO ${STAGED} (table_name, row_key, match_key, row_id, old_data)
-SELECT '${table}', ${rowKey(shape, source)}, ${token}, ${pkRef(shape.pkColumns, source)}, ${buildJsonObject(shape.columns, source)}
+SELECT '${table}', ${rowKey(shape, source)}, ${token}, ${changeKey(shape, source)}, ${buildJsonObject(shape.columns, source)}
 FROM ${source} WHERE ${match}${extra};`,
   )
 }
@@ -201,11 +206,11 @@ VALUES ('${table}', 'UPDATE', ${newPk}, ${oldJson}, ${newJson}${STAMP_VALUES});`
   }
   return [
     `${changes} (table_name, operation, row_id, old_data, new_data${STAMP_COLUMNS})
-SELECT '${table}', 'UPDATE', NEW.rowid, ${oldJson}, ${newJson}${STAMP_VALUES} WHERE OLD.rowid = NEW.rowid;`,
+SELECT '${table}', 'UPDATE', ${newPk}, ${oldJson}, ${newJson}${STAMP_VALUES} WHERE ${rowKey(shape, 'OLD')} = ${newPk};`,
     `${changes} (table_name, operation, row_id, old_data${STAMP_COLUMNS})
-SELECT '${table}', 'DELETE', OLD.rowid, ${oldJson}${STAMP_VALUES} WHERE OLD.rowid <> NEW.rowid;`,
+SELECT '${table}', 'DELETE', ${rowKey(shape, 'OLD')}, ${oldJson}${STAMP_VALUES} WHERE ${rowKey(shape, 'OLD')} <> ${newPk};`,
     `${changes} (table_name, operation, row_id, new_data${STAMP_COLUMNS})
-SELECT '${table}', 'INSERT', NEW.rowid, ${newJson}${STAMP_VALUES} WHERE OLD.rowid <> NEW.rowid;`,
+SELECT '${table}', 'INSERT', ${newPk}, ${newJson}${STAMP_VALUES} WHERE ${rowKey(shape, 'OLD')} <> ${newPk};`,
   ]
 }
 
@@ -332,4 +337,26 @@ export async function dropUserViewsAndTriggers(conn: SQLiteConnection): Promise<
  */
 export async function createMainSchemaTriggers(conn: SQLiteConnection, statements: readonly string[]): Promise<void> {
   for (const statement of statements) await conn.exec(statement)
+}
+
+/**
+ * Refreshes the temporary triggers through which the writer detects changes to unwatched tables.
+ *
+ * @param tx - The writer inside the replicated transaction.
+ * @param tables - The unwatched tables in the main schema.
+ * @internal
+ */
+export async function refreshMissedCaptureTriggers(tx: SQLiteConnection, tables: readonly string[]): Promise<void> {
+  const installed = await (
+    await tx.prepare("SELECT name FROM temp.sqlite_schema WHERE type = 'trigger' AND name GLOB ?")
+  ).all<{ name: string }>(MISSED_CAPTURE_TABLE + '_*')
+  for (const { name } of installed) await tx.exec(`DROP TRIGGER temp."${escId(name)}"`)
+  for (const table of tables) {
+    for (const operation of ['INSERT', 'UPDATE', 'DELETE']) {
+      const name = `"${MISSED_CAPTURE_TABLE}_${operation}_${escId(table)}"`
+      await tx.exec(
+        `CREATE TEMP TRIGGER ${name} AFTER ${operation} ON main."${escId(table)}" BEGIN ${updateMissedCaptureSql()} END`,
+      )
+    }
+  }
 }

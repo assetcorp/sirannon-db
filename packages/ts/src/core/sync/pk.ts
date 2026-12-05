@@ -1,5 +1,5 @@
 import type { SQLiteConnection } from '../driver/types.js'
-import { tablePkColumns } from '../system-catalog/index.js'
+import { declaredKey } from './row-identity.js'
 
 export class PkResolver {
   constructor(private readonly conn: SQLiteConnection) {}
@@ -14,10 +14,7 @@ export class PkResolver {
   }
 
   async forTableOnConnection(conn: SQLiteConnection, table: string): Promise<string[]> {
-    const pkCols = await tablePkColumns(conn, table)
-    if (pkCols.length === 0) {
-      pkCols.push('rowid')
-    }
-    return pkCols
+    const key = await declaredKey(conn, table)
+    return key.columns.length ? key.columns : [key.aliases[0]]
   }
 }

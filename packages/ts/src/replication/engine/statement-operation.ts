@@ -42,7 +42,8 @@ function afterGroup(tokens: SqlToken[], at: number): number {
 export function allowsForwardedStatement(sql: string): boolean {
   if (SAFE_SQL_PREFIX_RE.test(sql)) return true
   const tokens = tokenizeSql(sql)
-  if (!isKeyword(tokens[0], 'with')) return false
+  const first = tokens.find(token => token.kind !== 'punct' || token.value !== ';')
+  if (!isKeyword(first, 'with')) return false
   const op = tokens[operationIndex(tokens)]
   return op?.kind === 'word' && !op.quoted && ['insert', 'update', 'delete', 'select'].includes(op.lower)
 }

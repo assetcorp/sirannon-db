@@ -2,6 +2,7 @@ import type { ChangeTracker } from '../cdc/change-tracker.js'
 import type { SQLiteConnection } from '../driver/types.js'
 import type { openStreamedRows } from '../system-catalog/streamed-rows-table.js'
 import type { TriggerGuardSource } from './apply-scope.js'
+import type { RowKey } from './row-identity.js'
 import type { ApplyResult, ConflictResolver, ReplicationChange } from './types.js'
 
 /**
@@ -18,6 +19,7 @@ export interface ApplyTally {
   skipped: number
   conflicts: number
   writtenRows: Set<string>
+  keys?: Map<string, RowKey>
   priorRows?: Awaited<ReturnType<typeof openStreamedRows>>
 }
 

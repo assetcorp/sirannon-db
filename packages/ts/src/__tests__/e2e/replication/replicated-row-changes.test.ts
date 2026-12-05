@@ -1,0 +1,162 @@
+import { expect, it } from 'vitest'
+import type { ConflictResolver } from '../../../core/sync/types.js'
+import { caughtUp, readRows } from '../lib/replication-scene.js'
+import { PRIMARY, REPLICA, ready, SECOND_REPLICA, sceneForEachTest } from './harness.js'
+
+const handle = sceneForEachTest()
+const majority = { writeConcern: { level: 'majority' as const, timeoutMs: 3000 } }
+
+async function group(schema: string[], watch = ['receipts'], resolver?: ConflictResolver) {
+  const primary = await handle.scene.primary(PRIMARY, { schema, watch })
+  const options = { port: primary.port, config: { defaultConflictResolver: resolver } }
+  const replica = await handle.scene.replica(REPLICA, options)
+  const other = await handle.scene.replica(SECOND_REPLICA, options)
+  await ready(replica, other)
+  return {
+    connections: [primary.conn, replica.conn, other.conn],
+    primary: primary.engine,
+    replica: replica.engine,
+    files: async (sql: string) => {
+      await Promise.all([caughtUp(replica, primary), caughtUp(other, primary)])
+      return [primary, replica, other].map(node => readRows(node.dbPath, sql))
+    },
+  }
+}
+
+it('refuses majority acknowledgement when only part of a transaction reaches the replicas', async () => {
+  const { primary, connections, files } = await group([
+    'CREATE TABLE receipts (id INTEGER PRIMARY KEY)',
+    'CREATE TABLE local_notes (id INTEGER PRIMARY KEY)',
+    'CREATE VIEW receipt_entry AS SELECT id FROM receipts',
+  ])
+  for (const conn of connections) {
+    await conn.exec('CREATE TABLE "Écritures" (id INTEGER PRIMARY KEY)')
+    await conn.exec('CREATE VIRTUAL TABLE receipt_index USING fts5(body)')
+  }
+  await expect(primary.execute('INSERT INTO "ÉCRITURES" VALUES (1)', [], majority)).rejects.toMatchObject({
+    code: 'WRITE_CONCERN_ERROR',
+  })
+  expect(await files('SELECT id FROM "Écritures"')).toEqual([[{ id: 1 }], [], []])
+  for (const statement of [
+    'CREATE TRIGGER enter_receipt INSTEAD OF INSERT ON receipt_entry BEGIN INSERT INTO receipts VALUES (NEW.id); END',
+    'CREATE TRIGGER redirect_receipt BEFORE INSERT ON receipts WHEN NEW.id = 4 BEGIN INSERT INTO local_notes VALUES (4); SELECT RAISE(IGNORE); END',
+    'CREATE TRIGGER enter_note BEFORE INSERT ON local_notes WHEN NEW.id = 2 BEGIN INSERT INTO receipts SELECT max(id) + 10 FROM receipts; END',
+  ])
+    await primary.execute(statement)
+  await primary.execute(
+    "CREATE TRIGGER index_receipt BEFORE INSERT ON receipts WHEN NEW.id = 5 BEGIN INSERT INTO receipt_index(body) VALUES ('indexed'); SELECT RAISE(IGNORE); END",
+  )
+  await expect(primary.execute('INSERT INTO receipts VALUES (5)', [], majority)).rejects.toMatchObject({
+    code: 'WRITE_CONCERN_ERROR',
+  })
+  expect(await files('SELECT body FROM receipt_index')).toEqual([[{ body: 'indexed' }], [], []])
+  await primary.execute('INSERT INTO receipts VALUES (1)', [], majority)
+  await primary.execute('DELETE FROM local_notes WHERE id = 1', [], majority)
+  await expect(
+    primary.transaction(async tx => {
+      await tx.execute('INSERT INTO receipts VALUES (2)')
+      await tx.execute('INSERT INTO local_notes VALUES (2)')
+    }, majority),
+  ).rejects.toMatchObject({ code: 'WRITE_CONCERN_ERROR' })
+  await expect(primary.execute('INSERT INTO receipts VALUES (4)', [], majority)).rejects.toMatchObject({
+    code: 'WRITE_CONCERN_ERROR',
+  })
+  await primary.transaction(async tx => {
+    await expect(tx.execute('INSERT INTO local_notes VALUES (2)')).rejects.toThrow()
+    await tx.execute('INSERT INTO receipt_entry VALUES (3)')
+  }, majority)
+  expect(await files('SELECT id FROM local_notes ORDER BY id')).toEqual([[{ id: 2 }, { id: 4 }], [], []])
+  for (const rows of await files('SELECT id FROM receipts ORDER BY id'))
+    expect(rows).toEqual([{ id: 1 }, { id: 2 }, { id: 3 }, { id: 12 }])
+})
+
+it('moves a composite key and records the former identity on every node', async () => {
+  const resolver: ConflictResolver = {
+    resolve(ctx) {
+      if (ctx.remoteChange.operation === 'update' && ctx.rowId === 'Final-2.0' && ctx.localHlc)
+        return { action: 'keep_local' }
+      if (ctx.remoteChange.operation === 'delete' && ctx.rowId === 'Final-2.0')
+        return { action: 'merge', mergedData: { amount: 7 } }
+      return { action: 'accept_remote' }
+    },
+  }
+  const { primary, files } = await group(
+    [
+      'CREATE TABLE receipts (account TEXT, number REAL, amount INTEGER, PRIMARY KEY (account COLLATE NOCASE, number) ON CONFLICT REPLACE)',
+      'CREATE TABLE balances (account TEXT, amount INTEGER, PRIMARY KEY (account COLLATE BINARY, account COLLATE NOCASE) ON CONFLICT REPLACE)',
+    ],
+    ['receipts', 'balances'],
+    resolver,
+  )
+  await primary.execute("INSERT INTO receipts VALUES ('draft', 1, 5)", [], majority)
+  await primary.execute("UPDATE receipts SET account = 'Final', number = 2, amount = 6", [], majority)
+  for (const rows of await files('SELECT * FROM receipts'))
+    expect(rows).toEqual([{ account: 'Final', number: 2, amount: 6 }])
+  for (const rows of await files(
+    "SELECT row_id FROM _sirannon_column_versions WHERE table_name = 'receipts' AND column_name = ''",
+  ))
+    expect(rows).toEqual([{ row_id: 'draft-1.0' }])
+  await primary.execute('DELETE FROM receipts', [], majority)
+  expect(await files('SELECT amount FROM receipts')).toEqual([[], [{ amount: 7 }], [{ amount: 7 }]])
+  await primary.execute("INSERT INTO receipts VALUES ('credit', 1, 8)", [], majority)
+  await primary.execute("UPDATE receipts SET account = 'final', number = 2 WHERE account = 'credit'", [], majority)
+  const retained = [
+    { account: 'credit', number: 1, amount: 8 },
+    { account: 'Final', number: 2, amount: 7 },
+  ]
+  expect(await files('SELECT * FROM receipts ORDER BY account COLLATE NOCASE')).toEqual([
+    [{ account: 'final', number: 2, amount: 8 }],
+    retained,
+    retained,
+  ])
+  await primary.execute("INSERT INTO balances VALUES ('Final', 30), ('final', 10), ('draft', 20)", [], majority)
+  await primary.execute("UPDATE balances SET account = 'final' WHERE account = 'draft'", [], majority)
+  for (const rows of await files('SELECT * FROM balances ORDER BY account COLLATE BINARY')) {
+    expect(rows).toEqual([
+      { account: 'Final', amount: 30 },
+      { account: 'final', amount: 20 },
+    ])
+  }
+})
+
+it('uses the renamed primary key on every copy without restarting a receiver', async () => {
+  const { primary, files } = await group(['CREATE TABLE receipts (id INTEGER PRIMARY KEY, amount INTEGER)'])
+  await primary.execute('INSERT INTO receipts VALUES (61, 5)', [], majority)
+  await primary.transaction(async tx => {
+    await tx.execute('UPDATE receipts SET id = 62 WHERE id = 61')
+    await tx.execute('ALTER TABLE receipts RENAME COLUMN id TO receipt_number')
+  }, majority)
+  for (const rows of await files(
+    "SELECT row_id FROM _sirannon_column_versions WHERE table_name = 'receipts' AND column_name = ''",
+  ))
+    expect(rows).toEqual([{ row_id: '61' }])
+  await primary.execute('UPDATE receipts SET amount = 6 WHERE receipt_number = 62', [], majority)
+  for (const rows of await files('SELECT * FROM receipts')) expect(rows).toEqual([{ receipt_number: 62, amount: 6 }])
+})
+
+it('preserves implicit rowids through inserts, updates, and deletes on every copy', async () => {
+  const { primary, files } = await group([
+    'CREATE TABLE receipts (rowid TEXT, label TEXT)',
+    "INSERT INTO receipts (_rowid_, rowid, label) VALUES (19, 'source', 'seed')",
+  ])
+  for (const rows of await files('SELECT _rowid_ AS id, rowid FROM receipts'))
+    expect(rows).toEqual([{ id: 19, rowid: 'source' }])
+  const id = 9007199254740993n
+  await primary.execute("INSERT INTO receipts (_rowid_, rowid, label) VALUES (?, 'invoice', 'draft')", [id], majority)
+  await primary.execute("UPDATE receipts SET label = 'final' WHERE _rowid_ = ?", [id], majority)
+  for (const rows of await files("SELECT _rowid_ AS id, rowid, label FROM receipts WHERE label = 'final'"))
+    expect(rows).toEqual([{ id, rowid: 'invoice', label: 'final' }])
+  await primary.execute('DELETE FROM receipts WHERE _rowid_ = ?', [id], majority)
+  for (const rows of await files('SELECT _rowid_ AS id FROM receipts')) expect(rows).toEqual([{ id: 19 }])
+})
+
+it('forwards a recursive insert through a replica and commits its rows on every copy', async () => {
+  const { replica, files } = await group(['CREATE TABLE receipts (number INTEGER PRIMARY KEY)'])
+  await replica.execute(
+    ';WITH RECURSIVE numbers(n) AS (VALUES (1) UNION ALL SELECT n + 1 FROM numbers WHERE n < 2) INSERT INTO receipts SELECT n FROM numbers',
+    [],
+    majority,
+  )
+  for (const rows of await files('SELECT number FROM receipts ORDER BY number'))
+    expect(rows).toEqual([{ number: 1 }, { number: 2 }])
+})

@@ -17,6 +17,8 @@ import {
   waitForReplica,
 } from '../lib/index.js'
 
+import { readRows } from '../lib/replication-scene.js'
+
 const PRIMARY_ID = 'primary-metering-aaaa'
 const REPLICA_ID = 'replica-metering-bbbb'
 const DATABASE_ID = 'orders'
@@ -63,6 +65,8 @@ function countingDriver(): SQLiteDriver {
 async function seedOrders(conn: SQLiteConnection): Promise<void> {
   await conn.exec('CREATE TABLE orders (id INTEGER PRIMARY KEY, customer TEXT NOT NULL, total INTEGER NOT NULL)')
   await conn.exec('CREATE INDEX orders_by_total ON orders (total)')
+  await conn.exec('CREATE TABLE local_notes (id INTEGER PRIMARY KEY, label TEXT)')
+  await conn.exec("INSERT INTO local_notes VALUES (1, 'draft'), (2, 'draft'), (3, 'paid')")
   await conn.exec('CREATE TABLE payroll (id INTEGER PRIMARY KEY, employee TEXT NOT NULL, salary INTEGER NOT NULL)')
   const insert = await conn.prepare(INSERT_ORDER)
   for (let index = 0; index < SEEDED_ORDERS; index++) {
@@ -221,6 +225,31 @@ describe.skipIf(binding === null)('metering and query hooks on a replicated serv
     for (const answer of [direct, transaction, forwarded, refused, read]) {
       expect(answer.text).not.toMatch(/rowsRead|rowsWritten/)
     }
+  })
+
+  it('bills the original SQLite plan for an unwatched write that requests a majority', async () => {
+    const { primary, replica } = await startPair(countingDriver)
+    await primary.node.engine.execute(
+      "CREATE TRIGGER forget_note AFTER INSERT ON local_notes WHEN NEW.label = 'expired' BEGIN DELETE FROM local_notes WHERE id = NEW.id; END",
+    )
+    const update = "UPDATE local_notes SET label = 'filed' WHERE label = 'draft'"
+    const erase = 'DELETE FROM local_notes'
+    const insert = "INSERT INTO local_notes VALUES (4, 'paid')"
+    const options = { writeConcern: { level: 'majority' as const } }
+    for (const sql of [update, erase, insert]) {
+      await primary.node.engine.execute(sql, [], options).catch(error => {
+        expect(error).toMatchObject({ code: 'WRITE_CONCERN_ERROR' })
+      })
+    }
+    expect(reportsOf(primary, update)).toMatchObject([{ rowsRead: 3, rowsWritten: 2 }])
+    expect(reportsOf(primary, erase)).toMatchObject([{ rowsRead: 0, rowsWritten: 3 }])
+    expect(reportsOf(primary, insert)).toMatchObject([{ rowsRead: 1, rowsWritten: 1 }])
+    expect(readRows(primary.node.dbPath, 'SELECT id FROM local_notes')).toEqual([{ id: 4 }])
+    expect(readRows(replica.node.dbPath, 'SELECT id FROM local_notes ORDER BY id')).toEqual([
+      { id: 1 },
+      { id: 2 },
+      { id: 3 },
+    ])
   })
 
   it('refuses a write that a query hook rejects, whether it reaches the primary directly or through the replica', async () => {

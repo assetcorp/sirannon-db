@@ -19,10 +19,8 @@ import { BatchValidationError } from './errors.js'
 import type { HLC } from './hlc.js'
 import { persistHlcClock } from './hlc-store.js'
 import { REMOTE_ORIGIN_NODE_ID } from './origins.js'
-import type { PkResolver } from './pk.js'
 import { completeStagedPush, recordAppliedSeqs, StagedPushSource, stagePushedChanges } from './push-staging.js'
 import { RowChangeApplier } from './row-change-applier.js'
-import { RowWriter } from './row-writer.js'
 import {
   receivedSchemaChange,
   runSchemaChange,
@@ -49,12 +47,11 @@ export class BatchApplier {
     private readonly conn: SQLiteConnection,
     localNodeId: string,
     private readonly hlc: HLC,
-    pkResolver: PkResolver,
     private readonly getLastAppliedSeq: (fromNodeId: string) => Promise<bigint>,
     private readonly options: BatchApplierOptions = {},
   ) {
     this.changesTable = options.changesTable ?? CHANGES_TABLE
-    this.rows = new RowChangeApplier(new RowWriter(pkResolver, this.changesTable), localNodeId)
+    this.rows = new RowChangeApplier(this.changesTable, localNodeId)
     this.scope = new ApplyScope(this.changesTable, options.triggerGuards ?? 'local')
   }
 
@@ -267,6 +264,7 @@ export class BatchApplier {
         hlc: ddl.hlc,
       })
     }
+    tally.keys?.clear()
     tally.applied += 1
   }
 

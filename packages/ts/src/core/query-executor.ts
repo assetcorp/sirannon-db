@@ -281,6 +281,7 @@ async function forEachBatchRow(
   paramsBatch: Params[],
   sink: (result: ExecuteResult) => void,
   timeLimitMs: number | undefined,
+  check?: <T>(apply: () => Promise<T>) => Promise<T>,
 ): Promise<void> {
   let counts: RowCounts | undefined
   const deadline = timeLimitMs === undefined ? undefined : new ExecutionDeadline(timeLimitMs)
@@ -288,7 +289,9 @@ async function forEachBatchRow(
     const stmt = await guardedStatement(conn, sql)
     for (const params of paramsBatch) {
       const target = deadline === undefined ? stmt : timeLimitedStatement(stmt, deadline.remainingMs())
-      const result = await target.run(...bindParams(params))
+      const result = check
+        ? await check(() => target.run(...bindParams(params)))
+        : await target.run(...bindParams(params))
       counts = addRowCounts(counts, rowCountsOf(result))
       sink(withRowCounts({ changes: result.changes, lastInsertRowId: result.lastInsertRowId }, rowCountsOf(result)))
     }
@@ -304,6 +307,7 @@ async function forEachBatchRow(
  * @param sql - The statement to execute for each parameter set.
  * @param paramsBatch - One parameter set for each execution.
  * @param timeLimitMs - The milliseconds that the whole batch can take, or `undefined` for no limit.
+ * @param check - Checks the effects of each execution when the transaction requires replicated acknowledgements.
  * @returns One result per parameter set, in order.
  * @internal
  */
@@ -312,8 +316,9 @@ export async function executeBatch(
   sql: string,
   paramsBatch: Params[],
   timeLimitMs?: number,
+  check?: <T>(apply: () => Promise<T>) => Promise<T>,
 ): Promise<ExecuteResult[]> {
-  if (conn.runBatch) {
+  if (conn.runBatch && !check) {
     assertSqlAllowed(sql)
     try {
       const bound = paramsBatch.map(bindParams)
@@ -332,6 +337,7 @@ export async function executeBatch(
       results.push(result)
     },
     timeLimitMs,
+    check,
   )
   return results
 }

@@ -1,6 +1,7 @@
 import { decodeTaggedValues } from '../../core/cdc/encoding.js'
 import type { SQLiteConnection } from '../../core/driver/types.js'
 import { CHANGES_TABLE, isReservedIdentifier } from '../../core/internal-tables.js'
+import { declaredKey, type RowKey } from '../../core/sync/row-identity.js'
 import { IDENTIFIER_RE } from '../../core/sync/validators.js'
 import {
   deleteAppliedChangesAfterSeq,
@@ -15,7 +16,6 @@ import {
   selectHistoryBase,
   selectHistoryChangesAfterHlc,
   selectHistoryTransaction,
-  tablePkColumns,
   upsertAnchoredTerm,
   upsertPeerAckedSeq,
 } from '../../core/system-catalog/index.js'
@@ -50,13 +50,9 @@ function assertColumns(table: string, image: Record<string, unknown>): string[] 
   return columns
 }
 
-function locateRow(
-  table: string,
-  pkColumns: readonly string[],
-  image: Record<string, unknown> | null,
-  rowId: string,
-): RowLocator {
-  if (pkColumns.length === 0) return { clause: 'rowid = ?', values: [rowIdValue(rowId)] }
+function locateRow(table: string, key: RowKey, image: Record<string, unknown> | null, rowId: string): RowLocator {
+  const pkColumns = key.columns
+  if (key.aliases.length) return { clause: `${key.aliases[0]} = ?`, values: [rowIdValue(rowId)] }
   if (!image) throw new SyncError(`Cannot roll back a change to '${table}' that records no row image`)
   const values: unknown[] = []
   for (const column of pkColumns) {
@@ -92,14 +88,15 @@ async function insertRow(
   tx: SQLiteConnection,
   table: string,
   image: Record<string, unknown> | null,
-  rowId: string | null,
+  rowId: string,
+  alias?: string,
 ): Promise<void> {
   if (!image) throw new SyncError(`Cannot roll back a delete from '${table}' that records no row image`)
   const columns = assertColumns(table, image)
   const names = columns.map(column => `"${column}"`)
   const values = columns.map(column => image[column])
-  if (rowId !== null) {
-    names.push('rowid')
+  if (alias) {
+    names.push(alias)
     values.push(rowIdValue(rowId))
   }
   const stmt = await tx.prepare(
@@ -111,7 +108,7 @@ async function insertRow(
 async function undoChange(
   tx: SQLiteConnection,
   row: HistoryChangeRow,
-  pkColumnsByTable: Map<string, string[]>,
+  pkColumnsByTable: Map<string, RowKey>,
 ): Promise<void> {
   const table = row.table_name
   const operation = row.operation.toUpperCase()
@@ -121,19 +118,15 @@ async function undoChange(
   if (!IDENTIFIER_RE.test(table) || isReservedIdentifier(table)) {
     throw new SyncError(`Cannot roll back a change to the table name '${table}'`)
   }
-  let pkColumns = pkColumnsByTable.get(table)
-  if (!pkColumns) {
-    pkColumns = await tablePkColumns(tx, table)
-    pkColumnsByTable.set(table, pkColumns)
-  }
+  const key = await declaredKey(tx, table, pkColumnsByTable)
   const oldImage = decodeImage(row.old_data)
   const newImage = decodeImage(row.new_data)
   if (operation === 'INSERT') {
-    await deleteRow(tx, table, locateRow(table, pkColumns, newImage, row.row_id))
+    await deleteRow(tx, table, locateRow(table, key, newImage, row.row_id))
   } else if (operation === 'UPDATE') {
-    await restoreRow(tx, table, oldImage, locateRow(table, pkColumns, newImage, row.row_id))
+    await restoreRow(tx, table, oldImage, locateRow(table, key, newImage, row.row_id))
   } else if (operation === 'DELETE') {
-    await insertRow(tx, table, oldImage, pkColumns.length === 0 ? row.row_id : null)
+    await insertRow(tx, table, oldImage, row.row_id, key.aliases[0])
   } else {
     throw new SyncError(`Cannot roll back the change operation '${row.operation}'`)
   }
@@ -196,7 +189,7 @@ export function rollBackToHistoryPoint(
       const divergent = await selectHistoryChangesAfterHlc(tx, CHANGES_TABLE, origins, cut)
       if (divergent.some(row => row.operation.toUpperCase() === 'DDL')) return false
       await insertRolledBackChangesAfterHlc(tx, CHANGES_TABLE, origins, cut, term, Date.now() / 1000)
-      const pkColumnsByTable = new Map<string, string[]>()
+      const pkColumnsByTable = new Map<string, RowKey>()
       await tx.exec('PRAGMA defer_foreign_keys = ON')
       const silenced = await insertTriggerSilence(tx)
       for (const row of divergent) {

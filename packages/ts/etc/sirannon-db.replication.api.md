@@ -718,7 +718,7 @@ export class ReplicationLog {
     // (undocumented)
     setSyncTableStatus(table: string, status: string, rowCount?: number, pkHash?: string): Promise<void>;
     // (undocumented)
-    stampChanges(tx: SQLiteConnection, afterSeq: bigint, txId: string): Promise<void>;
+    stampChanges(tx: SQLiteConnection, afterSeq: bigint, txId: string, hlc?: string): Promise<void>;
     // (undocumented)
     unregisterActiveSyncSeq(seq: bigint): void;
     // (undocumented)

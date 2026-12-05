@@ -340,18 +340,11 @@ export class DatabaseSyncController {
     await this.ensureSyncTables(writer)
     const stamper = await this.cdc.ensureStamper()
 
-    return new BatchApplier(
-      writer,
-      stamper.nodeId,
-      stamper.hlc,
-      this.resolverOn(writer),
-      fromNodeId => this.lastAppliedSeq(fromNodeId),
-      {
-        tracker: this.cdc.changeTracker ?? undefined,
-        changesTable: CHANGES_TABLE,
-        beforeApply: tx => this.catchUpLocalColumnVersions(tx, stamper.nodeId),
-      },
-    )
+    return new BatchApplier(writer, stamper.nodeId, stamper.hlc, fromNodeId => this.lastAppliedSeq(fromNodeId), {
+      tracker: this.cdc.changeTracker ?? undefined,
+      changesTable: CHANGES_TABLE,
+      beforeApply: tx => this.catchUpLocalColumnVersions(tx, stamper.nodeId),
+    })
   }
 
   private async catchUpLocalColumnVersions(tx: SQLiteConnection, localNodeId: string): Promise<void> {

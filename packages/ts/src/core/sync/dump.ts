@@ -1,5 +1,6 @@
 import { createHash } from 'node:crypto'
 import type { SQLiteConnection } from '../driver/types.js'
+import { ROWID_ALIASES } from '../sql-identifiers.js'
 import { selectCountTableRows } from '../system-catalog/index.js'
 import { canonicaliseForChecksum } from './canonicalise.js'
 import { ReplicationError } from './errors.js'
@@ -31,7 +32,7 @@ export class DumpOps {
 
     const hash = createHash('sha256')
     const pkColumns = await this.pkResolver.forTableOnConnection(conn, table)
-    const needsRowid = pkColumns.length === 1 && pkColumns[0] === 'rowid'
+    const needsRowid = pkColumns.length === 1 && ROWID_ALIASES.includes(pkColumns[0])
     let lastPkValues: unknown[] | null = null
     const PK_BATCH_SIZE = 10_000
 
@@ -42,9 +43,9 @@ export class DumpOps {
 
       if (needsRowid) {
         if (lastPkValues === null) {
-          selectSql = `SELECT rowid FROM "${table}" ORDER BY rowid LIMIT ?`
+          selectSql = `SELECT "${pkColumns[0]}" AS "${pkColumns[0]}" FROM "${table}" ORDER BY "${pkColumns[0]}" LIMIT ?`
         } else {
-          selectSql = `SELECT rowid FROM "${table}" WHERE rowid > ? ORDER BY rowid LIMIT ?`
+          selectSql = `SELECT "${pkColumns[0]}" AS "${pkColumns[0]}" FROM "${table}" WHERE "${pkColumns[0]}" > ? ORDER BY "${pkColumns[0]}" LIMIT ?`
           params.push(lastPkValues[0])
         }
       } else if (pkColumns.length === 1) {
@@ -109,7 +110,7 @@ export async function* dumpTablePages(
   }
 
   const pkColumns = await pkResolver.forTableOnConnection(conn, table)
-  const needsRowid = pkColumns.length === 1 && pkColumns[0] === 'rowid'
+  const needsRowid = pkColumns.length === 1 && ROWID_ALIASES.includes(pkColumns[0])
 
   if (startAfter !== undefined && startAfter.length !== pkColumns.length) {
     throw new ReplicationError(
@@ -126,11 +127,11 @@ export async function* dumpTablePages(
 
     if (lastPkValues === null) {
       selectSql = needsRowid
-        ? `SELECT rowid, * FROM "${table}" ORDER BY rowid LIMIT ?`
+        ? `SELECT "${pkColumns[0]}" AS "${pkColumns[0]}", * FROM "${table}" ORDER BY "${pkColumns[0]}" LIMIT ?`
         : `SELECT * FROM "${table}" ORDER BY ${pkColumns.map(c => `"${c}"`).join(', ')} LIMIT ?`
       params.push(batchSize)
     } else if (needsRowid) {
-      selectSql = `SELECT rowid, * FROM "${table}" WHERE rowid > ? ORDER BY rowid LIMIT ?`
+      selectSql = `SELECT "${pkColumns[0]}" AS "${pkColumns[0]}", * FROM "${table}" WHERE "${pkColumns[0]}" > ? ORDER BY "${pkColumns[0]}" LIMIT ?`
       params.push(lastPkValues[0], batchSize)
     } else if (pkColumns.length === 1) {
       selectSql = `SELECT * FROM "${table}" WHERE "${pkColumns[0]}" > ? ORDER BY "${pkColumns[0]}" LIMIT ?`
@@ -157,7 +158,7 @@ export async function* dumpTablePages(
       let peekSql: string
       const peekParams: unknown[] = []
       if (needsRowid) {
-        peekSql = `SELECT 1 FROM "${table}" WHERE rowid > ? LIMIT 1`
+        peekSql = `SELECT 1 FROM "${table}" WHERE "${pkColumns[0]}" > ? LIMIT 1`
         peekParams.push(lastPkValues[0])
       } else if (pkColumns.length === 1) {
         peekSql = `SELECT 1 FROM "${table}" WHERE "${pkColumns[0]}" > ? LIMIT 1`

@@ -11,6 +11,8 @@ import { type ReplicatedSchemaChange, replicatedSchemaChangeOf } from './schema-
  * callback throws.
  */
 export interface ReplicationTransactionHooks {
+  needsCaptureCheck?: () => boolean
+  checkStatement?<T>(sql: string, execute: () => Promise<T>): Promise<T>
   runSchemaChange(
     planned: ReplicatedSchemaChange,
     execute: (statement: string) => Promise<ExecuteResult>,
@@ -43,7 +45,7 @@ export class ReplicationTransaction extends Transaction {
   async execute(sql: string, params?: Params): Promise<ExecuteResult> {
     this.assertOpen()
     const planned = replicatedSchemaChangeOf(sql)
-    if (planned === null) return super.execute(sql, params)
+    if (planned === null) return this.check(sql, () => super.execute(sql, params))
     return this.hooks.runSchemaChange(planned, statement => super.execute(statement, params))
   }
 
@@ -52,11 +54,22 @@ export class ReplicationTransaction extends Transaction {
     return new ReplicationTransaction(conn, this.hooks, deadline)
   }
 
+  async query<T = Record<string, unknown>>(sql: string, params?: Params): Promise<T[]> {
+    this.assertOpen()
+    return this.check(sql, () => super.query<T>(sql, params))
+  }
+
+  private check<T>(sql: string, apply: () => Promise<T>): Promise<T> {
+    return this.hooks.checkStatement ? this.hooks.checkStatement(sql, apply) : apply()
+  }
+
   async executeBatch(sql: string, paramsBatch: Params[]): Promise<ExecuteResult[]> {
     this.assertOpen()
     if (replicatedSchemaChangeOf(sql) !== null) {
       throw new ReplicationError('DDL statements are not allowed via executeBatch inside a replication transaction')
     }
-    return super.executeBatch(sql, paramsBatch)
+    return this.hooks.needsCaptureCheck?.()
+      ? this.executeCheckedBatch(sql, paramsBatch, apply => this.check(sql, apply))
+      : super.executeBatch(sql, paramsBatch)
   }
 }

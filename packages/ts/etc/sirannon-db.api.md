@@ -886,7 +886,7 @@ export interface EncryptionStatus {
 export function execute(conn: SQLiteConnection, sql: string, params?: Params, trusted?: boolean, timeLimitMs?: number): Promise<ExecuteResult>;
 
 // @internal
-export function executeBatch(conn: SQLiteConnection, sql: string, paramsBatch: Params[], timeLimitMs?: number): Promise<ExecuteResult[]>;
+export function executeBatch(conn: SQLiteConnection, sql: string, paramsBatch: Params[], timeLimitMs?: number, check?: <T>(apply: () => Promise<T>) => Promise<T>): Promise<ExecuteResult[]>;
 
 // @public
 export interface ExecuteResult {
@@ -1602,6 +1602,8 @@ export class Transaction {
     end(): void;
     execute(sql: string, params?: Params): Promise<ExecuteResult>;
     executeBatch(sql: string, paramsBatch: Params[]): Promise<ExecuteResult[]>;
+    // @internal
+    protected executeCheckedBatch(sql: string, paramsBatch: Params[], check?: <T>(apply: () => Promise<T>) => Promise<T>): Promise<ExecuteResult[]>;
     get lastInsertRowId(): number | bigint;
     query<T = Record<string, unknown>>(sql: string, params?: Params): Promise<T[]>;
     // @internal (undocumented)

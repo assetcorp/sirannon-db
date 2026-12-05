@@ -96,13 +96,30 @@ export class Transaction {
    * @returns One result per parameter set, in order.
    * @throws A `SirannonError` with code `TRANSACTION_CLOSED` once the transaction has ended.
    */
-  async executeBatch(sql: string, paramsBatch: Params[]): Promise<ExecuteResult[]> {
+  executeBatch(sql: string, paramsBatch: Params[]): Promise<ExecuteResult[]> {
+    return this.executeCheckedBatch(sql, paramsBatch)
+  }
+
+  /**
+   * Executes a batch and lets the replicated transaction check which rows each execution changed.
+   *
+   * @param sql - The statement to execute.
+   * @param paramsBatch - The parameters for each execution, in order.
+   * @param check - The callback that executes one statement and checks its effects.
+   * @returns One result for each set of parameters.
+   * @internal
+   */
+  protected async executeCheckedBatch(
+    sql: string,
+    paramsBatch: Params[],
+    check?: <T>(apply: () => Promise<T>) => Promise<T>,
+  ): Promise<ExecuteResult[]> {
     this.assertOpen()
     const deadline = this.deadline
     const write =
       deadline === null || deadline.remainingMs() === undefined
-        ? () => executeBatch(this.conn, sql, paramsBatch)
-        : () => deadline.run(timeLimitMs => executeBatch(this.conn, sql, paramsBatch, timeLimitMs))
+        ? () => executeBatch(this.conn, sql, paramsBatch, undefined, check)
+        : () => deadline.run(timeLimitMs => executeBatch(this.conn, sql, paramsBatch, timeLimitMs, check))
     const results = this.meter
       ? await this.meter.track(sql, write, batchWriteOutcome, failedStatementOutcome)
       : await write()

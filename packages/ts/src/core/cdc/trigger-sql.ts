@@ -1,7 +1,14 @@
 import type { SQLiteConnection } from '../driver/types.js'
-import { CDC_TRIGGER_PREFIX, REPLACED_ROWS_TABLE } from '../internal-tables.js'
+import { CDC_TRIGGER_PREFIX, CHANGES_TABLE, REPLACED_ROWS_TABLE } from '../internal-tables.js'
+import { isKeyword } from '../live/sql-tokens.js'
 import { escId } from '../sql-identifiers.js'
-import { selectTriggerSql, selectUserViewsAndTriggers } from '../system-catalog/index.js'
+import {
+  selectTableExists,
+  selectTriggerSql,
+  selectUserTriggers,
+  selectUserViewsAndTriggers,
+} from '../system-catalog/index.js'
+import { updateMissedCaptureSql } from '../system-catalog/missed-capture-table.js'
 import type { CaptureShape } from './capture-shape.js'
 import {
   type ConflictSql,
@@ -12,6 +19,7 @@ import {
   rowKey,
 } from './conflict-sql.js'
 import { SAFE_INT_BOUND_TEXT } from './encoding.js'
+import { triggerLayout } from './trigger-guard.js'
 
 const FULL_PRECISION_REAL_FORMAT = '%!.17g'
 const POSITIVE_INFINITY_LITERAL = '9e999'
@@ -93,8 +101,8 @@ function cdcTriggerDefinitions(changesTable: string, table: string, shape: Captu
   const changes = `INSERT INTO "${changesTable}"`
   const newJson = buildJsonObject(shape.columns, 'NEW')
   const oldJson = buildJsonObject(shape.columns, 'OLD')
-  const newPk = pkRef(shape.pkColumns, 'NEW')
-  const oldPk = pkRef(shape.pkColumns, 'OLD')
+  const newPk = changeKey(shape, 'NEW')
+  const oldPk = changeKey(shape, 'OLD')
   const source = `"${table}"`
   const otherThanOld = ` AND ${rowKey(shape, source)} IS NOT ${rowKey(shape, 'OLD')}`
   const keyChanged = `(${keyChangedCondition(table, shape)})`
@@ -143,6 +151,10 @@ VALUES ('${table}', 'DELETE', ${oldPk}, ${oldJson}${STAMP_VALUES});`,
   ]
 }
 
+function changeKey(shape: CaptureShape, ref: string): string {
+  return shape.pkColumns.length ? pkRef(shape.pkColumns, ref) : rowKey(shape, ref)
+}
+
 function triggerBody(name: string, timing: string, statements: readonly string[]): string {
   return `"${name}"\n${timing}\nBEGIN\n${statements.join('\n')}\nEND`
 }
@@ -159,7 +171,7 @@ function stageReplacedRows(context: TriggerContext, extra: string): string[] {
   const token = context.conflicts.token ?? "''"
   return context.conflicts.matches.map(
     match => `INSERT OR REPLACE INTO ${STAGED} (table_name, row_key, match_key, row_id, old_data)
-SELECT '${table}', ${rowKey(shape, source)}, ${token}, ${pkRef(shape.pkColumns, source)}, ${buildJsonObject(shape.columns, source)}
+SELECT '${table}', ${rowKey(shape, source)}, ${token}, ${changeKey(shape, source)}, ${buildJsonObject(shape.columns, source)}
 FROM ${source} WHERE ${match}${extra};`,
   )
 }
@@ -201,11 +213,11 @@ VALUES ('${table}', 'UPDATE', ${newPk}, ${oldJson}, ${newJson}${STAMP_VALUES});`
   }
   return [
     `${changes} (table_name, operation, row_id, old_data, new_data${STAMP_COLUMNS})
-SELECT '${table}', 'UPDATE', NEW.rowid, ${oldJson}, ${newJson}${STAMP_VALUES} WHERE OLD.rowid = NEW.rowid;`,
+SELECT '${table}', 'UPDATE', ${newPk}, ${oldJson}, ${newJson}${STAMP_VALUES} WHERE ${rowKey(shape, 'OLD')} = ${newPk};`,
     `${changes} (table_name, operation, row_id, old_data${STAMP_COLUMNS})
-SELECT '${table}', 'DELETE', OLD.rowid, ${oldJson}${STAMP_VALUES} WHERE OLD.rowid <> NEW.rowid;`,
+SELECT '${table}', 'DELETE', ${rowKey(shape, 'OLD')}, ${oldJson}${STAMP_VALUES} WHERE ${rowKey(shape, 'OLD')} <> ${newPk};`,
     `${changes} (table_name, operation, row_id, new_data${STAMP_COLUMNS})
-SELECT '${table}', 'INSERT', NEW.rowid, ${newJson}${STAMP_VALUES} WHERE OLD.rowid <> NEW.rowid;`,
+SELECT '${table}', 'INSERT', ${newPk}, ${newJson}${STAMP_VALUES} WHERE ${rowKey(shape, 'OLD')} <> ${newPk};`,
   ]
 }
 
@@ -332,4 +344,51 @@ export async function dropUserViewsAndTriggers(conn: SQLiteConnection): Promise<
  */
 export async function createMainSchemaTriggers(conn: SQLiteConnection, statements: readonly string[]): Promise<void> {
   for (const statement of statements) await conn.exec(statement)
+}
+
+/**
+ * Counts writes to watched tables and their capture tables on this connection. The counter also records entrance
+ * into an existing user trigger so that SQLite's statement rollback can discard that record with the trigger work.
+ *
+ * @param tx - The writer inside the replicated transaction.
+ * @param tables - The tables that already capture their changes.
+ * @internal
+ */
+export async function refreshMissedCaptureTriggers(tx: SQLiteConnection, tables: readonly string[]): Promise<void> {
+  const prefix = CDC_TRIGGER_PREFIX + 'concern_'
+  let index = 0
+  const install = async (table: string, event: string, recognised: boolean) => {
+    await tx.exec(
+      `CREATE TEMP TRIGGER "${prefix}${index++}" ${event} ON main."${escId(table)}" BEGIN ${updateMissedCaptureSql(recognised)} END`,
+    )
+  }
+  const tracked = [...tables, CHANGES_TABLE]
+  if (await selectTableExists(tx, REPLACED_ROWS_TABLE)) tracked.push(REPLACED_ROWS_TABLE)
+  for (const table of tracked) {
+    for (const op of ['INSERT', 'UPDATE', 'DELETE']) await install(table, 'AFTER ' + op, true)
+  }
+  for (const trigger of await selectUserTriggers(tx)) {
+    const layout = triggerLayout(trigger.sql)
+    if (!layout) continue
+    const header = layout.tokens.slice(0, layout.on)
+    const event = header.findIndex(
+      (token, i) =>
+        i > 2 && ['before', 'after', 'instead', 'insert', 'update', 'delete'].some(word => isKeyword(token, word)),
+    )
+    if (event < 0) continue
+    await install(trigger.tbl_name, trigger.sql.slice(header[event].start, layout.tokens[layout.on].start), false)
+  }
+}
+
+/**
+ * Removes the counter triggers before the writer releases the transaction.
+ *
+ * @param tx - The writer that installed the triggers.
+ * @internal
+ */
+export async function dropCaptureCountTriggers(tx: SQLiteConnection): Promise<void> {
+  const installed = await (
+    await tx.prepare("SELECT name FROM temp.sqlite_schema WHERE type = 'trigger' AND name GLOB ?")
+  ).all<{ name: string }>(CDC_TRIGGER_PREFIX + 'concern_*')
+  for (const { name } of installed) await tx.exec(`DROP TRIGGER temp."${escId(name)}"`)
 }

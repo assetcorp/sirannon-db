@@ -150,6 +150,25 @@ The local HLC for a row is the highest `hlc` recorded in `_sirannon_column_versi
 
 A deleted row keeps one entry in `_sirannon_column_versions` whose `column_name` is the empty string, holding the `hlc` and `node_id` of the latest delete applied to that row, whether local or remote. The batch applier settles a change against an absent row without a resolver, by the highest `hlc` that `_sirannon_column_versions` holds for that row. A delete writes its HLC to that entry when the entry holds a lower HLC or none, and counts as applied. An insert or an update whose HLC is equal to or above that value inserts the row from `newData`, and one below it is skipped. When the row has no entry, an insert inserts the row and an update is skipped.
 
+**Key changes.** An update whose `oldData` and `newData` hold different primary keys moves its row to the new key, and its `rowId` is the new key's.
+
+- The batch applier must first settle the update at the old key, with the old key's `rowId`, under the rules above.
+- Unless another row with the new key's `rowId` holds the new key, the update must also pass the absent-row rule for an insert at that `rowId`.
+- When another row holds the new key and no earlier change of the transaction wrote it, the resolver must also run against that row, with that row's `rowId`.
+- A row that a resolver returns must hold the old key or the new key, or the batch fails with `BATCH_VALIDATION_ERROR`.
+- A `merge` at the new key sets the values of a settled row that holds the new key.
+- The batch applier must write a settled row that holds the new key over any other row there.
+- The batch applier must write a settled row that holds the old key at the old key.
+- When the row moves, the batch applier must keep only a delete entry, at the update's `hlc` and `nodeId`, for the old key's `rowId` and the replaced row's `rowId` wherever they differ from the new key's.
+- The batch applier must record the update's `hlc` and `nodeId` for each column of the row under the `rowId` of the key that the row holds.
+- The batch applier must skip the whole change when any rule above skips the update.
+
+**Tables without a primary key.** A receiver must find, insert, update, and delete a row of such a table by the `rowid` in `rowId`.
+
+- The receiver must refer to the `rowid` by the first of `rowid`, `oid`, and `_rowid_` that the table leaves free as a column name.
+- A `rowId` that is not a decimal integer in the signed 64-bit range, with an optional leading `-` and no leading zero, fails the batch with `BATCH_VALIDATION_ERROR`.
+- A table that declares all three names uses its column named `rowid` as the key.
+
 **LWW (last-writer-wins), the default.**
 
 ```text
@@ -328,7 +347,7 @@ After a local commit the engine can wait for acknowledgements.
 - `majority`: in static mode the engine waits for `floor(connectedPeers / 2) + 1` peers; in coordinator mode the engine waits until every node in the in-sync set holds the write, counting its local commit, and acknowledges the write only while the voters that the coordinator records in the set, counting the primary, are a majority of the voters (see [In-Sync Set and Promotion](09-failover.md#in-sync-set-and-promotion)).
 - `all`: static mode waits for all connected peers; coordinator mode waits for all configured voting nodes that are not drained.
 
-A concern not met within the timeout (default 5,000 ms) fails with `WRITE_CONCERN_ERROR`. When a write states no concern, static mode returns after the local commit and coordinator mode uses `majority`. A coordinator-mode `majority` write remains durable across automatic failover when only the failed primary is lost and an eligible in-sync replica remains; `local` is an explicit opt-in and is not failover-safe.
+A concern not met within the timeout (default 5,000 ms) fails with `WRITE_CONCERN_ERROR`. A `majority` or `all` write whose transaction changed a row of a table without change-capture triggers, directly or through a trigger or a foreign-key action, must fail with `WRITE_CONCERN_ERROR` once it commits, without waiting for acknowledgements. When a write states no concern, static mode returns after the local commit and coordinator mode uses `majority`. A coordinator-mode `majority` write remains durable across automatic failover when only the failed primary is lost and an eligible in-sync replica remains; `local` is an explicit opt-in and is not failover-safe.
 
 ### Read Concern
 
@@ -404,6 +423,8 @@ SyncAck      { requestId, joinerNodeId, table, batchIndex, success, error?, grou
 3. When the schema batch can hold views and triggers, the joiner must first drop every view and trigger that it holds, and must create the triggers only after it verifies every manifest and installs change capture, so that no trigger runs while it loads rows. The joiner acknowledges each batch; an out-of-order `batchIndex` is rejected. On the first batch of a table it clears the target table, then inserts each batch's rows after re-verifying the batch checksum.
 4. The source sends `SyncComplete` with a per-table manifest.
 5. The joiner verifies each manifest, stores a received `__migrations__` table as its `_sirannon_migrations` rows with its highest `version` in `PRAGMA user_version` in the transaction that completes the copy, transitions to `catching-up`, and applies changes accumulated since `snapshotSeq`. When its lag falls below `maxSyncLagBeforeReady` (or the catch-up deadline passes), it becomes `ready`.
+
+For a table without a primary key, the source must send each row with the key that [Conflict Resolution](#conflict-resolution) defines, in that key's order. `pkHash` covers those key values.
 
 The source's `maxSyncDurationMs` deadline restarts on every acknowledged batch, so the permitted duration scales with the data; the source aborts when no batch is acknowledged within it. A term change before completion restarts the sync. A `SyncRequest` that carries `historyTail` reconciles a replica's history and receives no copy (see [History Reconciliation](09-failover.md#history-reconciliation)).
 

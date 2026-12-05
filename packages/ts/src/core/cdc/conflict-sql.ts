@@ -1,5 +1,5 @@
 import { CDCError } from '../errors.js'
-import { escId, ROWID_ALIASES } from '../sql-identifiers.js'
+import { availableRowidAliases, escId, ROWID_ALIASES } from '../sql-identifiers.js'
 import type { CaptureShape, GeneratedColumn, UniqueKey } from './capture-shape.js'
 import { rewriteColumnReferences } from './index-definition.js'
 
@@ -22,7 +22,8 @@ export interface ConflictSql {
  * @internal
  */
 export function conflictSql(table: string, shape: CaptureShape): ConflictSql {
-  const matches = shape.withoutRowid ? [] : [`"${table}".rowid = NEW.rowid`]
+  const alias = availableRowidAliases(shape.allColumns)[0] ?? 'rowid'
+  const matches = shape.withoutRowid ? [] : [`"${table}".${alias} = NEW.${alias}`]
   const values: string[] = []
   for (const key of shape.uniqueKeys) {
     const lookup = keyLookup(table, shape, key)
@@ -42,7 +43,8 @@ export function conflictSql(table: string, shape: CaptureShape): ConflictSql {
  * @internal
  */
 export function keyChangedCondition(table: string, shape: CaptureShape): string {
-  const parts = shape.withoutRowid ? [] : ['NEW.rowid IS NOT OLD.rowid']
+  const alias = availableRowidAliases(shape.allColumns)[0] ?? 'rowid'
+  const parts = shape.withoutRowid ? [] : [`NEW.${alias} IS NOT OLD.${alias}`]
   for (const column of storedKeySources(table, shape)) {
     parts.push(`NEW."${escId(column)}" IS NOT OLD."${escId(column)}" COLLATE BINARY`)
   }
@@ -74,7 +76,9 @@ export function keyUpdateColumnList(table: string, shape: CaptureShape): string 
  * @internal
  */
 export function rowKey(shape: CaptureShape, ref: string): string {
-  return shape.withoutRowid ? pkRef(shape.pkColumns, ref) : `${ref}.rowid`
+  return shape.withoutRowid
+    ? pkRef(shape.pkColumns, ref)
+    : `${ref}.${availableRowidAliases(shape.allColumns)[0] ?? 'rowid'}`
 }
 
 /**

@@ -1,5 +1,6 @@
 import { pkRef } from '../cdc/conflict-sql.js'
 import type { SQLiteConnection } from '../driver/types.js'
+import { trustedStatement } from '../prepared-statements.js'
 import { availableRowidAliases, escId } from '../sql-identifiers.js'
 import { primaryKeyColumns, tableColumnsWithGenerated } from '../system-catalog/sqlite-catalog.js'
 import { canonicaliseForChecksum } from './canonicalise.js'
@@ -12,6 +13,8 @@ type Row = Record<string, unknown>
 export interface RowKey {
   columns: string[]
   aliases: string[]
+  lookupColumns: string[]
+  predicate?: string
   real: Set<string>
 }
 
@@ -37,9 +40,39 @@ export async function declaredKey(tx: SQLiteConnection, table: string, keys?: Ma
       .filter(col => !/INT|CHAR|CLOB|TEXT|BLOB/i.test(col.type) && /REAL|FLOA|DOUB/i.test(col.type))
       .map(col => col.name),
   )
-  const key = { columns, aliases, real }
+  const key = { columns, aliases, real, lookupColumns: columns.length ? columns : aliases.slice(0, 1) }
   keys?.set(table, key)
   return key
+}
+
+/**
+ * Returns a lookup predicate that uses the same collation as each part of the primary key.
+ *
+ * @param tx - The writer applying the change.
+ * @param key - The key in the current schema.
+ * @param table - The table to search.
+ * @returns A conjunction with one placeholder for each lookup column.
+ * @internal
+ */
+export async function rowKeyPredicate(tx: SQLiteConnection, key: RowKey, table: string): Promise<string> {
+  if (key.predicate !== undefined) return key.predicate
+  const collations = new Map<string, string>()
+  if (key.columns.length) {
+    const stmt = await trustedStatement(
+      tx,
+      `SELECT k.name, k.coll FROM pragma_index_list(?) AS i
+      JOIN pragma_index_xinfo(i.name) AS k WHERE i.origin = 'pk' AND k.key = 1`,
+    )
+    for (const part of await stmt.all<{ name: string; coll: string }>(table)) collations.set(part.name, part.coll)
+  }
+  key.predicate = key.lookupColumns
+    .map(column => {
+      const collation = collations.get(column)
+      const operand = '"' + escId(column) + '"'
+      return collation === undefined ? operand + ' = ?' : operand + ' COLLATE "' + escId(collation) + '" = ?'
+    })
+    .join(' AND ')
+  return key.predicate
 }
 
 /**
@@ -59,7 +92,7 @@ export function sameKey(columns: string[], a: Row, b: Row): boolean {
  * Reads the exact text that SQLite uses for an existing row's key, including its stored case.
  *
  * @param tx - The writer applying the change.
- * @param columns - The key columns in schema order.
+ * @param key - The key in the current schema.
  * @param table - The table to search.
  * @param image - The row image used for lookup.
  * @returns The stored identity, or null when the row is absent.
@@ -67,12 +100,13 @@ export function sameKey(columns: string[], a: Row, b: Row): boolean {
  */
 export async function storedRowId(
   tx: SQLiteConnection,
-  columns: string[],
+  key: RowKey,
   table: string,
   image: Row,
 ): Promise<string | null> {
   const source = `"${escId(table)}"`
-  const where = columns.map(col => `"${escId(col)}" IS ?`).join(' AND ')
+  const where = await rowKeyPredicate(tx, key, table)
+  const columns = key.lookupColumns
   const existing = await (
     await tx.prepare(`SELECT CAST(${pkRef(columns, source)} AS TEXT) AS id FROM ${source} WHERE ${where}`)
   ).get<{ id: string }>(...columns.map(col => image[col]))
@@ -104,7 +138,7 @@ export async function previousRowId(
   const { columns } = key
   if (!before || !after || sameKey(columns, before, after)) return rowId
   if (!raw) {
-    const existing = await storedRowId(tx, columns, table, before)
+    const existing = await storedRowId(tx, key, table, before)
     if (existing !== null) return existing
   }
   const values: unknown[] = raw ? [raw] : []

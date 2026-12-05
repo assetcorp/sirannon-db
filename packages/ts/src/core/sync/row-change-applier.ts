@@ -4,7 +4,7 @@ import type { ApplyTally } from './batch-applier-options.js'
 import { resolveConflict } from './conflict/resolve-conflict.js'
 import { BatchValidationError } from './errors.js'
 import { HLC } from './hlc.js'
-import { declaredKey, previousRowId, sameKey, storedRowId } from './row-identity.js'
+import { declaredKey, previousRowId, type RowKey, sameKey, storedRowId } from './row-identity.js'
 import { RowWriter } from './row-writer.js'
 import type { ConflictResolver, ReplicationChange } from './types.js'
 import { IDENTIFIER_RE } from './validators.js'
@@ -28,7 +28,7 @@ export class RowChangeApplier {
     const { oldData, newData } = change
     if (change.operation === 'update' && oldData && newData && !sameKey(key.columns, oldData, newData)) {
       const oldId = await previousRowId(tx, key, change.table, oldData, newData, change.rowId)
-      const accepted = await this.move(tx, rows, key.columns, change, existing, oldId, resolver, tally)
+      const accepted = await this.move(tx, rows, key, change, existing, oldId, resolver, tally)
       if (!accepted) tally.skipped++
       return
     }
@@ -59,13 +59,14 @@ export class RowChangeApplier {
   private async move(
     tx: SQLiteConnection,
     rows: RowWriter,
-    columns: string[],
+    key: RowKey,
     change: ReplicationChange,
     source: Row | undefined,
     oldId: string,
     resolver: Resolver,
     tally: ApplyTally,
   ): Promise<boolean> {
+    const { columns } = key
     const before = change.oldData
     const after = change.newData
     if (!before || !after) return false
@@ -92,9 +93,7 @@ export class RowChangeApplier {
     const target = { ...change, oldData: after }
     const found = await rows.findExistingRow(tx, target)
     const occupied = found && source && sameKey(columns, found, source) ? undefined : found
-    const occupiedId = occupied
-      ? ((await storedRowId(tx, columns, change.table, occupied)) ?? change.rowId)
-      : change.rowId
+    const occupiedId = occupied ? ((await storedRowId(tx, key, change.table, occupied)) ?? change.rowId) : change.rowId
     if ((!occupied || occupiedId !== change.rowId) && !(await acceptsAbsent(tx, rows, change, change.rowId, true)))
       return false
     if (occupied && !(await written(tally, change.table, occupiedId))) {

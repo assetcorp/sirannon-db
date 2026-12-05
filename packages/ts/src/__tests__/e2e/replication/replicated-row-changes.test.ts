@@ -71,7 +71,9 @@ it('moves a composite key and records the former identity on every node', async 
     },
   }
   const { primary, files } = await group(
-    ['CREATE TABLE receipts (account TEXT COLLATE NOCASE, number REAL, amount INTEGER, PRIMARY KEY (account, number))'],
+    [
+      'CREATE TABLE receipts (account TEXT, number REAL, amount INTEGER, PRIMARY KEY (account COLLATE NOCASE, number) ON CONFLICT REPLACE)',
+    ],
     ['receipts'],
     resolver,
   )
@@ -91,7 +93,7 @@ it('moves a composite key and records the former identity on every node', async 
     { account: 'credit', number: 1, amount: 8 },
     { account: 'Final', number: 2, amount: 7 },
   ]
-  expect(await files('SELECT * FROM receipts ORDER BY account')).toEqual([
+  expect(await files('SELECT * FROM receipts ORDER BY account COLLATE NOCASE')).toEqual([
     [{ account: 'final', number: 2, amount: 8 }],
     retained,
     retained,

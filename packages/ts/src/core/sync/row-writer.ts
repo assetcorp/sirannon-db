@@ -8,7 +8,7 @@ import {
 } from '../system-catalog/index.js'
 import { canonicaliseForChecksum } from './canonicalise.js'
 import { HLC } from './hlc.js'
-import { lookupData, type RowKey } from './row-identity.js'
+import { lookupData, type RowKey, rowKeyPredicate } from './row-identity.js'
 import { findRowByPk } from './row-lookup.js'
 import type { ReplicationChange } from './types.js'
 import { IDENTIFIER_RE, validateIdentifier } from './validators.js'
@@ -24,12 +24,7 @@ export class RowWriter {
   async findExistingRow(tx: SQLiteConnection, change: ReplicationChange): Promise<Record<string, unknown> | undefined> {
     if (!IDENTIFIER_RE.test(change.table)) return undefined
 
-    return findRowByPk(
-      tx,
-      change.table,
-      this.key.columns.length ? this.key.columns : [this.key.aliases[0]],
-      lookupData(change, this.key),
-    )
+    return findRowByPk(tx, change.table, this.key, lookupData(change, this.key))
   }
 
   async getLocalHlcForRow(tx: SQLiteConnection, table: string, rowId: string): Promise<string | null> {
@@ -86,14 +81,12 @@ export class RowWriter {
 
     if (!change.newData) return
 
-    const pkColumns = this.key.columns.length ? this.key.columns : [this.key.aliases[0]]
+    const pkColumns = this.key.lookupColumns
     const sourceData = this.writableData(change.newData)
     const wherePkSource = lookupData(change, this.key)
 
     const setClauses: string[] = []
     const setValues: unknown[] = []
-    const whereConditions: string[] = []
-    const whereValues: unknown[] = []
 
     const pkSet = new Set(pkColumns)
 
@@ -104,18 +97,10 @@ export class RowWriter {
       setValues.push(val)
     }
 
-    for (const col of pkColumns) {
-      if (!validateIdentifier(col)) continue
-      whereConditions.push(`"${col}" = ?`)
-      whereValues.push(wherePkSource[col])
-    }
-
-    if (setClauses.length === 0 || whereConditions.length === 0) return
-
-    const stmt = await tx.prepare(
-      `UPDATE "${change.table}" SET ${setClauses.join(', ')} WHERE ${whereConditions.join(' AND ')}`,
-    )
-    await stmt.run(...setValues, ...whereValues)
+    if (setClauses.length === 0 || !pkColumns.length) return
+    const where = await rowKeyPredicate(tx, this.key, change.table)
+    const stmt = await tx.prepare(`UPDATE "${change.table}" SET ${setClauses.join(', ')} WHERE ${where}`)
+    await stmt.run(...setValues, ...pkColumns.map(col => wherePkSource[col]))
   }
 
   async applyAfterSameTransaction(
@@ -140,22 +125,13 @@ export class RowWriter {
   }
 
   async deleteRow(tx: SQLiteConnection, change: ReplicationChange): Promise<void> {
-    const pkColumns = this.key.columns.length ? this.key.columns : [this.key.aliases[0]]
+    const pkColumns = this.key.lookupColumns
     const sourceData = lookupData(change, this.key)
 
-    const conditions: string[] = []
-    const values: unknown[] = []
-
-    for (const col of pkColumns) {
-      if (!validateIdentifier(col)) continue
-      conditions.push(`"${col}" = ?`)
-      values.push(sourceData[col])
-    }
-
-    if (conditions.length === 0) return
-
-    const stmt = await tx.prepare(`DELETE FROM "${change.table}" WHERE ${conditions.join(' AND ')}`)
-    await stmt.run(...values)
+    if (!pkColumns.length) return
+    const where = await rowKeyPredicate(tx, this.key, change.table)
+    const stmt = await tx.prepare(`DELETE FROM "${change.table}" WHERE ${where}`)
+    await stmt.run(...pkColumns.map(col => sourceData[col]))
   }
 
   async recordColumnVersions(

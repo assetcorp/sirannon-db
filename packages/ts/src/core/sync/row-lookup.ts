@@ -1,24 +1,34 @@
 import type { SQLiteConnection } from '../driver/types.js'
+import { type RowKey, rowKeyPredicate } from './row-identity.js'
 import { validateIdentifier } from './validators.js'
 
+/**
+ * Reads the row whose key matches the supplied row image.
+ *
+ * @param tx - The writer applying the change.
+ * @param table - The table to search.
+ * @param key - The primary key or rowid alias in the current schema.
+ * @param sourceData - The image that supplies the key values.
+ * @returns The stored row, or `undefined` when the key is incomplete or the row is absent.
+ * @internal
+ */
 export async function findRowByPk(
   tx: SQLiteConnection,
   table: string,
-  pkColumns: string[],
+  key: RowKey,
   sourceData: Record<string, unknown>,
 ): Promise<Record<string, unknown> | undefined> {
-  const conditions: string[] = []
   const values: unknown[] = []
 
-  for (const col of pkColumns) {
+  for (const col of key.lookupColumns) {
     if (!validateIdentifier(col)) return undefined
     if (!(col in sourceData)) return undefined
-    conditions.push(`"${col}" = ?`)
     values.push(sourceData[col])
   }
 
-  if (conditions.length === 0) return undefined
+  if (values.length === 0) return undefined
 
-  const stmt = await tx.prepare(`SELECT * FROM "${table}" WHERE ${conditions.join(' AND ')} LIMIT 1`)
+  const where = await rowKeyPredicate(tx, key, table)
+  const stmt = await tx.prepare(`SELECT * FROM "${table}" WHERE ${where} LIMIT 1`)
   return stmt.get<Record<string, unknown>>(...values)
 }

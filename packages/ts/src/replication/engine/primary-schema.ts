@@ -1,5 +1,5 @@
 import { decidedTriggerSql, reconcileTriggerGuards, selectWatchedTableSet } from '../../core/cdc/trigger-guards.js'
-import { refreshMissedCaptureTriggers } from '../../core/cdc/trigger-sql.js'
+import { dropCaptureCountTriggers, refreshMissedCaptureTriggers } from '../../core/cdc/trigger-sql.js'
 import type { SQLiteConnection } from '../../core/driver/types.js'
 import { CHANGES_TABLE, isReservedIdentifier } from '../../core/internal-tables.js'
 import { assertSqlAllowed } from '../../core/sql-guard.js'
@@ -8,11 +8,11 @@ import {
   type SchemaChangeEffects,
   undoSchemaChangeEffects,
 } from '../../core/sync/schema-change-run.js'
-import { insertDdlChange, selectSchemaVersion } from '../../core/system-catalog/index.js'
+import { insertDdlChange, selectSchemaVersion, selectUserTriggers } from '../../core/system-catalog/index.js'
 import {
   armMissedCapture,
-  ensureMissedCaptureTable,
-  takeMissedCapture,
+  disarmMissedCapture,
+  selectCaptureCounts,
 } from '../../core/system-catalog/missed-capture-table.js'
 import { runInSavepoint } from '../../core/writer-transaction.js'
 import { throwNotCurrentPrimary } from './coordinator-authority.js'
@@ -25,8 +25,17 @@ import {
 import { writeTarget } from './statement-operation.js'
 
 interface CaptureTables {
-  ordinary: string[]
-  virtual: Set<string>
+  watched: string[]
+  unwatched: Set<string>
+  indirect: boolean
+}
+
+async function selectDirectCounts(tx: SQLiteConnection) {
+  const row = await (
+    await tx.prepare('SELECT CAST(total_changes() AS TEXT) AS total, CAST(changes() AS TEXT) AS direct')
+  ).get<{ total: string; direct: string }>()
+  if (!row) throw new Error('SQLite returned no change count')
+  return { total: BigInt(row.total), direct: BigInt(row.direct), accounted: 0n }
 }
 
 async function captureTables(tx: SQLiteConnection): Promise<CaptureTables> {
@@ -34,14 +43,18 @@ async function captureTables(tx: SQLiteConnection): Promise<CaptureTables> {
   const tables = await (
     await tx.prepare("SELECT name, type FROM pragma_table_list WHERE schema = 'main' AND type IN ('table', 'virtual')")
   ).all<{ name: string; type: string }>()
-  const ordinary: string[] = []
-  const virtual = new Set<string>()
-  for (const { name, type } of tables) {
-    if (isReservedIdentifier(name) || watched.has(name.toLowerCase())) continue
-    if (type === 'virtual') virtual.add(name.toLowerCase())
-    else ordinary.push(name)
-  }
-  return { ordinary, virtual }
+  const unwatched = new Set(
+    tables.map(table => table.name.toLowerCase()).filter(table => !isReservedIdentifier(table) && !watched.has(table)),
+  )
+  const indirect =
+    unwatched.size > 0 &&
+    ((await selectUserTriggers(tx)).length > 0 ||
+      !!(await (
+        await tx.prepare(
+          "SELECT 1 FROM main.sqlite_schema AS t, pragma_foreign_key_list(t.name) AS f WHERE t.type = 'table' AND (f.on_update IN ('CASCADE','SET NULL','SET DEFAULT') OR f.on_delete IN ('CASCADE','SET NULL','SET DEFAULT')) LIMIT 1",
+        )
+      ).get()))
+  return { watched: [...watched], unwatched, indirect }
 }
 
 /**
@@ -131,26 +144,50 @@ export class PrimarySchemaWrite {
   private async startCaptureCheck(tx: SQLiteConnection): Promise<void> {
     if (!this.checkCapture) return
     this.tables ??= await captureTables(tx)
-    if (!this.tables.ordinary.length) return
-    await ensureMissedCaptureTable(tx)
-    const version =
-      this.schemaVersionStale || this.schemaVersion === null ? await selectSchemaVersion(tx) : this.schemaVersion
-    if (await armMissedCapture(tx, version)) await refreshMissedCaptureTriggers(tx, this.tables.ordinary)
+    if (!this.tables.indirect) return
+    await armMissedCapture(tx)
+    await refreshMissedCaptureTriggers(tx, this.tables.watched)
   }
 
   private async finishCaptureCheck(tx: SQLiteConnection): Promise<void> {
-    if (!this.checkCapture || !this.tables?.ordinary.length) return
-    if (await takeMissedCapture(tx)) this.missedCapture = true
+    if (!this.checkCapture || !this.tables?.indirect) return
+    await disarmMissedCapture(tx)
+    await dropCaptureCountTriggers(tx)
+  }
+
+  get needsCaptureCheck(): boolean {
+    return this.checkCapture && !this.missedCapture && !!this.tables?.unwatched.size
   }
 
   async checkStatement<T>(tx: SQLiteConnection, sql: string, execute: () => Promise<T>): Promise<T> {
-    if (!this.checkCapture || !this.tables?.virtual.size || !this.tables.virtual.has(writeTarget(sql) ?? ''))
-      return execute()
-    const counter = await tx.prepare('SELECT total_changes() AS n')
-    const before = await counter.get<{ n: number | bigint }>()
-    const result = await execute()
-    const after = await counter.get<{ n: number | bigint }>()
-    if (before?.n !== after?.n) this.missedCapture = true
+    const tables = this.tables
+    if (!this.checkCapture || this.missedCapture || !tables?.unwatched.size) return execute()
+    const table = writeTarget(sql)
+    if (table === null) return execute()
+    if (!tables.indirect && !tables.unwatched.has(table)) return execute()
+    const counts = tables.indirect ? selectCaptureCounts : selectDirectCounts
+    const before = await counts(tx)
+    const update = async (succeeded: boolean) => {
+      const after = await counts(tx)
+      const accounted = after.accounted - before.accounted
+      const changed = after.total - before.total
+      if (
+        changed > 0n &&
+        (succeeded || accounted > 0n || after.direct > 0n) &&
+        (changed !== accounted || (after.direct > 0n && tables.unwatched.has(table)))
+      )
+        this.missedCapture = true
+    }
+    let result: T
+    try {
+      result = await execute()
+    } catch (error) {
+      await update(false).catch(() => {
+        this.missedCapture = true
+      })
+      throw error
+    }
+    await update(true)
     return result
   }
 

@@ -1,7 +1,13 @@
 import type { SQLiteConnection } from '../driver/types.js'
-import { CDC_TRIGGER_PREFIX, MISSED_CAPTURE_TABLE, REPLACED_ROWS_TABLE } from '../internal-tables.js'
+import { CDC_TRIGGER_PREFIX, CHANGES_TABLE, REPLACED_ROWS_TABLE } from '../internal-tables.js'
+import { isKeyword } from '../live/sql-tokens.js'
 import { escId } from '../sql-identifiers.js'
-import { selectTriggerSql, selectUserViewsAndTriggers } from '../system-catalog/index.js'
+import {
+  selectTableExists,
+  selectTriggerSql,
+  selectUserTriggers,
+  selectUserViewsAndTriggers,
+} from '../system-catalog/index.js'
 import { updateMissedCaptureSql } from '../system-catalog/missed-capture-table.js'
 import type { CaptureShape } from './capture-shape.js'
 import {
@@ -13,6 +19,7 @@ import {
   rowKey,
 } from './conflict-sql.js'
 import { SAFE_INT_BOUND_TEXT } from './encoding.js'
+import { triggerLayout } from './trigger-guard.js'
 
 const FULL_PRECISION_REAL_FORMAT = '%!.17g'
 const POSITIVE_INFINITY_LITERAL = '9e999'
@@ -340,23 +347,48 @@ export async function createMainSchemaTriggers(conn: SQLiteConnection, statement
 }
 
 /**
- * Refreshes the temporary triggers through which the writer detects changes to unwatched tables.
+ * Counts writes to watched tables and their capture tables on this connection. The counter also records entrance
+ * into an existing user trigger so that SQLite's statement rollback can discard that record with the trigger work.
  *
  * @param tx - The writer inside the replicated transaction.
- * @param tables - The unwatched tables in the main schema.
+ * @param tables - The tables that already capture their changes.
  * @internal
  */
 export async function refreshMissedCaptureTriggers(tx: SQLiteConnection, tables: readonly string[]): Promise<void> {
+  const prefix = CDC_TRIGGER_PREFIX + 'concern_'
+  let index = 0
+  const install = async (table: string, event: string, recognised: boolean) => {
+    await tx.exec(
+      `CREATE TEMP TRIGGER "${prefix}${index++}" ${event} ON main."${escId(table)}" BEGIN ${updateMissedCaptureSql(recognised)} END`,
+    )
+  }
+  const tracked = [...tables, CHANGES_TABLE]
+  if (await selectTableExists(tx, REPLACED_ROWS_TABLE)) tracked.push(REPLACED_ROWS_TABLE)
+  for (const table of tracked) {
+    for (const op of ['INSERT', 'UPDATE', 'DELETE']) await install(table, 'AFTER ' + op, true)
+  }
+  for (const trigger of await selectUserTriggers(tx)) {
+    const layout = triggerLayout(trigger.sql)
+    if (!layout) continue
+    const header = layout.tokens.slice(0, layout.on)
+    const event = header.findIndex(
+      (token, i) =>
+        i > 2 && ['before', 'after', 'instead', 'insert', 'update', 'delete'].some(word => isKeyword(token, word)),
+    )
+    if (event < 0) continue
+    await install(trigger.tbl_name, trigger.sql.slice(header[event].start, layout.tokens[layout.on].start), false)
+  }
+}
+
+/**
+ * Removes the counter triggers before the writer releases the transaction.
+ *
+ * @param tx - The writer that installed the triggers.
+ * @internal
+ */
+export async function dropCaptureCountTriggers(tx: SQLiteConnection): Promise<void> {
   const installed = await (
     await tx.prepare("SELECT name FROM temp.sqlite_schema WHERE type = 'trigger' AND name GLOB ?")
-  ).all<{ name: string }>(MISSED_CAPTURE_TABLE + '_*')
+  ).all<{ name: string }>(CDC_TRIGGER_PREFIX + 'concern_*')
   for (const { name } of installed) await tx.exec(`DROP TRIGGER temp."${escId(name)}"`)
-  for (const table of tables) {
-    for (const operation of ['INSERT', 'UPDATE', 'DELETE']) {
-      const name = `"${MISSED_CAPTURE_TABLE}_${operation}_${escId(table)}"`
-      await tx.exec(
-        `CREATE TEMP TRIGGER ${name} AFTER ${operation} ON main."${escId(table)}" BEGIN ${updateMissedCaptureSql()} END`,
-      )
-    }
-  }
 }

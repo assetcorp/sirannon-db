@@ -4,7 +4,7 @@ import type { ApplyTally } from './batch-applier-options.js'
 import { resolveConflict } from './conflict/resolve-conflict.js'
 import { BatchValidationError } from './errors.js'
 import { HLC } from './hlc.js'
-import { declaredKey, previousRowId, sameKey } from './row-identity.js'
+import { declaredKey, previousRowId, sameKey, storedRowId } from './row-identity.js'
 import { RowWriter } from './row-writer.js'
 import type { ConflictResolver, ReplicationChange } from './types.js'
 import { IDENTIFIER_RE } from './validators.js'
@@ -92,8 +92,13 @@ export class RowChangeApplier {
     const target = { ...change, oldData: after }
     const found = await rows.findExistingRow(tx, target)
     const occupied = found && source && sameKey(columns, found, source) ? undefined : found
-    if (occupied && !(await written(tally, change.table, change.rowId))) {
-      const decision = await this.resolveRow(tx, rows, accepted, occupied, change.rowId, resolver, tally)
+    const occupiedId = occupied
+      ? ((await storedRowId(tx, columns, change.table, occupied)) ?? change.rowId)
+      : change.rowId
+    if ((!occupied || occupiedId !== change.rowId) && !(await acceptsAbsent(tx, rows, change, change.rowId, true)))
+      return false
+    if (occupied && !(await written(tally, change.table, occupiedId))) {
+      const decision = await this.resolveRow(tx, rows, accepted, occupied, occupiedId, resolver, tally)
       if (!decision) return false
       const destinationData = decision.newData ?? data
       const destinationKey = mergedKey(destinationData)
@@ -101,8 +106,14 @@ export class RowChangeApplier {
         data = destinationData
         identity = destinationKey
       }
-    } else if (!occupied && !(await acceptsAbsent(tx, rows, change, change.rowId, true))) return false
-    if (identity === 'new' && occupied) await rows.deleteRow(tx, target)
+    }
+    if (identity === 'new' && occupied) {
+      await rows.deleteRow(tx, target)
+      if (occupiedId !== change.rowId) {
+        await rows.retireKey(tx, change, occupiedId)
+        tally.writtenRows.add(`${change.table}\u0000${occupiedId}`)
+      }
+    }
 
     const effective = { ...change, rowId: identity === 'old' ? oldId : change.rowId, newData: data }
     if (source) await rows.applyRemoteChange(tx, effective)
@@ -136,7 +147,11 @@ export class RowChangeApplier {
         table: change.table,
         operation: 'update',
         rowId,
-        primaryKey: change.primaryKey,
+        primaryKey: Object.fromEntries(
+          Object.keys(change.primaryKey)
+            .filter(col => Object.hasOwn(existing, col))
+            .map(col => [col, existing[col]]),
+        ),
         hlc: localHlc ?? '',
         txId: '',
         nodeId: this.localNodeId,

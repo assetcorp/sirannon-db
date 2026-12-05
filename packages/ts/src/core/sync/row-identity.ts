@@ -56,6 +56,30 @@ export function sameKey(columns: string[], a: Row, b: Row): boolean {
 }
 
 /**
+ * Reads the exact text that SQLite uses for an existing row's key, including its stored case.
+ *
+ * @param tx - The writer applying the change.
+ * @param columns - The key columns in schema order.
+ * @param table - The table to search.
+ * @param image - The row image used for lookup.
+ * @returns The stored identity, or null when the row is absent.
+ * @internal
+ */
+export async function storedRowId(
+  tx: SQLiteConnection,
+  columns: string[],
+  table: string,
+  image: Row,
+): Promise<string | null> {
+  const source = `"${escId(table)}"`
+  const where = columns.map(col => `"${escId(col)}" IS ?`).join(' AND ')
+  const existing = await (
+    await tx.prepare(`SELECT CAST(${pkRef(columns, source)} AS TEXT) AS id FROM ${source} WHERE ${where}`)
+  ).get<{ id: string }>(...columns.map(col => image[col]))
+  return existing?.id ?? null
+}
+
+/**
  * Returns the recorded identity of a row before a key update.
  *
  * @param tx - The connection applying the update.
@@ -80,12 +104,8 @@ export async function previousRowId(
   const { columns } = key
   if (!before || !after || sameKey(columns, before, after)) return rowId
   if (!raw) {
-    const source = `"${escId(table)}"`
-    const where = columns.map(col => `"${escId(col)}" IS ?`).join(' AND ')
-    const existing = await (
-      await tx.prepare(`SELECT CAST(${pkRef(columns, source)} AS TEXT) AS id FROM ${source} WHERE ${where}`)
-    ).get<{ id: string }>(...columns.map(col => before[col]))
-    if (existing) return existing.id
+    const existing = await storedRowId(tx, columns, table, before)
+    if (existing !== null) return existing
   }
   const values: unknown[] = raw ? [raw] : []
   const terms = columns.map(col => {

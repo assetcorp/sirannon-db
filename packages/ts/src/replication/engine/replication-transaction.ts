@@ -11,6 +11,7 @@ import { type ReplicatedSchemaChange, replicatedSchemaChangeOf } from './schema-
  * callback throws.
  */
 export interface ReplicationTransactionHooks {
+  needsCaptureCheck?: () => boolean
   checkStatement?<T>(sql: string, execute: () => Promise<T>): Promise<T>
   runSchemaChange(
     planned: ReplicatedSchemaChange,
@@ -67,6 +68,8 @@ export class ReplicationTransaction extends Transaction {
     if (replicatedSchemaChangeOf(sql) !== null) {
       throw new ReplicationError('DDL statements are not allowed via executeBatch inside a replication transaction')
     }
-    return this.check(sql, () => super.executeBatch(sql, paramsBatch))
+    return this.hooks.needsCaptureCheck?.()
+      ? this.executeCheckedBatch(sql, paramsBatch, apply => this.check(sql, apply))
+      : super.executeBatch(sql, paramsBatch)
   }
 }

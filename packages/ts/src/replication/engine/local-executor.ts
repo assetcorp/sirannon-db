@@ -229,6 +229,7 @@ export class LocalExecutor {
         await write.begin(tx)
 
         const hooks: ReplicationTransactionHooks = {
+          needsCaptureCheck: () => write.needsCaptureCheck,
           checkStatement: (sql, apply) => write.checkStatement(tx, sql, apply),
           runSchemaChange: (planned, executeStatement) =>
             write.runCallbackStatement(tx, planned, (statement, trusted) =>

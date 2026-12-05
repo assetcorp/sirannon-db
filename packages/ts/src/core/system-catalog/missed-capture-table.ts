@@ -2,58 +2,53 @@ import type { SQLiteConnection } from '../driver/types.js'
 import { MISSED_CAPTURE_TABLE } from '../internal-tables.js'
 
 /**
- * Opens the connection-local marker for writes outside change capture.
+ * Opens the writer's transactional count of the changes that capture accounts for.
  *
  * @param tx - The writer inside the replicated transaction.
+ * @returns A promise that settles once the writer can count changes.
  * @internal
  */
-export async function ensureMissedCaptureTable(tx: SQLiteConnection): Promise<void> {
+export async function armMissedCapture(tx: SQLiteConnection): Promise<void> {
+  const table = `temp."${MISSED_CAPTURE_TABLE}"`
   await tx.exec(
-    `CREATE TEMP TABLE IF NOT EXISTS "${MISSED_CAPTURE_TABLE}" (id INTEGER PRIMARY KEY, version INTEGER, missed INTEGER) WITHOUT ROWID`,
+    `CREATE TEMP TABLE IF NOT EXISTS "${MISSED_CAPTURE_TABLE}" (id INTEGER PRIMARY KEY, accounted INTEGER) WITHOUT ROWID`,
   )
+  await tx.exec(`INSERT INTO ${table} VALUES (1, 0) ON CONFLICT(id) DO UPDATE SET accounted = 0`)
 }
 
 /**
- * Returns the statement that records the first uncaptured row write in a transaction.
+ * Returns the counter update for a capture trigger or an existing application trigger.
  *
- * @returns The marker update for the temporary trigger body.
+ * @param recognised - Whether SQLite also counts the row write that fired this trigger.
+ * @returns The statement that accounts for the trigger update and any recognised write.
  * @internal
  */
-export function updateMissedCaptureSql(): string {
-  return `UPDATE "${MISSED_CAPTURE_TABLE}" SET missed = 1 WHERE id = 1 AND missed = 0;`
+export function updateMissedCaptureSql(recognised: boolean): string {
+  return `UPDATE "${MISSED_CAPTURE_TABLE}" SET accounted = accounted + ${recognised ? 2 : 1} WHERE id = 1 AND accounted IS NOT NULL;`
 }
 
 /**
- * Reads and clears the marker before the writer releases the connection.
- *
- * @param tx - The writer inside the replicated transaction.
- * @returns Whether an uncaptured row write survived the statement and its savepoints.
- * @internal
- */
-export async function takeMissedCapture(tx: SQLiteConnection): Promise<boolean> {
-  const row = await (await tx.prepare(`SELECT missed FROM temp."${MISSED_CAPTURE_TABLE}" WHERE id = 1`)).get<{
-    missed: number | bigint
-  }>()
-  await tx.exec(`UPDATE temp."${MISSED_CAPTURE_TABLE}" SET missed = NULL WHERE id = 1`)
-  return Number(row?.missed) === 1
-}
-
-/**
- * Arms the marker and records the schema version for which the writer needs triggers.
+ * Returns the counters for work inside the current statement.
  *
  * @param tx - The writer inside the replicated transaction.
- * @param version - The main database schema version.
- * @returns Whether the connection needs to refresh its triggers.
+ * @returns The connection-wide count, the transactional count, and the last statement's direct changes.
  * @internal
  */
-export async function armMissedCapture(tx: SQLiteConnection, version: bigint): Promise<boolean> {
-  const prior = await (await tx.prepare(`SELECT version FROM temp."${MISSED_CAPTURE_TABLE}" WHERE id = 1`)).get<{
-    version: bigint | number
-  }>()
-  await (
-    await tx.prepare(
-      `INSERT INTO temp."${MISSED_CAPTURE_TABLE}" VALUES (1, ?, 0) ON CONFLICT(id) DO UPDATE SET version = excluded.version, missed = 0`,
-    )
-  ).run(version)
-  return prior === undefined || BigInt(prior.version) !== version
+export async function selectCaptureCounts(tx: SQLiteConnection) {
+  const stmt = await tx.prepare(
+    `SELECT CAST(total_changes() AS TEXT) AS total, CAST(accounted AS TEXT) AS accounted, CAST(changes() AS TEXT) AS direct FROM temp."${MISSED_CAPTURE_TABLE}" WHERE id = 1`,
+  )
+  const row = await stmt.get<{ total: string; accounted: string; direct: string }>()
+  if (!row) throw new Error('The active write has no capture counter')
+  return { total: BigInt(row.total), accounted: BigInt(row.accounted), direct: BigInt(row.direct) }
+}
+
+/**
+ * Disarms the counter when the writer finishes the transaction.
+ *
+ * @param tx - The writer that armed the counter.
+ * @internal
+ */
+export async function disarmMissedCapture(tx: SQLiteConnection): Promise<void> {
+  await tx.exec(`UPDATE temp."${MISSED_CAPTURE_TABLE}" SET accounted = NULL WHERE id = 1`)
 }

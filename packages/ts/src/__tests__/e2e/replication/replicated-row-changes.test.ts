@@ -13,6 +13,7 @@ async function group(schema: string[], watch = ['receipts'], resolver?: Conflict
   const other = await handle.scene.replica(SECOND_REPLICA, options)
   await ready(replica, other)
   return {
+    connections: [primary.conn, replica.conn, other.conn],
     primary: primary.engine,
     replica: replica.engine,
     files: async (sql: string) => {
@@ -23,7 +24,7 @@ async function group(schema: string[], watch = ['receipts'], resolver?: Conflict
 }
 
 it('refuses majority acknowledgement when only part of a transaction reaches the replicas', async () => {
-  const { primary, files } = await group([
+  const { primary, connections, files } = await group([
     'CREATE TABLE receipts (id INTEGER PRIMARY KEY)',
     'CREATE TABLE local_notes (id INTEGER PRIMARY KEY)',
     'CREATE VIEW receipt_entry AS SELECT id FROM receipts',
@@ -31,6 +32,14 @@ it('refuses majority acknowledgement when only part of a transaction reaches the
     'CREATE TRIGGER redirect_receipt BEFORE INSERT ON receipts WHEN NEW.id = 4 BEGIN INSERT INTO local_notes VALUES (4); SELECT RAISE(IGNORE); END',
     'CREATE TRIGGER enter_note BEFORE INSERT ON local_notes WHEN NEW.id = 2 BEGIN INSERT INTO receipts SELECT max(id) + 10 FROM receipts; END',
   ])
+  for (const conn of connections) await conn.exec('CREATE VIRTUAL TABLE receipt_index USING fts5(body)')
+  await primary.execute(
+    "CREATE TRIGGER index_receipt BEFORE INSERT ON receipts WHEN NEW.id = 5 BEGIN INSERT INTO receipt_index(body) VALUES ('indexed'); SELECT RAISE(IGNORE); END",
+  )
+  await expect(primary.execute('INSERT INTO receipts VALUES (5)', [], majority)).rejects.toMatchObject({
+    code: 'WRITE_CONCERN_ERROR',
+  })
+  expect(await files('SELECT body FROM receipt_index')).toEqual([[{ body: 'indexed' }], [], []])
   await primary.execute('INSERT INTO receipts VALUES (1)', [], majority)
   await primary.execute('DELETE FROM local_notes WHERE id = 1', [], majority)
   await expect(
@@ -54,20 +63,22 @@ it('refuses majority acknowledgement when only part of a transaction reaches the
 it('moves a composite key and records the former identity on every node', async () => {
   const resolver: ConflictResolver = {
     resolve(ctx) {
-      if (ctx.remoteChange.operation === 'delete' && ctx.rowId === 'final-2.0')
+      if (ctx.remoteChange.operation === 'update' && ctx.rowId === 'Final-2.0' && ctx.localHlc)
+        return { action: 'keep_local' }
+      if (ctx.remoteChange.operation === 'delete' && ctx.rowId === 'Final-2.0')
         return { action: 'merge', mergedData: { amount: 7 } }
       return { action: 'accept_remote' }
     },
   }
   const { primary, files } = await group(
-    ['CREATE TABLE receipts (account TEXT, number REAL, amount INTEGER, PRIMARY KEY (account, number))'],
+    ['CREATE TABLE receipts (account TEXT COLLATE NOCASE, number REAL, amount INTEGER, PRIMARY KEY (account, number))'],
     ['receipts'],
     resolver,
   )
   await primary.execute("INSERT INTO receipts VALUES ('draft', 1, 5)", [], majority)
-  await primary.execute("UPDATE receipts SET account = 'final', number = 2, amount = 6", [], majority)
+  await primary.execute("UPDATE receipts SET account = 'Final', number = 2, amount = 6", [], majority)
   for (const rows of await files('SELECT * FROM receipts'))
-    expect(rows).toEqual([{ account: 'final', number: 2, amount: 6 }])
+    expect(rows).toEqual([{ account: 'Final', number: 2, amount: 6 }])
   for (const rows of await files(
     "SELECT row_id FROM _sirannon_column_versions WHERE table_name = 'receipts' AND column_name = ''",
   ))
@@ -76,8 +87,15 @@ it('moves a composite key and records the former identity on every node', async 
   expect(await files('SELECT amount FROM receipts')).toEqual([[], [{ amount: 7 }], [{ amount: 7 }]])
   await primary.execute("INSERT INTO receipts VALUES ('credit', 1, 8)", [], majority)
   await primary.execute("UPDATE receipts SET account = 'final', number = 2 WHERE account = 'credit'", [], majority)
-  for (const rows of await files('SELECT * FROM receipts'))
-    expect(rows).toEqual([{ account: 'final', number: 2, amount: 8 }])
+  const retained = [
+    { account: 'credit', number: 1, amount: 8 },
+    { account: 'Final', number: 2, amount: 7 },
+  ]
+  expect(await files('SELECT * FROM receipts ORDER BY account')).toEqual([
+    [{ account: 'final', number: 2, amount: 8 }],
+    retained,
+    retained,
+  ])
 })
 
 it('uses the renamed primary key on every copy without restarting a receiver', async () => {

@@ -16,6 +16,7 @@ import {
   groupReplaysSchemaObjects,
   type ReplicatedSchemaChange,
 } from './schema-statement.js'
+import { writeTarget } from './statement-operation.js'
 
 /**
  * Remembers the schema version at which a primary last brought its triggers' guards in line with its watched tables,
@@ -26,6 +27,7 @@ import {
 export class PrimaryTriggerGuards {
   /** The schema version after the last committed check, or `null` before the first. */
   reconciledSchemaVersion: bigint | null = null
+  watched: ReadonlySet<string> | null = null
 }
 
 /**
@@ -40,6 +42,8 @@ export class PrimarySchemaWrite {
   readonly effects: SchemaChangeEffects = { undo: [], droppedTables: [] }
   /** Whether the transaction ran a schema change. */
   sawSchemaChange = false
+  missedCapture = false
+  private watched: ReadonlySet<string> | null = null
   private schemaVersion: bigint | null = null
   private schemaVersionStale = false
   private readonly term: bigint | undefined
@@ -55,6 +59,7 @@ export class PrimarySchemaWrite {
     private readonly engine: ReplicationEngine,
     private readonly guards: PrimaryTriggerGuards,
     private readonly txId: string,
+    private readonly checkCapture = false,
   ) {
     this.term = engine.coordinatorState?.primaryTerm
     this.lease = engine.nodeSessionLeaseId
@@ -87,9 +92,26 @@ export class PrimarySchemaWrite {
    * this engine.
    */
   async begin(tx: SQLiteConnection): Promise<void> {
-    if (!groupReplaysSchemaObjects(this.engine)) return
+    if (!groupReplaysSchemaObjects(this.engine) && !this.checkCapture) return
     this.schemaVersion = await selectSchemaVersion(tx)
-    if (this.schemaVersion !== this.guards.reconciledSchemaVersion) await this.reconcile(tx)
+    if (this.schemaVersion === this.guards.reconciledSchemaVersion) this.watched = this.guards.watched
+    else if (groupReplaysSchemaObjects(this.engine)) await this.reconcile(tx)
+  }
+
+  async checkStatement<T>(tx: SQLiteConnection, sql: string, execute: () => Promise<T>): Promise<T> {
+    if (!this.checkCapture || this.missedCapture) return execute()
+    const table = writeTarget(sql)
+    if (table === null) return execute()
+    this.watched ??= await selectWatchedTableSet(tx, CHANGES_TABLE)
+    if (this.watched.has(table)) return execute()
+    const counter = await tx.prepare('SELECT total_changes() AS n')
+    const before = await counter.get<{ n: number | bigint }>()
+    try {
+      return await execute()
+    } finally {
+      const after = await counter.get<{ n: number | bigint }>()
+      if (after?.n !== before?.n) this.missedCapture = true
+    }
   }
 
   /**
@@ -132,6 +154,7 @@ export class PrimarySchemaWrite {
     )
     await this.log(tx, statement)
     this.sawSchemaChange = true
+    this.watched = null
     this.schemaVersionStale = true
     if (groupReplaysSchemaObjects(this.engine)) await this.reconcile(tx)
     return result
@@ -154,6 +177,7 @@ export class PrimarySchemaWrite {
   committed(): void {
     if (this.schemaVersion !== null && !this.schemaVersionStale) {
       this.guards.reconciledSchemaVersion = this.schemaVersion
+      this.guards.watched = this.watched
     }
   }
 
@@ -179,13 +203,15 @@ export class PrimarySchemaWrite {
   savepoint(): () => void {
     const undo = this.effects.undo.length
     const drops = this.effects.droppedTables.slice()
-    const { schemaVersion, schemaVersionStale, sawSchemaChange } = this
+    const { schemaVersion, schemaVersionStale, sawSchemaChange, missedCapture, watched } = this
     return () => {
       for (const revert of this.effects.undo.splice(undo).reverse()) revert()
       this.effects.droppedTables.splice(0, this.effects.droppedTables.length, ...drops)
       this.schemaVersion = schemaVersion
       this.schemaVersionStale = schemaVersionStale
       this.sawSchemaChange = sawSchemaChange
+      this.missedCapture = missedCapture
+      this.watched = watched
     }
   }
 

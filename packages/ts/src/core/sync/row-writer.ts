@@ -8,7 +8,7 @@ import {
 } from '../system-catalog/index.js'
 import { canonicaliseForChecksum } from './canonicalise.js'
 import { HLC } from './hlc.js'
-import type { PkResolver } from './pk.js'
+import { lookupData } from './row-identity.js'
 import { findRowByPk } from './row-lookup.js'
 import type { ReplicationChange } from './types.js'
 import { IDENTIFIER_RE, validateIdentifier } from './validators.js'
@@ -17,23 +17,14 @@ export const ROW_TOMBSTONE_COLUMN = ''
 
 export class RowWriter {
   constructor(
-    private readonly pkResolver: PkResolver,
+    private readonly key: string[],
     private readonly changesTable: string,
   ) {}
 
   async findExistingRow(tx: SQLiteConnection, change: ReplicationChange): Promise<Record<string, unknown> | undefined> {
     if (!IDENTIFIER_RE.test(change.table)) return undefined
 
-    const pkColumns = await this.pkResolver.forTable(change.table)
-
-    const result = await findRowByPk(tx, change.table, pkColumns, change.newData ?? change.oldData ?? {})
-    if (result) return result
-
-    if (change.operation === 'update' && change.oldData) {
-      return findRowByPk(tx, change.table, pkColumns, change.oldData)
-    }
-
-    return undefined
+    return findRowByPk(tx, change.table, this.key.length ? this.key : ['rowid'], lookupData(change, this.key))
   }
 
   async getLocalHlcForRow(tx: SQLiteConnection, table: string, rowId: string): Promise<string | null> {
@@ -54,15 +45,22 @@ export class RowWriter {
     await stmt.run(change.table, change.rowId, ROW_TOMBSTONE_COLUMN, change.hlc, change.nodeId)
   }
 
+  async retireKey(tx: SQLiteConnection, change: ReplicationChange, oldId: string): Promise<void> {
+    const remove = await prepareDeleteRowColumnVersions(tx)
+    await remove.run(change.table, oldId)
+    await this.recordTombstone(tx, { ...change, rowId: oldId })
+  }
+
   async insertRow(tx: SQLiteConnection, change: ReplicationChange): Promise<void> {
     if (!change.newData) return
 
-    const columns = Object.keys(change.newData).filter(validateIdentifier)
+    const data = this.key.length ? change.newData : { ...change.newData, ...lookupData(change, this.key) }
+    const columns = Object.keys(data).filter(validateIdentifier)
     if (columns.length === 0) return
 
     const placeholders = columns.map(() => '?').join(', ')
     const colNames = columns.map(c => `"${c}"`).join(', ')
-    const values = columns.map(c => change.newData?.[c])
+    const values = columns.map(c => data[c])
 
     const stmt = await tx.prepare(`INSERT INTO "${change.table}" (${colNames}) VALUES (${placeholders})`)
     await stmt.run(...values)
@@ -76,9 +74,9 @@ export class RowWriter {
 
     if (!change.newData) return
 
-    const pkColumns = await this.pkResolver.forTable(change.table)
+    const pkColumns = this.key.length ? this.key : ['rowid']
     const sourceData = change.newData
-    const wherePkSource = change.oldData ?? sourceData
+    const wherePkSource = lookupData(change, this.key)
 
     const setClauses: string[] = []
     const setValues: unknown[] = []
@@ -89,7 +87,7 @@ export class RowWriter {
 
     for (const [col, val] of Object.entries(sourceData)) {
       if (!validateIdentifier(col)) continue
-      if (pkSet.has(col)) continue
+      if (pkSet.has(col) && canonicaliseForChecksum(val) === canonicaliseForChecksum(wherePkSource[col])) continue
       setClauses.push(`"${col}" = ?`)
       setValues.push(val)
     }
@@ -134,39 +132,12 @@ export class RowWriter {
     change: ReplicationChange,
     mergedData: Record<string, unknown>,
   ): Promise<void> {
-    const pkColumns = await this.pkResolver.forTable(change.table)
-    const sourceData = change.newData ?? change.oldData ?? {}
-
-    const setClauses: string[] = []
-    const setValues: unknown[] = []
-    const whereConditions: string[] = []
-    const whereValues: unknown[] = []
-
-    for (const [col, val] of Object.entries(mergedData)) {
-      if (!validateIdentifier(col)) continue
-      if (!pkColumns.includes(col)) {
-        setClauses.push(`"${col}" = ?`)
-        setValues.push(val)
-      }
-    }
-
-    for (const col of pkColumns) {
-      if (!validateIdentifier(col)) continue
-      whereConditions.push(`"${col}" = ?`)
-      whereValues.push(sourceData[col])
-    }
-
-    if (setClauses.length === 0 || whereConditions.length === 0) return
-
-    const stmt = await tx.prepare(
-      `UPDATE "${change.table}" SET ${setClauses.join(', ')} WHERE ${whereConditions.join(' AND ')}`,
-    )
-    await stmt.run(...setValues, ...whereValues)
+    await this.applyRemoteChange(tx, { ...change, oldData: change.oldData ?? change.newData, newData: mergedData })
   }
 
   async deleteRow(tx: SQLiteConnection, change: ReplicationChange): Promise<void> {
-    const pkColumns = await this.pkResolver.forTable(change.table)
-    const sourceData = change.oldData ?? change.newData ?? {}
+    const pkColumns = this.key.length ? this.key : ['rowid']
+    const sourceData = lookupData(change, this.key)
 
     const conditions: string[] = []
     const values: unknown[] = []

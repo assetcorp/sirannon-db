@@ -11,13 +11,13 @@ import { runWriterTransaction } from '../../core/writer-transaction.js'
 import { ReplicationError } from '../errors.js'
 import { commitReplicatedWrite } from '../node/pooled-writer.js'
 import type { ForwardedTransactionResult } from '../types.js'
-import { SAFE_SQL_PREFIX_RE } from './constants.js'
 import { resolveWriteConcern } from './coordinator-authority.js'
 import type { ReplicationEngine } from './engine.js'
 import { noteAssignedSeq } from './in-sync-lag.js'
 import { PrimarySchemaWrite, PrimaryTriggerGuards } from './primary-schema.js'
 import { ReplicationTransaction, type ReplicationTransactionHooks } from './replication-transaction.js'
 import { replicatedSchemaChangeOf } from './schema-statement.js'
+import { allowsForwardedStatement } from './statement-operation.js'
 import { activeTransaction, joinTransaction, withTransaction } from './transaction-context.js'
 import { refreshTriggersAfterDdl } from './trigger-refresh.js'
 import { waitForWriteConcern } from './write-concern.js'
@@ -81,7 +81,7 @@ export class LocalExecutor {
     for (const { sql } of statements) {
       if (this.engine.host && replicatedSchemaChangeOf(sql))
         throw new ReplicationError('Schema changes must execute on the primary')
-      if (!SAFE_SQL_PREFIX_RE.test(sql)) {
+      if (!allowsForwardedStatement(sql)) {
         throw new ReplicationError('Forwarded statement rejected: only DML and safe DDL are allowed')
       }
     }
@@ -153,7 +153,8 @@ export class LocalExecutor {
     const engine = this.engine
     const limit = executionTimeoutOf(options, true)
     const txId = randomUUID()
-    const write = new PrimarySchemaWrite(engine, this.triggerGuards, txId)
+    const concern = resolveWriteConcern(engine, options?.writeConcern)
+    const write = new PrimarySchemaWrite(engine, this.triggerGuards, txId, !!concern && concern.level !== 'local')
     let newSeq = 0n
 
     const undo = write.savepoint()
@@ -169,7 +170,10 @@ export class LocalExecutor {
         const planned = replicatedSchemaChangeOf(sql)
         const statement = (sql: string, trusted = false) =>
           deadline ? deadline.run(ms => execute(tx, sql, params, trusted, ms)) : execute(tx, sql, params, trusted)
-        const apply = planned === null ? () => statement(sql) : () => write.run(tx, planned, statement)
+        const apply =
+          planned === null
+            ? () => write.checkStatement(tx, sql, () => statement(sql))
+            : () => write.run(tx, planned, statement)
         results.push(await meter.track(sql, apply, writeOutcome, failedStatementOutcome))
       }
 
@@ -216,7 +220,8 @@ export class LocalExecutor {
   async executeTransactionLocally<T>(fn: (tx: Transaction) => Promise<T>, options?: QueryOptions): Promise<T> {
     const engine = this.engine
     const txId = randomUUID()
-    const write = new PrimarySchemaWrite(engine, this.triggerGuards, txId)
+    const concern = resolveWriteConcern(engine, options?.writeConcern)
+    const write = new PrimarySchemaWrite(engine, this.triggerGuards, txId, !!concern && concern.level !== 'local')
     let newSeq = 0n
 
     const userResult = await this.committing(write, () =>
@@ -226,6 +231,7 @@ export class LocalExecutor {
         await write.begin(tx)
 
         const hooks: ReplicationTransactionHooks = {
+          checkStatement: (sql, apply) => write.checkStatement(tx, sql, apply),
           runSchemaChange: (planned, executeStatement) =>
             write.runCallbackStatement(tx, planned, (statement, trusted) =>
               trusted

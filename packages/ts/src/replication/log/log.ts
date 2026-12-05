@@ -61,7 +61,6 @@ export class ReplicationLog {
       conn,
       localNodeId,
       hlc,
-      this.pkResolver,
       fromNodeId => this.state.getLastAppliedSeq(fromNodeId),
       { ...options, changesTable },
     )

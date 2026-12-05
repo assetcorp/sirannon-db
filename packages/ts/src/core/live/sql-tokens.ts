@@ -1,3 +1,5 @@
+import { isWordPart, isWordStart, namedParameterEnd } from '../sql-tokens.js'
+
 export type SqlTokenKind = 'word' | 'string' | 'number' | 'param' | 'punct'
 
 export interface SqlToken {
@@ -10,15 +12,7 @@ export interface SqlToken {
   quoted: boolean
 }
 
-const WHITESPACE = new Set([' ', '\t', '\n', '\r', '\f', '\v'])
-
-function isWordStart(c: string): boolean {
-  return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || c === '_'
-}
-
-function isWordPart(c: string): boolean {
-  return isWordStart(c) || (c >= '0' && c <= '9') || c === '$'
-}
+const WHITESPACE = new Set([' ', '\t', '\n', '\r', '\f', '\v', '\uFEFF'])
 
 function isDigit(c: string): boolean {
   return c >= '0' && c <= '9'
@@ -102,7 +96,7 @@ export function tokenizeSql(sql: string): SqlToken[] {
       continue
     }
 
-    if (c === '?' || c === ':' || c === '@' || c === '$') {
+    if (c === '?' || c === ':' || c === '@' || c === '$' || c === '#') {
       const param = readParam(sql, i)
       if (param !== null) {
         tokens.push(token('param', param.name, i, param.next, depth, false))
@@ -167,7 +161,7 @@ function readParam(sql: string, start: number): { name: string; next: number } |
 
   if (marker === ':' && sql[start + 1] === ':') return null
 
-  while (i < n && isWordPart(sql[i])) i++
+  i = namedParameterEnd(sql, start)
   if (i === start + 1) return null
   return { name: sql.slice(start, i), next: i }
 }

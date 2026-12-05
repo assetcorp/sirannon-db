@@ -18,6 +18,7 @@ export interface ApplyTally {
   skipped: number
   conflicts: number
   writtenRows: Set<string>
+  keys?: Map<string, string[]>
   priorRows?: Awaited<ReturnType<typeof openStreamedRows>>
 }
 

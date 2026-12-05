@@ -1,3 +1,17 @@
+## 0.4.16 (2026-12-05)
+
+### 🩹 Fixes
+
+- **replication:** verify write capture and preserve row identity on replicas ([0f7fbb5](https://github.com/assetcorp/sirannon-db/commit/0f7fbb5))
+- **replication:** check committed writes and resolve both ends of a key move ([bb829b5](https://github.com/assetcorp/sirannon-db/commit/bb829b5))
+- **replication:** account for indirect writes and resolve stored destination keys ([350104c](https://github.com/assetcorp/sirannon-db/commit/350104c))
+- **replication:** match rows with the primary key index collations ([8dacda5](https://github.com/assetcorp/sirannon-db/commit/8dacda5))
+- **replication:** preserve index terms and match table names using SQLite case rules ([97f6b40](https://github.com/assetcorp/sirannon-db/commit/97f6b40))
+
+### ❤️ Thank You
+
+- assetcorp @assetcorp
+
 ## 0.4.15 (2026-12-04)
 
 ### 🩹 Fixes

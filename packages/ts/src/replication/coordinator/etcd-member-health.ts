@@ -7,10 +7,13 @@ type MemberPolicy = ReturnType<MemberPolicyFactory>
 type CallPolicy = NonNullable<FaultHandling['global']>
 type SuccessEvent = MemberPolicy['onSuccess']
 type FailureEvent = MemberPolicy['onFailure']
+type WatchBackoff = NonNullable<FaultHandling['watchBackoff']>
 
 const FAILURES_BEFORE_MEMBER_SKIP = 3
 const MEMBER_SKIP_MS = 5_000
 const ETCD3_RETRIES_AFTER_RECOVERABLE_FAILURE = 3
+const FIRST_WATCH_RETRY_MS = 128
+const LONGEST_WATCH_RETRY_MS = 1_000
 
 interface MemberHealth {
   failures: number
@@ -109,13 +112,21 @@ class CallRetryPolicy implements CallPolicy {
   }
 }
 
+function watchRetryAfter(durationMs: number): WatchBackoff {
+  return {
+    duration: durationMs,
+    next: () => watchRetryAfter(Math.min(durationMs * 2, LONGEST_WATCH_RETRY_MS)),
+  }
+}
+
 /**
  * Returns the fault handling for one etcd client. After three failed calls in a row, the client skips a member for
  * five seconds and sends its calls to the members that answer. It then sends one trial call to the skipped member.
  * When every member has failed, the client calls them anyway, so that it reaches etcd as soon as a member answers
  * again. A call can skip every member but the last one that etcd3 offers it, so that each try of a call reaches a
  * member. The client retries a call three times after a failure that another member or a later call can avoid, as
- * etcd3 does by default.
+ * etcd3 does by default. After its watch stream breaks, the client reopens it after 128 milliseconds and doubles the
+ * wait after each failure up to one second, so that every watch resumes within a second of etcd answering again.
  *
  * @param isRecoverableError - The etcd3 check for a failure that another member or a later call can avoid, which is
  * the only kind of failure that counts against a member or earns a retry.
@@ -133,5 +144,6 @@ export function memberHealthFaultHandling(isRecoverableError: (error: Error) => 
       return new MemberHealthPolicy(member, members, isRecoverableError, callSkips)
     },
     global: new CallRetryPolicy(members, isRecoverableError, callSkips),
+    watchBackoff: { duration: FIRST_WATCH_RETRY_MS, next: () => watchRetryAfter(FIRST_WATCH_RETRY_MS) },
   }
 }

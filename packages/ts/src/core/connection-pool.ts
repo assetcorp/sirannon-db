@@ -15,6 +15,7 @@ import {
   finishIdleWriterClose,
   IdleConnectionCloses,
   poolUnavailableError,
+  poolUnavailableRejection,
   readHeldPastDrainTimeout,
   readsSettleWithin,
 } from './connection-pool-state.js'
@@ -71,11 +72,6 @@ export class ConnectionPool {
     if (unavailable !== null) throw unavailable
   }
 
-  private rejectionWhenUnavailable(): Promise<never> | null {
-    const unavailable = poolUnavailableError(this.closed, this.suspendedFor, this.reopenFailure)
-    return unavailable === null ? null : Promise.reject(unavailable)
-  }
-
   /**
    * Returns the next open reader in rotation, or the writer for a driver that opens one connection per file.
    *
@@ -104,7 +100,7 @@ export class ConnectionPool {
    */
   readerReady(): Promise<void> | null {
     if (this.readers.length > 0 || this.readerCapacity === 0) return null
-    const unavailable = this.rejectionWhenUnavailable()
+    const unavailable = poolUnavailableRejection(this.closed, this.suspendedFor, this.reopenFailure)
     if (unavailable !== null) return unavailable
     this.readerOpening ??= this.addReader().finally(() => {
       this.readerOpening = null
@@ -161,6 +157,9 @@ export class ConnectionPool {
     return this.writer
   }
 
+  /** Counts the end of a writer-lock hold as a write, so that the writer goes idle only once a long write ends. */
+  readonly recordHoldEnded = (): void => this.idleClock.recordWrite()
+
   /**
    * Returns `null` while the writer is open, and otherwise opens it again, under the key that the keyring holds now
    * and with the database's extensions, and returns the promise that settles once it is open. Every caller that asks
@@ -170,7 +169,7 @@ export class ConnectionPool {
    */
   writerReady(): Promise<void> | null {
     if (!this.writerNeedsReopen) return null
-    const unavailable = this.rejectionWhenUnavailable()
+    const unavailable = poolUnavailableRejection(this.closed, this.suspendedFor, this.reopenFailure)
     if (unavailable !== null) return unavailable
     this.writerOpening ??= this.openWriterAgain().finally(() => {
       this.writerOpening = null

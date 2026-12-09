@@ -31,10 +31,13 @@ export class WriterLock {
    * @param prepareHold - Called at the start of every hold, before its operation, and returns `null` when the hold
    * can start at once or the promise that the hold waits for first, such as the reopen of a writer that the pool
    * closed while idle.
+   * @param holdEnded - Called once every hold settles, before the next hold starts, such as to count the end of a
+   * write towards the idle time of the writer. The lock ignores anything that it throws.
    */
   constructor(
     context?: WriterContext,
     private readonly prepareHold: () => Promise<void> | null = noPreparation,
+    private readonly holdEnded: () => void = swallow,
   ) {
     this.context = context ?? UNTRACKED
     this.tracksCallers = context !== undefined
@@ -162,7 +165,13 @@ export class WriterLock {
   private enqueue<T>(operation: () => Promise<T>, released: () => void): Promise<T> {
     const enter = () => this.context.run(() => this.enter(operation))
     const ticket = this.tail.then(enter, enter)
-    this.tail = ticket.then(released, released)
+    const ended = (): void => {
+      try {
+        this.holdEnded()
+      } catch {}
+      released()
+    }
+    this.tail = ticket.then(ended, ended)
     return ticket
   }
 

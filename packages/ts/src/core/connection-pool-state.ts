@@ -41,6 +41,25 @@ export function poolUnavailableError(
 }
 
 /**
+ * Returns a promise that rejects with the error that {@link poolUnavailableError} returns, for a caller that has to
+ * wait on the pool, or `null` while the pool is available.
+ *
+ * @param closed - Whether the pool is closed.
+ * @param suspendedFor - The replacement that has closed the readers and not reopened the pool yet, or `null`.
+ * @param reopenFailure - The error of the last failed reopen, or `null`.
+ * @returns The rejected promise, or `null`.
+ * @internal
+ */
+export function poolUnavailableRejection(
+  closed: boolean,
+  suspendedFor: FileReplacement | null,
+  reopenFailure: unknown,
+): Promise<never> | null {
+  const unavailable = poolUnavailableError(closed, suspendedFor, reopenFailure)
+  return unavailable === null ? null : Promise.reject(unavailable)
+}
+
+/**
  * Returns the error that stops a key change or a compaction when a read holds a reader past the drain timeout.
  *
  * @param drainTimeoutMs - The timeout that the read ran past.

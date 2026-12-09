@@ -190,7 +190,7 @@ Change one node at a time, so that the rest of the group keeps serving while tha
 
 ## Compact a node
 
-[`compact()`](core.md#compaction) replaces the database file as a key change does, so it fails with `REPLICATION_ACTIVE` while an engine runs. An engine that starts during a compaction fails with `COMPACTION_IN_PROGRESS`. Compact one node at a time, so that the rest of the group keeps serving, with the `startReplication` function from the section above:
+[`compact()`](core.md#compaction) replaces the database file as a key change does, so it fails with `REPLICATION_ACTIVE` while an engine runs. In the same way, an engine that starts during a compaction fails with `COMPACTION_IN_PROGRESS`. Compact one node at a time, so that the rest of the group goes on serving, with the `startReplication` function from the section above:
 
 ```ts
 await node.engine.stop()
@@ -336,6 +336,94 @@ A controller that takes the lease must not promote a replica over a primary whos
 Upgrade a group that runs 0.4 one node at a time, and restart each node in place under the same `nodeId`, waiting for it to return to the in-sync set before you move to the next one. Under a steady stream of `majority` writes, a 0.4 primary can keep only itself in the in-sync set, so when it stops the controller can find no replica to promote, and writes fail with `NO_SAFE_PRIMARY` until the primary starts again on the new release with its rows in place. Once every node runs the new release, raise the group's feature level to 2 with `raiseFeatureLevel` on the coordinator, and start no 0.4 node after that.
 
 [Backups in a replication group](backups.md#backups-in-a-replication-group) describes how each node uses the same coordinator to work out which node takes the group's backups.
+
+## Host many databases on one node
+
+When a machine serves many databases, such as one database for each tenant, each `ReplicationEngine` that you create registers a separate coordinator session and opens a separate gRPC listener. `ReplicationNode` gives the whole machine one session and one listener. Every database that you attach to it becomes a replication group, which shares that session and one stream to each other machine. Run this `shop-node-a.ts` on the first of three machines. On `shop-node-b` and `shop-node-c`, change the `nodeId`, the certificate, and the addresses, and set `role: 'replica'`:
+
+```ts
+import { createHash, timingSafeEqual } from 'node:crypto'
+import { readFileSync } from 'node:fs'
+import { type Migration, RequestDeniedError, Sirannon } from '@delali/sirannon-db'
+import { betterSqlite3 } from '@delali/sirannon-db/driver/better-sqlite3'
+import { ReplicationNode } from '@delali/sirannon-db/replication'
+import { createEtcdCoordinator } from '@delali/sirannon-db/replication/coordinator/etcd'
+import { createServer } from '@delali/sirannon-db/server'
+
+const nodeIds = ['shop-node-a', 'shop-node-b', 'shop-node-c']
+const tenants = ['tenant-lagos', 'tenant-osaka', 'tenant-lima']
+const migrations: Migration[] = [
+  { version: 1, name: 'create_orders', up: 'CREATE TABLE orders (id INTEGER PRIMARY KEY, total INTEGER NOT NULL)' },
+]
+
+const coordinator = createEtcdCoordinator({
+  hosts: ['https://etcd-1.internal:2379', 'https://etcd-2.internal:2379'],
+  keyPrefix: '/sirannon/shop',
+  credentials: {
+    rootCertificate: readFileSync('./certs/etcd-ca.crt'),
+    privateKey: readFileSync('./certs/shop-node.key'),
+    certChain: readFileSync('./certs/shop-node.crt'),
+  },
+})
+
+const sirannon = new Sirannon({ driver: betterSqlite3(), migrations })
+const node = new ReplicationNode({
+  nodeId: 'shop-node-a',
+  clusterId: 'shop-production',
+  coordinator,
+  transport: {
+    host: '0.0.0.0',
+    port: 4300,
+    tlsCert: './certs/shop-node-a.crt',
+    tlsKey: './certs/shop-node-a.key',
+    tlsCaCert: './certs/ca.crt',
+  },
+  endpoint: 'https://shop-node-a.internal',
+  replicationEndpoint: 'shop-node-a.internal:4300',
+})
+await node.start()
+
+for (const tenant of tenants) {
+  const db = await sirannon.open(tenant, `./data/${tenant}.db`, { replicated: true })
+  await node.attach(db, {
+    groupId: tenant,
+    role: 'primary',
+    votingDataBearingNodeIds: nodeIds,
+    writeForwarding: true,
+  })
+}
+
+const operatorToken = process.env.SHOP_OPERATOR_TOKEN
+if (!operatorToken) throw new Error('Set SHOP_OPERATOR_TOKEN')
+const expectedHeader = createHash('sha256').update(`Bearer ${operatorToken}`).digest()
+
+const server = createServer(sirannon, {
+  host: '0.0.0.0',
+  port: 9876,
+  replicationNode: node,
+  authenticate: ({ headers }) => {
+    const header = createHash('sha256').update(headers.authorization ?? '').digest()
+    if (!timingSafeEqual(header, expectedHeader)) {
+      throw new RequestDeniedError(401, 'UNAUTHORIZED', 'Invalid or missing operator token')
+    }
+    return { role: 'operator' }
+  },
+  authorizeClusterStatus: () => true,
+})
+await server.listen()
+```
+
+The server answers only a caller that sends the operator token in its `Authorization` header, and `authorizeClusterStatus` lets that caller read `GET /db/{id}/cluster`, which lists the address of every node. `endpoint` is the address that clients use to reach this server, such as a TLS proxy in front of port 9876.
+
+`node.attach(db, config)` takes `groupId`, `role`, `votingDataBearingNodeIds`, `maxReplicaLagMs`, and the settings of `ReplicationConfig` apart from `nodeId`, `coordinator`, `topology`, `transport`, `transportConfig`, and `maxConcurrentSyncs`, which come from the node. It returns the group's engine, and `node.database(id)` returns the same engine later, so send each write through it, as in `node.database('tenant-lagos')?.execute(sql, params)`. A node creates every new group at feature level 4, at which each node watches every table that the group creates, including the tables of a migration. With `replicated: true`, Sirannon applies the registry's migrations only on the group's primary, once in each primary term, while the replicas receive the result through replication.
+
+A new group starts only once one copy requests `role: 'primary'`, which is why only `shop-node-a` requests it. After that, the controller gives each group a preferred voter, which a hash of the group ID selects. While the primary is fit and every voter is eligible, the controller moves primary duty to that voter, so the primaries of the groups spread across the machines. The controller acts only on a group with at least three voters, so a group with fewer voters gets no placement, no failover, and no move off a draining machine. `attach` refuses a read-only database, and a group ID or a database ID that is in use on the node, with `TOPOLOGY_ERROR`. A group's `maxChangeBytes` can be at most the node's, which is 64 MiB by default. The node runs at most `maxConcurrentSyncs` first copies and `maxConcurrentBackups` backup copies at once across all of its groups, and both default to 2.
+
+With `replicationNode` set, the server takes each database's execution target and cluster status from its group, unless you set `resolveExecutionTarget` or `getClusterStatus`, and it adds `node.status()` to `GET /health/ready`. That status contains the state of the coordinator connection, the state of the controller, and the number of groups in each health state. The readiness status is `unavailable` while the node has no coordinator session or the active controller runs a release without shared sessions, and otherwise it is the least healthy state among the node's groups.
+
+To take a machine out of service, call `node.setDraining(true)`, after which the controller moves primary duty off that machine and promotes no voter on it. `setDraining` returns once the coordinator records the drain, before the controller moves any primary, so wait until `node.database(id)?.status().health.canWrite` is `false` for every database on the machine before you stop it. Call `node.setDraining(false)` once the machine is back. `node.detach(groupId)` stops one group, while `node.stop()` stops every group and then releases the session and the listener. To shut a machine down, close the server, call `node.stop()` and `sirannon.shutdown()`, and then call `coordinator.close()`, because `node.stop()` leaves the etcd client open.
+
+To move a group from separate engines onto shared nodes, stop that group's engine on every member and start a `ReplicationNode` for the destination cluster on each of them. Then call `node.moveGroup(sourceClusterId, groupId)` on one node, which moves the group's primary, term, durability point, members, and in-sync set in one coordinator write. `moveGroup` returns `false` and moves nothing when a member has no live session in the destination cluster or has one left in the source cluster, or when the destination holds a group with that ID. Attach the database on every node only after `moveGroup` returns `true`, because an attach with `role: 'primary'` before the move creates a new, empty group in the destination cluster, after which the move fails. The primary proves its restart before it accepts a write in the destination cluster.
 
 ## Conflict resolution
 

@@ -124,7 +124,11 @@ export async function createDatabaseRuntime(
   }
   let opening = true
   let pool: ConnectionPool
-  const writerLock = new WriterLock(driver.createWriterContext?.(), () => pool.writerReady())
+  const writerLock = new WriterLock(
+    driver.createWriterContext?.(),
+    () => pool.writerReady(),
+    () => pool.recordHoldEnded(),
+  )
   const backups = new DatabaseBackupController(
     op => writerLock.run(op),
     () => pool.acquireWriter(),

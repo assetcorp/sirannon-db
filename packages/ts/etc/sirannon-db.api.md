@@ -557,6 +557,7 @@ export class ConnectionPool {
     leaseReader(): SQLiteConnection;
     get readerCount(): number;
     readerReady(): Promise<void> | null;
+    readonly recordHoldEnded: () => void;
     releaseReader(): void;
     reopen(): Promise<void>;
     get suspended(): boolean;

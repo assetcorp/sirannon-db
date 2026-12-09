@@ -38,17 +38,17 @@ On a database opened with the `backups` option, `checkpoint()` takes a turn of t
 
 ## Compaction
 
-`compact()` shrinks the database file to the pages that hold data, while the database stays open for reads and writes:
+`compact()` shrinks the database file to the pages that hold data, while your application goes on reading and writing:
 
 ```ts
 const { bytesBefore, bytesAfter } = await db.compact()
 ```
 
-Sirannon copies the database to a new file under its current key, with the same steps that [`changeEncryption`](encryption.md#encrypt-change-the-key-of-or-decrypt-a-database-that-is-open) takes, and then replaces the original file. Writes wait only while Sirannon applies the last of the writes that committed during the copy, although the compaction needs enough free disk space for a second copy of the database. Every row keeps its rowid in the new file. When the database captures backups, the next capture starts a new chain with a full copy.
+Sirannon copies the database to a new file under its current key, with the same steps that [`changeEncryption`](encryption.md#encrypt-change-the-key-of-or-decrypt-a-database-that-is-open) takes, and then replaces the original file. It holds writes only while it applies the last of the writes that committed during the copy. Because Sirannon writes a second copy of the database before it removes the original, keep enough free disk space for that copy. Each row has the same rowid in the new file as in the original. When you back the database up with a backup cycle, Sirannon begins a new chain with a full copy at the next capture.
 
-When change data capture watches a table without a primary key, the change log identifies that table's rows by their SQLite rowid. SQLite's `VACUUM` can give those rows new rowids, so Sirannon refuses a `VACUUM` without `INTO` with `FORBIDDEN_SQL` while it watches such a table. Call `compact()` in its place.
+When Sirannon watches a table without a primary key, the change log records each change to that table under the row's SQLite rowid. Because SQLite's `VACUUM` can give those rows new rowids, Sirannon refuses a `VACUUM` without `INTO` with `FORBIDDEN_SQL` while it watches such a table, so call `compact()` in its place.
 
-Compaction needs a database file on disk and a driver that can replace that file, which the better-sqlite3 and Expo drivers can do. On node:sqlite, Bun, and wa-sqlite, and for an in-memory database or a `file:` URI path, `compact()` fails with `COMPACTION_UNSUPPORTED`. It also fails with one of these codes, and leaves the original file in place:
+Sirannon can compact a database file on disk that the better-sqlite3 or Expo driver opens. On node:sqlite, Bun, and wa-sqlite, and for an in-memory database or a `file:` URI path, `compact()` fails with `COMPACTION_UNSUPPORTED`. It also fails with one of these codes, and leaves the original file in place:
 
 | Code | When |
 | --- | --- |

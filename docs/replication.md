@@ -190,7 +190,7 @@ Change one node at a time, so that the rest of the group keeps serving while tha
 
 ## Compact a node
 
-[`compact()`](core.md#compaction) replaces the database file as a key change does, so it fails with `REPLICATION_ACTIVE` while an engine runs. An engine that starts during a compaction fails with `COMPACTION_IN_PROGRESS`. Compact one node at a time, so that the rest of the group keeps serving, with the `startReplication` function from the section above:
+[`compact()`](core.md#compaction) replaces the database file as a key change does, so it fails with `REPLICATION_ACTIVE` while an engine runs. In the same way, an engine that starts during a compaction fails with `COMPACTION_IN_PROGRESS`. Compact one node at a time, so that the rest of the group goes on serving, with the `startReplication` function from the section above:
 
 ```ts
 await node.engine.stop()

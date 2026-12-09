@@ -5,21 +5,21 @@ import type { LoadedExtensions } from './loaded-extensions.js'
 
 /**
  * A part of the database that keeps a connection to the file open between calls, and closes and reopens it when a
- * key change replaces the file.
+ * key change or a compaction replaces the file.
  *
  * @internal
  */
 export interface FileConnectionHolder {
   /** Closes the held connection and stops the work that uses it. */
   release(): Promise<void>
-  /** Opens a new connection to the file that the key change left in place, and resumes the work that uses it. */
+  /** Opens a new connection to the file that the replacement left in place, and resumes the work that uses it. */
   reopen(): Promise<void>
 }
 
 /**
  * Opens every connection to a database file beyond the pool, under the database's current key and with its loaded
- * extensions, and tracks each one, so that a key change can close all of them before it replaces the file and open
- * them again afterwards.
+ * extensions, and tracks each one, so that a key change or a compaction can close all of them before it replaces the
+ * file and open them again afterwards.
  *
  * @internal
  */

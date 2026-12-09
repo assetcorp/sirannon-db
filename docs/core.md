@@ -36,6 +36,28 @@ On a database opened with the `backups` option, `checkpoint()` takes a turn of t
 
 `query` and `execute` refuse `PRAGMA wal_checkpoint` with `FORBIDDEN_SQL`. A checkpoint on a reader connection can return a backup copy to its first page, and on a database with backups, a checkpoint outside the cycle can discard log frames that no backup holds yet.
 
+## Compaction
+
+`compact()` shrinks the database file to the pages that hold data, while the database stays open for reads and writes:
+
+```ts
+const { bytesBefore, bytesAfter } = await db.compact()
+```
+
+Sirannon copies the database to a new file under its current key, with the same steps that [`changeEncryption`](encryption.md#encrypt-change-the-key-of-or-decrypt-a-database-that-is-open) takes, and then replaces the original file. Writes wait only while Sirannon applies the last of the writes that committed during the copy, although the compaction needs enough free disk space for a second copy of the database. Every row keeps its rowid in the new file. When the database captures backups, the next capture starts a new chain with a full copy.
+
+When change data capture watches a table without a primary key, the change log identifies that table's rows by their SQLite rowid. SQLite's `VACUUM` can give those rows new rowids, so Sirannon refuses a `VACUUM` without `INTO` with `FORBIDDEN_SQL` while it watches such a table. Call `compact()` in its place.
+
+Compaction needs a database file on disk and a driver that can replace that file, which the better-sqlite3 and Expo drivers can do. On node:sqlite, Bun, and wa-sqlite, and for an in-memory database or a `file:` URI path, `compact()` fails with `COMPACTION_UNSUPPORTED`. It also fails with one of these codes, and leaves the original file in place:
+
+| Code | When |
+| --- | --- |
+| `COMPACTION_IN_PROGRESS` | Another compaction on the same database has not finished |
+| `ENCRYPTION_CHANGE_IN_PROGRESS` | A key change on the same database has not finished |
+| `COMPACTION_ABORTED` | The schema changes during the copy, or a write arrives that the compaction cannot apply exactly; Sirannon deletes the new file |
+| `READ_ONLY` | You opened the database read-only |
+| `REPLICATION_ACTIVE` | A replication engine writes to the database; the [replication guide](replication.md#compact-a-node) shows how to compact a node |
+
 ## Column details and capped reads
 
 `queryWithColumns` returns the details of every result column, together with each row as an array of values in column order. A row from `query` is an object keyed by column name, which loses a value or its place in two cases: when a join selects both `a.id` and `b.id`, the second value replaces the first, and JavaScript moves a column named `"1"` ahead of the others. Because an array keeps one slot for each column, `queryWithColumns` returns every value in the order that the statement selects it. Sirannon runs the read on the same connections as `query`, with the same hooks, metrics, row counts, read concern, and integer handling, and it refuses every statement that `query` refuses:

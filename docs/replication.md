@@ -188,6 +188,20 @@ node = await startReplication(loadNewKey)
 
 Change one node at a time, so that the rest of the group keeps serving while that node is stopped. An encrypted node sends no batch and no snapshot to a plaintext peer, so encrypt the replicas first, then fail over to one of them, and encrypt the former primary last.
 
+## Compact a node
+
+[`compact()`](core.md#compaction) replaces the database file as a key change does, so it fails with `REPLICATION_ACTIVE` while an engine runs. An engine that starts during a compaction fails with `COMPACTION_IN_PROGRESS`. Compact one node at a time, so that the rest of the group keeps serving, with the `startReplication` function from the section above:
+
+```ts
+await node.engine.stop()
+await node.writerConn.close()
+
+await db.compact()
+node = await startReplication(loadKey)
+```
+
+Compact the replicas first, then fail over to one of them, and compact the former primary last.
+
 ## Write concerns
 
 To request a majority acknowledgement in `primary.ts`, follow the [write concern example](replicated-writes.md#write-concerns).

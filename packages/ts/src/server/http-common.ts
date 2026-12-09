@@ -185,10 +185,12 @@ export function httpStatusForError(err: SirannonError): number {
     case 'BACKUP_CHAIN_BROKEN':
     case 'REPLICATION_ACTIVE':
     case 'ENCRYPTION_CHANGE_IN_PROGRESS':
+    case 'COMPACTION_IN_PROGRESS':
     case 'ENCRYPTION_REQUIRED':
       return 409
     case 'BACKUP_UNSUPPORTED':
     case 'ENCRYPTION_UNSUPPORTED':
+    case 'COMPACTION_UNSUPPORTED':
     case 'COLUMN_DETAILS_UNSUPPORTED':
     case 'EXECUTION_TIMEOUT_UNSUPPORTED':
       return 501

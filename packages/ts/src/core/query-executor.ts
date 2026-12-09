@@ -11,9 +11,10 @@ import {
 import type { BatchSummary, SQLiteConnection, SQLiteStatement } from './driver/types.js'
 import { QueryError, SirannonError } from './errors.js'
 import { ExecutionDeadline, timeLimitedBatches, timeLimitedStatement } from './execution-deadline.js'
-import { guardedStatement, trustedStatement } from './prepared-statements.js'
+import { trustedStatement } from './prepared-statements.js'
 import { assertSqlAllowed } from './sql-guard.js'
 import type { BulkLoadResult, ExecuteResult, Params } from './types.js'
+import { checkedStatement, refuseRowidChangingVacuum } from './vacuum-refusal.js'
 
 export function bindParams(params?: Params): unknown[] {
   if (params === undefined) return []
@@ -77,7 +78,7 @@ export async function query<T = Record<string, unknown>>(
   timeLimitMs?: number,
 ): Promise<T[]> {
   try {
-    const handle = preparedStatement(guardedStatement(conn, sql), timeLimitMs)
+    const handle = preparedStatement(checkedStatement(conn, sql), timeLimitMs)
     const stmt = handle instanceof Promise ? await handle : handle
     return await stmt.all<T>(...bindParams(params))
   } catch (err) {
@@ -107,7 +108,7 @@ export async function queryMetered<T = Record<string, unknown>>(
   timeLimitMs?: number,
 ): Promise<Metered<T[]>> {
   try {
-    return await allMetered<T>(await preparedStatement(guardedStatement(conn, sql), timeLimitMs), bindParams(params))
+    return await allMetered<T>(await preparedStatement(checkedStatement(conn, sql), timeLimitMs), bindParams(params))
   } catch (err) {
     throw asQueryError(err, sql)
   } finally {
@@ -135,7 +136,7 @@ export async function queryForWire(
   timeLimitMs?: number,
 ): Promise<Metered<unknown[]>> {
   try {
-    const stmt = await preparedStatement(guardedStatement(conn, sql), timeLimitMs)
+    const stmt = await preparedStatement(checkedStatement(conn, sql), timeLimitMs)
     const bound = bindParams(params)
     const counted = stmt.allRaw ? stmt.allRawCounted : stmt.allCounted
     if (counted) {
@@ -172,7 +173,7 @@ export async function queryRowsForWire(
   timeLimitMs?: number,
 ): Promise<unknown[]> {
   try {
-    const handle = preparedStatement(guardedStatement(conn, sql), timeLimitMs)
+    const handle = preparedStatement(checkedStatement(conn, sql), timeLimitMs)
     const stmt = handle instanceof Promise ? await handle : handle
     const bound = bindParams(params)
     const rows = (stmt.allRaw ? await stmt.allRaw(...bound) : await stmt.all(...bound)) as unknown[]
@@ -204,7 +205,7 @@ export async function queryOne<T = Record<string, unknown>>(
   timeLimitMs?: number,
 ): Promise<T | undefined> {
   try {
-    const handle = preparedStatement(guardedStatement(conn, sql), timeLimitMs)
+    const handle = preparedStatement(checkedStatement(conn, sql), timeLimitMs)
     const stmt = handle instanceof Promise ? await handle : handle
     return await stmt.get<T>(...bindParams(params))
   } catch (err) {
@@ -234,7 +235,7 @@ export async function queryOneMetered<T = Record<string, unknown>>(
   timeLimitMs?: number,
 ): Promise<Metered<T | undefined>> {
   try {
-    const stmt = await preparedStatement(guardedStatement(conn, sql), timeLimitMs)
+    const stmt = await preparedStatement(checkedStatement(conn, sql), timeLimitMs)
     const bound = bindParams(params)
     if (stmt.getCounted) return await stmt.getCounted<T>(...bound)
     return { value: await stmt.get<T>(...bound) }
@@ -266,7 +267,7 @@ export async function execute(
   timeLimitMs?: number,
 ): Promise<ExecuteResult> {
   try {
-    const handle = preparedStatement(trusted ? trustedStatement(conn, sql) : guardedStatement(conn, sql), timeLimitMs)
+    const handle = preparedStatement(trusted ? trustedStatement(conn, sql) : checkedStatement(conn, sql), timeLimitMs)
     const stmt = handle instanceof Promise ? await handle : handle
     const result = await stmt.run(...bindParams(params))
     return withRowCounts({ changes: result.changes, lastInsertRowId: result.lastInsertRowId }, rowCountsOf(result))
@@ -286,7 +287,7 @@ async function forEachBatchRow(
   let counts: RowCounts | undefined
   const deadline = timeLimitMs === undefined ? undefined : new ExecutionDeadline(timeLimitMs)
   try {
-    const stmt = await guardedStatement(conn, sql)
+    const stmt = await checkedStatement(conn, sql)
     for (const params of paramsBatch) {
       const target = deadline === undefined ? stmt : timeLimitedStatement(stmt, deadline.remainingMs())
       const result = check
@@ -320,6 +321,7 @@ export async function executeBatch(
 ): Promise<ExecuteResult[]> {
   if (conn.runBatch && !check) {
     assertSqlAllowed(sql)
+    await refuseRowidChangingVacuum(conn, sql)
     try {
       const bound = paramsBatch.map(bindParams)
       if (timeLimitMs === undefined) return await conn.runBatch(sql, bound)
@@ -360,6 +362,7 @@ export async function executeBatchSummary(
 ): Promise<BulkLoadResult & Partial<RowCounts>> {
   if (conn.runBatchSummary) {
     assertSqlAllowed(sql)
+    await refuseRowidChangingVacuum(conn, sql)
     try {
       const bound = paramsBatch.map(bindParams)
       if (timeLimitMs === undefined) return await conn.runBatchSummary(sql, bound)

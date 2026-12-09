@@ -225,6 +225,12 @@ export interface SQLiteConnection {
    * any of it when a change does not match the rows that it expects.
    */
   applyCapturedChanges?(changes: Uint8Array): Promise<void>
+  /**
+   * Lets this connection write SQLite's schema table and the shadow tables of virtual tables, which SQLite's
+   * defensive mode refuses. Sirannon calls it only on a connection that writes the new file of a compaction or a key
+   * change, which writes those tables as SQLite's `VACUUM` does.
+   */
+  permitSchemaWrites?(): Promise<void>
 }
 
 /**

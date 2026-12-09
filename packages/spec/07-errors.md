@@ -34,7 +34,7 @@ An implementation provides a base error type carrying a `code` string. When an e
 | `QUERY_ERROR` | SQLite failed to prepare or execute a statement. |
 | `INVALID_READ_LIMIT` | A caller passed `queryWithColumns` a `maxRows` or `maxBytes` other than an integer from 0 to 2^53 - 1. |
 | `COLUMN_DETAILS_UNSUPPORTED` | A caller called `queryWithColumns` on a driver that reports no column details, or set a limit on a driver that steps through rows only by column name, for a result whose column names repeat. |
-| `FORBIDDEN_SQL` | A statement reached a reserved `_sirannon` table, modified the `sqlite_` catalogue, used `ATTACH`, `DETACH`, or `VACUUM INTO`, named the `writable_schema`, `temp_store_directory`, `data_store_directory`, or `wal_checkpoint` pragma, opened, ended, or marked a transaction with `BEGIN`, `COMMIT`, `END`, `ROLLBACK`, `SAVEPOINT`, or `RELEASE`, created or dropped a temporary table, view, index, or trigger, or assigned a pragma that `maxSizeBytes` or `connectionSettings` controls. |
+| `FORBIDDEN_SQL` | A statement reached a reserved `_sirannon` table, modified the `sqlite_` catalogue, used `ATTACH`, `DETACH`, or `VACUUM INTO`, used `VACUUM` without `INTO` while the change log recorded the rows of a watched table under the SQLite `rowid`, named the `writable_schema`, `temp_store_directory`, `data_store_directory`, or `wal_checkpoint` pragma, opened, ended, or marked a transaction with `BEGIN`, `COMMIT`, `END`, `ROLLBACK`, `SAVEPOINT`, or `RELEASE`, created or dropped a temporary table, view, index, or trigger, or assigned a pragma that `maxSizeBytes` or `connectionSettings` controls. |
 | `INVALID_EXECUTION_TIMEOUT` | A caller set `executionTimeoutMs` to a value other than an integer from 1 to 2,147,483,647. |
 | `EXECUTION_TIMEOUT` | A call ran past its `executionTimeoutMs`, so SQLite stopped its statement or the implementation refused its next statement or its commit, and the implementation rolled back the call's transaction. The outcome is definite: the call wrote nothing. |
 | `EXECUTION_TIMEOUT_UNSUPPORTED` | A caller set `executionTimeoutMs` on a driver that does not report `executionTimeouts`, a driver that reports it found at `open` that its engine cannot interrupt a statement, or a replica was asked to forward a write that sets `executionTimeoutMs`. |
@@ -52,6 +52,9 @@ An implementation provides a base error type carrying a `code` string. When an e
 | `BACKUP_CHAIN_BROKEN` | No full copy goes back as far as the moment asked for, the chain is missing a piece the restore needs, or no chain record states the name the caller asked to verify. |
 | `BACKUP_RESTORE_NOT_ACCEPTED` | The server was configured with `acceptBackupRestore` false, so it restores no database over the wire. |
 | `BACKUP_RESTORE_IN_PROGRESS` | A restore of that database is already under way and keeps its file to itself. |
+| `COMPACTION_UNSUPPORTED` | A compaction was started on an in-memory database, on a database opened by a URI path, or on a driver that cannot replace the database file. |
+| `COMPACTION_IN_PROGRESS` | A compaction, a key change, or a replication engine was started while a compaction ran. |
+| `COMPACTION_ABORTED` | A compaction stopped before it finished replacing the database file, such as on a schema change or on a write that it could not apply exactly. |
 | `CONNECTION_POOL_ERROR` | The pool is closed, exhausted, or misconfigured. |
 | `MAX_DATABASES` | Opening a database would exceed the configured cap. |
 | `EXTENSION_ERROR` | A native SQLite extension could not be loaded. |
@@ -111,7 +114,7 @@ A runtime whose writer isolation differs may raise further internal codes for th
 | `DATABASE_NOT_ENCRYPTED` | A key was given for a plaintext file. |
 | `ENCRYPTED_PAGE_CORRUPT` | A page after the first failed its authentication check. |
 | `ENCRYPTION_REQUIRED` | A plaintext peer asked an encrypted node for batches or a snapshot. |
-| `ENCRYPTION_CHANGE_IN_PROGRESS` | A key change or a replication engine was started while a key change ran. |
+| `ENCRYPTION_CHANGE_IN_PROGRESS` | A key change, a compaction, or a replication engine was started while a key change ran. |
 | `ENCRYPTION_CHANGE_ABORTED` | A key change met a schema change or a write it could not apply exactly, and left the database as it was. |
 
 ---
@@ -136,7 +139,7 @@ A runtime whose writer isolation differs may raise further internal codes for th
 | `NODE_DRAINING` | The node is in maintenance drain mode. |
 | `PROTOCOL_VERSION_MISMATCH` | Node compatibility metadata is incompatible with the cluster. |
 | `UNSAFE_RECOVERY_REQUIRED` | Automatic recovery needs explicit operator action. |
-| `REPLICATION_ACTIVE` | A key change or a restore was started on a database that a running replication engine writes to. |
+| `REPLICATION_ACTIVE` | A key change, a compaction, or a restore was started on a database that a running replication engine writes to. |
 
 ---
 

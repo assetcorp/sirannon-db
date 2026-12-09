@@ -25,7 +25,8 @@ const SLOW_COUNT_SQL =
 const SLOW_STAMP_SQL = `UPDATE ledger SET entry = entry || (${SLOW_COUNT_SQL}) WHERE id = ?`
 const MEDIUM_COUNT_SQL =
   'SELECT count(*) AS n FROM (WITH RECURSIVE c(n) AS (SELECT 1 UNION ALL SELECT n + 1 FROM c LIMIT 1500000) SELECT n FROM c)'
-const FAST_CALL_LIMIT_MS = 40
+const FAST_CALL_LIMIT_MS = 250
+const STALE_INTERRUPT_WATCH_MS = FAST_CALL_LIMIT_MS * 2
 const EXPIRED_TIMER_ROUNDS = 6
 const INSERT_SQL = 'INSERT INTO ledger (entry) VALUES (?)'
 
@@ -56,6 +57,12 @@ function fileChangeCount(path: string): number {
 
 function seededEntries(): string[] {
   return Array.from({ length: SEEDED_ENTRIES }, (_, at) => `seed-${at}`)
+}
+
+async function callUntil(endMs: number, call: () => Promise<unknown>): Promise<void> {
+  do {
+    await call()
+  } while (performance.now() < endMs)
 }
 
 async function timed<T>(call: () => Promise<T>): Promise<{ error: unknown; elapsedMs: number }> {
@@ -228,16 +235,14 @@ describe.skipIf(binding === null && !SIRANNON_SQLITE_REQUIRED)(
     it('never interrupts a later call after a limited call returns in time', async () => {
       const { db, path } = await openLedger()
       for (let round = 0; round < EXPIRED_TIMER_ROUNDS; round++) {
+        const readLimitedAt = performance.now()
         await db.query('SELECT 1 AS one', [], { executionTimeoutMs: FAST_CALL_LIMIT_MS })
-        const read = await timed(() => db.query<{ n: number }>(MEDIUM_COUNT_SQL))
-        expect(read.error).toBeUndefined()
-        expect(read.elapsedMs).toBeGreaterThan(FAST_CALL_LIMIT_MS)
+        await callUntil(readLimitedAt + STALE_INTERRUPT_WATCH_MS, () => db.query(MEDIUM_COUNT_SQL))
+        const writeLimitedAt = performance.now()
         await db.execute(INSERT_SQL, [`fast-${round}`], { executionTimeoutMs: FAST_CALL_LIMIT_MS })
-        const write = await timed(() =>
+        await callUntil(writeLimitedAt + STALE_INTERRUPT_WATCH_MS, () =>
           db.execute(`UPDATE ledger SET entry = entry WHERE id = (${MEDIUM_COUNT_SQL}) % 7`),
         )
-        expect(write.error).toBeUndefined()
-        expect(write.elapsedMs).toBeGreaterThan(FAST_CALL_LIMIT_MS)
       }
       expect(fileLedger(path)).toHaveLength(SEEDED_ENTRIES + EXPIRED_TIMER_ROUNDS)
     }, 60_000)

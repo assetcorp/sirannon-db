@@ -19,8 +19,9 @@ import { PruneBoundaries, type PruneBoundarySource, seqBoundFor } from './prune-
 import { StatementCache } from './statement-cache.js'
 import { triggerMixedByWatchChange } from './trigger-guards.js'
 import { dropCdcTriggers, installCdcTriggers } from './trigger-sql.js'
-import type { ChangeTrackerOptions, WatchedTableInfo } from './types.js'
+import type { ChangeTrackerOptions } from './types.js'
 import { watchTableInTransaction } from './watch-table.js'
+import { WatchedSet } from './watched-set.js'
 
 /** How long the change log keeps a change when the tracker's options set no retention, which is one hour. @internal */
 export const DEFAULT_CHANGE_LOG_RETENTION_MS = 3_600_000
@@ -34,15 +35,13 @@ const DEFAULT_POLL_BATCH_SIZE = 1000
  * @public
  */
 export class ChangeTracker {
-  private readonly watched = new Map<string, WatchedTableInfo>()
-  private readonly watchedByFoldedName = new Map<string, string>()
+  private readonly watched = new WatchedSet()
   private lastSeq = 0n
   private readonly retentionMs: number
   private readonly changesTable: string
   private readonly pollBatchSize: number
   private changesTableReady = false
   private changesTableEnsured = false
-  private watchedTablesCache: ReadonlySet<string> | null = null
   private readonly stmtCache = new StatementCache()
   private readonly pruneBoundaries = new PruneBoundaries()
   private lastPollAtTxBoundary = true
@@ -73,7 +72,7 @@ export class ChangeTracker {
   private async watchNow(conn: SQLiteConnection, requested: string): Promise<void> {
     await this.ensureChangesTable(conn)
     const { table, shape } = await conn.transaction(tx => watchTableInTransaction(tx, this.changesTable, requested))
-    this.markWatched(table, shape)
+    this.watched.add(table, shape)
   }
 
   /**
@@ -88,10 +87,10 @@ export class ChangeTracker {
     await ensureReplacedRowsTable(conn)
     const { table, shape } = await watchTableInTransaction(conn, this.changesTable, requested)
     const previous = this.watched.get(table)
-    this.markWatched(table, shape)
+    this.watched.add(table, shape)
     return () => {
-      if (previous) this.markWatched(table, previous.shape)
-      else this.markUnwatched(table)
+      if (previous) this.watched.add(table, previous.shape)
+      else this.watched.remove(table)
     }
   }
 
@@ -122,7 +121,7 @@ export class ChangeTracker {
     if (watched === undefined) return
     await dropCdcTriggers(conn, watched)
     await deleteReplacedRowsOfTable(conn, watched)
-    this.markUnwatched(watched)
+    this.watched.remove(watched)
   }
 
   /**
@@ -146,12 +145,31 @@ export class ChangeTracker {
     assertCaptureIdentifier(stored, 'table name')
     const shape = await this.readShape(conn, stored)
     await installCdcTriggers(conn, this.changesTable, stored, shape)
-    this.markUnwatched(watched)
-    this.markWatched(stored, shape)
+    this.watched.remove(watched)
+    this.watched.add(stored, shape)
     return () => {
-      this.markUnwatched(stored)
-      this.markWatched(watched, previous.shape)
+      this.watched.remove(stored)
+      this.watched.add(watched, previous.shape)
     }
+  }
+
+  /**
+   * Stops watching a table inside the transaction that dropped it, so that a table that a later statement creates or
+   * renames under the same name keeps its change capture after the commit. SQLite drops the table's triggers with it.
+   *
+   * @param conn - The writer connection, inside the transaction that dropped the table.
+   * @param table - The dropped table's name, in any letter case.
+   * @returns The call that restores the tracker's record of the table, which the caller makes when the transaction
+   * rolls back, or `null` when the tracker watched no table of that name.
+   * @internal
+   */
+  async forgetDroppedTable(conn: SQLiteConnection, table: string): Promise<(() => void) | null> {
+    const watched = this.watchedTableNamed(table)
+    const previous = watched === undefined ? undefined : this.watched.get(watched)
+    if (watched === undefined || previous === undefined) return null
+    await deleteReplacedRowsOfTable(conn, watched)
+    this.watched.remove(watched)
+    return () => this.watched.add(watched, previous.shape)
   }
 
   /**
@@ -162,7 +180,7 @@ export class ChangeTracker {
    * @internal
    */
   watchedTableNamed(table: string): string | undefined {
-    return this.watched.has(table) ? table : this.watchedByFoldedName.get(table.toLowerCase())
+    return this.watched.named(table)
   }
 
   /**
@@ -179,7 +197,7 @@ export class ChangeTracker {
   async adoptTable(conn: SQLiteConnection, table: string): Promise<CaptureShape> {
     assertCaptureIdentifier(table, 'table name')
     const shape = await this.readShape(conn, table)
-    if (shape.columns.length > 0) this.markWatched(table, shape)
+    if (shape.columns.length > 0) this.watched.add(table, shape)
     return shape
   }
 
@@ -201,7 +219,7 @@ export class ChangeTracker {
    * @internal
    */
   async refreshAllTriggersUsingConnection(conn: SQLiteConnection, rebuilt?: ReadonlySet<string>): Promise<void> {
-    for (const table of Array.from(this.watched.keys())) {
+    for (const table of Array.from(this.watched.names)) {
       const existing = this.watched.get(table)
       if (!existing) continue
 
@@ -211,7 +229,7 @@ export class ChangeTracker {
 
       await dropCdcTriggers(conn, table)
       await installCdcTriggers(conn, this.changesTable, table, shape)
-      this.watched.set(table, { table, shape })
+      this.watched.add(table, shape)
     }
   }
 
@@ -237,7 +255,7 @@ export class ChangeTracker {
       }
       await dropCdcTriggers(conn, table)
       await deleteReplacedRowsOfTable(conn, table)
-      this.markUnwatched(table)
+      this.watched.remove(table)
     }
   }
 
@@ -346,8 +364,7 @@ export class ChangeTracker {
 
   /** @internal */
   get watchedTables(): ReadonlySet<string> {
-    this.watchedTablesCache ??= new Set(this.watched.keys())
-    return this.watchedTablesCache
+    return this.watched.names
   }
 
   private computeSeqBound(): bigint {
@@ -375,17 +392,5 @@ export class ChangeTracker {
       assertCaptureIdentifier(col, `column name in table '${table}'`)
     }
     return shape
-  }
-
-  private markWatched(table: string, shape: CaptureShape): void {
-    this.watched.set(table, { table, shape })
-    this.watchedByFoldedName.set(table.toLowerCase(), table)
-    this.watchedTablesCache = null
-  }
-
-  private markUnwatched(table: string): void {
-    this.watched.delete(table)
-    this.watchedByFoldedName.delete(table.toLowerCase())
-    this.watchedTablesCache = null
   }
 }

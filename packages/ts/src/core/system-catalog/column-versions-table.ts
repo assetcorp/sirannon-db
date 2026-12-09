@@ -191,3 +191,17 @@ export async function deleteColumnVersionsOfColumn(
   )
   await stmt.run(table, column)
 }
+
+/**
+ * Deletes every column version of one table, after `DROP TABLE`, so that a later table of the same name, whether
+ * created or renamed into place, starts without versions.
+ *
+ * @param conn - The writer connection, inside the transaction that drops the table.
+ * @param table - The stored name of the dropped table.
+ * @returns A promise that settles once SQLite has deleted the rows.
+ * @internal
+ */
+export async function deleteColumnVersionsOfTable(conn: SQLiteConnection, table: string): Promise<void> {
+  const stmt = await trustedStatement(conn, `DELETE FROM ${COLUMN_VERSIONS_TABLE} WHERE table_name = ?`)
+  await stmt.run(table)
+}

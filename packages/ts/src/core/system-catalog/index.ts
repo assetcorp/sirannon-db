@@ -42,6 +42,7 @@ export {
   deleteColumnVersions,
   deleteColumnVersionsAfterHlc,
   deleteColumnVersionsOfColumn,
+  deleteColumnVersionsOfTable,
   ensureColumnVersionsTable,
   prepareDeleteRowColumnVersions,
   prepareDeleteRowColumnVersionsUpToHlc,

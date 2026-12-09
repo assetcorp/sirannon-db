@@ -411,6 +411,8 @@ export class ChangeTracker {
     // @internal
     followRename(conn: SQLiteConnection, from: string, to: string): Promise<(() => void) | null>;
     // @internal
+    forgetDroppedTable(conn: SQLiteConnection, table: string): Promise<(() => void) | null>;
+    // @internal
     getMinSeq(conn: SQLiteConnection): Promise<bigint | null>;
     // @internal
     onPruneBoundaryChange(listener: () => void): () => void;

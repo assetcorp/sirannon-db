@@ -5,6 +5,7 @@ import type { SQLiteConnection } from '../driver/types.js'
 import { CDC_TRIGGER_PREFIX, COLUMN_VERSIONS_TABLE } from '../internal-tables.js'
 import {
   deleteColumnVersionsOfColumn,
+  deleteColumnVersionsOfTable,
   selectCapturedTableNames,
   selectOrdinaryTableName,
   selectTableExists,
@@ -108,6 +109,7 @@ export async function runSchemaChange<T>(
   const { statement, change } = planned
   if (tracker !== null && CAPTURE_SHAPE_KINDS.has(change.kind)) await adoptCapturedTables(conn, tracker)
   const renamedFrom = change.kind === 'rename-table' ? await selectOrdinaryTableName(conn, change.table) : null
+  const droppedTable = change.kind === 'drop-table' ? await selectOrdinaryTableName(conn, change.table) : null
   const result =
     change.kind === 'drop-column'
       ? await executeAllowingColumnDrop(tracker, conn, statement, () => execute(statement))
@@ -116,12 +118,13 @@ export async function runSchemaChange<T>(
   const versioned = await selectTableExists(conn, COLUMN_VERSIONS_TABLE)
   if (change.kind === 'create-table' && watchCreated && tracker) {
     effects.undo.push(await tracker.watchCreatedTable(conn, change.table))
-    for (let i = effects.droppedTables.length - 1; i >= 0; i--) {
-      if (effects.droppedTables[i].toLowerCase() === change.table.toLowerCase()) effects.droppedTables.splice(i, 1)
-    }
+    keepWatchedAfterCommit(effects, change.table)
   } else if (change.kind === 'rename-table') {
     const undo = await tracker?.followRename(conn, change.table, change.to)
-    if (undo) effects.undo.push(undo)
+    if (undo) {
+      effects.undo.push(undo)
+      keepWatchedAfterCommit(effects, change.to)
+    }
     const renamedTo = await selectOrdinaryTableName(conn, change.to)
     if (versioned && renamedFrom !== null && renamedTo !== null) {
       await updateColumnVersionsTableName(conn, renamedFrom, renamedTo)
@@ -134,9 +137,17 @@ export async function runSchemaChange<T>(
     if (table !== null) await deleteColumnVersionsOfColumn(conn, table, change.column)
   } else if (change.kind === 'drop-table') {
     effects.droppedTables.push(change.table)
+    if (versioned && droppedTable !== null) await deleteColumnVersionsOfTable(conn, droppedTable)
   }
   await tracker?.refreshAllTriggersUsingConnection(conn)
   return result
+}
+
+function keepWatchedAfterCommit(effects: SchemaChangeEffects, table: string): void {
+  const folded = table.toLowerCase()
+  for (let i = effects.droppedTables.length - 1; i >= 0; i--) {
+    if (effects.droppedTables[i].toLowerCase() === folded) effects.droppedTables.splice(i, 1)
+  }
 }
 
 async function adoptCapturedTables(conn: SQLiteConnection, tracker: ChangeTracker): Promise<void> {

@@ -1,3 +1,14 @@
+## 0.4.18 (2026-12-09)
+
+### 🩹 Fixes
+
+- **core:** count a write's end towards the writer's idle time ([707b77e5](https://github.com/assetcorp/sirannon-db/commit/707b77e5))
+- **replication:** recover a group whose voters all restart after a failover ([b7a9a074](https://github.com/assetcorp/sirannon-db/commit/b7a9a074))
+
+### ❤️ Thank You
+
+- assetcorp @assetcorp
+
 ## 0.4.17 (2026-12-09)
 
 ### 🚀 Features

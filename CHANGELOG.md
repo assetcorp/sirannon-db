@@ -1,3 +1,13 @@
+## 0.4.17 (2026-12-09)
+
+### 🚀 Features
+
+- **core:** compact a database while every row keeps its rowid ([fe23b77e](https://github.com/assetcorp/sirannon-db/commit/fe23b77e))
+
+### ❤️ Thank You
+
+- assetcorp @assetcorp
+
 ## 0.4.16 (2026-12-05)
 
 ### 🩹 Fixes

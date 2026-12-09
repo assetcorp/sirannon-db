@@ -1,3 +1,14 @@
+## 0.4.19 (2026-12-09)
+
+### 🩹 Fixes
+
+- **replication:** keep a table rebuilt through drop and rename replicating ([85802c8a](https://github.com/assetcorp/sirannon-db/commit/85802c8a))
+- **replication:** stop watching a dropped table inside the transaction that drops it ([6eae64c2](https://github.com/assetcorp/sirannon-db/commit/6eae64c2))
+
+### ❤️ Thank You
+
+- assetcorp @assetcorp
+
 ## 0.4.18 (2026-12-09)
 
 ### 🩹 Fixes

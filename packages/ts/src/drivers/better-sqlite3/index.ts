@@ -180,6 +180,10 @@ function createConnection(opened: OpenedDatabase): SQLiteConnection {
       return copyDatabaseWithBetterSqlite3(db, request)
     },
 
+    async permitSchemaWrites(): Promise<void> {
+      db.unsafeMode(true)
+    },
+
     async close(): Promise<void> {
       db.close()
     },

@@ -105,6 +105,7 @@ Database {
   loadExtension(extensionPath): async -> void
   encryptionStatus(): async -> EncryptionStatus
   changeEncryption(change: EncryptionChange): async -> EncryptionStatus
+  compact(): async -> CompactionResult
 
   onBeforeQuery(hook): DisposeFn
   onAfterQuery(hook): DisposeFn
@@ -149,6 +150,7 @@ QueryWithColumnsResult  { columns: List<ColumnDetail>, rows: List<List<any>>, tr
 - **watch**, **unwatch**, and **on** match the table name against the schema in any ASCII letter case, as SQLite does, and the triggers record each change under the name that the schema stores. `watch` must fail with `CDC_ERROR` when the name matches no ordinary table, so a view and a virtual table both fail. `watch` and `unwatch` must fail with `CDC_ERROR`, naming the trigger and its tables, when the call would leave a trigger writing to both watched and unwatched tables, or when the database holds a trigger whose body Sirannon cannot read (see [Triggers During Apply](03-replication.md#triggers-during-apply)).
 - **live** returns a query result that change events keep current; see [Live Queries](#live-queries).
 - **encryptionStatus** and **changeEncryption** report and change how the file is encrypted; see [Encryption](#encryption).
+- **compact** replaces the database file with a copy that leaves out the file's free pages; see [Compaction](#compaction).
 - While a replication engine is attached, `execute`, `executeBatch`, `executeTransaction`, `transaction`, `migrate`, and `rollback` must run through that engine, and the engine must run a write from outside a `transaction` callback only while the writer holds no open transaction. Inside the callback, a call through the database must join the callback's transaction, a failing statement that the callback catches must undo only its own writes and change-log entries, and a read must return the callback's uncommitted writes.
 - **query options** carry `writeConcern` and `readConcern`. The core layer passes them to hooks and, for a replication execution target, to the replication engine, which enforces their meaning (see [03-replication.md](03-replication.md)). Plain core execution does not otherwise act on them.
 - **executionTimeoutMs** in the options of `query`, `queryOne`, `queryWithColumns`, `execute`, `executeBatch`, `executeTransaction`, `transaction`, and `bulkLoad` limits how long the call executes; see [Execution Time Limits](#execution-time-limits).
@@ -182,7 +184,7 @@ Creation rules:
 
 A writer lock serialises write work on the writer connection, so grouped writes, transactions, migrations, and extension loads never overlap. A backup takes that lock to start its copy and releases it once the copy's first step completes, so writes made after that step run in the gaps between the steps that follow.
 
-Once `connectionIdleTimeout` passes with no read, the pool must wait for the reads under way to settle and then close every reader that a read opened, while the pool of a read-only database leaves its first reader open. Once the timeout passes with no read and no write, the pool closes the writer as well, but it must leave the writer open while the database has `backups` or a writer worker on a dedicated thread, an in-memory or URI path, an active replication engine, or a backup copy or key change under way. The writer lock must open a closed writer once before the next hold, however many callers ask for the writer at the same time. Subscriptions and device connections remain open while the pool holds no connection, since the pool opens a connection again on the next read, write, or change to the file. A setting that a `PRAGMA` statement changes on a connection lasts until the pool closes that connection.
+Once `connectionIdleTimeout` passes with no read, the pool must wait for the reads under way to settle and then close every reader that a read opened, while the pool of a read-only database leaves its first reader open. Once the timeout passes with no read and no write, the pool closes the writer as well, but it must leave the writer open while the database has `backups` or a writer worker on a dedicated thread, an in-memory or URI path, an active replication engine, or a backup copy, a key change, or a compaction under way. The writer lock must open a closed writer once before the next hold, however many callers ask for the writer at the same time. Subscriptions and device connections remain open while the pool holds no connection, since the pool opens a connection again on the next read, write, or change to the file. A setting that a `PRAGMA` statement changes on a connection lasts until the pool closes that connection.
 
 ---
 
@@ -274,6 +276,8 @@ Before binding, omitted parameters become an empty list, a list passes through, 
 ### Reserved Identifiers
 
 The query API must reject any statement that reaches Sirannon's internal tables. An identifier beginning with `_sirannon` is reserved, and a read or write against it must fail with `FORBIDDEN_SQL`, whether the statement spells it bare, quoted, or as a string that SQLite reads as a name. The `sqlite_` catalogue is readable, and a statement that modifies it must fail with the same code. The write verbs for the catalogue rule are `insert`, `update`, `delete`, `replace`, `create`, `alter`, `drop`, `vacuum`, and `reindex`. An `ATTACH` or `DETACH` statement and a `VACUUM` statement with an `INTO` clause must fail with that code too, as must a `PRAGMA` statement on `writable_schema`, `temp_store_directory`, `data_store_directory`, or `wal_checkpoint`, whether it spells the pragma's name bare, quoted, or as a string. The message for `wal_checkpoint` must point the caller to [`checkpoint`](#checkpoint), because a checkpoint on a reader connection can restart a backup copy from page one, and on a database with `backups` any checkpoint outside the cycle can empty the log before the cycle captures it. A statement whose first word is `BEGIN`, `COMMIT`, `END`, `ROLLBACK`, `SAVEPOINT`, or `RELEASE` must fail with `FORBIDDEN_SQL` as well, because a transaction that a caller opens on a pooled connection would take in the statements of every caller after it, and its message must point the caller to `transaction` and `executeTransaction`. A statement that creates or drops a temporary table, view, index, or trigger must fail with the same code, whether it writes `TEMP` or `TEMPORARY` or names the `temp` schema bare or quoted, because that object would outlast the statement on a connection that later callers share and could hide a table of the same name from them; its message must point the caller to a regular table inside `transaction`. The `END` that closes a `CREATE TRIGGER` body belongs to that statement, so the guard must accept it. The query API must apply each of these rules to the statement that follows an `EXPLAIN` or `EXPLAIN QUERY PLAN` prefix, and it must skip a leading byte-order mark before it reads the first word. Internal connections bypass this guard, so that change tracking, migrations, and replication continue to maintain the internal tables, although the SQL text of a migration must pass the transaction and temporary object rules (see [Execution](#execution)).
+
+The query API must fail a `VACUUM` statement that has no `INTO` clause with `FORBIDDEN_SQL` while the change log records the rows of a watched table under the SQLite `rowid` (see [Triggers](#triggers)), whether the database or a replication engine executes the statement. The message for that refusal must point the caller to [`compact`](#compaction).
 
 ---
 
@@ -1063,7 +1067,7 @@ EncryptionChangeStatus {
 }
 ```
 
-Core must call `key` each time it opens the database's connections, which covers the open itself, a restarted writer worker, and the reopen after a restore or a key change, and must drop the returned bytes once those connections are open. Core must send the bytes to a writer worker once, through the worker's message port. A key that is not exactly 32 bytes, including a string, must fail the open with `INVALID_ENCRYPTION_KEY`, and a `key` function that throws or rejects must fail it with `ENCRYPTION_KEY_UNAVAILABLE`, carrying that failure as its cause. A database whose driver reports `encryption` false must fail an open that sets `encryption` with `ENCRYPTION_UNSUPPORTED`.
+Core must call `key` each time it opens the database's connections, which covers the open itself, a restarted writer worker, and the reopen after a restore, a key change, or a compaction, and must drop the returned bytes once those connections are open. Core must send the bytes to a writer worker once, through the worker's message port. A key that is not exactly 32 bytes, including a string, must fail the open with `INVALID_ENCRYPTION_KEY`, and a `key` function that throws or rejects must fail it with `ENCRYPTION_KEY_UNAVAILABLE`, carrying that failure as its cause. A database whose driver reports `encryption` false must fail an open that sets `encryption` with `ENCRYPTION_UNSUPPORTED`.
 
 Every full copy, change piece, and streamed copy of an encrypted database must hold ciphertext under the database's key, and a restore must rebuild the file under the key that the database was opened with. Every chain record must store the `keyId` of the key its pieces hold ciphertext under, where the key carried one. A restore must open the assembled file with the current key and fail with `ENCRYPTION_KEY_REJECTED` when that key fails, stating the chain's `keyId` where the record carries one.
 
@@ -1082,6 +1086,29 @@ Once the new file is in place, the change has taken effect. A failure after that
 Once the new file exists, core must create a marker beside the database. The marker is a plaintext SQLite database in rollback-journal mode with `synchronous = FULL`, and it holds the new file's first 16 bytes and whether the replacement has begun. SQLite's Unix file layer syncs the directory when it first syncs a new rollback journal, so each write to the marker makes the earlier renames and deletes in that directory durable, and core needs no file sync from the driver. Core must delete the marker after the reopen.
 
 An open that finds a marker must decide what to do from which files exist, and must never open the database file, its log, or its shared-memory file outside SQLite, because on a POSIX system closing any descriptor on a file releases every lock that the process holds on that file. A key change must delete the marker before it deletes a new file that it no longer needs, so that while the marker holds a record, the new file is missing only after the rename has put it in place. The marker must set its `user_version` to the format number 1, which records that delete order. When the marker holds no complete record, when the database file and the new file both exist, or when the marker records that the replacement never began, the original stands. When the database file exists, the new file is missing, and a marker with format number 1 records that the replacement began, the new file replaced the original. When the database file is missing, the marker records that the replacement began, and the new file's first 16 bytes match the marker, the open must rename the new file into place. When the database file is missing in any other case, the open must fail with `DATABASE_OPEN_FAILED` and leave every file as it is. After any of these steps except the failure, the open must delete the marker and then any new file that the change left behind. When the key then fails, the open must fail with `ENCRYPTION_KEY_REJECTED`, stating whether the file needs the key from before the change or the key from after it. A marker with a format number below 1 can come from a key change that deleted the new file before the marker, so when such a marker records that the replacement began and the new file is missing, the error must state that the file needs either the key from before the change or the key from after it.
+
+---
+
+## Compaction
+
+```text
+CompactionResult {
+  bytesBefore: number
+  bytesAfter:  number
+}
+```
+
+`compact` replaces the database file with a copy that leaves out the file's free pages, and resolves once the replacement ends. `bytesBefore` is the database's page count multiplied by its page size when the copy starts, and `bytesAfter` is the same product for the new file after the replacement.
+
+A compaction must follow every rule of [Key Changes](#key-changes), with the database's current key as the target key, or with no key for a plaintext database, and these rules replace the key change's rules on its status, its errors, and its outcome:
+
+- `compact` must fail with `READ_ONLY` on a read-only database.
+- `compact` must fail with `REPLICATION_ACTIVE` before it touches any file while a running replication engine is registered with the database.
+- `compact` must fail with `COMPACTION_UNSUPPORTED` on an in-memory database, on a database opened by a URI path, and on a driver that cannot replace the database file.
+- `compact` must fail with `COMPACTION_IN_PROGRESS` while a compaction runs, and with `ENCRYPTION_CHANGE_IN_PROGRESS` while a key change runs.
+- `changeEncryption` must fail with `COMPACTION_IN_PROGRESS` while a compaction runs.
+- A compaction must fail with `COMPACTION_ABORTED` wherever a key change stops with `ENCRYPTION_CHANGE_ABORTED`.
+- `compact` must reject with a failure that follows the replacement, including a failure on the reopen, and must leave the new file in place.
 
 ---
 

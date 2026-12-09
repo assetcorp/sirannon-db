@@ -4,9 +4,9 @@ import { type Metered, rowCountsOf } from './driver/row-counts.js'
 import type { SQLiteConnection } from './driver/types.js'
 import { SirannonError } from './errors.js'
 import { timeLimitedStatement } from './execution-deadline.js'
-import { guardedStatement } from './prepared-statements.js'
 import { asQueryError, bindParams } from './query-executor.js'
 import type { Params, QueryWithColumnsOptions, QueryWithColumnsResult } from './types.js'
+import { checkedStatement } from './vacuum-refusal.js'
 
 const COLUMN_DETAILS_UNSUPPORTED_MESSAGE =
   "This database's driver reports no column details, because its columnDetails capability is false, so queryWithColumns cannot run on it. On node:sqlite the capability needs StatementSync.columns() and StatementSync.setReturnArrays(), which every Node.js release from 22.16.0 has"
@@ -71,7 +71,7 @@ export async function queryWithColumnsMetered(
   timeLimitMs?: number,
 ): Promise<Metered<QueryWithColumnsResult>> {
   try {
-    const handle = guardedStatement(conn, sql)
+    const handle = checkedStatement(conn, sql)
     const prepared = handle instanceof Promise ? await handle : handle
     if (!prepared.allWithColumns) {
       throw new SirannonError(COLUMN_DETAILS_UNSUPPORTED_MESSAGE, 'COLUMN_DETAILS_UNSUPPORTED')

@@ -514,6 +514,20 @@ export interface ColumnReadLimits {
 }
 
 // @public
+export class CompactionError extends SirannonError {
+    constructor(message: string, code: CompactionErrorCode, cause?: unknown);
+}
+
+// @public
+export type CompactionErrorCode = 'COMPACTION_UNSUPPORTED' | 'COMPACTION_IN_PROGRESS' | 'COMPACTION_ABORTED';
+
+// @public
+export interface CompactionResult {
+    bytesAfter: number;
+    bytesBefore: number;
+}
+
+// @public
 export interface ConnectionHookContext {
     databaseId: string;
     path: string;
@@ -533,7 +547,7 @@ export class ConnectionPool {
     acquireWriter(): SQLiteConnection;
     // (undocumented)
     close(): Promise<void>;
-    closeReaders(drainTimeoutMs: number): Promise<void>;
+    closeReaders(drainTimeoutMs: number, replacement: FileReplacement): Promise<void>;
     closeWriter(): Promise<void>;
     connections(): readonly SQLiteConnection[];
     // (undocumented)
@@ -706,6 +720,7 @@ export class DatabaseEncryption extends DatabaseChangeFeeds {
     // @internal
     assertNoReplicationEngine(operation: string): void;
     changeEncryption(change: EncryptionChange): Promise<EncryptionStatus>;
+    compact(): Promise<CompactionResult>;
     // @internal
     deferRegistryMigrations(apply: () => Promise<void>): void;
     // @internal
@@ -1513,6 +1528,7 @@ export interface SQLiteConnection {
     readonly copyRunsOffCallerThread?: boolean;
     exec(sql: string): Promise<void>;
     loadExtension?(extensionPath: string): Promise<void>;
+    permitSchemaWrites?(): Promise<void>;
     prepare(sql: string): Promise<SQLiteStatement>;
     runBatch?(sql: string, paramsBatch: readonly unknown[][]): Promise<RunResult[]>;
     runBatchSummary?(sql: string, paramsBatch: readonly unknown[][]): Promise<BatchSummary>;

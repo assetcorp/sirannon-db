@@ -15,11 +15,12 @@ import {
   finishIdleWriterClose,
   IdleConnectionCloses,
   poolUnavailableError,
+  readHeldPastDrainTimeout,
   readsSettleWithin,
 } from './connection-pool-state.js'
 import type { SQLiteConnection } from './driver/types.js'
-import { EncryptionError } from './encryption/errors.js'
 import { ConnectionPoolError, SirannonError } from './errors.js'
+import type { FileReplacement } from './file-replacement.js'
 
 /**
  * Opens one writer connection and a set of reader connections for a single database file, and returns the readers in rotation.
@@ -36,7 +37,7 @@ export class ConnectionPool {
   private readers: SQLiteConnection[]
   private readerIndex = 0
   private closed = false
-  private isSuspended = false
+  private suspendedFor: FileReplacement | null = null
   private readsInFlight = 0
   private readsSettled: (() => void) | null = null
   private reopenFailure: unknown = null
@@ -66,12 +67,12 @@ export class ConnectionPool {
   }
 
   private ensureAvailable(): void {
-    const unavailable = poolUnavailableError(this.closed, this.isSuspended, this.reopenFailure)
+    const unavailable = poolUnavailableError(this.closed, this.suspendedFor, this.reopenFailure)
     if (unavailable !== null) throw unavailable
   }
 
   private rejectionWhenUnavailable(): Promise<never> | null {
-    const unavailable = poolUnavailableError(this.closed, this.isSuspended, this.reopenFailure)
+    const unavailable = poolUnavailableError(this.closed, this.suspendedFor, this.reopenFailure)
     return unavailable === null ? null : Promise.reject(unavailable)
   }
 
@@ -116,7 +117,7 @@ export class ConnectionPool {
     const reader = await openLateReader(this.options)
     let added = false
     const add = (): void => {
-      if (this.closed || this.isSuspended || generation !== this.generation) return
+      if (this.closed || this.suspendedFor !== null || generation !== this.generation) return
       if (this.readers.length >= this.readerCapacity) return
       this.readers.push(reader)
       added = true
@@ -223,7 +224,7 @@ export class ConnectionPool {
   }
 
   private readonly closeIdleConnections = (): void => {
-    if (this.closed || this.isSuspended || this.readsInFlight > 0) return
+    if (this.closed || this.suspendedFor !== null || this.readsInFlight > 0) return
     if (this.readerOpening !== null || this.writerOpening !== null || this.idleCloses.pending !== null) {
       this.idleClock.checkAgainLater()
       return
@@ -244,7 +245,7 @@ export class ConnectionPool {
   }
 
   private readonly closeIdleWriter = async (): Promise<void> => {
-    if (this.closed || this.isSuspended || this.writer === null || this.readsInFlight > 0) return
+    if (this.closed || this.suspendedFor !== null || this.writer === null || this.readsInFlight > 0) return
     if (this.options.keepsWriterOpen?.() === true || !this.idleClock.readsAndWritesExpired) {
       this.idleClock.checkAgainLater()
       return
@@ -298,11 +299,11 @@ export class ConnectionPool {
   }
 
   /**
-   * The most readers that the pool opens, which it opens as reads need them, or zero while a key change has closed
-   * them and for a driver that opens one connection per file.
+   * The most readers that the pool opens, which it opens as reads need them, or zero while a key change or a
+   * compaction has closed them and for a driver that opens one connection per file.
    */
   get readerCount(): number {
-    return this.isSuspended ? 0 : this.readerCapacity
+    return this.suspendedFor !== null ? 0 : this.readerCapacity
   }
 
   get isReadOnly(): boolean {
@@ -312,14 +313,15 @@ export class ConnectionPool {
   /**
    * Waits for every read on a reader to settle, then closes every reader and leaves the writer open, so that a
    * checkpoint on the writer can reach the end of the log. Every acquire fails with `ENCRYPTION_CHANGE_IN_PROGRESS`
-   * until {@link ConnectionPool.reopen} returns.
+   * during a key change, or `COMPACTION_IN_PROGRESS` during a compaction, until {@link ConnectionPool.reopen} returns.
    *
    * @param drainTimeoutMs - How long to wait for the reads to settle.
+   * @param replacement - The operation that replaces the file.
    * @throws An `EncryptionError` with `ENCRYPTION_CHANGE_ABORTED` when a read runs past the timeout, which leaves the
    * readers open and the pool available.
    */
-  async closeReaders(drainTimeoutMs: number): Promise<void> {
-    this.isSuspended = true
+  async closeReaders(drainTimeoutMs: number, replacement: FileReplacement): Promise<void> {
+    this.suspendedFor = replacement
     this.generation++
     const readers = this.readers
     this.readers = []
@@ -327,11 +329,8 @@ export class ConnectionPool {
     await this.idleCloses.pending
     if (!(await this.readsDrained(drainTimeoutMs))) {
       this.readers = readers
-      this.isSuspended = false
-      throw new EncryptionError(
-        `A read held a reader connection for longer than ${drainTimeoutMs} ms, so the key change stopped before it replaced the file`,
-        'ENCRYPTION_CHANGE_ABORTED',
-      )
+      this.suspendedFor = null
+      throw readHeldPastDrainTimeout(drainTimeoutMs, replacement)
     }
     await closeAllSilently(readers)
   }
@@ -351,7 +350,7 @@ export class ConnectionPool {
 
   /** `true` from {@link ConnectionPool.closeReaders} until {@link ConnectionPool.reopen} returns. */
   get suspended(): boolean {
-    return this.isSuspended
+    return this.suspendedFor !== null
   }
 
   /**
@@ -360,7 +359,7 @@ export class ConnectionPool {
    * every acquire fails with that error until a later reopen succeeds.
    */
   async reopen(): Promise<void> {
-    if (this.closed || !this.isSuspended) return
+    if (this.closed || this.suspendedFor === null) return
     this.generation++
     await this.writerOpening?.catch(() => undefined)
     let opened: PoolConnections
@@ -382,7 +381,7 @@ export class ConnectionPool {
     try {
       await this.options.prepareReopened?.(opened.writer ? [opened.writer, ...opened.readers] : opened.readers)
     } finally {
-      this.isSuspended = false
+      this.suspendedFor = null
     }
   }
 

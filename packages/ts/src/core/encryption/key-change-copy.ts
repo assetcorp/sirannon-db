@@ -42,7 +42,16 @@ async function attachUnderKey(
   }
 }
 
-async function readInteger(conn: SQLiteConnection, sql: string): Promise<bigint> {
+/**
+ * Returns the integer in the first column of the first row that a statement reads.
+ *
+ * @param conn - The connection to read through.
+ * @param sql - The statement.
+ * @returns The integer.
+ * @throws An `EncryptionError` with `ENCRYPTION_CHANGE_ABORTED` when the statement reads no integer.
+ * @internal
+ */
+export async function readInteger(conn: SQLiteConnection, sql: string): Promise<bigint> {
   const row = (await (await conn.prepare(sql)).get()) as Record<string, unknown> | undefined
   const value = row === undefined ? undefined : Object.values(row)[0]
   if (typeof value === 'bigint') return value
@@ -59,6 +68,17 @@ async function readInteger(conn: SQLiteConnection, sql: string): Promise<bigint>
  */
 export function readSchemaVersion(conn: SQLiteConnection): Promise<bigint> {
   return readInteger(conn, 'PRAGMA main.schema_version')
+}
+
+/**
+ * Returns the size of the main database on a connection: its page count multiplied by its page size.
+ *
+ * @param conn - The connection.
+ * @returns The size in bytes.
+ * @internal
+ */
+export async function readDatabaseBytes(conn: SQLiteConnection): Promise<number> {
+  return Number(await readInteger(conn, 'SELECT page_count * page_size FROM pragma_page_count(), pragma_page_size()'))
 }
 
 /**
@@ -83,27 +103,66 @@ export async function attachNewFile(
 }
 
 /**
- * Copies the snapshot that the connection's open read transaction holds into the attached new file, with every
- * rowid, and the header values that the copy leaves out.
+ * The SQL functions that copy a database into an attached one under that database's key.
  *
- * @param snapshot - The snapshot connection, inside the read transaction that pins the snapshot.
- * @returns The number of rows that the copy wrote.
  * @internal
  */
-export async function exportSnapshot(snapshot: SQLiteConnection): Promise<number> {
-  const exportFunction = (await (
-    await snapshot.prepare(
+export type ExportFunction = typeof ROWID_KEEPING_EXPORT | typeof SQLCIPHER_EXPORT
+
+/**
+ * Returns the export function of the connection's SQLite build, preferring Sirannon's `sirannon_export`, which keeps
+ * every rowid.
+ *
+ * @param conn - The connection.
+ * @returns The function, or `null` for a build that has neither.
+ * @internal
+ */
+export async function selectExportFunction(conn: SQLiteConnection): Promise<ExportFunction | null> {
+  const row = (await (
+    await conn.prepare(
       `SELECT name FROM pragma_function_list WHERE name IN ('${ROWID_KEEPING_EXPORT}', '${SQLCIPHER_EXPORT}') ORDER BY name = '${ROWID_KEEPING_EXPORT}' DESC LIMIT 1`,
     )
   ).get()) as { name?: unknown } | undefined
-  if (exportFunction?.name !== ROWID_KEEPING_EXPORT && exportFunction?.name !== SQLCIPHER_EXPORT) {
-    throw new EncryptionError(
-      'The SQLite build has no function that copies a database under another key',
-      'ENCRYPTION_UNSUPPORTED',
-    )
-  }
-  await (await snapshot.prepare(`SELECT ${exportFunction.name}('${KEY_CHANGE_SCHEMA}')`)).get()
-  if (exportFunction.name === SQLCIPHER_EXPORT) await copyRowidsAfterSqlcipherExport(snapshot, KEY_CHANGE_SCHEMA)
+  if (row?.name === ROWID_KEEPING_EXPORT || row?.name === SQLCIPHER_EXPORT) return row.name
+  return null
+}
+
+/**
+ * Returns the error for a copy under a key on a SQLite build without an export function, which is the only way that
+ * Sirannon writes a new file under a key.
+ *
+ * @returns An `EncryptionError` with `ENCRYPTION_UNSUPPORTED`.
+ * @internal
+ */
+export function exportFunctionMissing(): EncryptionError {
+  return new EncryptionError(
+    'The SQLite build has no function that copies a database under another key',
+    'ENCRYPTION_UNSUPPORTED',
+  )
+}
+
+/**
+ * Copies the snapshot that the connection's open read transaction holds into the attached new file through the
+ * export function, with every rowid.
+ *
+ * @param snapshot - The snapshot connection, inside the read transaction that pins the snapshot.
+ * @param exportFunction - The export function of the connection's SQLite build.
+ * @internal
+ */
+export async function exportSnapshot(snapshot: SQLiteConnection, exportFunction: ExportFunction): Promise<void> {
+  await (await snapshot.prepare(`SELECT ${exportFunction}('${KEY_CHANGE_SCHEMA}')`)).get()
+  if (exportFunction === SQLCIPHER_EXPORT) await copyRowidsAfterSqlcipherExport(snapshot, KEY_CHANGE_SCHEMA)
+}
+
+/**
+ * Copies the header values that a copy leaves out into the attached new file, and returns the number of rows that the
+ * new file holds.
+ *
+ * @param snapshot - The snapshot connection, inside the read transaction that pins the snapshot.
+ * @returns The number of rows in the new file's tables, leaving out virtual tables.
+ * @internal
+ */
+export async function finishSnapshotCopy(snapshot: SQLiteConnection): Promise<number> {
   const tables = (await (
     await snapshot.prepare(
       `SELECT name FROM ${KEY_CHANGE_SCHEMA}.sqlite_schema WHERE type = 'table' AND sql NOT LIKE 'CREATE VIRTUAL%'`,

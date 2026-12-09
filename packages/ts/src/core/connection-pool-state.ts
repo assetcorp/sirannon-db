@@ -1,32 +1,58 @@
+import { CompactionError } from './compaction/errors.js'
 import type { SQLiteConnection } from './driver/types.js'
 import { EncryptionError } from './encryption/errors.js'
 import { ConnectionPoolError, SirannonError } from './errors.js'
+import type { FileReplacement } from './file-replacement.js'
+
+function replacementInProgress(replacement: FileReplacement): SirannonError {
+  const message = `The database is replacing its file to finish a ${replacement}, so its connections reopen once the replacement ends; retry the call`
+  return replacement === 'compaction'
+    ? new CompactionError(message, 'COMPACTION_IN_PROGRESS')
+    : new EncryptionError(message, 'ENCRYPTION_CHANGE_IN_PROGRESS')
+}
 
 /**
- * Returns the error that a call on a pool fails with: closed, waiting for a key change to replace the file, or left
- * without connections when the reopen after a key change failed, and `null` when the pool can serve the call.
+ * Returns the error that a call on a pool fails with: closed, waiting for a key change or a compaction to replace the
+ * file, or left without connections when the reopen after that replacement failed, and `null` when the pool can serve
+ * the call.
  *
  * @param closed - Whether the pool is closed.
- * @param suspended - Whether a key change has closed the readers and not reopened the pool yet.
+ * @param suspendedFor - The replacement that has closed the readers and not reopened the pool yet, or `null`.
  * @param reopenFailure - The error of the last failed reopen, or `null`.
  * @returns The error, or `null`.
  * @internal
  */
-export function poolUnavailableError(closed: boolean, suspended: boolean, reopenFailure: unknown): Error | null {
+export function poolUnavailableError(
+  closed: boolean,
+  suspendedFor: FileReplacement | null,
+  reopenFailure: unknown,
+): Error | null {
   if (closed) return new ConnectionPoolError('Connection pool is closed')
-  if (suspended && reopenFailure !== null) {
+  if (suspendedFor !== null && reopenFailure !== null) {
     if (reopenFailure instanceof SirannonError) return reopenFailure
     return new ConnectionPoolError(
-      'The database could not open its connections again after a key change replaced its file; close it and open it again under the new key',
+      suspendedFor === 'compaction'
+        ? 'The database could not open its connections again after a compaction replaced its file; close it and open it again'
+        : 'The database could not open its connections again after a key change replaced its file; close it and open it again under the new key',
     )
   }
-  if (suspended) {
-    return new EncryptionError(
-      'The database is replacing its file to finish a key change, so its connections reopen once the replacement ends; retry the call',
-      'ENCRYPTION_CHANGE_IN_PROGRESS',
-    )
-  }
+  if (suspendedFor !== null) return replacementInProgress(suspendedFor)
   return null
+}
+
+/**
+ * Returns the error that stops a key change or a compaction when a read holds a reader past the drain timeout.
+ *
+ * @param drainTimeoutMs - The timeout that the read ran past.
+ * @param replacement - The replacement that waited for the read.
+ * @returns An `EncryptionError` with `ENCRYPTION_CHANGE_ABORTED`, which a compaction reports as `COMPACTION_ABORTED`.
+ * @internal
+ */
+export function readHeldPastDrainTimeout(drainTimeoutMs: number, replacement: FileReplacement): EncryptionError {
+  return new EncryptionError(
+    `A read held a reader connection for longer than ${drainTimeoutMs} ms, so the ${replacement} stopped before it replaced the file`,
+    'ENCRYPTION_CHANGE_ABORTED',
+  )
 }
 
 /**

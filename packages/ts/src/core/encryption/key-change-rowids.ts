@@ -5,7 +5,12 @@ import { EncryptionError } from './errors.js'
 
 const PRIMARY_KEY_INDEX_ORIGIN = 'pk'
 
-interface TableColumn {
+/**
+ * Holds one column of a table as `PRAGMA table_xinfo` reports it.
+ *
+ * @internal
+ */
+export interface TableColumn {
   name: string
   pk: unknown
   hidden: unknown
@@ -34,7 +39,17 @@ async function rowidTables(conn: SQLiteConnection): Promise<string[]> {
   return rows.map(row => row.name)
 }
 
-async function rowidIsPrimaryKey(
+/**
+ * Returns whether a rowid table declares an `INTEGER PRIMARY KEY`, which makes its rowid a column that every copy
+ * of its rows carries.
+ *
+ * @param conn - The connection whose `main` schema holds the table.
+ * @param table - The table.
+ * @param columns - The table's columns.
+ * @returns `true` when the rowid is an alias of the primary key.
+ * @internal
+ */
+export async function rowidIsPrimaryKey(
   conn: SQLiteConnection,
   table: string,
   columns: readonly TableColumn[],
@@ -72,6 +87,24 @@ export function freeRowidAlias(table: string, columns: readonly { name: string }
   return name
 }
 
+/**
+ * Returns the quoted names of a table's columns that hold stored values, which leaves out its generated columns,
+ * separated by commas.
+ *
+ * @param columns - The table's columns.
+ * @returns The column list for an `INSERT` and its `SELECT`.
+ * @internal
+ */
+export function storedColumnList(columns: readonly TableColumn[]): string {
+  return columns
+    .filter(column => {
+      const hidden = Number(column.hidden)
+      return hidden !== TABLE_XINFO_HIDDEN.generatedStored && hidden !== TABLE_XINFO_HIDDEN.generatedVirtual
+    })
+    .map(column => quote(column.name))
+    .join(', ')
+}
+
 async function copyWithRowids(
   conn: SQLiteConnection,
   table: string,
@@ -79,13 +112,7 @@ async function copyWithRowids(
   targetSchema: string,
 ): Promise<void> {
   const rowid = freeRowidAlias(table, columns)
-  const stored = columns
-    .filter(column => {
-      const hidden = Number(column.hidden)
-      return hidden !== TABLE_XINFO_HIDDEN.generatedStored && hidden !== TABLE_XINFO_HIDDEN.generatedVirtual
-    })
-    .map(column => quote(column.name))
-    .join(', ')
+  const stored = storedColumnList(columns)
   const rows = await readCount(conn, `SELECT count(*) FROM main.${quote(table)}`)
   const changesBefore = await readCount(conn, 'SELECT total_changes()')
   await conn.exec(`DELETE FROM ${targetSchema}.${quote(table)}`)

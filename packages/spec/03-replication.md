@@ -274,7 +274,7 @@ This canonical form is distinct from the [tagged value encoding](02-core.md#tagg
 
 ## Replication Engine
 
-A replication engine must register with its database when it starts and unregister when it stops, so that the database can refuse an operation that would replace the file under the engine's writer connection. A replication engine that starts while its database runs a key change must fail with `ENCRYPTION_CHANGE_IN_PROGRESS`.
+A replication engine must register with its database when it starts and unregister when it stops, so that the database can refuse an operation that would replace the file under the engine's writer connection. A replication engine that starts while its database runs a key change must fail with `ENCRYPTION_CHANGE_IN_PROGRESS`, and one that starts while its database runs a compaction must fail with `COMPACTION_IN_PROGRESS`.
 
 ### Configuration and Defaults
 

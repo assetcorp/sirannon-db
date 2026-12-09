@@ -34,7 +34,7 @@ The server leaves its file paths out of every reply. For `DATABASE_OPEN_FAILED`,
 | `QueryError` | `QUERY_ERROR` | SQLite fails to prepare or execute a statement |
 | - | `INVALID_READ_LIMIT` | A caller passes `queryWithColumns` a `maxRows` or `maxBytes` other than a whole number from 0 to 2^53-1 |
 | - | `COLUMN_DETAILS_UNSUPPORTED` | A caller calls `queryWithColumns` on a driver whose `columnDetails` capability is `false`. On Bun, a caller also receives this code for a read that sets `maxRows` or `maxBytes` and returns two columns of the same name |
-| `ForbiddenSqlError` | `FORBIDDEN_SQL` | A statement does one of these: it refers to a `_sirannon` table, whether bare, in double quotes, backticks, or square brackets, or as a single-quoted string where SQLite reads a table name, such as `FROM '_sirannon_meta'`; it modifies the `sqlite_` catalogue; it uses `ATTACH`, `DETACH`, or `VACUUM INTO`; it uses the `writable_schema`, `temp_store_directory`, `data_store_directory`, or `wal_checkpoint` pragma; it opens, ends, or marks a transaction with `BEGIN`, `COMMIT`, `END`, `ROLLBACK`, `SAVEPOINT`, or `RELEASE`; or it creates or drops a temporary table, view, index, or trigger. Call `checkpoint()` on the database in place of `PRAGMA wal_checkpoint`, and `transaction()` or `executeTransaction()` in place of `BEGIN` and `COMMIT` |
+| `ForbiddenSqlError` | `FORBIDDEN_SQL` | A statement does one of these: it refers to a `_sirannon` table, whether bare, in double quotes, backticks, or square brackets, or as a single-quoted string where SQLite reads a table name, such as `FROM '_sirannon_meta'`; it modifies the `sqlite_` catalogue; it uses `ATTACH`, `DETACH`, or `VACUUM INTO`; it uses the `writable_schema`, `temp_store_directory`, `data_store_directory`, or `wal_checkpoint` pragma; it opens, ends, or marks a transaction with `BEGIN`, `COMMIT`, `END`, `ROLLBACK`, `SAVEPOINT`, or `RELEASE`; or it creates or drops a temporary table, view, index, or trigger. A `VACUUM` without `INTO` fails too while change data capture watches a table without a primary key, because `VACUUM` can change the rowids that identify that table's rows. Call `checkpoint()` on the database in place of `PRAGMA wal_checkpoint`, `compact()` in place of that `VACUUM`, and `transaction()` or `executeTransaction()` in place of `BEGIN` and `COMMIT` |
 | `TransactionError` | `TRANSACTION_ERROR` | SQLite refuses to commit a transaction whose statements all succeed, such as on a deferred foreign key |
 | - | `TRANSACTION_CLOSED` | A caller uses the `Transaction` handle from a `transaction` callback after that callback returns or throws |
 | - | `WRITER_HELD_BY_CALLBACK` | On the wa-sqlite or Expo driver, a caller reads, writes, migrates, backs up, or calls `watch` or `live` through the database while a `transaction` callback holds the writer; make the callback's reads and writes through its `Transaction` handle |
@@ -50,6 +50,9 @@ The server leaves its file paths out of every reply. For `DATABASE_OPEN_FAILED`,
 | - | `BACKUP_CHAIN_BROKEN` | No full copy is as old as the moment that you request, a piece that the chain needs is missing, or no chain record has the name that you ask to check |
 | - | `BACKUP_RESTORE_NOT_ACCEPTED` | The server has `acceptBackupRestore` off, so it restores no database over the network |
 | - | `BACKUP_RESTORE_IN_PROGRESS` | A restore of that database is already under way |
+| `CompactionError` | `COMPACTION_UNSUPPORTED` | A caller calls `compact()` on node:sqlite, Bun, or wa-sqlite, on an in-memory database, or on a `file:` URI path |
+| `CompactionError` | `COMPACTION_IN_PROGRESS` | A caller starts a compaction, a key change, or a replication engine while a compaction on that database has not finished |
+| `CompactionError` | `COMPACTION_ABORTED` | A compaction meets a schema change or a write that it cannot apply exactly, and leaves the original file in place |
 | `ConnectionPoolError` | `CONNECTION_POOL_ERROR` | The pool is closed, exhausted, or misconfigured |
 | `MaxDatabasesError` | `MAX_DATABASES` | Opening a database would exceed the configured cap |
 | `ExtensionError` | `EXTENSION_ERROR` | Sirannon cannot load a native SQLite extension |
@@ -85,7 +88,7 @@ Sirannon raises each of these codes as an `EncryptionError`. The [encryption gui
 | `DATABASE_NOT_ENCRYPTED` | A caller gives a key for a plaintext file |
 | `ENCRYPTED_PAGE_CORRUPT` | A statement reads a page after the first that fails its authentication check |
 | `ENCRYPTION_REQUIRED` | A peer that holds a plaintext database asks an encrypted node for batches or a snapshot |
-| `ENCRYPTION_CHANGE_IN_PROGRESS` | A caller starts a key change or a replication engine while a key change on that database has not finished |
+| `ENCRYPTION_CHANGE_IN_PROGRESS` | A caller starts a key change, a compaction, or a replication engine while a key change on that database has not finished |
 | `ENCRYPTION_CHANGE_ABORTED` | A key change meets a schema change or a write that it cannot apply exactly, and leaves the database under its current key |
 
 ## Writer worker

@@ -15,7 +15,7 @@ export type EncryptionKey = Uint8Array | { key: Uint8Array; id?: string }
 export interface EncryptionOptions {
   /**
    * Returns the 32-byte key. Sirannon calls it each time it opens the database's connections, which includes a
-   * restarted writer worker and the reopen after a restore or a key change, so the key can come from a key service or
+   * restarted writer worker and the reopen after a restore, a key change, or a compaction, so the key can come from a key service or
    * a keychain. Sirannon copies the bytes and wipes its copy once those connections are open, so the function can
    * return a buffer that it keeps.
    */

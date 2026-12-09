@@ -36,8 +36,8 @@ export interface PlannedSchemaChange {
 
 /**
  * Collects what one transaction's schema changes leave for its caller: the calls that restore the change tracker's
- * records when the transaction rolls back, and the tables that it dropped, which the caller stops watching once the
- * transaction commits.
+ * records when the transaction rolls back, and the tables that it dropped without a change tracker, which the caller
+ * stops watching once the transaction commits.
  *
  * @internal
  */
@@ -87,8 +87,8 @@ export function checkReceivedSchemaChange(sql: string): PlannedSchemaChange | st
 /**
  * Executes one schema change and keeps change capture and the per-column versions in step with it, inside the
  * caller's transaction: a dropped column of a watched table leaves its capture triggers out of SQLite's way, a renamed
- * watched table keeps its capture under the new name, and the versions of a renamed or dropped column or table move
- * or go with it.
+ * watched table keeps its capture under the new name, a dropped watched table leaves the watched set, and the versions
+ * of a renamed or dropped column or table move or go with it.
  *
  * @param conn - The writer connection, inside the transaction.
  * @param planned - The statement and the change.
@@ -118,13 +118,9 @@ export async function runSchemaChange<T>(
   const versioned = await selectTableExists(conn, COLUMN_VERSIONS_TABLE)
   if (change.kind === 'create-table' && watchCreated && tracker) {
     effects.undo.push(await tracker.watchCreatedTable(conn, change.table))
-    keepWatchedAfterCommit(effects, change.table)
   } else if (change.kind === 'rename-table') {
     const undo = await tracker?.followRename(conn, change.table, change.to)
-    if (undo) {
-      effects.undo.push(undo)
-      keepWatchedAfterCommit(effects, change.to)
-    }
+    if (undo) effects.undo.push(undo)
     const renamedTo = await selectOrdinaryTableName(conn, change.to)
     if (versioned && renamedFrom !== null && renamedTo !== null) {
       await updateColumnVersionsTableName(conn, renamedFrom, renamedTo)
@@ -136,18 +132,13 @@ export async function runSchemaChange<T>(
     const table = await selectOrdinaryTableName(conn, change.table)
     if (table !== null) await deleteColumnVersionsOfColumn(conn, table, change.column)
   } else if (change.kind === 'drop-table') {
-    effects.droppedTables.push(change.table)
+    const undo = tracker === null ? null : await tracker.forgetDroppedTable(conn, change.table)
+    if (undo) effects.undo.push(undo)
+    if (tracker === null) effects.droppedTables.push(change.table)
     if (versioned && droppedTable !== null) await deleteColumnVersionsOfTable(conn, droppedTable)
   }
   await tracker?.refreshAllTriggersUsingConnection(conn)
   return result
-}
-
-function keepWatchedAfterCommit(effects: SchemaChangeEffects, table: string): void {
-  const folded = table.toLowerCase()
-  for (let i = effects.droppedTables.length - 1; i >= 0; i--) {
-    if (effects.droppedTables[i].toLowerCase() === folded) effects.droppedTables.splice(i, 1)
-  }
 }
 
 async function adoptCapturedTables(conn: SQLiteConnection, tracker: ChangeTracker): Promise<void> {

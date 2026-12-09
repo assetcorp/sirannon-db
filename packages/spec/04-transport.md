@@ -116,6 +116,7 @@ message AckPayload {
   string group_id     = 4;
   int64  primary_term = 5;
   string copy_request_id = 6;
+  optional int64 history_term = 7;
 }
 
 message Hello {
@@ -126,6 +127,7 @@ message Hello {
   string protocol_version = 5;
   bool   encrypted        = 6;
   optional bool multiplexing = 7;
+  optional bool history_term_reports = 8;
 }
 
 message GroupOpen {
@@ -135,6 +137,7 @@ message GroupOpen {
   string protocol_version = 4;
   bool   encrypted        = 5;
   string open_id          = 6;
+  optional bool history_term_reports = 7;
 }
 
 message GroupClose {
@@ -249,7 +252,7 @@ message ForwardResponse {
 
 ### Value Encoding on the Wire
 
-A `ColumnValue` carries the native SQLite value with no tagged envelope: null, string, 64-bit integer, double, byte array, or boolean. Any integer decodes back as a 64-bit integer. An absent `group_id` or `primary_term` encodes as the empty string or 0 and decodes back to absent. An absent `historyTail` or `historyPoint` leaves its field unset, an absent `resumed` encodes as false, and an absent `copyRequestId` encodes as the empty string; a receiver that predates these fields ignores them. An absent `multiplexing` or `tx_continues` encodes as false, and an empty `change_seqs` states that the batch holds every sequence from `from_seq` to `to_seq`. A `Statement` carries either `named_params` or `positional_params`; when both are populated, the receiver uses `named_params`. An absent write concern encodes as an empty `write_concern_level`, and an absent `timeoutMs` as 0; the receiver rejects any level other than `local`, `majority`, or `all`. A failed `Forward` sets `error` to the message and `error_code` to the error's code, and the forwarding node raises an error with that code, so that its caller receives `STALE_PRIMARY` or `WRITE_CONCERN_ERROR` as the primary raised it.
+A `ColumnValue` carries the native SQLite value with no tagged envelope: null, string, 64-bit integer, double, byte array, or boolean. Any integer decodes back as a 64-bit integer. An absent `group_id` or `primary_term` encodes as the empty string or 0 and decodes back to absent. An absent `historyTail` or `historyPoint` leaves its field unset, an absent `resumed` encodes as false, and an absent `copyRequestId` encodes as the empty string; a receiver that predates these fields ignores them. An absent `multiplexing`, `history_term_reports`, or `tx_continues` encodes as false, an absent `history_term` leaves its field unset, and an empty `change_seqs` states that the batch holds every sequence from `from_seq` to `to_seq`. A `Statement` carries either `named_params` or `positional_params`; when both are populated, the receiver uses `named_params`. An absent write concern encodes as an empty `write_concern_level`, and an absent `timeoutMs` as 0; the receiver rejects any level other than `local`, `majority`, or `all`. A failed `Forward` sets `error` to the message and `error_code` to the error's code, and the forwarding node raises an error with that code, so that its caller receives `STALE_PRIMARY` or `WRITE_CONCERN_ERROR` as the primary raised it.
 
 ### Term Fields
 
@@ -280,7 +283,7 @@ At most one active `Replicate` stream per peer. When a new stream opens for a pe
 - A receiver must send a `GroupClose` for a peer's group when the peer sends a batch of that group while `maxPendingBatches` of its batches are pending, or a batch over the group's size limits (see [Message Size](#message-size)).
 - A node must also send a `GroupClose` through `refusePeer` and when it stops hosting the group.
 - A `GroupClose` ends one group between two nodes and leaves the other groups on the stream open.
-- Each first sync uses a separate `Sync` stream, whose `Hello` carries the group's `group_id`, `role`, `primary_term`, `protocol_version`, `encrypted`, and `multiplexing`.
+- Each first sync uses a separate `Sync` stream, whose `Hello` carries the group's `group_id`, `role`, `primary_term`, `protocol_version`, `encrypted`, `multiplexing`, and `history_term_reports`.
 
 ### Message Size
 

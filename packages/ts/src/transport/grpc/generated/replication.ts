@@ -81,6 +81,7 @@ export interface AckPayload {
   groupId: string;
   primaryTerm: bigint;
   copyRequestId: string;
+  historyTerm?: bigint | undefined;
 }
 
 export interface Hello {
@@ -91,6 +92,7 @@ export interface Hello {
   protocolVersion: string;
   encrypted: boolean;
   multiplexing?: boolean | undefined;
+  historyTermReports?: boolean | undefined;
 }
 
 export interface GroupOpen {
@@ -100,6 +102,7 @@ export interface GroupOpen {
   protocolVersion: string;
   encrypted: boolean;
   openId: string;
+  historyTermReports?: boolean | undefined;
 }
 
 export interface GroupClose {
@@ -1190,7 +1193,15 @@ export const BatchPayload: MessageFns<BatchPayload> = {
 };
 
 function createBaseAckPayload(): AckPayload {
-  return { batchId: "", ackedSeq: 0n, nodeId: "", groupId: "", primaryTerm: 0n, copyRequestId: "" };
+  return {
+    batchId: "",
+    ackedSeq: 0n,
+    nodeId: "",
+    groupId: "",
+    primaryTerm: 0n,
+    copyRequestId: "",
+    historyTerm: undefined,
+  };
 }
 
 export const AckPayload: MessageFns<AckPayload> = {
@@ -1218,6 +1229,12 @@ export const AckPayload: MessageFns<AckPayload> = {
     }
     if (message.copyRequestId !== "") {
       writer.uint32(50).string(message.copyRequestId);
+    }
+    if (message.historyTerm !== undefined) {
+      if (BigInt.asIntN(64, message.historyTerm) !== message.historyTerm) {
+        throw new globalThis.Error("value provided for field message.historyTerm of type int64 too large");
+      }
+      writer.uint32(56).int64(message.historyTerm);
     }
     return writer;
   },
@@ -1277,6 +1294,14 @@ export const AckPayload: MessageFns<AckPayload> = {
           message.copyRequestId = reader.string();
           continue;
         }
+        case 7: {
+          if (tag !== 56) {
+            break;
+          }
+
+          message.historyTerm = reader.int64() as bigint;
+          continue;
+        }
       }
       if ((tag & 7) === 4 || tag === 0) {
         break;
@@ -1318,6 +1343,11 @@ export const AckPayload: MessageFns<AckPayload> = {
         : isSet(object.copy_request_id)
         ? globalThis.String(object.copy_request_id)
         : "",
+      historyTerm: isSet(object.historyTerm)
+        ? BigInt(object.historyTerm)
+        : isSet(object.history_term)
+        ? BigInt(object.history_term)
+        : undefined,
     };
   },
 
@@ -1341,6 +1371,9 @@ export const AckPayload: MessageFns<AckPayload> = {
     if (message.copyRequestId !== "") {
       obj.copyRequestId = message.copyRequestId;
     }
+    if (message.historyTerm !== undefined) {
+      obj.historyTerm = message.historyTerm.toString();
+    }
     return obj;
   },
 
@@ -1355,6 +1388,7 @@ export const AckPayload: MessageFns<AckPayload> = {
     message.groupId = object.groupId ?? "";
     message.primaryTerm = object.primaryTerm ?? 0n;
     message.copyRequestId = object.copyRequestId ?? "";
+    message.historyTerm = object.historyTerm ?? undefined;
     return message;
   },
 };
@@ -1368,6 +1402,7 @@ function createBaseHello(): Hello {
     protocolVersion: "",
     encrypted: false,
     multiplexing: undefined,
+    historyTermReports: undefined,
   };
 }
 
@@ -1396,6 +1431,9 @@ export const Hello: MessageFns<Hello> = {
     }
     if (message.multiplexing !== undefined) {
       writer.uint32(56).bool(message.multiplexing);
+    }
+    if (message.historyTermReports !== undefined) {
+      writer.uint32(64).bool(message.historyTermReports);
     }
     return writer;
   },
@@ -1463,6 +1501,14 @@ export const Hello: MessageFns<Hello> = {
           message.multiplexing = reader.bool();
           continue;
         }
+        case 8: {
+          if (tag !== 64) {
+            break;
+          }
+
+          message.historyTermReports = reader.bool();
+          continue;
+        }
       }
       if ((tag & 7) === 4 || tag === 0) {
         break;
@@ -1497,6 +1543,11 @@ export const Hello: MessageFns<Hello> = {
         : "",
       encrypted: isSet(object.encrypted) ? globalThis.Boolean(object.encrypted) : false,
       multiplexing: isSet(object.multiplexing) ? globalThis.Boolean(object.multiplexing) : undefined,
+      historyTermReports: isSet(object.historyTermReports)
+        ? globalThis.Boolean(object.historyTermReports)
+        : isSet(object.history_term_reports)
+        ? globalThis.Boolean(object.history_term_reports)
+        : undefined,
     };
   },
 
@@ -1523,6 +1574,9 @@ export const Hello: MessageFns<Hello> = {
     if (message.multiplexing !== undefined) {
       obj.multiplexing = message.multiplexing;
     }
+    if (message.historyTermReports !== undefined) {
+      obj.historyTermReports = message.historyTermReports;
+    }
     return obj;
   },
 
@@ -1538,12 +1592,21 @@ export const Hello: MessageFns<Hello> = {
     message.protocolVersion = object.protocolVersion ?? "";
     message.encrypted = object.encrypted ?? false;
     message.multiplexing = object.multiplexing ?? undefined;
+    message.historyTermReports = object.historyTermReports ?? undefined;
     return message;
   },
 };
 
 function createBaseGroupOpen(): GroupOpen {
-  return { groupId: "", role: "", primaryTerm: 0n, protocolVersion: "", encrypted: false, openId: "" };
+  return {
+    groupId: "",
+    role: "",
+    primaryTerm: 0n,
+    protocolVersion: "",
+    encrypted: false,
+    openId: "",
+    historyTermReports: undefined,
+  };
 }
 
 export const GroupOpen: MessageFns<GroupOpen> = {
@@ -1568,6 +1631,9 @@ export const GroupOpen: MessageFns<GroupOpen> = {
     }
     if (message.openId !== "") {
       writer.uint32(50).string(message.openId);
+    }
+    if (message.historyTermReports !== undefined) {
+      writer.uint32(56).bool(message.historyTermReports);
     }
     return writer;
   },
@@ -1627,6 +1693,14 @@ export const GroupOpen: MessageFns<GroupOpen> = {
           message.openId = reader.string();
           continue;
         }
+        case 7: {
+          if (tag !== 56) {
+            break;
+          }
+
+          message.historyTermReports = reader.bool();
+          continue;
+        }
       }
       if ((tag & 7) === 4 || tag === 0) {
         break;
@@ -1660,6 +1734,11 @@ export const GroupOpen: MessageFns<GroupOpen> = {
         : isSet(object.open_id)
         ? globalThis.String(object.open_id)
         : "",
+      historyTermReports: isSet(object.historyTermReports)
+        ? globalThis.Boolean(object.historyTermReports)
+        : isSet(object.history_term_reports)
+        ? globalThis.Boolean(object.history_term_reports)
+        : undefined,
     };
   },
 
@@ -1683,6 +1762,9 @@ export const GroupOpen: MessageFns<GroupOpen> = {
     if (message.openId !== "") {
       obj.openId = message.openId;
     }
+    if (message.historyTermReports !== undefined) {
+      obj.historyTermReports = message.historyTermReports;
+    }
     return obj;
   },
 
@@ -1697,6 +1779,7 @@ export const GroupOpen: MessageFns<GroupOpen> = {
     message.protocolVersion = object.protocolVersion ?? "";
     message.encrypted = object.encrypted ?? false;
     message.openId = object.openId ?? "";
+    message.historyTermReports = object.historyTermReports ?? undefined;
     return message;
   },
 };

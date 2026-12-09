@@ -271,6 +271,7 @@ export class NodeDrainingError extends ReplicationError {
 export interface NodeInfo {
     encrypted: boolean;
     groupId?: string;
+    historyTermReports?: boolean;
     id: string;
     joinedAt: number;
     lastAckedSeq: bigint;
@@ -402,6 +403,7 @@ export interface ReplicationAck {
     batchId: string;
     copyRequestId?: string;
     groupId?: string;
+    historyTerm?: bigint;
     nodeId: string;
     primaryTerm?: bigint;
 }

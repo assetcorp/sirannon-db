@@ -24,6 +24,8 @@ export interface NodeInfo {
   protocolVersion?: string
   /** Records whether the peer announces an encrypted database. A peer that announces nothing counts as plaintext. */
   encrypted: boolean
+  /** Records whether the peer counts a position report that carries `historyTerm` only towards its restart proof. A peer that announces nothing can count such a report towards an admission. */
+  historyTermReports?: boolean
   /** Holds the time, in milliseconds since the Unix epoch, at which the peer connected. */
   joinedAt: number
   /** Holds the time, in milliseconds since the Unix epoch, of the last message from the peer. The bundled transports set it only when the peer connects. */
@@ -52,6 +54,8 @@ export interface ReplicationAck {
   primaryTerm?: bigint
   /** Identifies, in coordinator mode, the request of the last full copy that the sender completed. */
   copyRequestId?: string
+  /** Holds, on a position report that a replica sends before it reconciles its history, the term whose history the replica holds. */
+  historyTerm?: bigint
 }
 
 /**

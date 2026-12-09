@@ -10,6 +10,10 @@ import { positionReport } from './position-report.js'
  * that receives no new writes, and so that a restarted primary can prove its copy against the replica's. A repairing
  * or faulted replica sends nothing, because it rejoins through a separate path.
  *
+ * A replica that has not reconciled its history with the current term sets `historyTerm` on its report to the term whose
+ * history it holds. It sends that report only to a primary whose handshake sets `historyTermReports`, because any other
+ * primary can count the report towards an admission.
+ *
  * @param engine - The replica's engine.
  * @returns A promise that settles once the report is sent, or at once when the replica has nothing to report.
  *
@@ -23,8 +27,12 @@ export async function reportPositionForAdmission(engine: ReplicationEngine): Pro
   if (!primaryId || primaryId === nodeId || state.inSyncNodeIds.includes(nodeId)) return
   if (!isGroupMember(state, nodeId)) return
   if (state.repairingNodeIds.includes(nodeId) || state.faultedNodeIds.includes(nodeId)) return
-  if (!servesItsData(engine.syncState.phase) || !isAnchoredToCurrentTerm(engine)) return
-  if (!engine.config.transport.peers().has(primaryId)) return
+  if (!servesItsData(engine.syncState.phase)) return
+  const primary = engine.config.transport.peers().get(primaryId)
+  if (!primary) return
+  const historyTerm = isAnchoredToCurrentTerm(engine) ? undefined : engine.history.anchoredTerm
+  if (historyTerm === null || (historyTerm !== undefined && primary.historyTermReports !== true)) return
   const appliedSeq = await engine.log.getLastAppliedSeq(primaryId)
-  await engine.config.transport.sendAck(primaryId, positionReport(engine, appliedSeq))
+  const report = positionReport(engine, appliedSeq)
+  await engine.config.transport.sendAck(primaryId, historyTerm === undefined ? report : { ...report, historyTerm })
 }

@@ -35,7 +35,8 @@ export function isValidAck(ack: unknown): ack is ReplicationAck {
     typeof a.nodeId === 'string' &&
     optionalString(a.groupId) &&
     optionalBigint(a.primaryTerm) &&
-    optionalString(a.copyRequestId)
+    optionalString(a.copyRequestId) &&
+    optionalBigint(a.historyTerm)
   )
 }
 

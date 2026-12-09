@@ -168,6 +168,7 @@ export function toAckPayload(ack: ReplicationAck): AckPayload {
     groupId: ack.groupId ?? '',
     primaryTerm: ack.primaryTerm ?? 0n,
     copyRequestId: ack.copyRequestId ?? '',
+    historyTerm: ack.historyTerm,
   }
 }
 
@@ -179,6 +180,7 @@ export function fromAckPayload(payload: AckPayload): ReplicationAck {
     groupId: payload.groupId || undefined,
     primaryTerm: payload.primaryTerm === 0n ? undefined : payload.primaryTerm,
     copyRequestId: payload.copyRequestId || undefined,
+    ...(payload.historyTerm === undefined ? {} : { historyTerm: payload.historyTerm }),
   }
 }
 

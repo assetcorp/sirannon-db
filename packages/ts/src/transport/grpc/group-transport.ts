@@ -74,6 +74,7 @@ export class GroupTransport extends GrpcReplicationTransport {
           primaryTerm: this.localPrimaryTerm ?? 0n,
           protocolVersion: this.localProtocolVersion ?? '',
           encrypted: this.localEncrypted,
+          historyTermReports: true,
         },
       })
       .catch(() => {
@@ -121,6 +122,7 @@ export class GroupTransport extends GrpcReplicationTransport {
       primaryTerm: frame.primaryTerm,
       protocolVersion: frame.protocolVersion,
       encrypted: frame.encrypted,
+      historyTermReports: frame.historyTermReports === true,
       joinedAt: now,
       lastSeenAt: now,
       lastAckedSeq: 0n,

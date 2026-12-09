@@ -143,6 +143,7 @@ export function wireTransportHandlers(engine: ReplicationEngine): void {
         .catch((err: unknown) => reportEngineError(engine, err, 'restart-proof-report', true))
       return
     }
+    if (ack.historyTerm !== undefined) return
     if (engine.syncState.phase !== 'ready' && engine.syncState.phase !== 'catching-up') return
     if (!engine.isCoordinatorMode()) {
       if (ack.nodeId !== fromPeerId) {

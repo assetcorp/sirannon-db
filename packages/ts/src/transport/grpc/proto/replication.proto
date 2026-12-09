@@ -63,6 +63,7 @@ message AckPayload {
   string group_id = 4;
   int64 primary_term = 5;
   string copy_request_id = 6;
+  optional int64 history_term = 7;
 }
 
 message Hello {
@@ -73,6 +74,7 @@ message Hello {
   string protocol_version = 5;
   bool encrypted = 6;
   optional bool multiplexing = 7;
+  optional bool history_term_reports = 8;
 }
 
 message GroupOpen {
@@ -82,6 +84,7 @@ message GroupOpen {
   string protocol_version = 4;
   bool encrypted = 5;
   string open_id = 6;
+  optional bool history_term_reports = 7;
 }
 
 message GroupClose {

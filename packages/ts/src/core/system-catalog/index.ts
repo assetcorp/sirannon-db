@@ -71,6 +71,7 @@ export {
 } from './device-cursors-table.js'
 export {
   deleteMetaValue,
+  deleteMetaValuesExcept,
   ensureMetaTable,
   insertMetaValueIfAbsent,
   selectMetaValue,
@@ -125,9 +126,12 @@ export {
   selectRolledBackChanges,
 } from './rolled-back-changes-table.js'
 export {
+  dropSchemaObject,
   type SchemaRoutineRow,
+  type SirannonSchemaObject,
   selectOrdinaryTableName,
   selectSchemaVersion,
+  selectSirannonTablesAndTriggers,
   selectUserTriggers,
   selectUserViewsAndTriggers,
 } from './schema-objects.js'

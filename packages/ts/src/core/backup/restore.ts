@@ -13,6 +13,7 @@ import {
   countDatabasePages,
   type RebuiltDatabaseOpener,
 } from './restore-apply.js'
+import { detachFromSourceHistory } from './restore-as-new.js'
 import { readRebuiltHeader, rebuiltDatabaseOpener } from './restore-keyed.js'
 import {
   type BackupRestoreOptions,
@@ -102,6 +103,14 @@ function batchesOf(changes: readonly BackupChainChange[], batchSize: number): Ba
  * commits. A database at that path stops the call unless you set
  * `replaceExisting`, because the rename replaces that database entirely.
  *
+ * With `asNewDatabase` set, Sirannon removes the change log, the replication
+ * and device-sync state, the change-capture triggers, and every stored setting
+ * apart from the key identifier and the time of the last key change from the
+ * rebuilt file after the last batch, in one transaction, and checkpoints the
+ * log before the rename. A new replication group can then start from the file
+ * with no history of the group that the backups came from. When that step
+ * fails, the call throws and the path keeps its previous contents.
+ *
  * The restore needs disk space for the finished database, one stored piece,
  * and the log that Sirannon writes for one batch of change pieces, whose size
  * `batchSize` sets.
@@ -180,6 +189,7 @@ export async function restoreBackup(options: BackupRestoreOptions): Promise<Back
     }
 
     await countDatabasePages(openRebuilt, buildPath)
+    if (options.asNewDatabase === true) await detachFromSourceHistory(openRebuilt, buildPath)
     const logFoldedIn = await foldLogIntoDatabase(openRebuilt, destPath)
     if (logFoldedIn) await removeLogBeside(destPath)
     else await removeDatabaseAndLog(destPath)

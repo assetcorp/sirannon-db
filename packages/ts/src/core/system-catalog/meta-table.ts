@@ -96,6 +96,20 @@ export function upsertMetaValueAndMaxChangeSeqSql(changesTable: string): string 
 }
 
 /**
+ * Deletes every value apart from those stored under the keys that you keep.
+ *
+ * @param conn - The writer connection.
+ * @param keptKeys - The keys whose values remain. An empty list deletes every value.
+ * @returns A promise that settles once SQLite has deleted the rows.
+ * @internal
+ */
+export async function deleteMetaValuesExcept(conn: SQLiteConnection, keptKeys: readonly string[]): Promise<void> {
+  const kept = keptKeys.length === 0 ? '' : ` WHERE key NOT IN (${keptKeys.map(() => '?').join(', ')})`
+  const stmt = await conn.prepare(`DELETE FROM "${META_TABLE}"${kept}`)
+  await stmt.run(...keptKeys)
+}
+
+/**
  * Stores a value under a key and replaces any value already there.
  *
  * @param conn - The writer connection.

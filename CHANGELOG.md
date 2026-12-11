@@ -1,3 +1,17 @@
+## 0.4.22 (2026-12-11)
+
+### 🚀 Features
+
+- **row-expiry:** delete expired rows from tables that a migration pragma declares ([829a97d5](https://github.com/assetcorp/sirannon-db/commit/829a97d5))
+
+### 🩹 Fixes
+
+- **row-expiry:** sweep on hosted clusters, copy rules in static mode, and keep replicas from deleting ([1cc3df29](https://github.com/assetcorp/sirannon-db/commit/1cc3df29))
+
+### ❤️ Thank You
+
+- assetcorp @assetcorp
+
 ## 0.4.21 (2026-12-11)
 
 ### 🚀 Features

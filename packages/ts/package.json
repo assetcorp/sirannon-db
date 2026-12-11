@@ -91,6 +91,10 @@
       "types": "./dist/backup-scheduler/index.d.ts",
       "import": "./dist/backup-scheduler/index.mjs"
     },
+    "./row-expiry": {
+      "types": "./dist/row-expiry/index.d.ts",
+      "import": "./dist/row-expiry/index.mjs"
+    },
     "./server": {
       "types": "./dist/server/index.d.ts",
       "import": "./dist/server/index.mjs"

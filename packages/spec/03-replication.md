@@ -419,10 +419,10 @@ SyncAck      { requestId, joinerNodeId, table, batchIndex, success, error?, grou
 ### Flow
 
 1. The joiner sends a `SyncRequest`, listing any tables a resumed sync already finished, and always setting `supportsStreamVerification`.
-2. The source holds a read snapshot, records `snapshotSeq` as its current sequence, sends the schema as a first batch, which holds the tables in foreign-key order and then the indexes, the views, and the triggers, each kind in the order in which SQLite stores it, then streams each table's rows in `SyncBatch` messages ordered by `batchIndex` from 0. The schema batch carries `totalTables`, the full count the joiner will receive; a source that predates the field omits it and the joiner reports a total of 0. From feature level 4, the source must send a joiner whose live session registers level 4 or higher, and no other joiner, a table `__migrations__` between the schema batch and the first table. The source must read that table from the same snapshot, with the `version`, `name`, and `checksum` of each `_sirannon_migrations` row in ascending `version` order, and send it with a manifest.
+2. The source holds a read snapshot, records `snapshotSeq` as its current sequence, sends the schema as a first batch, which holds the tables in foreign-key order and then the indexes, the views, and the triggers, each kind in the order in which SQLite stores it, then streams each table's rows in `SyncBatch` messages ordered by `batchIndex` from 0. The schema batch carries `totalTables`, the full count the joiner will receive; a source that predates the field omits it and the joiner reports a total of 0. From feature level 4, the source must send a joiner whose live session registers level 4 or higher, and no other joiner, a table `__migrations__` between the schema batch and the first table. The source must read that table from the same snapshot, with the `version`, `name`, and `checksum` of each `_sirannon_migrations` row in ascending `version` order, and send it with a manifest. From feature level 5, the source must send a joiner whose live session registers level 5 or higher, and no other joiner, a table `__expiry_rules__` after `__migrations__`, holding every `_sirannon_expiry_rules` row from the same snapshot, with a manifest. In static mode, the source must send that table between the schema batch and the first table whenever the snapshot holds an `_sirannon_expiry_rules` row.
 3. When the schema batch can hold views and triggers, the joiner must first drop every view and trigger that it holds, and must create the triggers only after it verifies every manifest and installs change capture, so that no trigger runs while it loads rows. The joiner acknowledges each batch; an out-of-order `batchIndex` is rejected. On the first batch of a table it clears the target table, then inserts each batch's rows after re-verifying the batch checksum.
 4. The source sends `SyncComplete` with a per-table manifest.
-5. The joiner verifies each manifest, stores a received `__migrations__` table as its `_sirannon_migrations` rows with its highest `version` in `PRAGMA user_version` in the transaction that completes the copy, transitions to `catching-up`, and applies changes accumulated since `snapshotSeq`. When its lag falls below `maxSyncLagBeforeReady` (or the catch-up deadline passes), it becomes `ready`.
+5. The joiner verifies each manifest, stores a received `__migrations__` table as its `_sirannon_migrations` rows with its highest `version` in `PRAGMA user_version` in the transaction that completes the copy, transitions to `catching-up`, and applies changes accumulated since `snapshotSeq`. When its lag falls below `maxSyncLagBeforeReady` (or the catch-up deadline passes), it becomes `ready`. The joiner must store a received `__expiry_rules__` table as its `_sirannon_expiry_rules` rows in the transaction that completes the copy. A joiner whose registry has no `rowExpiry` must fail the sync with `ROW_EXPIRY_NOT_LOADED` when that table holds a row.
 
 For a table without a primary key, the source must send each row with the key that [Conflict Resolution](#conflict-resolution) defines, in that key's order. `pkHash` covers those key values.
 
@@ -443,6 +443,18 @@ From feature level 4, a primary must record a migration's schema changes, its ro
 - A replica must apply an `up` change by inserting an absent version into `_sirannon_migrations`, or by setting the non-null `checksum` on a stored row with the same `name` and a null checksum, and must fail any other `up` change with `BATCH_VALIDATION_ERROR`.
 - A replica must apply a `down` change by deleting the version.
 - A replica must store its highest applied version in `PRAGMA user_version` in the same transaction, and must run no migration body.
+
+---
+
+## Replicated Expiry Rules
+
+From feature level 5, a primary must record one `expiry` change in the transaction of each migration or rollback step that stores or deletes an expiry rule (see [Row Expiry](02-core.md#row-expiry)).
+
+- An `expiry` change must have `table` `__expiry_rule__` and `newData` holding the rule's `table`, plus its `column` and `unit` when the step stores the rule.
+- A replica must store or delete the rule in the transaction that applies the batch.
+- A replica whose registry has no `rowExpiry` must refuse with `ROW_EXPIRY_NOT_LOADED` a batch that holds an `expiry` change.
+- In coordinator mode, a primary must refuse with `REPLICATION_ERROR` a migration or rollback that holds a Sirannon pragma while the group's feature level is below 5.
+- In static mode, an operator must upgrade every replica before the primary (see [DDL Safety](#ddl-safety)).
 
 ---
 

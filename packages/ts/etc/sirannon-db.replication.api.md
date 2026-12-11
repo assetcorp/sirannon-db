@@ -434,7 +434,7 @@ export interface ReplicationChange {
     newData: Record<string, unknown> | null;
     nodeId: string;
     oldData: Record<string, unknown> | null;
-    operation: 'insert' | 'update' | 'delete' | 'ddl' | 'migration';
+    operation: 'insert' | 'update' | 'delete' | 'ddl' | 'migration' | 'expiry';
     primaryKey: Record<string, unknown>;
     rowId: string;
     table: string;

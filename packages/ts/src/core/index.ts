@@ -94,6 +94,7 @@ export {
   readSubprotocolCredential,
   toSubprotocolCredential,
 } from './request-credentials.js'
+export type { RowExpiry } from './row-expiry/types.js'
 export { Sirannon } from './sirannon.js'
 export type { AppliedMigrationRow } from './system-catalog/migrations-table.js'
 export { Transaction } from './transaction.js'

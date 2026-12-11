@@ -208,6 +208,8 @@ The server returns every applied migration row and attaches `up` SQL only for a 
 
 A resync signal must not move the pull cursor. The device records `device_sync_resync_required` and leaves its cursor unchanged, so that a restart before the snapshot runs still detects the stale copy.
 
+A device's registry must omit `rowExpiry`, which makes the device apply the Sirannon pragmas of [Row Expiry](02-core.md#row-expiry) without storing a rule.
+
 A device whose applied history diverges from the server's (an overlapping version whose checksum differs, or a gap in the shared history) or that hits a baseline gap must resync from a snapshot. That resync is destructive, so the controller raises a resync-required signal to the application before the wipe.
 
 ---

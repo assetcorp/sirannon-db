@@ -1,4 +1,4 @@
-import { SHARED_NODE_FEATURE_LEVEL } from '../coordinator/group-rules.js'
+import { ROW_EXPIRY_FEATURE_LEVEL } from '../coordinator/group-rules.js'
 import type { ReplicationGroupState } from '../coordinator/types.js'
 import { ProtocolVersionMismatchError, TopologyError } from '../errors.js'
 import { SUPPORTED_FEATURE_LEVEL } from './constants.js'
@@ -16,7 +16,7 @@ export function errorDetails(engine: ReplicationEngine, state: ReplicationGroupS
 }
 
 export function assertSupportedFeatureLevel(engine: ReplicationEngine, state: ReplicationGroupState): void {
-  const supported = engine.host ? SHARED_NODE_FEATURE_LEVEL : SUPPORTED_FEATURE_LEVEL
+  const supported = engine.host ? ROW_EXPIRY_FEATURE_LEVEL : SUPPORTED_FEATURE_LEVEL
   if (!Number.isSafeInteger(state.featureLevel) || state.featureLevel < 1 || state.featureLevel > supported) {
     throw new ProtocolVersionMismatchError(
       `Replication group '${state.groupId}' runs at feature level ${state.featureLevel}, and this node supports levels up to ${supported}`,

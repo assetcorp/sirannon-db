@@ -190,6 +190,14 @@ export class DatabaseEncryption extends DatabaseChangeFeeds {
     return this.runtime.replicationEngines.deferred
   }
 
+  /**
+   * Returns `true` when the registry that opened this database has row expiry.
+   * @internal
+   */
+  get rowExpiryEnabled(): boolean {
+    return this.runtime.rowExpiry
+  }
+
   /** Records the registry's migrations until an attached group can apply them as primary.
    * @param apply - The registry's migration callback.
    * @internal

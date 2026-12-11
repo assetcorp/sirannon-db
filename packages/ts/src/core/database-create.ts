@@ -26,6 +26,8 @@ import { HookRegistry } from './hooks/registry.js'
 import { LoadedExtensions } from './loaded-extensions.js'
 import type { MetricsCollector } from './metrics/collector.js'
 import { RegisteredReplicationEngines } from './replication-engines.js'
+import { assertRowExpiryLoaded, startExpirySweep } from './row-expiry/sweep-target.js'
+import type { ExpirySweep, RowExpiry } from './row-expiry/types.js'
 import { snapshotLoadPending } from './sync/snapshot-apply.js'
 import type { DatabaseOptions } from './types.js'
 import { resolveWriterWorkerConfig } from './worker/config.js'
@@ -45,6 +47,7 @@ export interface DatabaseInternals {
   parentHooks?: HookRegistry
   metrics?: MetricsCollector
   onEncryptionChanged?: (key: EncryptionKeySource | null) => void
+  rowExpiry?: RowExpiry
 }
 
 export interface DatabaseRuntime {
@@ -64,6 +67,8 @@ export interface DatabaseRuntime {
   writes: DatabaseWriteController
   reads: DatabaseReadDeps
   migrations: DatabaseMigrationController
+  rowExpiry: boolean
+  expirySweep: ExpirySweep | null
   loadExtension: (extensionPath: string) => Promise<void>
 }
 
@@ -232,7 +237,9 @@ export async function createDatabaseRuntime(
       writerLock,
       changeTracker: () => cdc.changeTracker,
       stamper: () => cdc.activeStamper,
+      rowExpiry: internals?.rowExpiry !== undefined,
     })
+    if (!readOnly) await assertRowExpiryLoaded(pool.acquireWriter(), internals?.rowExpiry, id)
 
     fileConnections.hold({ release: () => cdc.releaseLiveConnection(), reopen: async () => {} })
     const encryption = new DatabaseEncryptionController({
@@ -254,6 +261,15 @@ export async function createDatabaseRuntime(
       if (options.replicated) backups.defer(options.backups)
       else backups.startCycle(options.backups)
     }
+    const expirySweep = startExpirySweep({
+      databaseId: id,
+      rowExpiry: internals?.rowExpiry,
+      readOnly,
+      replicated: options?.replicated === true,
+      read: readChangeLog,
+      writes,
+      replicationEngines,
+    })
     opening = false
     return {
       driver,
@@ -278,6 +294,8 @@ export async function createDatabaseRuntime(
         executionTimeouts: driver.capabilities.executionTimeouts === true,
       },
       migrations,
+      rowExpiry: internals?.rowExpiry !== undefined,
+      expirySweep,
       loadExtension: extensionPath =>
         writerLock.run(() => pool.whileConnectionsOpen(() => extensions.load(() => pool.connections(), extensionPath))),
     }
@@ -296,6 +314,9 @@ export async function closeDatabaseRuntime(
   runtime.backups.cancelAll()
 
   const releaseSteps = [
+    async () => {
+      await runtime.expirySweep?.stop()
+    },
     async () => {
       await runtime.replicationEngines.writes?.stop()
     },

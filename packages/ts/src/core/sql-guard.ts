@@ -16,6 +16,9 @@ import {
   skipQuoted,
 } from './sql-tokens.js'
 
+const SIRANNON_PRAGMA_PREFIX = 'sirannon_'
+const SIRANNON_PRAGMA_MESSAGE =
+  "Sirannon pragmas are permitted only in the SQL of a migration: put PRAGMA sirannon_expire_rows and PRAGMA sirannon_keep_rows in a migration's up or down SQL"
 const SIRANNON_MESSAGE =
   "Access to internal tables is not permitted: identifiers beginning with '_sirannon' are reserved"
 const SQLITE_WRITE_MESSAGE =
@@ -58,6 +61,7 @@ const MIGRATION_RULE_WORDS = ['begin', 'commit', 'end', 'rollback', 'savepoint',
 const QUERY_RULE_WORDS = [
   ...MIGRATION_RULE_WORDS,
   '_sirannon',
+  SIRANNON_PRAGMA_PREFIX,
   'sqlite_',
   'attach',
   'detach',
@@ -178,7 +182,9 @@ function referenceError(kind: ReservedIdentifierKind, verb: string): string | nu
 
 function pragmaError(name: string, state: StatementState): string | null {
   if (state.verb !== 'pragma' || state.pragmaValue) return null
-  return queryRuleError(FORBIDDEN_PRAGMA_MESSAGES.get(name.toLowerCase()) ?? null, state)
+  const lower = name.toLowerCase()
+  const sirannonPragma = lower.startsWith(SIRANNON_PRAGMA_PREFIX) ? SIRANNON_PRAGMA_MESSAGE : null
+  return queryRuleError(FORBIDDEN_PRAGMA_MESSAGES.get(lower) ?? sirannonPragma, state)
 }
 
 function identifierError(name: string, state: StatementState): string | null {

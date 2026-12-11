@@ -6,6 +6,7 @@ import type { HookConfig } from './hook-types.js'
 import type { MetricsConfig } from './metrics-types.js'
 import type { MigrationSource } from './migrations/types.js'
 import type { ReadConcernLevel } from './query-types.js'
+import type { RowExpiry } from './row-expiry/types.js'
 
 /** One node that a client can read from, and the read concerns that the node meets now.
  * @public
@@ -256,6 +257,12 @@ export interface SirannonOptions {
   deviceCursorRetention?: number
   /** The default limit on the changes that Sirannon keeps for one device's cursor, for the databases that this registry opens. */
   maxChangesHeldForDevice?: number
+  /**
+   * Turns on row expiry, from `rowExpiry()` in `@delali/sirannon-db/row-expiry`: Sirannon stores the rules that
+   * `PRAGMA sirannon_expire_rows` declares in a migration, and the primary deletes each row once its expiry time
+   * passes. Omit it on a device, which receives those deletes from its server.
+   */
+  rowExpiry?: RowExpiry
 }
 
 /** The options for scheduled backups.

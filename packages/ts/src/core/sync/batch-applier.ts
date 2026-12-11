@@ -3,7 +3,7 @@ import { CHANGES_TABLE, isReservedIdentifier } from '../internal-tables.js'
 import { trustedStatement } from '../prepared-statements.js'
 import { insertDdlChange, selectMaxChangeSeq, updateChangeStampsAfterSeqSql } from '../system-catalog/index.js'
 import { openStreamedRows } from '../system-catalog/streamed-rows-table.js'
-import { applyMigrationEntry } from './applied-migration.js'
+import { applyMetadataChange, assertMetadataChangeAllowed, isMetadataChange } from './applied-expiry-rule.js'
 import { ApplyScope } from './apply-scope.js'
 import type {
   ApplyGroupOptions,
@@ -65,9 +65,8 @@ export class BatchApplier {
     }
 
     for (const change of batch.changes) {
-      if (change.operation === 'migration' && this.options.triggerGuards !== 'received')
-        throw new BatchValidationError('A device cannot change migration history')
-      if (change.operation !== 'ddl' && change.operation !== 'migration') {
+      assertMetadataChangeAllowed(change, this.options)
+      if (!isMetadataChange(change.operation)) {
         if (!IDENTIFIER_RE.test(change.table) || isReservedIdentifier(change.table)) {
           throw new BatchValidationError(`Invalid table name: ${change.table}`)
         }
@@ -90,7 +89,7 @@ export class BatchApplier {
       this.options.groupReplicationWrites &&
       plan.groups.length > 1 &&
       plan.groups.every(group => group.kind === 'apply') &&
-      batch.changes.every(change => change.operation !== 'ddl' && change.operation !== 'migration')
+      batch.changes.every(change => !isMetadataChange(change.operation))
     ) {
       const grouped = await this.applyRowsTogether(batch.sourceNodeId, plan.groups, resolver)
       if (grouped) {
@@ -227,10 +226,8 @@ export class BatchApplier {
     resolver: ApplyGroupOptions['resolver'],
   ): Promise<void> {
     if (change.operation === 'ddl') return this.applySchemaChange(tx, source, change, effects, tally)
-    if (change.operation === 'migration') {
-      if (this.options.triggerGuards !== 'received')
-        throw new BatchValidationError('A device cannot change migration history')
-      await applyMigrationEntry(tx, this.changesTable, change, source)
+    if (change.operation === 'migration' || change.operation === 'expiry') {
+      await applyMetadataChange(tx, this.changesTable, change, source, this.options)
       tally.applied++
       return
     }
@@ -298,12 +295,11 @@ export class BatchApplier {
           if (batch.length === 0) break
           for (const entry of batch) {
             const change = entry.change
-            if (!replicationSource && (change.operation === 'ddl' || change.operation === 'migration')) {
+            if (!replicationSource && isMetadataChange(change.operation)) {
               throw new BatchValidationError('A staged device transaction cannot carry a DDL change')
             }
             if (
-              change.operation !== 'ddl' &&
-              change.operation !== 'migration' &&
+              !isMetadataChange(change.operation) &&
               (!IDENTIFIER_RE.test(change.table) || isReservedIdentifier(change.table))
             ) {
               throw new BatchValidationError(`Invalid table name: ${change.table}`)

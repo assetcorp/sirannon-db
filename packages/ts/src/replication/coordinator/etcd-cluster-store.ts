@@ -199,7 +199,7 @@ export class EtcdClusterStore {
     const next = {
       ...state,
       clusterId: destination,
-      featureLevel: SHARED_NODE_FEATURE_LEVEL,
+      featureLevel: Math.max(state.featureLevel, SHARED_NODE_FEATURE_LEVEL),
       inSyncMajorityTerm: state.inSyncMajorityTerm > state.primaryTerm ? state.inSyncMajorityTerm : state.primaryTerm,
       updatedAtMs: Date.now(),
     }

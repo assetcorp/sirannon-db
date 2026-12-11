@@ -10,6 +10,11 @@ This file holds the terms this repository uses with a fixed meaning, so a conver
 - A **compaction** replaces a database file with a copy that leaves out the file's free pages and keeps the rowid of every row, so that replicas, devices, and the change log identify the same rows after it as before it.
 - The **write-ahead log**, or WAL, is the file SQLite appends committed changes to before folding them back into the main database file. The fold-back is a **checkpoint**, and a long-lived reader stops checkpoints from making progress.
 
+## Row expiry
+
+- An **expiry rule** is a setting in the database that records which column of a table holds each row's expiry time and which unit that column uses. Every copy of a replication group holds the same expiry rules. Call it an expiry rule, never a TTL index, because Sirannon adds no new kind of index to SQLite.
+- A **sweep** is one pass in which the primary deletes the rows whose expiry time has passed.
+
 ## Metrics
 
 - **Rows read** is the number of table and index rows that SQLite's cursors move to while SQLite executes a statement, following the rules that Cloudflare D1 publishes, so a scan of 5,000 rows that returns five rows has 5,000 rows read. Sirannon's change-capture triggers add nothing to it.

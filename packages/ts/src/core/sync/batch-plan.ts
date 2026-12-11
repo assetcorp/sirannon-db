@@ -6,6 +6,7 @@ import {
   selectStagedPushTail,
   selectTableExists,
 } from '../system-catalog/index.js'
+import { isMetadataChange } from './applied-expiry-rule.js'
 import { BatchValidationError } from './errors.js'
 import type { PushEntry } from './push-staging.js'
 import type { ReplicationBatch, ReplicationChange } from './types.js'
@@ -54,7 +55,7 @@ const NO_SEQS: ReadonlySet<string> = new Set()
  * @internal
  */
 export async function assertTablesExist(conn: SQLiteConnection, changes: readonly ReplicationChange[]): Promise<void> {
-  if (changes.some(change => change.operation === 'ddl' || change.operation === 'migration')) return
+  if (changes.some(change => isMetadataChange(change.operation))) return
   const tables = new Set(changes.map(change => change.table))
   for (const table of tables) {
     if (!(await selectTableExists(conn, table))) {

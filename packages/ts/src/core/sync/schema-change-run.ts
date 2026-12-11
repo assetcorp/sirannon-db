@@ -3,6 +3,7 @@ import { executeAllowingColumnDrop } from '../cdc/column-drop.js'
 import { guardedTriggerSql, unguardedTriggerSql } from '../cdc/trigger-guard.js'
 import type { SQLiteConnection } from '../driver/types.js'
 import { CDC_TRIGGER_PREFIX, COLUMN_VERSIONS_TABLE } from '../internal-tables.js'
+import { followExpiryRules } from '../row-expiry/expiry-rules.js'
 import {
   deleteColumnVersionsOfColumn,
   deleteColumnVersionsOfTable,
@@ -113,7 +114,7 @@ export async function runSchemaChange<T>(
   const result =
     change.kind === 'drop-column'
       ? await executeAllowingColumnDrop(tracker, conn, statement, () => execute(statement))
-      : await execute(statement)
+      : await followExpiryRules(conn, statement, () => execute(statement))
 
   const versioned = await selectTableExists(conn, COLUMN_VERSIONS_TABLE)
   if (change.kind === 'create-table' && watchCreated && tracker) {

@@ -2,6 +2,8 @@ import type { SQLiteConnection } from '../driver/types.js'
 import { MigrationError, QueryError, SirannonError } from '../errors.js'
 import { type ExecutionDeadline, isExecutionTimeout } from '../execution-deadline.js'
 import { MIGRATIONS_TABLE } from '../internal-tables.js'
+import { assertMigrationPragmas } from '../row-expiry/expiry-pragma.js'
+import { assertExpiryRulesMatchHistory } from '../row-expiry/expiry-rules.js'
 import { assertMigrationSqlAllowed } from '../sql-guard.js'
 import {
   ensureMigrationsTable,
@@ -65,16 +67,11 @@ export class MigrationRunner {
     const validated = validateMigrations(migrations)
     const effectiveBaseline = resolveEffectiveBaseline(validated)
     const appliedEntries: AppliedMigrationEntry[] = []
+    const steps = typeof afterEachMigration === 'function' ? { recorded: afterEachMigration } : afterEachMigration
+    if (steps.rowExpiry) await assertExpiryRulesMatchHistory(conn, validated)
 
     await MigrationRunner.retryOnConcurrentConflict(() =>
-      MigrationRunner.applyPending(
-        conn,
-        validated,
-        effectiveBaseline,
-        appliedEntries,
-        typeof afterEachMigration === 'function' ? { recorded: afterEachMigration } : afterEachMigration,
-        deadline,
-      ),
+      MigrationRunner.applyPending(conn, validated, effectiveBaseline, appliedEntries, steps, deadline),
     )
     return { applied: appliedEntries, skipped: validated.length - appliedEntries.length }
   }
@@ -131,6 +128,7 @@ export class MigrationRunner {
     for (const migration of pending) {
       if (typeof migration.up === 'string') {
         assertMigrationSqlAllowed(migration.up)
+        await assertMigrationPragmas(conn, migration.up, migration.version)
         afterEachMigration.validate?.(migration.up)
       }
     }
@@ -205,20 +203,15 @@ export class MigrationRunner {
 
     validateMigrations(migrations)
     const inputByVersion = new Map(migrations.map(m => [m.version, m]))
+    const steps = typeof afterRollback === 'function' ? { recorded: afterRollback } : afterRollback
+    if (steps.rowExpiry) await assertExpiryRulesMatchHistory(conn, migrations)
 
     return MigrationRunner.retryOnConcurrentConflict(async () => {
       const withoutForeignKeys = await MigrationRunner.rollbackRunsWithoutForeignKeys(conn, inputByVersion, version)
       const run = () =>
         committedOrMigrationError('Rollback', version ?? 0, 'MIGRATION_ROLLBACK_ERROR', () =>
           conn.transaction(txConn =>
-            MigrationRunner.rollbackInTransaction(
-              txConn,
-              inputByVersion,
-              version,
-              withoutForeignKeys,
-              typeof afterRollback === 'function' ? { recorded: afterRollback } : afterRollback,
-              deadline,
-            ),
+            MigrationRunner.rollbackInTransaction(txConn, inputByVersion, version, withoutForeignKeys, steps, deadline),
           ),
         )
       return withoutForeignKeys ? withForeignKeysOff(conn, version ?? 0, 'MIGRATION_ROLLBACK_ERROR', run) : run()
@@ -278,6 +271,7 @@ export class MigrationRunner {
       const migration = MigrationRunner.resolveDownMigration(inputByVersion.get(entry.version), entry.version)
       if (typeof migration.down === 'string') {
         assertMigrationSqlAllowed(migration.down)
+        await assertMigrationPragmas(txConn, migration.down, entry.version)
         afterRollback.validate?.(migration.down)
       }
       downByVersion.set(entry.version, migration)

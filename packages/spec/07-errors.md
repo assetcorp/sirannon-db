@@ -34,7 +34,7 @@ An implementation provides a base error type carrying a `code` string. When an e
 | `QUERY_ERROR` | SQLite failed to prepare or execute a statement. |
 | `INVALID_READ_LIMIT` | A caller passed `queryWithColumns` a `maxRows` or `maxBytes` other than an integer from 0 to 2^53 - 1. |
 | `COLUMN_DETAILS_UNSUPPORTED` | A caller called `queryWithColumns` on a driver that reports no column details, or set a limit on a driver that steps through rows only by column name, for a result whose column names repeat. |
-| `FORBIDDEN_SQL` | A statement reached a reserved `_sirannon` table, modified the `sqlite_` catalogue, used `ATTACH`, `DETACH`, or `VACUUM INTO`, used `VACUUM` without `INTO` while the change log recorded the rows of a watched table under the SQLite `rowid`, named the `writable_schema`, `temp_store_directory`, `data_store_directory`, or `wal_checkpoint` pragma, opened, ended, or marked a transaction with `BEGIN`, `COMMIT`, `END`, `ROLLBACK`, `SAVEPOINT`, or `RELEASE`, created or dropped a temporary table, view, index, or trigger, or assigned a pragma that `maxSizeBytes` or `connectionSettings` controls. |
+| `FORBIDDEN_SQL` | A statement reached a reserved `_sirannon` table, modified the `sqlite_` catalogue, used `ATTACH`, `DETACH`, or `VACUUM INTO`, used `VACUUM` without `INTO` while the change log recorded the rows of a watched table under the SQLite `rowid`, used the `writable_schema`, `temp_store_directory`, `data_store_directory`, or `wal_checkpoint` pragma, used a `sirannon_` pragma outside the SQL of a migration, opened, ended, or marked a transaction with `BEGIN`, `COMMIT`, `END`, `ROLLBACK`, `SAVEPOINT`, or `RELEASE`, created or dropped a temporary table, view, index, or trigger, or assigned a pragma that `maxSizeBytes` or `connectionSettings` controls. |
 | `INVALID_EXECUTION_TIMEOUT` | A caller set `executionTimeoutMs` to a value other than an integer from 1 to 2,147,483,647. |
 | `EXECUTION_TIMEOUT` | A call ran past its `executionTimeoutMs`, so SQLite stopped its statement or the implementation refused its next statement or its commit, and the implementation rolled back the call's transaction. The outcome is definite: the call wrote nothing. |
 | `EXECUTION_TIMEOUT_UNSUPPORTED` | A caller set `executionTimeoutMs` on a driver that does not report `executionTimeouts`, a driver that reports it found at `open` that its engine cannot interrupt a statement, or a replica was asked to forward a write that sets `executionTimeoutMs`. |
@@ -101,6 +101,8 @@ A runtime whose writer isolation differs may raise further internal codes for th
 | `MIGRATION_BASELINE_GAP` | A history below a baseline lacks the bridging migrations. |
 | `MIGRATION_CONCURRENT` | A concurrent migration attempt could not be resolved. |
 | `MIGRATION_ROLLBACK_ERROR` | A rollback step failed. |
+| `EXPIRY_RULE_ERROR` | A `DROP INDEX` targets the last non-partial index that starts with an expiry rule's column, or the database lacks a rule that its applied migrations declare. |
+| `ROW_EXPIRY_NOT_LOADED` | A database, a replicated batch, or a first-sync copy holds an expiry rule while the registry has no `rowExpiry`. |
 
 ### Encryption
 

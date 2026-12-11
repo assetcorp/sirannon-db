@@ -236,12 +236,21 @@ jobs:
           DRY_RUN: ${{ inputs.dry-run }}
         run: node .github/scripts/check-release-ref.js
 
+      - name: Create the release app token
+        id: release-app-token
+        if: inputs.dist-tag == 'latest' && !inputs.republish && !inputs.dry-run
+        uses: actions/create-github-app-token@f418cff399f7aef4c2f0ad47e25ca7a6abbdd6fc # v3.4.0
+        with:
+          client-id: ${{ vars.RELEASE_APP_CLIENT_ID }}
+          private-key: ${{ secrets.RELEASE_APP_PRIVATE_KEY }}
+          permission-contents: write
+
       - name: Create the stable release
         if: inputs.dist-tag == 'latest' && !inputs.republish
         env:
           RELEASE_VERSION: ${{ needs.release-proof.outputs.version }}
           DRY_RUN: ${{ inputs.dry-run }}
-          GH_TOKEN: ${{ !inputs.dry-run && secrets.RELEASE_PAT || github.token }}
+          GH_TOKEN: ${{ !inputs.dry-run && steps.release-app-token.outputs.token || github.token }}
         run: |
           git config user.name "github-actions[bot]"
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"

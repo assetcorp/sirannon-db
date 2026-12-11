@@ -1,5 +1,6 @@
 import { describe, expect, it } from 'vitest'
 import { storedBackupNames } from './directory-destination.js'
+import { type BackupStatus, backupStatusOf, triggerBackup } from './gate-backups.js'
 import { waitForGroup, waitForInSyncSet, waitForPrimary } from './gate-cluster-state.js'
 import {
   backupDirectoryFor,
@@ -12,7 +13,6 @@ import {
   NODE_C,
   NODE_IDS,
   requireNode,
-  serverBaseUrlFor,
 } from './gate-environment.js'
 import { useFailoverEnvironment } from './gate-lifecycle.js'
 import { itemRow, writeItemMajority } from './gate-public-api.js'
@@ -20,33 +20,6 @@ import { startCluster } from './gate-scenarios.js'
 import { describeValue, waitForCondition } from './gate-support.js'
 
 const SHARED_CHAIN_LIST_NAME = 'sirannon-backup-chain'
-
-interface BackupStatus {
-  running: boolean
-  lastRun?: { destinationName: string; finishedAt: number }
-  lastSkip?: { reason: string; preferredNodeId?: string }
-  lastError?: { code: string; message: string }
-}
-
-async function backupStatusOf(env: GateEnvironment, nodeId: string): Promise<BackupStatus> {
-  const response = await fetch(`${serverBaseUrlFor(env, nodeId)}/db/${GROUP_ID}/backup`, {
-    signal: AbortSignal.timeout(5_000),
-  })
-  if (!response.ok) throw new Error(`Backup status on ${nodeId} returned ${response.status}: ${await response.text()}`)
-  return (await response.json()) as BackupStatus
-}
-
-async function triggerBackup(env: GateEnvironment, nodeId: string): Promise<void> {
-  const response = await fetch(`${serverBaseUrlFor(env, nodeId)}/db/${GROUP_ID}/backup`, {
-    method: 'POST',
-    headers: { 'Content-Type': 'application/json' },
-    body: '{}',
-    signal: AbortSignal.timeout(10_000),
-  })
-  if (response.status !== 202) {
-    throw new Error(`Backup trigger on ${nodeId} returned ${response.status}: ${await response.text()}`)
-  }
-}
 
 async function runBackupTurn(env: GateEnvironment, liveNodeIds: readonly string[], expectedNodeId: string) {
   const before = new Set(await storedBackupNames(backupDirectoryFor(env)))

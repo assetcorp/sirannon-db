@@ -211,6 +211,7 @@ export interface BackupProgress {
 
 // @public
 export interface BackupRestoreOptions {
+    asNewDatabase?: boolean;
     batchSize?: number;
     chainName?: string;
     destination: BackupDestination;

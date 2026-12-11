@@ -268,6 +268,22 @@ await restoreBackup({
 })
 ```
 
+### Restoring as a new database
+
+By default, `restoreBackup` brings back everything that Sirannon stored about the source database, including its change log, its replication and device-sync state, and its record of replication terms. Keep that default when the restored file replaces the source database. Pass `asNewDatabase: true` when you restore into a separate database, such as a copy for a new tenant or the first primary of a new replication group:
+
+```ts
+await restoreBackup({
+  destination,
+  driver: betterSqlite3(),
+  destPath: './data/orders-copy.db',
+  moment: Date.parse('2026-08-18T09:00:00Z'),
+  asNewDatabase: true,
+})
+```
+
+After the last batch, Sirannon drops every table and trigger whose name starts with `_sirannon`, apart from `_sirannon_meta` and `_sirannon_migrations`. In the same transaction, it deletes every setting apart from the key identifier and the time of the last key change. Sirannon then checkpoints the log into the file before it renames the file onto your path. It leaves your tables, rows, indexes, views, triggers, and applied migrations as they were at the moment that you chose. Sirannon creates its tables again when you use a feature that stores data in them, so the new database begins with an empty change log and no recorded replication term. If any of these steps fails, `restoreBackup` throws and leaves your path as it was. SQLite leaves the bytes of the dropped tables in free pages until it reuses those pages, so run `VACUUM` on the new database before you give the file to anyone who must not read the source's change history.
+
 ### How much disk a restore needs
 
 Work this figure out before you need to restore:

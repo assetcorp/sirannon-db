@@ -1,3 +1,23 @@
+## 0.4.21 (2026-12-11)
+
+### 🚀 Features
+
+- **backup:** restore a backup as a new database with no replication history of its source ([1f734601](https://github.com/assetcorp/sirannon-db/commit/1f734601))
+
+### ❤️ Thank You
+
+- assetcorp @assetcorp
+
+## 0.4.20 (2026-12-09)
+
+### 🩹 Fixes
+
+- **coordinator:** reopen a broken etcd watch within a second of etcd answering again ([37e1b643](https://github.com/assetcorp/sirannon-db/commit/37e1b643))
+
+### ❤️ Thank You
+
+- assetcorp @assetcorp
+
 ## 0.4.19 (2026-12-09)
 
 ### 🩹 Fixes

@@ -20,7 +20,7 @@ Over the network, an HTTP response and a WebSocket error message use the same sh
 { "error": { "code": "ERROR_CODE", "message": "Human-readable description", "details": {} } }
 ```
 
-The server leaves its file paths out of every reply. For `DATABASE_OPEN_FAILED`, `EXTENSION_ERROR`, `ROW_COUNTS_UNSUPPORTED`, `EXECUTION_TIMEOUT_UNSUPPORTED`, the `*_DEPENDENCY_MISSING` codes, and every code in the encryption table below, a client receives a fixed message for the code and no `details`, while the error that Sirannon raises on the server keeps the full message, including the path of the database file, the extension, or the SQLite build. A client also receives a fixed message and no `details` for `EXECUTION_TIMEOUT`, because SQLite words that error differently depending on where it stopped the statement.
+The server leaves its file paths out of every reply. For `DATABASE_OPEN_FAILED`, `EXTENSION_ERROR`, `ROW_COUNTS_UNSUPPORTED`, `EXECUTION_TIMEOUT_UNSUPPORTED`, the `*_DEPENDENCY_MISSING` codes, and every code in the encryption table below, a client receives a fixed message for the code and no `details`, while the error that Sirannon raises on the server contains the full message, including the path of the database file, the extension, or the SQLite build. A client also receives a fixed message and no `details` for `EXECUTION_TIMEOUT`, because SQLite words that error differently depending on where it stopped the statement.
 
 ## Core engine
 
@@ -34,7 +34,7 @@ The server leaves its file paths out of every reply. For `DATABASE_OPEN_FAILED`,
 | `QueryError` | `QUERY_ERROR` | SQLite fails to prepare or execute a statement |
 | - | `INVALID_READ_LIMIT` | A caller passes `queryWithColumns` a `maxRows` or `maxBytes` other than a whole number from 0 to 2^53-1 |
 | - | `COLUMN_DETAILS_UNSUPPORTED` | A caller calls `queryWithColumns` on a driver whose `columnDetails` capability is `false`. On Bun, a caller also receives this code for a read that sets `maxRows` or `maxBytes` and returns two columns of the same name |
-| `ForbiddenSqlError` | `FORBIDDEN_SQL` | A statement does one of these: it refers to a `_sirannon` table, whether bare, in double quotes, backticks, or square brackets, or as a single-quoted string where SQLite reads a table name, such as `FROM '_sirannon_meta'`; it modifies the `sqlite_` catalogue; it uses `ATTACH`, `DETACH`, or `VACUUM INTO`; it uses the `writable_schema`, `temp_store_directory`, `data_store_directory`, or `wal_checkpoint` pragma; it opens, ends, or marks a transaction with `BEGIN`, `COMMIT`, `END`, `ROLLBACK`, `SAVEPOINT`, or `RELEASE`; or it creates or drops a temporary table, view, index, or trigger. A `VACUUM` without `INTO` fails too while change data capture watches a table without a primary key, because `VACUUM` can change the rowids that identify that table's rows. Call `checkpoint()` on the database in place of `PRAGMA wal_checkpoint`, `compact()` in place of that `VACUUM`, and `transaction()` or `executeTransaction()` in place of `BEGIN` and `COMMIT` |
+| `ForbiddenSqlError` | `FORBIDDEN_SQL` | A statement does one of these: it refers to a `_sirannon` table, whether bare, in double quotes, backticks, or square brackets, or as a single-quoted string where SQLite reads a table name, such as `FROM '_sirannon_meta'`; it modifies the `sqlite_` catalogue; it uses `ATTACH`, `DETACH`, or `VACUUM INTO`; it uses the `writable_schema`, `temp_store_directory`, `data_store_directory`, or `wal_checkpoint` pragma; it uses a `sirannon_` pragma outside the SQL of a migration; it opens, ends, or marks a transaction with `BEGIN`, `COMMIT`, `END`, `ROLLBACK`, `SAVEPOINT`, or `RELEASE`; or it creates or drops a temporary table, view, index, or trigger. A `VACUUM` without `INTO` fails too while change data capture watches a table without a primary key, because `VACUUM` can change the rowids that identify that table's rows. Call `checkpoint()` on the database in place of `PRAGMA wal_checkpoint`, `compact()` in place of that `VACUUM`, and `transaction()` or `executeTransaction()` in place of `BEGIN` and `COMMIT` |
 | `TransactionError` | `TRANSACTION_ERROR` | SQLite refuses to commit a transaction whose statements all succeed, such as on a deferred foreign key |
 | - | `TRANSACTION_CLOSED` | A caller uses the `Transaction` handle from a `transaction` callback after that callback returns or throws |
 | - | `WRITER_HELD_BY_CALLBACK` | On the wa-sqlite or Expo driver, a caller reads, writes, migrates, backs up, or calls `watch` or `live` through the database while a `transaction` callback holds the writer; make the callback's reads and writes through its `Transaction` handle |
@@ -45,26 +45,26 @@ The server leaves its file paths out of every reply. For `DATABASE_OPEN_FAILED`,
 | - | `BACKUP_UNSUPPORTED` | The driver has no backup engine, or the database has no write-ahead log to capture |
 | - | `BACKUP_RESTARTED` | Writes from another connection restart the copy from page one more often than the limit allows |
 | - | `BACKUP_STALLED` | The copy moves no pages within the stall deadline |
-| - | `BACKUP_DESTINATION_ERROR` | Your destination fails to store a piece, or holds pieces that do not match the backup that wrote them |
-| - | `BACKUP_LOG_REWOUND` | SQLite restarts the log before the capture copies it, so no backup holds those writes |
+| - | `BACKUP_DESTINATION_ERROR` | Your destination fails to store a piece, or returns pieces that do not match the backup that wrote them |
+| - | `BACKUP_LOG_REWOUND` | SQLite restarts the log before the capture copies it, so no backup contains those writes |
 | - | `BACKUP_CHAIN_BROKEN` | No full copy is as old as the moment that you request, a piece that the chain needs is missing, or no chain record has the name that you ask to check |
 | - | `BACKUP_RESTORE_NOT_ACCEPTED` | The server has `acceptBackupRestore` off, so it restores no database over the network |
 | - | `BACKUP_RESTORE_IN_PROGRESS` | A restore of that database is already under way |
 | `CompactionError` | `COMPACTION_UNSUPPORTED` | A caller calls `compact()` on node:sqlite, Bun, or wa-sqlite, on an in-memory database, or on a `file:` URI path |
 | `CompactionError` | `COMPACTION_IN_PROGRESS` | A caller starts a compaction, a key change, or a replication engine while a compaction on that database has not finished |
-| `CompactionError` | `COMPACTION_ABORTED` | A compaction meets a schema change or a write that it cannot apply exactly, and leaves the original file in place |
+| `CompactionError` | `COMPACTION_ABORTED` | A compaction meets a schema change or a write that it cannot apply exactly, so Sirannon keeps the original file |
 | `ConnectionPoolError` | `CONNECTION_POOL_ERROR` | The pool is closed, exhausted, or misconfigured |
-| `MaxDatabasesError` | `MAX_DATABASES` | Opening a database would exceed the configured cap |
+| `MaxDatabasesError` | `MAX_DATABASES` | A caller opens more databases than the configured cap allows |
 | `ExtensionError` | `EXTENSION_ERROR` | Sirannon cannot load a native SQLite extension |
 | - | `INVALID_DRIVER` | The driver configuration fails validation |
 | - | `INVALID_SYNCHRONOUS` | The caller supplies an unknown `synchronous` level |
-| - | `ROW_COUNTS_UNSUPPORTED` | The better-sqlite3 driver opens a database with `rowCounts: true` while `@delali/sirannon-sqlite` is missing, has no build for this platform, holds a build that fails to load, or loads a build that counts no rows. A glibc build fails to load on a musl host, for example |
-| `ExecutionTimeoutError` | `EXECUTION_TIMEOUT` | A call runs past its `executionTimeoutMs`. SQLite stops the statement, after which Sirannon rolls back the call's transaction so that the call writes nothing. Every later statement of that transaction fails with this code too |
+| - | `ROW_COUNTS_UNSUPPORTED` | The better-sqlite3 driver opens a database with `rowCounts: true` while `@delali/sirannon-sqlite` is missing, has no build for this platform, contains a build that fails to load, or loads a build that counts no rows. A glibc build fails to load on a musl host, for example |
+| `ExecutionTimeoutError` | `EXECUTION_TIMEOUT` | A call executes past its `executionTimeoutMs`. SQLite stops the statement, after which Sirannon rolls back the call's transaction so that the call writes nothing. Every later statement of that transaction fails with this code too |
 | - | `INVALID_EXECUTION_TIMEOUT` | A caller passes an `executionTimeoutMs` other than a whole number from 1 to 2147483647 |
 | - | `EXECUTION_TIMEOUT_UNSUPPORTED` | A caller passes `executionTimeoutMs` on a driver whose `executionTimeouts` capability is `false`, or the better-sqlite3 driver opens a database with `executionTimeouts: true` while `@delali/sirannon-sqlite` is missing, has no build for this platform, or loads a build that cannot interrupt a statement |
-| - | `INVALID_DURABILITY` | A load names a `durability` other than `'off'` or `'normal'` |
-| - | `DURABILITY_RESTORE_FAILED` | Sirannon fails to restore the configured durability after a load commits. After any failed restore, Sirannon tries the restore again before each later write. Whenever that try fails, the write fails with this code without running |
-| - | `BULK_LOAD_IN_TRANSACTION` | A caller calls `bulkLoad` inside a `transaction` callback, where `Transaction.executeBatch` writes the rows instead |
+| - | `INVALID_DURABILITY` | A load passes a `durability` other than `'off'` or `'normal'` |
+| - | `DURABILITY_RESTORE_FAILED` | Sirannon fails to restore the configured durability after a load commits. After any failed restore, Sirannon tries the restore again before each later write. Whenever that try fails, the write fails with this code without executing |
+| - | `BULK_LOAD_IN_TRANSACTION` | A caller calls `bulkLoad` inside a `transaction` callback, where `Transaction.executeBatch` writes the rows |
 | - | `CHECKPOINT_IN_TRANSACTION` | A caller calls `checkpoint` inside a `transaction` callback, where SQLite checkpoints no log. Call it once the transaction ends |
 | - | `SNAPSHOT_IN_PROGRESS` | A caller reads or writes while a device-sync snapshot load replaces the database |
 | - | `SHUTDOWN` | A caller uses the registry after it shuts down |
@@ -76,27 +76,27 @@ A dash in the class column means that Sirannon raises the base `SirannonError` w
 
 ## Encryption
 
-Sirannon raises each of these codes as an `EncryptionError`. The [encryption guide](encryption.md) describes the key and the key change that they refer to.
+Sirannon raises each of these codes as an `EncryptionError`. The key and the key change that these codes refer to are in the [encryption guide](encryption.md).
 
 | Code | When |
 | --- | --- |
-| `ENCRYPTION_UNSUPPORTED` | The driver cannot encrypt, the better-sqlite3 driver was created without `encryption: true`, the database is in memory, the Expo app carries no SQLCipher 4.6.0 or later, or `changeEncryption` on Expo finds no expo-file-system 19.0.0 or later |
+| `ENCRYPTION_UNSUPPORTED` | The driver cannot encrypt, the better-sqlite3 driver was created without `encryption: true`, the database is in memory, the Expo app contains no SQLCipher 4.6.0 or later, or `changeEncryption` on Expo finds no expo-file-system 19.0.0 or later |
 | `INVALID_ENCRYPTION_KEY` | The key function returns something other than exactly 32 bytes |
-| `ENCRYPTION_KEY_UNAVAILABLE` | The key function throws or rejects; the error carries that failure as its cause |
+| `ENCRYPTION_KEY_UNAVAILABLE` | The key function throws or rejects, and the error's `cause` contains that failure |
 | `ENCRYPTION_KEY_MISSING` | A caller opens an encrypted file without a key |
 | `ENCRYPTION_KEY_REJECTED` | The key fails the authentication check of the first page, because the key is wrong or because the other driver's scheme encrypted the file |
 | `DATABASE_NOT_ENCRYPTED` | A caller gives a key for a plaintext file |
 | `ENCRYPTED_PAGE_CORRUPT` | A statement reads a page after the first that fails its authentication check |
-| `ENCRYPTION_REQUIRED` | A peer that holds a plaintext database asks an encrypted node for batches or a snapshot |
+| `ENCRYPTION_REQUIRED` | A peer with a plaintext database asks an encrypted node for batches or a snapshot |
 | `ENCRYPTION_CHANGE_IN_PROGRESS` | A caller starts a key change, a compaction, or a replication engine while a key change on that database has not finished |
-| `ENCRYPTION_CHANGE_ABORTED` | A key change meets a schema change or a write that it cannot apply exactly, and leaves the database under its current key |
+| `ENCRYPTION_CHANGE_ABORTED` | A key change meets a schema change or a write that it cannot apply exactly, so Sirannon keeps the database under its current key |
 
 ## Writer worker
 
 | Code | When | Retry? |
 | --- | --- | --- |
 | `WRITE_OVERLOADED` | More writes are pending than `maxPendingWrites` allows, or the writer sheds a queued write when an earlier deadline expires. The server answers 503 with `Retry-After`. | Yes, because the write never executes |
-| `WRITER_WORKER_TIMEOUT` | The writer gives no outcome within twice `writeTimeoutMs` | Only after reconciling, because the outcome is indeterminate |
+| `WRITER_WORKER_TIMEOUT` | The writer reports no outcome within twice `writeTimeoutMs` | Only after reconciling, because the outcome is indeterminate |
 | `WRITER_WORKER_EXIT` | The writer crashes or exits, so the host rejects every write in flight, and every later statement of a `transaction` callback that the crash rolled back | Only after reconciling, because a write in flight can commit before the crash |
 | `WRITER_WORKER_FATAL` | The writer exhausts its restart budget, so every later write fails | No. Restart the process |
 | `WRITER_WORKER_UNAVAILABLE` | The host receives a write while no writer is available | Yes, because the write never reaches the writer |
@@ -111,14 +111,16 @@ Sirannon raises each of these codes as an `EncryptionError`. The [encryption gui
 | Code | When |
 | --- | --- |
 | `MIGRATION_ERROR` | A migration step fails while Sirannon applies it |
-| `MIGRATION_VALIDATION_ERROR` | A migration definition fails validation |
+| `MIGRATION_VALIDATION_ERROR` | A migration definition fails validation, or a pending migration uses a pragma that is neither a Sirannon pragma nor one that SQLite's `pragma_list` reports |
 | `MIGRATION_DUPLICATE_VERSION` | Two migrations share a version |
 | `MIGRATION_NO_DOWN` | A caller requests a rollback of a migration that has no `down` |
 | `MIGRATION_SOURCE_INVALID` | The registry migration source returns something other than a list |
 | `MIGRATION_CHECKSUM_MISMATCH` | An applied migration's stored checksum no longer matches its SQL |
 | `MIGRATION_BASELINE_GAP` | A history below a baseline lacks the bridging migrations |
-| `MIGRATION_CONCURRENT` | Sirannon cannot resolve a concurrent migration attempt |
+| `MIGRATION_CONCURRENT` | Another process migrates the same file at the same time, so Sirannon cannot apply the migration safely |
 | `MIGRATION_ROLLBACK_ERROR` | A rollback step fails |
+| `EXPIRY_RULE_ERROR` | A caller drops the last index that an [expiry rule](core.md#row-expiry) can use, or `migrate` or `rollback` finds an applied migration that declares a rule that is missing from the database |
+| `ROW_EXPIRY_NOT_LOADED` | A caller opens a writable database that contains an expiry rule, or a replica receives a rule, while the registry has no `rowExpiry` |
 
 ## Server and requests
 
@@ -143,7 +145,7 @@ Sirannon raises each of these codes as an `EncryptionError`. The [encryption gui
 | `UNKNOWN_TYPE` | A WebSocket message has an unrecognised type |
 | `HANDLER_CLOSED` | The WebSocket handler is shutting down |
 | `DUPLICATE_SUBSCRIPTION` | A subscription with the same ID already exists on the connection |
-| `SUBSCRIPTION_NOT_FOUND` | An unsubscribe names a subscription that does not exist |
+| `SUBSCRIPTION_NOT_FOUND` | An unsubscribe refers to a subscription that does not exist |
 | `CDC_UNSUPPORTED` | Subscriptions need a file-based database, and this one is in memory |
 
 ## Registered operations
@@ -162,8 +164,8 @@ Sirannon raises each of these codes as an `EncryptionError`. The [encryption gui
 
 | Error | Code | When |
 | --- | --- | --- |
-| `ReplicationError` | `REPLICATION_ERROR` | Base class for replication failures |
-| `SyncError` | `SYNC_ERROR` | First sync fails, because the node is not ready, the transfer times out, or a manifest or batch order does not match |
+| `ReplicationError` | `REPLICATION_ERROR` | Every other class in this table extends this class, and Sirannon raises it for a replication failure that no other class describes, such as an expiry rule in a group below feature level 5 |
+| `SyncError` | `SYNC_ERROR` | The first sync fails, because the node is not ready, the transfer times out, or a manifest or batch order does not match |
 | `ConflictError` | `CONFLICT_ERROR` | A conflict resolver throws on a replicated change; `table` and `rowId` identify the row |
 | `TransportError` | `TRANSPORT_ERROR` | A peer is unreachable, or a send fails |
 | `BatchValidationError` | `BATCH_VALIDATION_ERROR` | A batch fails its checksum, breaks the schema allowlist, exceeds `maxClockDriftMs`, or contains unsafe DDL |
@@ -193,7 +195,7 @@ Sirannon raises each of these codes as an `EncryptionError`. The [encryption gui
 | `SNAPSHOT_CHECKSUM_MISMATCH` | A downloaded snapshot page fails checksum verification |
 | `DEVICE_SYNC_NOT_ACCEPTED` | The server has `acceptDeviceSync` off, so it serves no device sync |
 | `DEVICE_CLOCK_AHEAD` | A pushed change is stamped more than five minutes ahead of the server clock |
-| `DEVICE_NOT_SUBSCRIBED` | An acknowledgement names a device for which the connection holds no subscription |
+| `DEVICE_NOT_SUBSCRIBED` | An acknowledgement refers to a device that has no subscription on that connection |
 
 ## Client
 
@@ -205,14 +207,14 @@ Sirannon raises each of these codes as an `EncryptionError`. The [encryption gui
 | `TIMEOUT` | A request exceeds the configured timeout |
 | `TRANSPORT_ERROR` | The current transport does not support this operation, such as a live query over HTTP, or you close the client before the request finishes |
 | `INVALID_RESPONSE` | The server returns a response that the client cannot parse, or one that lacks the shape that the protocol defines, such as a JSON body that is not an object |
-| `ROUTING_ERROR` | The routing metadata names no usable primary or read endpoint |
+| `ROUTING_ERROR` | The routing metadata contains no usable primary or read endpoint |
 | `NO_SAFE_PRIMARY` | The topology client has no current primary for a write |
 | `INVALID_ARGUMENT` | A client argument fails validation, such as a per-call read concern on the topology transport |
 | `UNKNOWN_ERROR` | An error response has no recognisable code |
 
 ## Optional packages
 
-Sirannon raises these codes in your process when it starts a server, a transport, or a coordinator. The message names the missing package and the command that installs it.
+Sirannon raises these codes in your process when it starts a server, a transport, or a coordinator. The message contains the name of the missing package and the command that installs it.
 
 | Code | When |
 | --- | --- |
@@ -224,11 +226,11 @@ Sirannon raises these codes in your process when it starts a server, a transport
 
 `WRITE_OVERLOADED` means that the writer sheds the write before it executes, so the same request is safe to send again once the `Retry-After` interval passes. `WRITER_WORKER_TIMEOUT` leaves the outcome indeterminate, so reconcile the state before you retry anything that is not idempotent.
 
-`STALE_PRIMARY`, `AUTHORITY_LOST`, `COORDINATOR_UNAVAILABLE`, `NO_SAFE_PRIMARY`, and `CONNECTION_ERROR` mean that the routing metadata that the client holds is out of date. In coordinator mode, the topology client refreshes that metadata and retries a read once. For a write, it raises the error, so you decide whether to send the write again.
+`STALE_PRIMARY`, `AUTHORITY_LOST`, `COORDINATOR_UNAVAILABLE`, `NO_SAFE_PRIMARY`, and `CONNECTION_ERROR` mean that the client's routing metadata is out of date. In coordinator mode, the topology client refreshes that metadata and retries a read once. For a write, it raises the error, so you decide whether to send the write again.
 
-A validation code such as `INVALID_WRITER_WORKER`, `INVALID_MAX_BODY_BYTES`, or `INVALID_DRIVER` reports a configuration mistake, so fix the configuration before you try again.
+Sirannon raises a validation code such as `INVALID_WRITER_WORKER`, `INVALID_MAX_BODY_BYTES`, or `INVALID_DRIVER` for a configuration mistake, so fix the configuration before you try again.
 
-`UNAUTHORIZED` and `FORBIDDEN` report a refused WebSocket upgrade. The client leaves that connection closed, so issue a fresh credential and build a new client.
+The client raises `UNAUTHORIZED` and `FORBIDDEN` for a refused WebSocket upgrade. The client leaves that connection closed, so issue a fresh credential and build a new client.
 
 ## HTTP status codes
 
@@ -238,7 +240,7 @@ A validation code such as `INVALID_WRITER_WORKER`, `INVALID_MAX_BODY_BYTES`, or 
 | 401 | `IDENTITY_REQUIRED` |
 | 403 | `READ_ONLY`, `FORBIDDEN_SQL`, `HOOK_DENIED`, `SQL_NOT_ACCEPTED`, `BACKUP_RESTORE_NOT_ACCEPTED`, `DEVICE_SYNC_NOT_ACCEPTED`, `ENCRYPTION_CHANGE_NOT_ACCEPTED` |
 | 404 | `DATABASE_NOT_FOUND`, `NOT_FOUND`, `UNKNOWN_QUERY` |
-| 409 | `STALE_PRIMARY`, `PROTOCOL_VERSION_MISMATCH`, `MIGRATION_REQUIRED`, `SCHEMA_AHEAD`, `REGISTRY_MISMATCH`, `BACKUP_CHAIN_BROKEN`, `BACKUP_RESTORE_IN_PROGRESS`, `ENCRYPTION_CHANGE_IN_PROGRESS`, `ENCRYPTION_REQUIRED`, `REPLICATION_ACTIVE` |
+| 409 | `STALE_PRIMARY`, `PROTOCOL_VERSION_MISMATCH`, `MIGRATION_REQUIRED`, `SCHEMA_AHEAD`, `REGISTRY_MISMATCH`, `BACKUP_CHAIN_BROKEN`, `BACKUP_RESTORE_IN_PROGRESS`, `ENCRYPTION_CHANGE_IN_PROGRESS`, `ENCRYPTION_REQUIRED`, `REPLICATION_ACTIVE`, `EXPIRY_RULE_ERROR` |
 | 413 | `PAYLOAD_TOO_LARGE` |
 | 422 | `EXECUTION_TIMEOUT` |
 | 500 | `INTERNAL_ERROR`, `HOOK_ERROR`, `WRITER_WORKER_TIMEOUT`, `INVALID_ENCRYPTION_KEY`, `ENCRYPTION_KEY_MISSING`, `ENCRYPTION_KEY_REJECTED`, `DATABASE_NOT_ENCRYPTED`, `ENCRYPTED_PAGE_CORRUPT`, `ENCRYPTION_CHANGE_ABORTED` |
@@ -246,6 +248,6 @@ A validation code such as `INVALID_WRITER_WORKER`, `INVALID_MAX_BODY_BYTES`, or 
 | 502 | `BACKUP_DESTINATION_ERROR` |
 | 503 | `DATABASE_CLOSED`, `SHUTDOWN`, `READ_CONCERN_ERROR`, `COORDINATOR_UNAVAILABLE`, `AUTHORITY_LOST`, `NO_SAFE_PRIMARY`, `NODE_NOT_IN_SYNC`, `NODE_DRAINING`, `UNSAFE_RECOVERY_REQUIRED`, `WRITE_OVERLOADED`, `ENCRYPTION_KEY_UNAVAILABLE` |
 
-A code outside the table maps to 500, and a `RequestDeniedError` uses the status that you give it.
+The server answers a code outside the table with 500, and it answers a `RequestDeniedError` with the status that you give it.
 
-[`packages/spec/07-errors.md`](../packages/spec/07-errors.md) holds the normative code list that every implementation shares.
+The normative code list that every implementation shares is in [`packages/spec/07-errors.md`](../packages/spec/07-errors.md).

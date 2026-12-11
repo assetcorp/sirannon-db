@@ -309,6 +309,10 @@ To move one copy of a group, mark its node as draining with `updateNodeMaintenan
 
 Every restart repeats that proof, because a restarted replica leaves the in-sync set and the primary counts only the acknowledgements that arrive over the replica's current connection. A primary that restarts keeps its duty only when its file records the start of the current term and reaches the durability point. Otherwise it marks itself repairing, and the controller promotes an in-sync replica.
 
+### Starting a group from a backup
+
+A file that you restore from another group's backups holds that group's change log and replication terms. If you start a new group on that file, Sirannon can reconcile the new group's nodes against the old group's history after a failover. Restore the file with `asNewDatabase: true`, as the [backups guide](backups.md#restoring-as-a-new-database) describes, before you start the new group's first primary on it. The first primary then records the new group's current term with an empty change log, and each replica takes a full copy from it.
+
 ### Adding and removing voters
 
 `addVoter` and `removeVoter` on the coordinator change the group's voters only while those voters match the list that you pass as `expectedVoterNodeIds`, and they return `changed: false` when another change commits first. `addVoter` records the node as a pending voter and marks it repairing, so the node counts towards no majority until it finishes a full copy and the coordinator admits it to the voters and the in-sync set in one write.

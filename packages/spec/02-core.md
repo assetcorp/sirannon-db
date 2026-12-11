@@ -916,6 +916,13 @@ BackupSafeToDeleteOptions {
 
 `backupPiecesSafeToDelete(options?)` reports every record of a chain whose full copy is absent, and every change piece after a gap. Given `restorableFrom`, it also reports every record of a chain older than the newest full copy finished at or before that moment. It deletes nothing.
 
+### Restore as a new database
+
+- With `asNewDatabase`, `restoreBackup` must remove from the rebuilt file every table and trigger whose name starts with `_sirannon`, apart from `_sirannon_meta` and `_sirannon_migrations`, before it renames the file onto the destination.
+- In the same transaction, `restoreBackup` must delete every `_sirannon_meta` entry apart from `encryption_key_id` and `encryption_changed_at`.
+- `restoreBackup` must keep every application table, row, index, view, and trigger, and every row of `_sirannon_migrations`.
+- When frames remain in the log after the checkpoint that follows that transaction, `restoreBackup` must fail with `BACKUP_ERROR` and leave the destination as it was.
+
 ### Cycle status
 
 `backupStatus()` states what the cycle is doing and what its recent turns produced. A database opened without `backups` fails with `BACKUP_UNSUPPORTED`.

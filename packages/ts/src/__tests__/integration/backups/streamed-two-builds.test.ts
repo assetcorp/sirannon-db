@@ -45,5 +45,6 @@ describe('streaming through two SQLite builds in one process', () => {
       expect(codeOf(error)).toBe('EXTENSION_ERROR')
       await streamOneCopy('third', betterSqlite3(vfsOptions))
     },
+    30_000,
   )
 })

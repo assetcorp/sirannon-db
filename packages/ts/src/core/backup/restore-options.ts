@@ -73,6 +73,14 @@ export interface BackupRestoreOptions {
   /** Called after every piece that Sirannon fetches, and after every batch. */
   onProgress?: (progress: BackupRestoreProgress) => void
   /**
+   * Whether to restore into a new database, such as the first primary of a new replication group. Defaults to false.
+   * When it is true, Sirannon drops its change log, its replication and device-sync state, and its change-capture
+   * triggers from the rebuilt file before it renames the file onto `destPath`. In the same transaction, Sirannon
+   * deletes every setting apart from the key identifier and the time of the last key change. It leaves the tables,
+   * rows, schema, and applied migrations of the application as they were.
+   */
+  asNewDatabase?: boolean
+  /**
    * The key of the database that the restore rebuilds, which the backups of an encrypted database need. Sirannon
    * opens the rebuilt file under this key, so the result holds ciphertext under the same key as the backups.
    */

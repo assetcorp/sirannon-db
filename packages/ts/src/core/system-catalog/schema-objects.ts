@@ -1,5 +1,6 @@
 import type { SQLiteConnection } from '../driver/types.js'
 import { trustedStatement } from '../prepared-statements.js'
+import { escId } from '../sql-identifiers.js'
 
 const RESERVED_NAME_PATTERNS = ['\\_sirannon%', 'sqlite\\_%'] as const
 
@@ -71,6 +72,46 @@ async function selectUserRoutines(
      ORDER BY ${typeOrder}rowid`,
   )
   return (await stmt.all(...RESERVED_NAME_PATTERNS, ...RESERVED_NAME_PATTERNS)) as SchemaRoutineRow[]
+}
+
+/**
+ * Holds the type and name of one table or trigger in the `main` schema whose name starts with `_sirannon`.
+ *
+ * @internal
+ */
+export interface SirannonSchemaObject {
+  type: 'table' | 'trigger'
+  name: string
+}
+
+/**
+ * Returns every table and trigger of the `main` schema whose name starts with `_sirannon`, with the triggers first,
+ * so that a caller can drop each trigger before its table.
+ *
+ * @param conn - The connection whose schema to read.
+ * @returns The tables and triggers.
+ * @internal
+ */
+export async function selectSirannonTablesAndTriggers(conn: SQLiteConnection): Promise<SirannonSchemaObject[]> {
+  const stmt = await conn.prepare(
+    `SELECT type AS type, name AS name FROM main.sqlite_schema
+     WHERE type IN ('table', 'trigger') AND name LIKE ? ESCAPE '\\'
+     ORDER BY type = 'table', rowid`,
+  )
+  return (await stmt.all(RESERVED_NAME_PATTERNS[0])) as SirannonSchemaObject[]
+}
+
+/**
+ * Drops one table or trigger of the `main` schema.
+ *
+ * @param conn - The writer connection.
+ * @param object - The table or trigger.
+ * @returns A promise that settles once SQLite has dropped it.
+ * @internal
+ */
+export async function dropSchemaObject(conn: SQLiteConnection, object: SirannonSchemaObject): Promise<void> {
+  const kind = object.type === 'table' ? 'TABLE' : 'TRIGGER'
+  await conn.exec(`DROP ${kind} IF EXISTS main."${escId(object.name)}"`)
 }
 
 /**

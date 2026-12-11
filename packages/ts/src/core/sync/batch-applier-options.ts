@@ -71,4 +71,6 @@ export interface BatchApplierOptions {
   appliedSchemaChanges?: AppliedSchemaChanges
   /** Says who decides each trigger's guard, which defaults to `'local'`; a replication replica uses `'received'`. */
   triggerGuards?: TriggerGuardSource
+  /** Says whether the registry has row expiry, without which a replica refuses an expiry rule from its primary. */
+  rowExpiry?: boolean
 }

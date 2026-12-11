@@ -4,7 +4,7 @@ import { maxChangeBytes } from '../core/sync/change-bytes.js'
 import type { NodeHealthState } from '../core/types.js'
 import type { NodeTransport } from '../transport/grpc/node-transport.js'
 import { toClusterStatusInfo } from './cluster-status.js'
-import { isGroupMember } from './coordinator/group-rules.js'
+import { isGroupMember, ROW_EXPIRY_FEATURE_LEVEL } from './coordinator/group-rules.js'
 import {
   DEFAULT_COORDINATOR_SESSION_TTL_MS,
   DEFAULT_MAX_CONCURRENT_SYNCS,
@@ -103,7 +103,7 @@ export class ReplicationNode {
       groupIds: [],
       voting: true,
       dataBearing: true,
-      featureLevel: 4,
+      featureLevel: ROW_EXPIRY_FEATURE_LEVEL,
       compatibility: config.compatibility,
     }
     const session = new NodeSession(

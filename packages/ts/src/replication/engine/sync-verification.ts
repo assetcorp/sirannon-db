@@ -3,7 +3,19 @@ import { isReservedIdentifier } from '../../core/internal-tables.js'
 import type { SyncComplete, SyncTableManifest } from '../types.js'
 import { IDENTIFIER_RE } from './constants.js'
 import type { ReplicationEngine } from './engine.js'
+import { EXPIRY_RULES_COPY_PAGE, type ExpiryRulesCopy } from './sync-expiry-rules.js'
 import { MIGRATION_COPY_PAGE, type MigrationCopy } from './sync-migrations.js'
+
+/**
+ * Returns whether a first-sync page carries the migration history or the expiry rules, which no user table holds.
+ *
+ * @param table - The page's table name.
+ * @returns `true` for the `__migrations__` and `__expiry_rules__` pages.
+ * @internal
+ */
+export function isCopyHistoryPage(table: string): boolean {
+  return table === MIGRATION_COPY_PAGE || table === EXPIRY_RULES_COPY_PAGE
+}
 
 /**
  * Holds the running digest of one table's copy batches, which the joiner compares with the source's manifest.
@@ -57,6 +69,7 @@ export async function copyMatchesManifests(
   engine: ReplicationEngine,
   complete: SyncComplete,
   migrations?: MigrationCopy,
+  expiryRules?: ExpiryRulesCopy,
 ): Promise<boolean> {
   const covered = new Set(complete.manifests.map(manifest => manifest.table))
   if (covered.size !== complete.manifests.length) return false
@@ -66,11 +79,13 @@ export async function copyMatchesManifests(
       engine.syncTableDigests.size !== engine.syncState.totalTables)
   )
     return false
+  if (expiryRules && !expiryRules.matches(complete.manifests.find(m => m.table === EXPIRY_RULES_COPY_PAGE)))
+    return false
   for (const table of engine.syncTableDigests.keys()) {
     if (!covered.has(table)) return false
   }
   for (const manifest of complete.manifests) {
-    if (migrations && manifest.table === MIGRATION_COPY_PAGE) continue
+    if (migrations && isCopyHistoryPage(manifest.table)) continue
     if (!IDENTIFIER_RE.test(manifest.table) || isReservedIdentifier(manifest.table) || manifest.table === '__schema__')
       return false
     if (migrations && !engine.syncState.completedTables.includes(manifest.table)) return false

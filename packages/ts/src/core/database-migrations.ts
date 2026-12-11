@@ -44,6 +44,7 @@ async function refreshTriggersAfterSchemaChange(
  * @param stamper - The stamper, or `null` when the database stamps nothing.
  * @param deadline - The deadline of the hold that runs the migrations' functions, which a write that a function makes
  * through the database can end, or `null` when no migration is a function.
+ * @param rowExpiry - Whether the registry has row expiry, which stores the rules that Sirannon pragmas declare.
  * @returns The migrations that the runner applied.
  * @internal
  */
@@ -53,9 +54,10 @@ export async function migrateWithTriggerRefresh(
   migrations: Migration[],
   stamper: SyncStamper | null = null,
   deadline: ExecutionDeadline | null = null,
+  rowExpiry = false,
 ): Promise<MigrationResult> {
   const migration = migrationConnection(conn, tracker, stamper)
-  return MigrationRunner.run(migration.conn, migrations, migration.refresh, deadline)
+  return MigrationRunner.run(migration.conn, migrations, { recorded: migration.refresh, rowExpiry }, deadline)
 }
 
 function migrationConnection(
@@ -101,6 +103,7 @@ function migrationConnection(
  * @param stamper - The stamper, or `null` when the database stamps nothing.
  * @param deadline - The deadline of the hold that runs the migrations' functions, which a write that a function makes
  * through the database can end, or `null` when no migration is a function.
+ * @param rowExpiry - Whether the registry has row expiry, which stores the rules that Sirannon pragmas declare.
  * @returns The migrations that the runner rolled back.
  * @internal
  */
@@ -111,9 +114,16 @@ export async function rollbackWithTriggerRefresh(
   version?: number,
   stamper: SyncStamper | null = null,
   deadline: ExecutionDeadline | null = null,
+  rowExpiry = false,
 ): Promise<RollbackResult> {
   const migration = migrationConnection(conn, tracker, stamper)
-  return MigrationRunner.rollback(migration.conn, migrations, version, migration.refresh, deadline)
+  return MigrationRunner.rollback(
+    migration.conn,
+    migrations,
+    version,
+    { recorded: migration.refresh, rowExpiry },
+    deadline,
+  )
 }
 
 export async function readAppliedMigrations(conn: SQLiteConnection): Promise<AppliedMigrationRow[]> {
@@ -126,22 +136,31 @@ export interface DatabaseMigrationDeps {
   writerLock: WriterLock
   changeTracker: () => ChangeTracker | null
   stamper: () => SyncStamper | null
+  rowExpiry: boolean
 }
 
 export class DatabaseMigrationController {
   constructor(private readonly deps: DatabaseMigrationDeps) {}
 
   migrate(migrations: Migration[]): Promise<MigrationResult> {
-    const { pool, changeTracker, stamper } = this.deps
+    const { pool, changeTracker, stamper, rowExpiry } = this.deps
     return this.holdWriter(migrations, 'up', deadline =>
-      migrateWithTriggerRefresh(pool.acquireWriter(), changeTracker(), migrations, stamper(), deadline),
+      migrateWithTriggerRefresh(pool.acquireWriter(), changeTracker(), migrations, stamper(), deadline, rowExpiry),
     )
   }
 
   rollback(migrations: Migration[], version?: number): Promise<RollbackResult> {
-    const { pool, changeTracker, stamper } = this.deps
+    const { pool, changeTracker, stamper, rowExpiry } = this.deps
     return this.holdWriter(migrations, 'down', deadline =>
-      rollbackWithTriggerRefresh(pool.acquireWriter(), changeTracker(), migrations, version, stamper(), deadline),
+      rollbackWithTriggerRefresh(
+        pool.acquireWriter(),
+        changeTracker(),
+        migrations,
+        version,
+        stamper(),
+        deadline,
+        rowExpiry,
+      ),
     )
   }
 

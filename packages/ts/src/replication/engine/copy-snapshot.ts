@@ -13,7 +13,7 @@ export async function validateExistingRows(engine: ReplicationEngine): Promise<s
     const tables = await engine.log.getTablesInFkOrder(conn)
     const storage = await startupStorageBounds(conn, limit)
     for (const table of tables) {
-      if (engine.host && ['__schema__', '__migrations__'].includes(table.toLowerCase()))
+      if (engine.host && ['__schema__', '__migrations__', '__expiry_rules__'].includes(table.toLowerCase()))
         throw new ReplicationError(`The table '${table}' uses a reserved first-sync page name`)
       await snapshotPageRows(conn, table, limit, engine.syncBatchSize, storage)
     }

@@ -70,6 +70,18 @@ export {
   upsertDeviceCursor,
 } from './device-cursors-table.js'
 export {
+  deleteExpiryRule,
+  deleteExpiryRules,
+  type ExpiryRuleRow,
+  type ExpiryUnit,
+  ensureExpiryRulesTable,
+  selectExpiryRule,
+  selectExpiryRules,
+  updateExpiryRuleColumnName,
+  updateExpiryRuleTableName,
+  upsertExpiryRule,
+} from './expiry-rules-table.js'
+export {
   deleteMetaValue,
   ensureMetaTable,
   insertMetaValueIfAbsent,

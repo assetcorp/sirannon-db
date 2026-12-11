@@ -6,11 +6,18 @@ import { MigrationRunner } from '../../core/migrations/runner.js'
 import type { MigrationSteps } from '../../core/migrations/steps.js'
 import type { Migration, MigrationResult, RollbackResult } from '../../core/migrations/types.js'
 import { execute, withoutRowCounts } from '../../core/query-executor.js'
+import type { QueryOptions } from '../../core/query-types.js'
 import type { ReplicatedWrites } from '../../core/replication-engines.js'
+import { type ExpiryPragma, readExpiryPragma } from '../../core/row-expiry/expiry-pragma.js'
+import { applyExpiryPragma } from '../../core/row-expiry/expiry-rules.js'
 import { assertSqlAllowed } from '../../core/sql-guard.js'
-import { insertMigrationChange } from '../../core/system-catalog/changes-table.js'
+import { insertExpiryChange, insertMigrationChange } from '../../core/system-catalog/changes-table.js'
 import { selectUserTableNames } from '../../core/system-catalog/sqlite-catalog.js'
+import { ROW_EXPIRY_FEATURE_LEVEL } from '../coordinator/group-rules.js'
 import { ReplicationError } from '../errors.js'
+
+const SWEEP_OPTIONS: QueryOptions = { writeConcern: { level: 'majority' } }
+
 import { withReplicationLease } from '../node/pooled-writer.js'
 import { assertReadConcern, canAcceptLocalWrite, throwNotCurrentPrimary } from './coordinator-authority.js'
 import { assertReadyPhase } from './data-api.js'
@@ -21,22 +28,46 @@ import { ReplicationTransaction } from './replication-transaction.js'
 import { replicatedSchemaChangeOf } from './schema-statement.js'
 import { activeTransaction, withTransaction } from './transaction-context.js'
 
-function statements(sql: string): string[] {
-  const result: string[] = []
+interface MigrationStatement {
+  text: string
+  pragma: ExpiryPragma | null
+}
+
+function statements(sql: string): MigrationStatement[] {
+  const result: MigrationStatement[] = []
   for (const { text, tokens } of splitMigrationScript(sql)) {
     const statement = text.trim().replace(/;$/, '')
     if (/^PRAGMA\s+foreign_keys\s*=\s*(?:on|off|0|1)$/i.test(statement)) continue
+    const pragma = readExpiryPragma(tokens)
+    if (typeof pragma === 'string') throw new ReplicationError(`The migration holds an invalid pragma: ${pragma}`)
+    if (pragma !== null) {
+      result.push({ text: statement, pragma })
+      continue
+    }
     assertSqlAllowed(statement)
     if (
       !replicatedSchemaChangeOf(statement) &&
       !['insert', 'replace', 'update', 'delete', 'with', 'select'].includes(tokens[0]?.lower ?? '')
     )
       throw new ReplicationError(
-        'Replicated migrations accept table and schema changes and SQL that reads or writes rows',
+        'Replicated migrations accept table and schema changes, SQL that reads or writes rows, and Sirannon pragmas',
       )
-    result.push(statement)
+    result.push({ text: statement, pragma: null })
   }
   return result
+}
+
+function validatedStatements(engine: ReplicationEngine, sql: string): MigrationStatement[] {
+  const checked = statements(sql)
+  if (
+    checked.some(statement => statement.pragma !== null) &&
+    engine.isCoordinatorMode() &&
+    (engine.coordinatorState?.featureLevel ?? 0) < ROW_EXPIRY_FEATURE_LEVEL
+  )
+    throw new ReplicationError(
+      `Replication of expiry rules requires group feature level ${ROW_EXPIRY_FEATURE_LEVEL}; raise the group's feature level once every member supports it`,
+    )
+  return checked
 }
 
 async function apply<T>(
@@ -50,9 +81,11 @@ async function apply<T>(
   const term = engine.coordinatorState?.primaryTerm
   const writer = engine.writerConn
   let seq = 0n
+  const rowExpiry = engine.database.rowExpiryEnabled
   const steps: MigrationSteps = {
+    rowExpiry,
     validate: sql => {
-      statements(sql)
+      validatedStatements(engine, sql)
     },
   }
   const conn: SQLiteConnection = {
@@ -85,7 +118,15 @@ async function apply<T>(
             try {
               if (typeof step === 'function')
                 await withTransaction(engine, tx, handle, schema, async handle => step(handle))
-              else for (const statement of statements(step)) await handle.execute(statement)
+              else
+                for (const statement of validatedStatements(engine, step)) {
+                  if (statement.pragma === null) await handle.execute(statement.text)
+                  else if (rowExpiry) {
+                    const change = await applyExpiryPragma(tx, statement.pragma)
+                    const stamp = { nodeId: engine.nodeId, txId, hlc: engine.hlc.now() }
+                    await insertExpiryChange(tx, CHANGES_TABLE, change, stamp)
+                  }
+                }
             } finally {
               handle.end()
             }
@@ -143,6 +184,16 @@ export function databaseWrites(engine: ReplicationEngine): ReplicatedWrites {
     transaction: engine.transaction.bind(engine),
     stop: () => engine.stop(),
     inTransaction: () => !!activeTransaction(engine),
+    sweep: async (sql, params) => {
+      if (!engine.running || activeTransaction(engine)) return null
+      try {
+        assertReadyPhase(engine, 'accept operations')
+      } catch {
+        return null
+      }
+      if (!(await canAcceptLocalWrite(engine))) return null
+      return engine.localExecutor.executeLocally(sql, params, engine.isCoordinatorMode() ? SWEEP_OPTIONS : undefined)
+    },
     authorizeRead: async level => {
       const held = activeTransaction(engine)
       if (held) return { conn: held.conn, deadline: held.tx.executionDeadline }

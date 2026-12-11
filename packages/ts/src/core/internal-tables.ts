@@ -16,6 +16,7 @@ export const ROLLED_BACK_CHANGES_TABLE = '_sirannon_rolled_back_changes'
 export const STREAMED_ROWS_TABLE = '_sirannon_streamed_rows'
 export const MISSED_CAPTURE_TABLE = '_sirannon_missed_capture'
 export const TRIGGER_SILENCE_TABLE = '_sirannon_trigger_silence'
+export const EXPIRY_RULES_TABLE = '_sirannon_expiry_rules'
 
 export const CDC_TRIGGER_PREFIX = '_sirannon_trg_'
 export const LIVE_PROBE_TABLE_PREFIX = '_sirannon_live_probe_'

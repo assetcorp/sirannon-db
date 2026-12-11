@@ -39,8 +39,11 @@ SirannonOptions {
   cdcRetention?:            number
   deviceCursorRetention?:   number
   maxChangesHeldForDevice?: number
+  rowExpiry?:               RowExpiry
 }
 ```
+
+A registry with `rowExpiry` must apply [Row Expiry](#row-expiry) to every database that it opens.
 
 A `writerWorker`, `cdcRetention`, `deviceCursorRetention`, or `maxChangesHeldForDevice` on the registry is the default for every database it opens; the same field in `DatabaseOptions` overrides it for that database, whether a caller passes those options to `open` or a lifecycle resolver returns them per database.
 
@@ -277,6 +280,8 @@ Before binding, omitted parameters become an empty list, a list passes through, 
 
 The query API must reject any statement that reaches Sirannon's internal tables. An identifier beginning with `_sirannon` is reserved, and a read or write against it must fail with `FORBIDDEN_SQL`, whether the statement spells it bare, quoted, or as a string that SQLite reads as a name. The `sqlite_` catalogue is readable, and a statement that modifies it must fail with the same code. The write verbs for the catalogue rule are `insert`, `update`, `delete`, `replace`, `create`, `alter`, `drop`, `vacuum`, and `reindex`. An `ATTACH` or `DETACH` statement and a `VACUUM` statement with an `INTO` clause must fail with that code too, as must a `PRAGMA` statement on `writable_schema`, `temp_store_directory`, `data_store_directory`, or `wal_checkpoint`, whether it spells the pragma's name bare, quoted, or as a string. The message for `wal_checkpoint` must point the caller to [`checkpoint`](#checkpoint), because a checkpoint on a reader connection can restart a backup copy from page one, and on a database with `backups` any checkpoint outside the cycle can empty the log before the cycle captures it. A statement whose first word is `BEGIN`, `COMMIT`, `END`, `ROLLBACK`, `SAVEPOINT`, or `RELEASE` must fail with `FORBIDDEN_SQL` as well, because a transaction that a caller opens on a pooled connection would take in the statements of every caller after it, and its message must point the caller to `transaction` and `executeTransaction`. A statement that creates or drops a temporary table, view, index, or trigger must fail with the same code, whether it writes `TEMP` or `TEMPORARY` or names the `temp` schema bare or quoted, because that object would outlast the statement on a connection that later callers share and could hide a table of the same name from them; its message must point the caller to a regular table inside `transaction`. The `END` that closes a `CREATE TRIGGER` body belongs to that statement, so the guard must accept it. The query API must apply each of these rules to the statement that follows an `EXPLAIN` or `EXPLAIN QUERY PLAN` prefix, and it must skip a leading byte-order mark before it reads the first word. Internal connections bypass this guard, so that change tracking, migrations, and replication continue to maintain the internal tables, although the SQL text of a migration must pass the transaction and temporary object rules (see [Execution](#execution)).
 
+A `PRAGMA` statement on a pragma whose name begins with `sirannon_` must fail with `FORBIDDEN_SQL` outside the string `up` and `down` SQL of a migration.
+
 The query API must fail a `VACUUM` statement that has no `INTO` clause with `FORBIDDEN_SQL` while the change log records the rows of a watched table under the SQLite `rowid` (see [Triggers](#triggers)), whether the database or a replication engine executes the statement. The message for that refusal must point the caller to [`compact`](#compaction).
 
 ---
@@ -457,7 +462,7 @@ A statement can name the `rowid` as `rowid`, `oid`, or `_rowid_` wherever the ta
 
 ## System Catalogue
 
-Sirannon keeps its internal tables under the `_sirannon_` prefix: `_sirannon_changes` (above), `_sirannon_meta` (a `key TEXT PRIMARY KEY, value TEXT NOT NULL` store), `_sirannon_migrations` (below), `_sirannon_replaced_rows` (the rows that a `REPLACE` is about to delete, described under [Triggers](#triggers)), and the replication and device-sync tables defined in [03-replication.md](03-replication.md) and [08-device-sync.md](08-device-sync.md). The meta table holds `cdc_epoch`, `node_id`, `hlc_clock`, `stamp_floor_seq`, and the device-sync cursor keys. A live query adds one temporary table under the same prefix and drops it when the query closes. To check change capture for [Write Concern](03-replication.md#write-concern), a primary may add a temporary table under the same prefix and temporary triggers whose names begin with `_sirannon_trg_`.
+Sirannon keeps its internal tables under the `_sirannon_` prefix: `_sirannon_changes` (above), `_sirannon_meta` (a `key TEXT PRIMARY KEY, value TEXT NOT NULL` store), `_sirannon_migrations` (below), `_sirannon_expiry_rules` (see [Row Expiry](#row-expiry)), `_sirannon_replaced_rows` (the rows that a `REPLACE` is about to delete, described under [Triggers](#triggers)), and the replication and device-sync tables defined in [03-replication.md](03-replication.md) and [08-device-sync.md](08-device-sync.md). The meta table holds `cdc_epoch`, `node_id`, `hlc_clock`, `stamp_floor_seq`, and the device-sync cursor keys. A live query adds one temporary table under the same prefix and drops it when the query closes. To check change capture for [Write Concern](03-replication.md#write-concern), a primary may add a temporary table under the same prefix and temporary triggers whose names begin with `_sirannon_trg_`.
 
 ---
 
@@ -548,6 +553,8 @@ An implementation validates migrations (positive integer version within the cap,
 
 Before it applies any pending migration, an implementation must check the string `up` of every pending migration against the transaction and temporary object rules of [Reserved Identifiers](#reserved-identifiers), and it must fail with `FORBIDDEN_SQL` without applying any of them when one holds a `BEGIN`, `COMMIT`, `END`, `ROLLBACK`, `SAVEPOINT`, or `RELEASE` statement or creates or drops a temporary object. A rollback must check each string `down` that it is about to run in the same way, before it runs any of them. A migration that is already applied is exempt, so that a database whose history holds such a migration goes on opening and migrating. A function migration meets these rules through the `Transaction` that it receives.
 
+Before it applies any pending migration, an implementation must fail with `MIGRATION_VALIDATION_ERROR`, applying none of them, when the string `up` of one holds a `PRAGMA` statement on a pragma that is neither a Sirannon pragma (see [Row Expiry](#row-expiry)) nor in SQLite's `pragma_list`. On a SQLite build without `pragma_list`, the same check must accept only `foreign_keys` and the Sirannon pragmas. A rollback must check each string `down` that it is about to apply in the same way. An implementation must skip the `up` of every applied migration in this check.
+
 For a migration that runs without foreign keys, an implementation turns foreign keys off on the writer before the migration's transaction opens, because SQLite changes the setting only outside a transaction. It runs every statement of the migration, so a `PRAGMA foreign_keys = ON` inside the migration has no effect, and it runs `PRAGMA foreign_key_check` before the commit. When that check reports a row, the migration rolls back and fails with `MIGRATION_ERROR`, naming the rows that break a foreign key. The implementation turns foreign keys back on after the transaction whatever its outcome, and it fails the migration when the writer still leaves them off.
 
 ### Baseline
@@ -575,6 +582,66 @@ Rollback reverses applied migrations in descending version order. With no target
 ### File Migration Sources
 
 An implementation should provide `migrationsFromFiles(files)`, a pure function turning a map of filename to SQL text into a sorted migration list, so an application whose bundler inlines `.sql` files can build its set without run-time filesystem access. Only the final path segment is parsed, matching `<version>_<name>.up.sql` or `<version>_<name>.down.sql`. A segment that does not match, a non-string value, empty SQL, or a version with no up file fails with `MIGRATION_VALIDATION_ERROR`; a version collision fails with `MIGRATION_DUPLICATE_VERSION`. An implementation also provides a directory loader that reads SQL from disk, and that loader rejects control characters and `..` path segments.
+
+---
+
+## Row Expiry
+
+An expiry rule records which column of a table holds each row's expiry time. A sweep is one pass in which an implementation deletes the rows whose expiry time has passed.
+
+```sql
+CREATE TABLE _sirannon_expiry_rules (
+  table_name  TEXT PRIMARY KEY COLLATE NOCASE,
+  column_name TEXT NOT NULL,
+  unit        TEXT NOT NULL CHECK (unit IN ('seconds', 'milliseconds'))
+)
+```
+
+### Declaring a Rule
+
+A migration declares and removes a rule with two Sirannon pragmas in its string `up` or `down` SQL:
+
+```text
+PRAGMA sirannon_expire_rows = '<table>(<column>, <unit>)'
+PRAGMA sirannon_keep_rows   = '<table>'
+
+table, column: match ^\w+$, compared in any ASCII letter case
+unit:          seconds | milliseconds
+```
+
+- An implementation must fail validation with `MIGRATION_VALIDATION_ERROR` when a migration holds a `sirannon_` pragma with any other name, or a Sirannon pragma whose value breaks this grammar.
+- When the registry has no `rowExpiry`, an implementation must apply both Sirannon pragmas without storing or deleting a rule.
+- For `sirannon_expire_rows`, an implementation must store the rule in the step's transaction, in place of any earlier rule for that table.
+- An implementation must fail a `sirannon_expire_rows` step unless the table and the column exist and a non-partial index of the table starts with the expiry column.
+- For `sirannon_keep_rows`, an implementation must delete the table's rule in the step's transaction.
+- An implementation must fail a `sirannon_keep_rows` step when the table holds no rule.
+- A failed step must report `MIGRATION_ERROR` in a migration and `MIGRATION_ROLLBACK_ERROR` in a rollback.
+
+### Rule Check
+
+When `migrate` or `rollback` receives a set and the registry has `rowExpiry`, an implementation must replay the Sirannon pragmas in the string `up` of every applied migration that the set holds, in ascending version order. It must fail with `EXPIRY_RULE_ERROR`, before it applies or reverses any migration, when the database holds no rule for a table that the replay yields while that table and its expiry column exist.
+
+### Schema Changes
+
+- An implementation must move a table's rule to the new name in the transaction of an `ALTER TABLE ... RENAME TO`.
+- An implementation must update the rule's column in the transaction of a `RENAME COLUMN` on the expiry column.
+- An implementation must delete a table's rule in the transaction of a `DROP TABLE` on that table.
+- A `DROP INDEX` on the last non-partial index that starts with a rule's expiry column must fail with `EXPIRY_RULE_ERROR`.
+- A replica must follow these rules when it applies a replicated schema change.
+
+### Sweeps
+
+- An implementation must sweep a writable database whose registry has `rowExpiry` while that database is the primary of its replication group or belongs to no group.
+- An implementation must never sweep a replica, a device, or a read-only database.
+- A row has expired when its expiry value is an integer or a real number at or below the current Unix time in the rule's unit.
+- A sweep must keep every row whose expiry value is NULL, TEXT, or a BLOB.
+- A sweep must start within a recommended 60,000 ms of the earliest expiry time in a rule's table.
+- A sweep must delete expired rows in batches of a recommended 1,000 rows, each in a separate write transaction under the writer lock.
+- A sweep must take one batch from each rule's table in turn.
+- A sweep must continue until every rule's table is free of expired rows.
+- A primary must write each batch through its replication engine as a local transaction.
+- In coordinator mode, a primary must wait until every copy in the in-sync set holds a batch before it writes the next batch.
+- `open` must fail with `ROW_EXPIRY_NOT_LOADED` when a writable database holds a rule and the registry has no `rowExpiry`.
 
 ---
 

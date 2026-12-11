@@ -25,7 +25,7 @@ export async function loggedChange(
     oldData = null
   }
 
-  const metadata = isDdl || operation === 'migration'
+  const metadata = isDdl || operation === 'migration' || operation === 'expiry'
   const pkColumns = metadata ? [] : await pkResolver.forTable(row.table_name, keys)
 
   const primaryKey: Record<string, unknown> = {}

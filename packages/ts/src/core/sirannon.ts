@@ -115,6 +115,7 @@ export class Sirannon {
         parentHooks: this._hookRegistry,
         metrics: this.metricsCollector ?? undefined,
         onEncryptionChanged: key => rememberEncryptionKey(this.openedWith.get(id), key),
+        rowExpiry: this.options.rowExpiry,
       })
     } catch (err) {
       this.opening.delete(id)

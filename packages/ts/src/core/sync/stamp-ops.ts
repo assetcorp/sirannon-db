@@ -41,7 +41,7 @@ export async function recordLocalColumnVersions(
       cursor = BigInt(row.seq)
       const checked = check?.(row)
       if (checked) await checked
-      if (row.operation === 'DDL' || row.operation === 'MIGRATION') continue
+      if (row.operation === 'DDL' || row.operation === 'MIGRATION' || row.operation === 'EXPIRY') continue
       if (row.operation === 'DELETE') {
         await upsertStmt.run(row.table_name, String(row.row_id), ROW_TOMBSTONE_COLUMN, row.hlc, row.node_id)
         continue

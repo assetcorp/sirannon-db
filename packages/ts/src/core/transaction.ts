@@ -4,6 +4,7 @@ import type { ExecutionDeadline } from './execution-deadline.js'
 import type { QueryFailureMeasure, QueryOutcomeMeasure } from './metrics/collector.js'
 import { batchWriteOutcome, failedStatementOutcome, readOutcome, writeOutcome } from './metrics/outcomes.js'
 import { execute, executeBatch, queryMetered, withoutRowCounts } from './query-executor.js'
+import { followExpiryRules } from './row-expiry/expiry-rules.js'
 import type { ExecuteResult, Params } from './types.js'
 import { runWriterTransaction, type WriterTransactionRunner } from './writer-transaction.js'
 
@@ -77,10 +78,11 @@ export class Transaction {
   async execute(sql: string, params?: Params): Promise<ExecuteResult> {
     this.assertOpen()
     const deadline = this.deadline
-    const write =
+    const statement =
       deadline === null || deadline.remainingMs() === undefined
         ? () => execute(this.conn, sql, params)
         : () => deadline.run(timeLimitMs => execute(this.conn, sql, params, false, timeLimitMs))
+    const write = () => followExpiryRules(this.conn, sql, statement)
     const result = this.meter
       ? await this.meter.track(sql, write, writeOutcome, failedStatementOutcome, params)
       : await write()
@@ -116,10 +118,11 @@ export class Transaction {
   ): Promise<ExecuteResult[]> {
     this.assertOpen()
     const deadline = this.deadline
-    const write =
+    const statements =
       deadline === null || deadline.remainingMs() === undefined
         ? () => executeBatch(this.conn, sql, paramsBatch, undefined, check)
         : () => deadline.run(timeLimitMs => executeBatch(this.conn, sql, paramsBatch, timeLimitMs, check))
+    const write = () => followExpiryRules(this.conn, sql, statements)
     const results = this.meter
       ? await this.meter.track(sql, write, batchWriteOutcome, failedStatementOutcome)
       : await write()

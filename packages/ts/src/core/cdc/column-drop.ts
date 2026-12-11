@@ -1,5 +1,6 @@
 import type { Counted, SQLiteConnection, SQLiteStatement } from '../driver/types.js'
 import { isKeyword, type SqlToken, tokenizeSql } from '../live/sql-tokens.js'
+import { followExpiryRules } from '../row-expiry/expiry-rules.js'
 import { LEADING_COMMENTS_PATTERN } from '../sql-statement-start.js'
 import type { ChangeTracker } from './change-tracker.js'
 import { dropCdcTriggers } from './trigger-sql.js'
@@ -20,6 +21,7 @@ interface ScriptStatement {
  *
  * SQLite refuses `ALTER TABLE ... DROP COLUMN` while a trigger names the column, so the triggers have to be absent
  * while SQLite executes the statement. When the statement fails, the savepoint rolls back and the old triggers stay.
+ * The expiry rules follow the statement as {@link followExpiryRules} sets out.
  *
  * @param tracker - The change tracker of the database, or `null` when it watches nothing.
  * @param conn - The writer connection for the statement, inside or outside a transaction.
@@ -28,6 +30,15 @@ interface ScriptStatement {
  * @returns What `execute` returns.
  */
 export function executeAllowingColumnDrop<T>(
+  tracker: ChangeTracker | null,
+  conn: SQLiteConnection,
+  sql: string,
+  execute: () => Promise<T>,
+): Promise<T> {
+  return followExpiryRules(conn, sql, () => executeLiftingColumnDropTriggers(tracker, conn, sql, execute))
+}
+
+function executeLiftingColumnDropTriggers<T>(
   tracker: ChangeTracker | null,
   conn: SQLiteConnection,
   sql: string,

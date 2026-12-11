@@ -1,10 +1,12 @@
 import type { SQLiteConnection } from '../driver/types.js'
 import type { ExecutionDeadline } from '../execution-deadline.js'
+import { executeMigrationScript } from '../row-expiry/expiry-rules.js'
 import type { AppliedMigrationRow } from '../system-catalog/migrations-table.js'
 import { Transaction } from '../transaction.js'
 import type { Migration } from './types.js'
 
 export interface MigrationSteps {
+  rowExpiry?: boolean
   validate?(sql: string): void
   execute?(conn: SQLiteConnection, step: Migration['up']): Promise<void>
   recorded?(conn: SQLiteConnection, row: AppliedMigrationRow, direction: 'up' | 'down'): Promise<void>
@@ -18,7 +20,7 @@ export async function executeMigrationStep(
   steps: MigrationSteps,
 ): Promise<void> {
   if (steps.execute) return steps.execute(conn, step)
-  if (typeof step === 'string') return conn.exec(step)
+  if (typeof step === 'string') return executeMigrationScript(conn, step, steps.rowExpiry === true)
   const tx = new Transaction(conn).withDeadline(deadline)
   try {
     await step(tx)

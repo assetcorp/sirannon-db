@@ -744,6 +744,8 @@ export class DatabaseEncryption extends DatabaseChangeFeeds {
     // @internal
     get replicationTracker(): ChangeTracker;
     // @internal
+    get rowExpiryEnabled(): boolean;
+    // @internal
     shareBackupLimit(limit: <T>(work: () => Promise<T>) => Promise<T>, phase: number): void;
     // @internal
     withReplicationWriter<T>(operation: (writer: SQLiteConnection) => Promise<T>): Promise<T>;
@@ -1408,6 +1410,12 @@ export interface RollbackResult {
     rolledBack: AppliedMigrationEntry[];
 }
 
+// @public
+export interface RowExpiry {
+    // @internal
+    start(target: ExpirySweepTarget): ExpirySweep;
+}
+
 // @internal
 export function runBulkLoad(run: BulkLoadRun): Promise<BulkLoadResult>;
 
@@ -1516,6 +1524,7 @@ export interface SirannonOptions {
     maxChangesHeldForDevice?: number;
     metrics?: MetricsConfig;
     migrations?: MigrationSource;
+    rowExpiry?: RowExpiry;
     writerPoolSize?: number;
     writerWorker?: boolean | WriterWorkerOptions;
 }

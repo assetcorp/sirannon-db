@@ -3,7 +3,7 @@ import { maxChangeBytes } from '../../core/sync/change-bytes.js'
 import { SyncError } from '../errors.js'
 import { snapshotPageRows } from '../log/snapshot-bytes.js'
 import { canonicaliseForChecksum } from '../log.js'
-import type { SyncAck, SyncRequest, SyncTableManifest } from '../types.js'
+import type { SyncAck, SyncBatch, SyncRequest, SyncTableManifest } from '../types.js'
 import { IDENTIFIER_RE } from './constants.js'
 import { openCopySnapshot } from './copy-snapshot.js'
 import { encryptionRequired, refusePlaintextPeer, withholdsDataFrom } from './encryption-refusal.js'
@@ -11,6 +11,7 @@ import type { ReplicationEngine } from './engine.js'
 import type { ActiveSyncSession } from './internal-types.js'
 import { groupReplaysSchemaObjects } from './schema-statement.js'
 import { SyncBatchAcks } from './sync-batch-acks.js'
+import { sendExpiryRules } from './sync-expiry-rules.js'
 import { copyPageChecksum, sendMigrationHistory } from './sync-migrations.js'
 import { advanceStreamDigest } from './sync-verification.js'
 import { answerSyncFromHistory, ensurePrimaryTermStart } from './term-history.js'
@@ -235,7 +236,7 @@ export class SyncServer {
       return
     }
     this.refreshSessionDeadline(session)
-    const migrationManifest = await sendMigrationHistory(engine, session, async page => {
+    const sendPage = async (page: SyncBatch): Promise<boolean> => {
       const ack = await this.acks.send(session.joinerNodeId, page)
       if (!ack.success) {
         this.abortSyncSession(session.requestId)
@@ -243,8 +244,11 @@ export class SyncServer {
       }
       this.refreshSessionDeadline(session)
       return true
-    })
+    }
+    const migrationManifest = await sendMigrationHistory(engine, session, sendPage)
     if (migrationManifest) manifests.push(migrationManifest)
+    const expiryManifest = migrationManifest && (await sendExpiryRules(engine, session, sendPage))
+    if (expiryManifest) manifests.push(expiryManifest)
 
     for (const table of session.tables) {
       if (session.aborted) return

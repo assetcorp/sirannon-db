@@ -24,7 +24,7 @@ export default defineConfig({
   test: {
     globals: true,
     environment: 'node',
-    include: ['src/__tests__/e2e/**/*.soak.test.ts'],
+    include: ['src/__tests__/e2e/**/*.soak.test.ts', 'src/__tests__/failover/**/*.soak.test.ts'],
     env: { SQLITE_USE_URI: '1' },
     exclude: ['node_modules/**', 'dist/**'],
     testTimeout,

@@ -85,7 +85,7 @@ export async function copyMatchesManifests(
     if (!covered.has(table)) return false
   }
   for (const manifest of complete.manifests) {
-    if (migrations && isCopyHistoryPage(manifest.table)) continue
+    if ((migrations || expiryRules) && isCopyHistoryPage(manifest.table)) continue
     if (!IDENTIFIER_RE.test(manifest.table) || isReservedIdentifier(manifest.table) || manifest.table === '__schema__')
       return false
     if (migrations && !engine.syncState.completedTables.includes(manifest.table)) return false

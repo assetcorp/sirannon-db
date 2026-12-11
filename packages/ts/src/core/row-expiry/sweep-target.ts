@@ -1,8 +1,10 @@
 import type { DatabaseWriteController } from '../database-writes.js'
 import type { SQLiteConnection } from '../driver/types.js'
 import { SirannonError } from '../errors.js'
+import { SYNC_STATE_TABLE } from '../internal-tables.js'
 import type { RegisteredReplicationEngines } from '../replication-engines.js'
 import { selectExpiryRules } from '../system-catalog/expiry-rules-table.js'
+import { selectTableExists } from '../system-catalog/sqlite-catalog.js'
 import type { ExpirySweep, RowExpiry } from './types.js'
 
 /**
@@ -46,7 +48,8 @@ export async function assertRowExpiryLoaded(
 /**
  * Starts the expiry sweeps of a writable database whose registry has row expiry. A sweep deletes through the
  * replication engine when one is attached, which deletes only on the primary, and through the database's writes
- * otherwise; a database that waits for its replication engine deletes nothing.
+ * otherwise. A database that waits for its replication engine, or that holds replication state from a group it has
+ * joined, deletes nothing until an engine attaches.
  *
  * @param deps - What the database gives its sweeps.
  * @returns The handle that stops the sweeps, or `null` when the database never sweeps.
@@ -67,6 +70,7 @@ export function startExpirySweep(deps: ExpirySweepDeps): ExpirySweep | null {
         return result === null ? null : Number(result.changes)
       }
       if (engines.active || deps.replicated) return null
+      if (await deps.read(conn => selectTableExists(conn, SYNC_STATE_TABLE))) return null
       return Number((await deps.writes.execute(sql, [...params])).changes)
     },
   })

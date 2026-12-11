@@ -83,9 +83,10 @@ export class SyncJoiner {
       await markRepairingBeforeCopy(engine)
       const savedState = await engine.log.getSyncState()
       this.migrations = (engine.coordinatorState?.featureLevel ?? 0) >= 4 ? new MigrationCopy() : undefined
+      const coordinated = engine.isCoordinatorMode()
       this.expiryRules =
-        (engine.coordinatorState?.featureLevel ?? 0) >= ROW_EXPIRY_FEATURE_LEVEL
-          ? new ExpiryRulesCopy(engine.database.rowExpiryEnabled)
+        !coordinated || (engine.coordinatorState?.featureLevel ?? 0) >= ROW_EXPIRY_FEATURE_LEVEL
+          ? new ExpiryRulesCopy(engine.database.rowExpiryEnabled, coordinated)
           : undefined
       this.schemaReceived = false
       this.heldTriggers = []
@@ -179,29 +180,21 @@ export class SyncJoiner {
         return
       }
 
-      if (this.migrations) {
-        if (!this.schemaReceived) throw new SyncError('The schema must precede the migration history')
-        if (batch.table === MIGRATION_COPY_PAGE || (this.expiryRules && batch.table === EXPIRY_RULES_COPY_PAGE)) {
-          if (batch.table === MIGRATION_COPY_PAGE)
-            await this.migrations.stage(engine.writerConn, batch, maxChangeBytes(engine.config.maxChangeBytes))
-          else if (this.migrations.complete) this.expiryRules?.stage(batch)
-          else throw new SyncError('The migration history must precede the expiry rules')
-          await this.sendSyncAck(fromPeerId, {
-            requestId: batch.requestId,
-            joinerNodeId: engine.nodeId,
-            table: batch.table,
-            batchIndex: batch.batchIndex,
-            success: true,
-          })
-          return
-        }
-        if (!this.migrations.complete || this.expiryRules?.complete === false)
+      const migrations = this.migrations
+      if (migrations && !this.schemaReceived) throw new SyncError('The schema must precede the migration history')
+      if (migrations && batch.table === MIGRATION_COPY_PAGE) {
+        await migrations.stage(engine.writerConn, batch, maxChangeBytes(engine.config.maxChangeBytes))
+      } else if (this.expiryRules && batch.table === EXPIRY_RULES_COPY_PAGE) {
+        if (migrations && !migrations.complete)
+          throw new SyncError('The migration history must precede the expiry rules')
+        this.expiryRules.stage(batch)
+      } else {
+        if (migrations && (!migrations.complete || this.expiryRules?.complete === false))
           throw new SyncError('The migration history and the expiry rules must precede the user tables')
-        if (engine.syncState.completedTables.includes(batch.table))
+        if (migrations && engine.syncState.completedTables.includes(batch.table))
           throw new SyncError('The table has already completed its copy')
+        await receiveTablePage(engine, batch)
       }
-
-      await receiveTablePage(engine, batch)
 
       await this.sendSyncAck(fromPeerId, {
         requestId: batch.requestId,
@@ -258,7 +251,7 @@ export class SyncJoiner {
       try {
         await recordCopiedHistory(engine, complete, fromPeerId, async tx => {
           for (const manifest of complete.manifests) {
-            if (this.migrations && isCopyHistoryPage(manifest.table)) continue
+            if ((this.migrations || this.expiryRules) && isCopyHistoryPage(manifest.table)) continue
             undo.push(await tracker.watchCreatedTable(tx, manifest.table))
           }
           await createSyncedTriggers(tx, this.heldTriggers)

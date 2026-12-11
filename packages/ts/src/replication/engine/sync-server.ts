@@ -247,7 +247,8 @@ export class SyncServer {
     }
     const migrationManifest = await sendMigrationHistory(engine, session, sendPage)
     if (migrationManifest) manifests.push(migrationManifest)
-    const expiryManifest = migrationManifest && (await sendExpiryRules(engine, session, sendPage))
+    const expiryManifest =
+      migrationManifest || !engine.isCoordinatorMode() ? await sendExpiryRules(engine, session, sendPage) : undefined
     if (expiryManifest) manifests.push(expiryManifest)
 
     for (const table of session.tables) {

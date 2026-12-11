@@ -28,7 +28,8 @@ Each node session includes the node's client address and its replication address
 
 From feature level 4, a process that hosts several groups must register one node session for all of them, and those groups must share that session and one stream to each other node (see [Shared Streams](04-transport.md#shared-streams)).
 
-- A node must create every new hosted group at level 4.
+- A node must create every new hosted group at level 5.
+- A hosted node must refuse to start a group below level 4.
 - A group must record the session lease under which each in-sync node joined the set, and a recorded node counts towards a majority only while its live session holds that lease.
 - A node with a new session must prove its position before the primary admits that session.
 - The coordinator must advance the last term in which the in-sync set held a majority only in a write that checks that a majority of the voters hold their recorded leases.

@@ -633,6 +633,7 @@ When `migrate` or `rollback` receives a set and the registry has `rowExpiry`, an
 
 - An implementation must sweep a writable database whose registry has `rowExpiry` while that database is the primary of its replication group or belongs to no group.
 - An implementation must never sweep a replica, a device, or a read-only database.
+- A database that holds the replication state of a group it has joined belongs to that group, and an implementation must not sweep it until its replication engine runs as primary.
 - A row has expired when its expiry value is an integer or a real number at or below the current Unix time in the rule's unit.
 - A sweep must keep every row whose expiry value is NULL, TEXT, or a BLOB.
 - A sweep must start within a recommended 60,000 ms of the earliest expiry time in a rule's table.

@@ -31,8 +31,9 @@ function ruleKeysHash(rows: readonly ExpiryRuleRow[]): string {
 }
 
 /**
- * Sends a joiner the expiry rules of the snapshot as one copy page after the migration history, from feature level
- * 5, to a joiner whose live session registers that level.
+ * Sends a joiner the expiry rules of the snapshot as one copy page. In coordinator mode the page follows the
+ * migration history from feature level 5, for a joiner whose live session registers that level. In static mode the
+ * page follows the schema whenever the snapshot holds a rule.
  *
  * @param engine - The source's engine.
  * @param session - The sync session, whose read connection holds the snapshot.
@@ -45,10 +46,12 @@ export async function sendExpiryRules(
   session: ActiveSyncSession,
   send: (page: SyncBatch) => Promise<boolean>,
 ): Promise<SyncTableManifest | undefined> {
-  if ((engine.coordinatorState?.featureLevel ?? 0) < ROW_EXPIRY_FEATURE_LEVEL) return
+  const coordinated = engine.isCoordinatorMode()
+  if (coordinated && (engine.coordinatorState?.featureLevel ?? 0) < ROW_EXPIRY_FEATURE_LEVEL) return
   const peer = engine.host?.records?.sessions.get(session.joinerNodeId)
-  if ((peer?.featureLevel ?? 1) < ROW_EXPIRY_FEATURE_LEVEL) return
+  if (coordinated && (peer?.featureLevel ?? 1) < ROW_EXPIRY_FEATURE_LEVEL) return
   const rows = await selectExpiryRules(session.readConn)
+  if (!coordinated && rows.length === 0) return
   const checksum = copyPageChecksum(rows)
   const page = { requestId: session.requestId, table: EXPIRY_RULES_COPY_PAGE, batchIndex: 0, checksum }
   if (session.aborted || !(await send({ ...page, rows: rows.map(row => ({ ...row })), isLastBatchForTable: true })))
@@ -74,8 +77,13 @@ export class ExpiryRulesCopy {
 
   /**
    * @param rowExpiry - Whether the joiner's registry has row expiry, without which the copy fails when it holds a rule.
+   * @param required - Whether the source must send the page, which holds in coordinator mode; a static-mode source
+   * sends it only when the snapshot holds a rule.
    */
-  constructor(private readonly rowExpiry: boolean) {}
+  constructor(
+    private readonly rowExpiry: boolean,
+    private readonly required: boolean,
+  ) {}
 
   /**
    * Checks and keeps the rules of the one copy page.
@@ -101,9 +109,10 @@ export class ExpiryRulesCopy {
    * Returns whether the rules match the manifest that the source sent with the copy.
    *
    * @param manifest - The manifest of the expiry rules page.
-   * @returns `true` when the page arrived and matches.
+   * @returns `true` when the page arrived and matches, or when an optional page and its manifest are both absent.
    */
   matches(manifest: SyncTableManifest | undefined): boolean {
+    if (!this.required && !this.complete && manifest === undefined) return true
     return (
       this.complete &&
       manifest !== undefined &&

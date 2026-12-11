@@ -4,6 +4,7 @@ import { synchronousPragmaValue } from '../../core/driver/synchronous.js'
 import type { SQLiteConnection, SQLiteDriver, SQLiteStatement } from '../../core/driver/types.js'
 import { refuseEncryptedOpen } from '../../core/encryption/errors.js'
 import { ExtensionError } from '../../core/errors.js'
+import { rollbackAfterError } from '../../core/writer-transaction.js'
 import { bindStatement } from './bind.js'
 import { readWithColumns } from './column-reads.js'
 import { readColumn } from './read.js'
@@ -160,9 +161,7 @@ export function waSqlite(driverOptions?: WaSqliteOptions): SQLiteDriver {
             await conn.exec('COMMIT')
             return result
           } catch (err) {
-            try {
-              await conn.exec('ROLLBACK')
-            } catch {}
+            await rollbackAfterError(conn, err)
             throw err
           }
         },

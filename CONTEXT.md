@@ -7,7 +7,13 @@ This file holds the terms this repository uses with a fixed meaning, so a conver
 - A **driver** adapts one SQLite runtime, such as better-sqlite3 or Node's built-in SQLite, to the contract in `core/driver/types.ts`, and it declares which optional capabilities it provides.
 - The **writer lock** serialises every write to one database, and the CDC and sync controllers run their work under the same lock.
 - The **change log** is the `_sirannon_changes` table, where triggers record row-level inserts, updates, and deletes for watched tables. It serves subscriptions and replication, and it retains one hour by default.
+- A **compaction** replaces a database file with a copy that leaves out the file's free pages and keeps the rowid of every row, so that replicas, devices, and the change log identify the same rows after it as before it.
 - The **write-ahead log**, or WAL, is the file SQLite appends committed changes to before folding them back into the main database file. The fold-back is a **checkpoint**, and a long-lived reader stops checkpoints from making progress.
+
+## Row expiry
+
+- An **expiry rule** is a setting in the database that records which column of a table holds each row's expiry time and which unit that column uses. Every copy of a replication group holds the same expiry rules. Call it an expiry rule, never a TTL index, because Sirannon adds no new kind of index to SQLite.
+- A **sweep** is one pass in which the primary deletes the rows whose expiry time has passed.
 
 ## Metrics
 

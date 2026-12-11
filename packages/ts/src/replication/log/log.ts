@@ -61,7 +61,6 @@ export class ReplicationLog {
       conn,
       localNodeId,
       hlc,
-      this.pkResolver,
       fromNodeId => this.state.getLastAppliedSeq(fromNodeId),
       { ...options, changesTable },
     )
@@ -98,8 +97,8 @@ export class ReplicationLog {
     )
   }
 
-  stampChanges(tx: SQLiteConnection, afterSeq: bigint, txId: string): Promise<void> {
-    return this.stampOps.stampChanges(tx, afterSeq, txId)
+  stampChanges(tx: SQLiteConnection, afterSeq: bigint, txId: string, hlc?: string): Promise<void> {
+    return this.stampOps.stampChanges(tx, afterSeq, txId, hlc)
   }
 
   updateColumnVersions(tx: SQLiteConnection, afterSeq: bigint, through?: bigint): Promise<void> {

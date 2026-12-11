@@ -484,7 +484,10 @@ describe('replication through network faults and restarts', () => {
       false,
     )
     expect(JSON.parse(await firstLine(child))).toEqual({ port })
-    const replica = await scene.replica(REPLICA, { port })
+    const replica = await scene.replica(REPLICA, {
+      port,
+      transportOptions: { keepaliveIntervalMs: 1_000, keepaliveTimeoutMs: 1_000 },
+    })
     await ready(replica)
     await eventually(() => tableRows(replica.dbPath, 'orders').length >= 50, 'the replica to hold fifty orders')
 

@@ -1,5 +1,6 @@
 import type { SQLiteConnection } from '../driver/types.js'
 import { PEER_STATE_TABLE } from '../internal-tables.js'
+import { trustedStatement } from '../prepared-statements.js'
 import { seqFromColumn } from './changes-table.js'
 
 /**
@@ -37,7 +38,8 @@ export async function upsertPeerAckedSeq(
   seq: bigint,
   updatedAt: number,
 ): Promise<void> {
-  const stmt = await conn.prepare(
+  const stmt = await trustedStatement(
+    conn,
     `INSERT INTO ${PEER_STATE_TABLE} (peer_node_id, last_acked_seq, updated_at)
      VALUES (?, ?, ?)
      ON CONFLICT(peer_node_id)

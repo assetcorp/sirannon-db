@@ -1,7 +1,7 @@
 {
   "name": "@delali/sirannon-db",
   "type": "module",
-  "version": "0.4.11",
+  "version": "0.4.22",
   "description": "A production-grade library that turns SQLite databases into a networked data layer with real-time subscriptions.",
   "author": "Delali (https://sondelali.com)",
   "license": "Apache-2.0",
@@ -90,6 +90,10 @@
     "./backup-scheduler": {
       "types": "./dist/backup-scheduler/index.d.ts",
       "import": "./dist/backup-scheduler/index.mjs"
+    },
+    "./row-expiry": {
+      "types": "./dist/row-expiry/index.d.ts",
+      "import": "./dist/row-expiry/index.mjs"
     },
     "./server": {
       "types": "./dist/server/index.d.ts",

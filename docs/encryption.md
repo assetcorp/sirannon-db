@@ -102,6 +102,7 @@ The change fails with one of these codes and leaves the database under its curre
 | Code | When |
 | --- | --- |
 | `ENCRYPTION_CHANGE_IN_PROGRESS` | Another change on the same database has not finished |
+| `COMPACTION_IN_PROGRESS` | A [compaction](core.md#compaction) on the same database has not finished |
 | `ENCRYPTION_CHANGE_ABORTED` | The schema changes during the copy, or a write arrives that the change cannot apply exactly; Sirannon deletes the new file |
 | `READ_ONLY` | You opened the database read-only |
 | `REPLICATION_ACTIVE` | A replication engine writes to the database; the [replication guide](replication.md#replicate-an-encrypted-database) shows how to change the key of a node |

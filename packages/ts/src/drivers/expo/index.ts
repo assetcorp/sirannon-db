@@ -5,6 +5,7 @@ import type { SQLiteConnection, SQLiteDriver, SQLiteStatement } from '../../core
 import { EncryptionError } from '../../core/encryption/errors.js'
 import { reportEncryptedPageFailures } from '../../core/encryption/page-errors.js'
 import { ExtensionError } from '../../core/errors.js'
+import { rollbackAfterError } from '../../core/writer-transaction.js'
 import { expoBindParams } from './bind.js'
 import { readWithColumns } from './column-reads.js'
 import { keyExpoConnection, probeExpoDatabase, readUnkeyedExpoSchema } from './encryption.js'
@@ -103,7 +104,7 @@ export function expoSqlite(): SQLiteDriver {
             await dbHandle.execAsync('COMMIT')
             return result
           } catch (err) {
-            await dbHandle.execAsync('ROLLBACK').catch(() => undefined)
+            await rollbackAfterError(conn, err)
             throw err
           }
         },

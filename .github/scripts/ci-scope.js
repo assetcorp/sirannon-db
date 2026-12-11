@@ -1,5 +1,6 @@
 const { execFileSync } = require('node:child_process')
 const { appendFileSync } = require('node:fs')
+const { sourceOnlyPaths } = require('./native-build-hooks.js')
 
 const COMMIT = /^[0-9a-f]{40}$/
 const MISSING_COMMIT = /^0{40}$/
@@ -8,6 +9,7 @@ const RELEASED_MANIFEST = 'packages/ts/package.json'
 const GIT_OUTPUT_LIMIT_BYTES = 64 * 1024 * 1024
 
 const SHARED_PLATFORM_CHECK_INPUTS = [
+  ...sourceOnlyPaths,
   'native/',
   'packages/ts/',
   'pnpm-lock.yaml',
@@ -19,6 +21,7 @@ const SHARED_PLATFORM_CHECK_INPUTS = [
   'tsconfig.json',
   '.github/actions/',
   '.github/scripts/ci-scope.js',
+  '.github/scripts/native-build-hooks.js',
   '.github/scripts/native-build-key.mjs',
   '.github/scripts/native-binary-match.js',
   '.github/scripts/proven-suite-runs.js',
@@ -81,19 +84,46 @@ function isReleaseOnly(before, after) {
   return !files.includes(RELEASED_MANIFEST) || versionless(before) === versionless(after)
 }
 
-function needsPlatformChecks(binary, base, head) {
-  const scope = PLATFORM_CHECKS[binary]
-  if (scope === undefined) throw new Error(`no platform checks are called ${JSON.stringify(binary)}`)
+function pullRequestFiles() {
+  const { BASE: base, HEAD: head } = process.env
   requireCommit('BASE', base)
   requireCommit('HEAD', head)
   const mergeBase = git(['merge-base', base, head]).trim()
   const files = changedFiles(mergeBase, head)
   console.log(`Changed files:\n${quoted(files)}`)
+  return files
+}
+
+function isMarkdown(path) {
+  return /\.(?:md|markdown)$/i.test(path)
+}
+
+function isTestVector(path) {
+  return path.startsWith('packages/spec/test-vectors/')
+}
+
+function isCheckedMarkdown(path) {
+  if (!isMarkdown(path)) return false
+  return (
+    /\.api\.md$/i.test(path) ||
+    path === 'README.md' ||
+    path === 'BENCHMARKS.md' ||
+    path === 'benchmarks/server/README.md' ||
+    path === 'packages/python/README.md' ||
+    /^benchmarks\/server\/results\/runs\/[^/]+\/comparison\.md$/.test(path) ||
+    path.startsWith('native/vfs/') ||
+    (path.startsWith('native/sqlite/') && !path.startsWith('native/sqlite/npm/'))
+  )
+}
+
+function needsPlatformChecks(binary, files) {
+  const scope = PLATFORM_CHECKS[binary]
+  if (scope === undefined) throw new Error(`no platform checks are called ${JSON.stringify(binary)}`)
   return files.some(
     path =>
       scope.paths.some(prefix => path === prefix || (prefix.endsWith('/') && path.startsWith(prefix))) &&
       !scope.except.some(prefix => path.startsWith(prefix)) &&
-      !(path.startsWith('packages/ts/') && path.endsWith('.md')),
+      !isMarkdown(path),
   )
 }
 
@@ -109,21 +139,26 @@ function main() {
     writeOutput('release_only', String(releaseOnly))
     return
   }
-  if (mode === '--platform-checks' && binary !== undefined) {
-    if (process.env.EVENT_NAME !== 'pull_request') {
-      writeOutput('run', 'true')
+  if (mode === '--pr-suites' || (mode === '--platform-checks' && binary !== undefined)) {
+    let files = []
+    if (process.env.EVENT_NAME === 'pull_request') {
+      try {
+        files = pullRequestFiles()
+      } catch (error) {
+        console.log(`Running all checks because the changed paths are unavailable: ${error.message}`)
+      }
+    }
+    const requireAllChecks = files.length === 0 || files.some(isCheckedMarkdown)
+    if (mode === '--platform-checks') {
+      writeOutput('run', requireAllChecks || needsPlatformChecks(binary, files))
       return
     }
-    let run = true
-    try {
-      run = needsPlatformChecks(binary, process.env.BASE, process.env.HEAD)
-    } catch (error) {
-      console.log(`Running every platform check, because ${error instanceof Error ? error.message : error}`)
-    }
-    writeOutput('run', String(run))
+    const fullSuites = requireAllChecks || files.some(path => !isMarkdown(path) && !isTestVector(path))
+    writeOutput('full_suites', fullSuites)
+    writeOutput('node_suites', fullSuites || files.some(isTestVector))
     return
   }
-  console.error('Usage: ci-scope.js --release-only | --platform-checks <vfs|sqlite>')
+  console.error('Usage: ci-scope.js --release-only | --pr-suites | --platform-checks <vfs|sqlite>')
   process.exit(2)
 }
 

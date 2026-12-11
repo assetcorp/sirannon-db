@@ -60,8 +60,9 @@ export class BatchReader {
     let minHlc = rows[0].hlc
     let maxHlc = rows[0].hlc
 
+    const keys = new Map<string, string[]>()
     for (const row of rows) {
-      const change = await loggedChange(row, this.pkResolver)
+      const change = await loggedChange(row, this.pkResolver, keys)
       if (maxBytes !== undefined) {
         const bound = changeSizeBound(row) + 16
         if (!exact && batchBytes + bound > maxBytes) {

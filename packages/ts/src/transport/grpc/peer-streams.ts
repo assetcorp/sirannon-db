@@ -72,7 +72,9 @@ export function registerPeer(
   peerConnectedHandler: PeerConnectedHandler | null,
   nodeId: string,
   role: TopologyRole,
-  metadata: Partial<Pick<NodeInfo, 'groupId' | 'primaryTerm' | 'protocolVersion' | 'encrypted'>> = {},
+  metadata: Partial<
+    Pick<NodeInfo, 'groupId' | 'primaryTerm' | 'protocolVersion' | 'encrypted' | 'historyTermReports'>
+  > = {},
 ): void {
   if (connectedPeers.has(nodeId)) return
   const peerInfo: NodeInfo = {
@@ -82,6 +84,7 @@ export function registerPeer(
     primaryTerm: metadata.primaryTerm,
     protocolVersion: metadata.protocolVersion,
     encrypted: metadata.encrypted === true,
+    historyTermReports: metadata.historyTermReports === true,
     joinedAt: Date.now(),
     lastSeenAt: Date.now(),
     lastAckedSeq: 0n,

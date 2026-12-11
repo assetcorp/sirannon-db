@@ -42,6 +42,7 @@ export {
   deleteColumnVersions,
   deleteColumnVersionsAfterHlc,
   deleteColumnVersionsOfColumn,
+  deleteColumnVersionsOfTable,
   ensureColumnVersionsTable,
   prepareDeleteRowColumnVersions,
   prepareDeleteRowColumnVersionsUpToHlc,
@@ -69,7 +70,20 @@ export {
   upsertDeviceCursor,
 } from './device-cursors-table.js'
 export {
+  deleteExpiryRule,
+  deleteExpiryRules,
+  type ExpiryRuleRow,
+  type ExpiryUnit,
+  ensureExpiryRulesTable,
+  selectExpiryRule,
+  selectExpiryRules,
+  updateExpiryRuleColumnName,
+  updateExpiryRuleTableName,
+  upsertExpiryRule,
+} from './expiry-rules-table.js'
+export {
   deleteMetaValue,
+  deleteMetaValuesExcept,
   ensureMetaTable,
   insertMetaValueIfAbsent,
   selectMetaValue,
@@ -124,8 +138,12 @@ export {
   selectRolledBackChanges,
 } from './rolled-back-changes-table.js'
 export {
+  dropSchemaObject,
   type SchemaRoutineRow,
+  type SirannonSchemaObject,
+  selectOrdinaryTableName,
   selectSchemaVersion,
+  selectSirannonTablesAndTriggers,
   selectUserTriggers,
   selectUserViewsAndTriggers,
 } from './schema-objects.js'
@@ -142,7 +160,6 @@ export {
   selectCapturedTableNames,
   selectCountTableRows,
   selectIndexSql,
-  selectOrdinaryTableName,
   selectTableExists,
   selectTableSql,
   selectTriggerSql,

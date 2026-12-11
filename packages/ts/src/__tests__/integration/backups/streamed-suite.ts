@@ -25,6 +25,7 @@ const COPIES_IN_ONE_PROCESS = 60
 const SLOWEST_ACCEPTABLE_COPY_MS = 15_000
 const REPEATED_COPIES_TIMEOUT_MS = 120_000
 const SLOW_STORE_MS = 15
+const HELD_STORE_MS = 400
 const COARSE_TIMER_TICK_MS = 1
 
 export interface StreamingExtensionOptions {
@@ -237,15 +238,22 @@ export function describeStreamedBackpressure(label: string, build: DriverBuilder
       const db = await workspace.open('backpressure', {}, driver)
       const labels = await seedOrders(db, 'order', SEEDED_ORDERS, ORDER_PADDING)
       const destination = workspace.destination()
-      destination.faults.holdWrite = () => new Promise<void>(settle => setTimeout(settle, SLOW_STORE_MS))
+      let storesStarted = 0
+      destination.faults.holdWrite = () => {
+        storesStarted++
+        const storeMs = storesStarted === 1 ? HELD_STORE_MS : SLOW_STORE_MS
+        return new Promise<void>(settle => setTimeout(settle, storeMs))
+      }
 
       const report = await db.backupTo({ destination, name: 'slow.db', pieceBytes: PIECE_BYTES, pagesPerStep: 8 })
 
       const copyPath = workspace.path('slow-joined.db')
       writeFileSync(copyPath, joinPieces(destination, 'slow.db', PIECE_BYTES))
       expect(report.pieceCount).toBeGreaterThan(4)
-      expect(report.transferMs).toBeGreaterThanOrEqual(report.pieceCount * (SLOW_STORE_MS - COARSE_TIMER_TICK_MS))
-      expect(report.copyMs).toBeGreaterThanOrEqual(report.transferMs / 2)
+      expect(report.transferMs).toBeGreaterThanOrEqual(
+        HELD_STORE_MS + (report.pieceCount - 1) * SLOW_STORE_MS - report.pieceCount * COARSE_TIMER_TICK_MS,
+      )
+      expect(report.copyMs).toBeGreaterThanOrEqual(HELD_STORE_MS - COARSE_TIMER_TICK_MS)
       expect(orderLabels(copyPath)).toEqual(labels)
     })
   })

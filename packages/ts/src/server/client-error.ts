@@ -32,6 +32,9 @@ const FIXED_CLIENT_MESSAGES: ReadonlyMap<string, string> = new Map([
   ['ENCRYPTION_REQUIRED', 'An encrypted node sends no data to a node that holds a plaintext database'],
   ['ENCRYPTION_CHANGE_IN_PROGRESS', 'A key change is running on this database'],
   ['ENCRYPTION_CHANGE_ABORTED', 'The key change stopped and left the database under its current key'],
+  ['COMPACTION_UNSUPPORTED', "The server's SQLite driver cannot compact this database"],
+  ['COMPACTION_IN_PROGRESS', 'A compaction is running on this database'],
+  ['COMPACTION_ABORTED', 'The compaction stopped and left the database file unchanged'],
   ['BACKUP_ERROR', 'The backup failed on the server'],
   ['BACKUP_DESTINATION_ERROR', 'The backup destination failed the request'],
 ])

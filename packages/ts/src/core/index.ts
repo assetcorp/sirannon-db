@@ -31,6 +31,9 @@ export type { BackupVerifyResult } from './backup/verify.js'
 export { isBulkLoadDurability, runBulkLoad } from './bulk-load.js'
 export { ChangeTracker } from './cdc/change-tracker.js'
 export type { ChangeTrackerOptions } from './cdc/types.js'
+export type { CompactionErrorCode } from './compaction/errors.js'
+export { CompactionError } from './compaction/errors.js'
+export type { CompactionResult } from './compaction/types.js'
 export { ConnectionPool } from './connection-pool.js'
 export type { ConnectionPoolOptions } from './connection-pool-open.js'
 export { Database } from './database.js'
@@ -91,6 +94,7 @@ export {
   readSubprotocolCredential,
   toSubprotocolCredential,
 } from './request-credentials.js'
+export type { RowExpiry } from './row-expiry/types.js'
 export { Sirannon } from './sirannon.js'
 export type { AppliedMigrationRow } from './system-catalog/migrations-table.js'
 export { Transaction } from './transaction.js'

@@ -1,6 +1,8 @@
 import type { Database } from './database.js'
 import type { SQLiteConnection } from './driver/types.js'
 import type { SirannonError } from './errors.js'
+import type { ExecutionDeadline } from './execution-deadline.js'
+import type { ExecuteResult } from './query-types.js'
 import { ReplicationError } from './sync/errors.js'
 
 export type ReplicatedWrites = Pick<
@@ -9,7 +11,10 @@ export type ReplicatedWrites = Pick<
 > & {
   stop(): Promise<void>
   inTransaction(): boolean
-  authorizeRead?: (level?: string) => Promise<SQLiteConnection | undefined>
+  sweep?: (sql: string, params: unknown[]) => Promise<ExecuteResult | null>
+  authorizeRead?: (
+    level?: string,
+  ) => Promise<{ conn: SQLiteConnection; deadline: ExecutionDeadline | null } | undefined>
 }
 
 /**

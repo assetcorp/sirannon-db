@@ -4,91 +4,183 @@ import type { ApplyTally } from './batch-applier-options.js'
 import { resolveConflict } from './conflict/resolve-conflict.js'
 import { BatchValidationError } from './errors.js'
 import { HLC } from './hlc.js'
-import type { RowWriter } from './row-writer.js'
+import { declaredKey, previousRowId, type RowKey, sameKey, storedRowId } from './row-identity.js'
+import { RowWriter } from './row-writer.js'
 import type { ConflictResolver, ReplicationChange } from './types.js'
+import { IDENTIFIER_RE } from './validators.js'
+
+type Resolver = ConflictResolver | ((table: string) => ConflictResolver)
+type Row = Record<string, unknown>
 
 export class RowChangeApplier {
   constructor(
-    private readonly rows: RowWriter,
+    private readonly changesTable: string,
     private readonly localNodeId: string,
   ) {}
-  async apply(
-    tx: SQLiteConnection,
-    change: ReplicationChange,
-    resolver: ConflictResolver | ((table: string) => ConflictResolver),
-    tally: ApplyTally,
-  ): Promise<void> {
-    if (isReservedIdentifier(change.table)) {
+
+  async apply(tx: SQLiteConnection, change: ReplicationChange, resolver: Resolver, tally: ApplyTally): Promise<void> {
+    if (!IDENTIFIER_RE.test(change.table) || isReservedIdentifier(change.table))
       throw new BatchValidationError(`Invalid table name: ${change.table}`)
-    }
-
-    const rowKey = `${change.table}\u0000${change.rowId}`
-    const existingRow = await this.rows.findExistingRow(tx, change)
-
-    if (existingRow === undefined) {
-      if (await this.applyToAbsentRow(tx, change, tally)) tally.writtenRows.add(rowKey)
+    tally.keys ??= new Map()
+    const key = await declaredKey(tx, change.table, tally.keys)
+    const rows = new RowWriter(key, this.changesTable)
+    const existing = await rows.findExistingRow(tx, change)
+    const { oldData, newData } = change
+    if (change.operation === 'update' && oldData && newData && !sameKey(key.columns, oldData, newData)) {
+      const oldId = await previousRowId(tx, key, change.table, oldData, newData, change.rowId)
+      const accepted = await this.move(tx, rows, key, change, existing, oldId, resolver, tally)
+      if (!accepted) tally.skipped++
       return
     }
 
-    if (tally.writtenRows.has(rowKey) || (tally.priorRows && (await tally.priorRows.has(rowKey)))) {
-      await this.rows.applyAfterSameTransaction(tx, change, existingRow)
-      tally.applied += 1
-      return
-    }
-
-    tally.conflicts += 1
-    const localHlc = await this.rows.getLocalHlcForRow(tx, change.table, change.rowId)
-
-    const localChange: ReplicationChange = {
-      table: change.table,
-      operation: 'update',
-      rowId: change.rowId,
-      primaryKey: change.primaryKey,
-      hlc: localHlc ?? '',
-      txId: '',
-      nodeId: this.localNodeId,
-      newData: existingRow,
-      oldData: null,
-    }
-
-    const resolution = await resolveConflict(resolver, {
-      table: change.table,
-      rowId: change.rowId,
-      localChange,
-      remoteChange: change,
-      localHlc,
-      remoteHlc: change.hlc,
-    })
-
-    if (resolution.action === 'accept_remote') {
-      await this.rows.applyRemoteChange(tx, change)
-      await this.rows.recordColumnVersions(tx, change, change.newData)
-    } else if (resolution.action === 'merge' && resolution.mergedData) {
-      await this.rows.applyMergedData(tx, change, resolution.mergedData)
-      await this.rows.recordColumnVersions(tx, change, resolution.mergedData)
+    let accepted: ReplicationChange | null = change
+    if (!existing) {
+      if (change.operation === 'delete') await rows.recordTombstone(tx, change)
+      else if (newData && (await acceptsAbsent(tx, rows, change, change.rowId, change.operation === 'insert'))) {
+        await rows.insertRow(tx, change)
+        await rows.recordColumnVersions(tx, change, newData)
+      } else accepted = null
+    } else if (await written(tally, change.table, change.rowId)) {
+      await rows.applyAfterSameTransaction(tx, change, existing)
     } else {
-      tally.skipped += 1
-      return
+      accepted = await this.resolveRow(tx, rows, change, existing, change.rowId, resolver, tally)
+      if (accepted) {
+        await rows.applyRemoteChange(tx, accepted)
+        await rows.recordColumnVersions(tx, accepted, accepted.newData)
+      }
     }
-    tally.applied += 1
-    tally.writtenRows.add(rowKey)
+    if (!accepted) tally.skipped++
+    else {
+      tally.writtenRows.add(`${change.table}\u0000${change.rowId}`)
+      tally.applied++
+    }
   }
 
-  private async applyToAbsentRow(tx: SQLiteConnection, change: ReplicationChange, tally: ApplyTally): Promise<boolean> {
-    if (change.operation === 'delete') {
-      await this.rows.recordTombstone(tx, change)
-      tally.applied += 1
-      return true
+  private async move(
+    tx: SQLiteConnection,
+    rows: RowWriter,
+    key: RowKey,
+    change: ReplicationChange,
+    source: Row | undefined,
+    oldId: string,
+    resolver: Resolver,
+    tally: ApplyTally,
+  ): Promise<boolean> {
+    const { columns } = key
+    const before = change.oldData
+    const after = change.newData
+    if (!before || !after) return false
+    let accepted = change
+    if (!source) {
+      if (!(await acceptsAbsent(tx, rows, change, oldId, false))) return false
+    } else if (!(await written(tally, change.table, oldId))) {
+      const decision = await this.resolveRow(tx, rows, change, source, oldId, resolver, tally)
+      if (!decision) return false
+      accepted = decision
+    } else {
+      const merged = { ...source }
+      for (const [col, value] of Object.entries(after)) if (!sameKey([col], before, after)) merged[col] = value
+      accepted = { ...change, newData: merged }
     }
-    const deletedAt = await this.rows.getAbsentRowHlc(tx, change.table, change.rowId)
-    const wins = deletedAt === null ? change.operation === 'insert' : HLC.compare(change.hlc, deletedAt) >= 0
-    if (!wins || !change.newData) {
-      tally.skipped += 1
+
+    let data = accepted.newData ?? after
+    const mergedKey = (image: Row) => {
+      if (sameKey(columns, image, before)) return 'old'
+      if (sameKey(columns, image, after)) return 'new'
+      throw new BatchValidationError('A resolved key move must retain the old or the new primary key')
+    }
+    let identity = mergedKey(data)
+    const target = { ...change, oldData: after }
+    const found = await rows.findExistingRow(tx, target)
+    const occupied = found && source && sameKey(columns, found, source) ? undefined : found
+    const occupiedId = occupied ? ((await storedRowId(tx, key, change.table, occupied)) ?? change.rowId) : change.rowId
+    if ((!occupied || occupiedId !== change.rowId) && !(await acceptsAbsent(tx, rows, change, change.rowId, true)))
       return false
+    if (occupied && !(await written(tally, change.table, occupiedId))) {
+      const decision = await this.resolveRow(tx, rows, accepted, occupied, occupiedId, resolver, tally)
+      if (!decision) return false
+      const destinationData = decision.newData ?? data
+      const destinationKey = mergedKey(destinationData)
+      if (identity === 'new') {
+        data = destinationData
+        identity = destinationKey
+      }
     }
-    await this.rows.insertRow(tx, change)
-    await this.rows.recordColumnVersions(tx, change, change.newData)
-    tally.applied += 1
+    if (identity === 'new' && occupied) {
+      await rows.deleteRow(tx, target)
+      if (occupiedId !== change.rowId) {
+        await rows.retireKey(tx, change, occupiedId)
+        tally.writtenRows.add(`${change.table}\u0000${occupiedId}`)
+      }
+    }
+
+    const effective = { ...change, rowId: identity === 'old' ? oldId : change.rowId, newData: data }
+    if (source) await rows.applyRemoteChange(tx, effective)
+    else await rows.insertRow(tx, effective)
+    if (effective.rowId !== oldId) await rows.retireKey(tx, change, oldId)
+    await rows.recordColumnVersions(tx, effective, data)
+    tally.writtenRows.add(`${change.table}\u0000${oldId}`)
+    tally.writtenRows.add(`${change.table}\u0000${effective.rowId}`)
+    tally.applied++
     return true
   }
+
+  private async resolveRow(
+    tx: SQLiteConnection,
+    rows: RowWriter,
+    change: ReplicationChange,
+    existing: Row,
+    rowId: string,
+    resolver: Resolver,
+    tally: ApplyTally,
+  ): Promise<ReplicationChange | null> {
+    tally.conflicts++
+    const localHlc = await rows.getLocalHlcForRow(tx, change.table, rowId)
+    const resolution = await resolveConflict(resolver, {
+      table: change.table,
+      rowId,
+      localHlc,
+      remoteHlc: change.hlc,
+      remoteChange: change,
+      localChange: {
+        table: change.table,
+        operation: 'update',
+        rowId,
+        primaryKey: Object.fromEntries(
+          Object.keys(change.primaryKey)
+            .filter(col => Object.hasOwn(existing, col))
+            .map(col => [col, existing[col]]),
+        ),
+        hlc: localHlc ?? '',
+        txId: '',
+        nodeId: this.localNodeId,
+        newData: existing,
+        oldData: null,
+      },
+    })
+    if (resolution.action === 'accept_remote') return change
+    if (resolution.action !== 'merge' || !resolution.mergedData) return null
+    return {
+      ...change,
+      operation: 'update',
+      oldData: change.oldData ?? change.newData,
+      newData: { ...existing, ...resolution.mergedData },
+    }
+  }
+}
+
+async function acceptsAbsent(
+  tx: SQLiteConnection,
+  rows: RowWriter,
+  change: ReplicationChange,
+  id: string,
+  insert: boolean,
+): Promise<boolean> {
+  const deletedAt = await rows.getAbsentRowHlc(tx, change.table, id)
+  return deletedAt === null ? insert : HLC.compare(change.hlc, deletedAt) >= 0
+}
+
+async function written(tally: ApplyTally, table: string, rowId: string): Promise<boolean> {
+  const key = `${table}\u0000${rowId}`
+  return tally.writtenRows.has(key) || !!(await tally.priorRows?.has(key))
 }

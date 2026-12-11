@@ -1,3 +1,4 @@
+import { ROW_EXPIRY_FEATURE_LEVEL, SHARED_NODE_FEATURE_LEVEL } from '../coordinator/group-rules.js'
 import type { CoordinatorWatchDisposer, ReplicationGroupState } from '../coordinator/types.js'
 import { CoordinatorError } from '../errors.js'
 import type { CoordinatorModeConfig } from '../types.js'
@@ -31,7 +32,7 @@ import { refreshMemberAddresses } from './member-addresses.js'
 import { registerPrivateSession } from './private-authority.js'
 import { applyRegistryMigrations } from './replicated-migrations.js'
 import { reportEngineError } from './report-error.js'
-import { beginRestartProof, checkRestartProof } from './restart-proof.js'
+import { beginRestartProof, checkRestartProof, observeRestartVoters } from './restart-proof.js'
 import {
   ensurePrimaryTermStart,
   forgetUnheldFirstPrimaryTermStart,
@@ -66,7 +67,7 @@ async function openReplicationGroup(
       primaryTerm: FIRST_PRIMARY_TERM,
       inSyncNodeIds: [engine.nodeId],
       compatibility: config.compatibility,
-      featureLevel: engine.host ? 4 : SUPPORTED_FEATURE_LEVEL,
+      featureLevel: engine.host ? ROW_EXPIRY_FEATURE_LEVEL : SUPPORTED_FEATURE_LEVEL,
       ...(engine.host?.lease ? { inSyncSessionLeases: { [engine.nodeId]: engine.host.lease } } : {}),
     })
     if (opened.state) return { state: opened.state, created: opened.created }
@@ -93,8 +94,8 @@ export async function startCoordinatorMode(engine: ReplicationEngine): Promise<v
   if (!acceptsGroupState(engine, opened.state) && engine.coordinatorState) opened.state = engine.coordinatorState
   if (!opened.created) await forgetUnheldFirstPrimaryTermStart(engine, opened.state)
   noteCoordinatorContact(engine)
-  if (engine.host && opened.state.featureLevel !== 4)
-    throw new CoordinatorError('A shared node requires a feature level 4 group')
+  if (engine.host && opened.state.featureLevel < SHARED_NODE_FEATURE_LEVEL)
+    throw new CoordinatorError(`A shared node requires a group at feature level ${SHARED_NODE_FEATURE_LEVEL} or higher`)
   engine.coordinatorState = opened.state
   engine.coordinatorAuthority = hasCurrentPrimaryAuthorityFor(engine, opened.state)
   const state = opened.created ? opened.state : await applyCoordinatorRestartRules(engine, opened.state)
@@ -123,6 +124,7 @@ export async function startCoordinatorMode(engine: ReplicationEngine): Promise<v
   if (coordinator.watchNodeSessions) {
     engine.nodeSessionWatchDisposer = await coordinator.watchNodeSessions(config.clusterId, liveNodeIds => {
       engine.liveNodeIds = [...liveNodeIds]
+      observeRestartVoters(engine)
       engine.memberAddresses.markStale()
     })
   }
@@ -195,6 +197,7 @@ function handleCoordinatorStateUpdate(engine: ReplicationEngine, next: Replicati
   }
   const accepted = engine.coordinatorState
   if (!accepted) return
+  observeRestartVoters(engine)
   recordQuarantine(engine, accepted)
   engine.memberAddresses.noteGroupState(accepted)
   if (demoted) return

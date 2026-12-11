@@ -17,7 +17,7 @@ export interface ReplicationChange {
   /** The table that the change modifies. */
   table: string
   /** The row operation, or `'ddl'` for a schema statement. */
-  operation: 'insert' | 'update' | 'delete' | 'ddl' | 'migration'
+  operation: 'insert' | 'update' | 'delete' | 'ddl' | 'migration' | 'expiry'
   /** The primary key of the changed row, encoded as a string. */
   rowId: string
   /** The primary key of the changed row, keyed by column. */
@@ -123,7 +123,7 @@ export interface ApplyResult {
   skipped: number
   /** The number of changes that a conflict resolver settled. */
   conflicts: number
-  /** The tables that the batch's `DROP TABLE` statements removed, so that the caller can prune them from the change tracker. */
+  /** The tables that the batch's `DROP TABLE` statements removed while the applier had no change tracker, so that the caller can prune them from its change tracker. An applier with a change tracker stops watching each dropped table inside the batch's transaction and reports none. */
   droppedTables: string[]
 }
 

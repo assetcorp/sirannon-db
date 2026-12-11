@@ -1,5 +1,6 @@
 import type { SQLiteConnection } from '../driver/types.js'
 import { STAGED_PUSH_CHANGES_TABLE } from '../internal-tables.js'
+import { trustedStatement } from '../prepared-statements.js'
 
 type PreparedStatement = Awaited<ReturnType<SQLiteConnection['prepare']>>
 
@@ -71,7 +72,8 @@ export async function selectStagedPushTail(
   conn: SQLiteConnection,
   sourceNodeId: string,
 ): Promise<StagedPushTail | null> {
-  const stmt = await conn.prepare(
+  const stmt = await trustedStatement(
+    conn,
     `SELECT tx_id, source_seq FROM "${STAGED_PUSH_CHANGES_TABLE}"
      WHERE source_node_id = ? ORDER BY source_seq DESC LIMIT 1`,
   )

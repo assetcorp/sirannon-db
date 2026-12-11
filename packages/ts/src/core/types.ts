@@ -6,6 +6,7 @@ import type { HookConfig } from './hook-types.js'
 import type { MetricsConfig } from './metrics-types.js'
 import type { MigrationSource } from './migrations/types.js'
 import type { ReadConcernLevel } from './query-types.js'
+import type { RowExpiry } from './row-expiry/types.js'
 
 /** One node that a client can read from, and the read concerns that the node meets now.
  * @public
@@ -120,6 +121,17 @@ export interface LifecycleConfig {
  * @public
  */
 export interface DatabaseOptions {
+  /** The maximum size of the main database in bytes. SQLite rounds down to whole pages. An oversized file opens read-only. */
+  maxSizeBytes?: number
+  /** The settings that Sirannon applies to each connection after the driver opens it. */
+  connectionSettings?: {
+    /** Overwrites deleted content. With 'fast', SQLite clears content only when the page is already being written. */
+    secureDelete?: boolean | 'fast'
+    /** The suggested SQLite page cache size per connection, in KiB. */
+    cacheSizeKiB?: number
+    /** The time in milliseconds that SQLite waits for a lock. */
+    busyTimeoutMs?: number
+  }
   /**
    * Defers the registry's migrations until the database attaches to a replication group as primary.
    *
@@ -141,7 +153,7 @@ export interface DatabaseOptions {
    * connection while its subscriptions and devices stay connected, and the
    * next read, write, or change to the file opens a connection again. A
    * read-only database keeps its first reader open. A database keeps its
-   * writer open when it has `backups` or `writerWorker`, an in-memory or URI
+   * writer open when it has `backups` or a dedicated writer thread, an in-memory or URI
    * path, a running replication engine, or a backup copy or key change under
    * way. A setting that a `PRAGMA` statement changes on a
    * connection lasts until that connection closes. `0` keeps every connection
@@ -180,7 +192,7 @@ export interface DatabaseOptions {
    */
   maxChangesHeldForDevice?: number
   /**
-   * Whether to execute writes on a dedicated worker thread, so that disk
+   * Whether to execute writes on a worker thread, so that disk
    * flushes never block the thread that serves connections, while reads stay
    * on the calling thread. The driver needs a worker entry, which the
    * `better-sqlite3` and `node` drivers have, and with any other driver the open
@@ -225,6 +237,8 @@ export interface WriterWorkerOptions {
  * @public
  */
 export interface SirannonOptions {
+  /** The maximum number of writer threads shared by this registry. Setting this enables worker writes by default. Each open connection has a separate SQLite page cache. */
+  writerPoolSize?: number
   /** The SQLite driver that opens every database in this registry. */
   driver: SQLiteDriver
   /** The hooks that Sirannon calls for every database in this registry. */
@@ -243,6 +257,12 @@ export interface SirannonOptions {
   deviceCursorRetention?: number
   /** The default limit on the changes that Sirannon keeps for one device's cursor, for the databases that this registry opens. */
   maxChangesHeldForDevice?: number
+  /**
+   * Turns on row expiry, from `rowExpiry()` in `@delali/sirannon-db/row-expiry`: Sirannon stores the rules that
+   * `PRAGMA sirannon_expire_rows` declares in a migration, and the primary deletes each row once its expiry time
+   * passes. Omit it on a device, which receives those deletes from its server.
+   */
+  rowExpiry?: RowExpiry
 }
 
 /** The options for scheduled backups.

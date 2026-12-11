@@ -173,6 +173,8 @@ export function httpStatusForError(err: SirannonError): number {
     case 'INVALID_EXECUTION_TIMEOUT':
     case 'BATCH_VALIDATION_ERROR':
       return 400
+    case 'DATABASE_SIZE_LIMIT':
+      return 507
     case 'EXECUTION_TIMEOUT':
       return 422
     case 'STALE_PRIMARY':
@@ -183,10 +185,12 @@ export function httpStatusForError(err: SirannonError): number {
     case 'BACKUP_CHAIN_BROKEN':
     case 'REPLICATION_ACTIVE':
     case 'ENCRYPTION_CHANGE_IN_PROGRESS':
+    case 'COMPACTION_IN_PROGRESS':
     case 'ENCRYPTION_REQUIRED':
       return 409
     case 'BACKUP_UNSUPPORTED':
     case 'ENCRYPTION_UNSUPPORTED':
+    case 'COMPACTION_UNSUPPORTED':
     case 'COLUMN_DETAILS_UNSUPPORTED':
     case 'EXECUTION_TIMEOUT_UNSUPPORTED':
       return 501

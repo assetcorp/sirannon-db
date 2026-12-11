@@ -61,6 +61,7 @@ const nodeEntry = {
   'file-migrations/index': 'src/utils/file-migrations/index.ts',
   'backup/index': 'src/backup/index.ts',
   'backup-scheduler/index': 'src/utils/backup-scheduler/index.ts',
+  'row-expiry/index': 'src/row-expiry/index.ts',
   'replication/node': 'src/replication/node.ts',
   'replication/index': 'src/replication/index.ts',
   'replication/coordinator/etcd': 'src/replication/coordinator/etcd.ts',

@@ -231,7 +231,7 @@ export interface ReplicationConfig {
    * @public
    */
   maxChangeBytes?: number
-  /** Sets how many milliseconds the sender loop waits between passes. */
+  /** Sets how often the sender checks for missed changes and expired acknowledgements between commits. */
   batchIntervalMs?: number
   /** Sets how many unacknowledged batches one peer can have before this node pauses sending to it. */
   maxPendingBatches?: number

@@ -411,6 +411,8 @@ export class ChangeTracker {
     // @internal
     followRename(conn: SQLiteConnection, from: string, to: string): Promise<(() => void) | null>;
     // @internal
+    forgetDroppedTable(conn: SQLiteConnection, table: string): Promise<(() => void) | null>;
+    // @internal
     getMinSeq(conn: SQLiteConnection): Promise<bigint | null>;
     // @internal
     onPruneBoundaryChange(listener: () => void): () => void;
@@ -514,6 +516,20 @@ export interface ColumnReadLimits {
 }
 
 // @public
+export class CompactionError extends SirannonError {
+    constructor(message: string, code: CompactionErrorCode, cause?: unknown);
+}
+
+// @public
+export type CompactionErrorCode = 'COMPACTION_UNSUPPORTED' | 'COMPACTION_IN_PROGRESS' | 'COMPACTION_ABORTED';
+
+// @public
+export interface CompactionResult {
+    bytesAfter: number;
+    bytesBefore: number;
+}
+
+// @public
 export interface ConnectionHookContext {
     databaseId: string;
     path: string;
@@ -533,7 +549,7 @@ export class ConnectionPool {
     acquireWriter(): SQLiteConnection;
     // (undocumented)
     close(): Promise<void>;
-    closeReaders(drainTimeoutMs: number): Promise<void>;
+    closeReaders(drainTimeoutMs: number, replacement: FileReplacement): Promise<void>;
     closeWriter(): Promise<void>;
     connections(): readonly SQLiteConnection[];
     // (undocumented)
@@ -543,6 +559,7 @@ export class ConnectionPool {
     leaseReader(): SQLiteConnection;
     get readerCount(): number;
     readerReady(): Promise<void> | null;
+    readonly recordHoldEnded: () => void;
     releaseReader(): void;
     reopen(): Promise<void>;
     get suspended(): boolean;
@@ -702,13 +719,18 @@ export interface DatabaseCopyStep {
 // @public
 export class DatabaseEncryption extends DatabaseChangeFeeds {
     // @internal
+    admitReplicationWrite<T>(operation: (lease: <R>(work: (conn: SQLiteConnection) => Promise<R>) => Promise<R>) => Promise<T>): Promise<T>;
+    // @internal
     assertNoReplicationEngine(operation: string): void;
     changeEncryption(change: EncryptionChange): Promise<EncryptionStatus>;
+    compact(): Promise<CompactionResult>;
     // @internal
     deferRegistryMigrations(apply: () => Promise<void>): void;
     // @internal
     get encryptedFile(): boolean;
     encryptionStatus(): Promise<EncryptionStatus>;
+    // @internal
+    get fileDriver(): SQLiteDriver;
     // @internal
     holdFileConnection(holder: FileConnectionHolder): () => void;
     // @internal
@@ -721,6 +743,8 @@ export class DatabaseEncryption extends DatabaseChangeFeeds {
     get registryMigrations(): (() => Promise<void>) | undefined;
     // @internal
     get replicationTracker(): ChangeTracker;
+    // @internal
+    get rowExpiryEnabled(): boolean;
     // @internal
     shareBackupLimit(limit: <T>(work: () => Promise<T>) => Promise<T>, phase: number): void;
     // @internal
@@ -782,9 +806,15 @@ export interface DatabaseOptions {
     cdcPollInterval?: number;
     cdcRetention?: number;
     connectionIdleTimeout?: number;
+    connectionSettings?: {
+        secureDelete?: boolean | 'fast';
+        cacheSizeKiB?: number;
+        busyTimeoutMs?: number;
+    };
     deviceCursorRetention?: number;
     encryption?: EncryptionOptions;
     maxChangesHeldForDevice?: number;
+    maxSizeBytes?: number;
     readOnly?: boolean;
     readPoolSize?: number;
     replicated?: boolean;
@@ -876,7 +906,7 @@ export interface EncryptionStatus {
 export function execute(conn: SQLiteConnection, sql: string, params?: Params, trusted?: boolean, timeLimitMs?: number): Promise<ExecuteResult>;
 
 // @internal
-export function executeBatch(conn: SQLiteConnection, sql: string, paramsBatch: Params[], timeLimitMs?: number): Promise<ExecuteResult[]>;
+export function executeBatch(conn: SQLiteConnection, sql: string, paramsBatch: Params[], timeLimitMs?: number, check?: <T>(apply: () => Promise<T>) => Promise<T>): Promise<ExecuteResult[]>;
 
 // @public
 export interface ExecuteResult {
@@ -1380,6 +1410,12 @@ export interface RollbackResult {
     rolledBack: AppliedMigrationEntry[];
 }
 
+// @public
+export interface RowExpiry {
+    // @internal
+    start(target: ExpirySweepTarget): ExpirySweep;
+}
+
 // @internal
 export function runBulkLoad(run: BulkLoadRun): Promise<BulkLoadResult>;
 
@@ -1488,6 +1524,8 @@ export interface SirannonOptions {
     maxChangesHeldForDevice?: number;
     metrics?: MetricsConfig;
     migrations?: MigrationSource;
+    rowExpiry?: RowExpiry;
+    writerPoolSize?: number;
     writerWorker?: boolean | WriterWorkerOptions;
 }
 
@@ -1502,6 +1540,7 @@ export interface SQLiteConnection {
     readonly copyRunsOffCallerThread?: boolean;
     exec(sql: string): Promise<void>;
     loadExtension?(extensionPath: string): Promise<void>;
+    permitSchemaWrites?(): Promise<void>;
     prepare(sql: string): Promise<SQLiteStatement>;
     runBatch?(sql: string, paramsBatch: readonly unknown[][]): Promise<RunResult[]>;
     runBatchSummary?(sql: string, paramsBatch: readonly unknown[][]): Promise<BatchSummary>;
@@ -1591,6 +1630,8 @@ export class Transaction {
     end(): void;
     execute(sql: string, params?: Params): Promise<ExecuteResult>;
     executeBatch(sql: string, paramsBatch: Params[]): Promise<ExecuteResult[]>;
+    // @internal
+    protected executeCheckedBatch(sql: string, paramsBatch: Params[], check?: <T>(apply: () => Promise<T>) => Promise<T>): Promise<ExecuteResult[]>;
     get lastInsertRowId(): number | bigint;
     query<T = Record<string, unknown>>(sql: string, params?: Params): Promise<T[]>;
     // @internal (undocumented)

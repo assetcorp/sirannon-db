@@ -27,13 +27,17 @@ An implementation provides a base error type carrying a `code` string. When an e
 | `DATABASE_CLOSED` | An operation was attempted on a closed database. |
 | `DATABASE_OPEN_FAILED` | A database could not be opened. |
 | `READ_ONLY` | A write was attempted on a read-only database. |
+| `INVALID_SIZE_LIMIT` | A caller set `maxSizeBytes` to a value other than an integer from 1 to 2^53 - 1. |
+| `DATABASE_SIZE_LIMIT` | A write would have taken the file past `maxSizeBytes`, so the implementation committed none of it, or the limit is smaller than one page of an empty file. |
+| `DATABASE_OVERSIZED` | The file was larger than `maxSizeBytes` when a writable connection opened it. |
+| `INVALID_CONNECTION_SETTINGS` | `connectionSettings` failed validation, or SQLite returned a different value after the implementation applied a setting. |
 | `QUERY_ERROR` | SQLite failed to prepare or execute a statement. |
 | `INVALID_READ_LIMIT` | A caller passed `queryWithColumns` a `maxRows` or `maxBytes` other than an integer from 0 to 2^53 - 1. |
 | `COLUMN_DETAILS_UNSUPPORTED` | A caller called `queryWithColumns` on a driver that reports no column details, or set a limit on a driver that steps through rows only by column name, for a result whose column names repeat. |
-| `FORBIDDEN_SQL` | A statement reached a reserved `_sirannon` table, modified the `sqlite_` catalogue, used `ATTACH`, `DETACH`, or `VACUUM INTO`, named the `writable_schema`, `temp_store_directory`, `data_store_directory`, or `wal_checkpoint` pragma, opened, ended, or marked a transaction with `BEGIN`, `COMMIT`, `END`, `ROLLBACK`, `SAVEPOINT`, or `RELEASE`, or created or dropped a temporary table, view, index, or trigger. |
+| `FORBIDDEN_SQL` | A statement reached a reserved `_sirannon` table, modified the `sqlite_` catalogue, used `ATTACH`, `DETACH`, or `VACUUM INTO`, used `VACUUM` without `INTO` while the change log recorded the rows of a watched table under the SQLite `rowid`, used the `writable_schema`, `temp_store_directory`, `data_store_directory`, or `wal_checkpoint` pragma, used a `sirannon_` pragma outside the SQL of a migration, opened, ended, or marked a transaction with `BEGIN`, `COMMIT`, `END`, `ROLLBACK`, `SAVEPOINT`, or `RELEASE`, created or dropped a temporary table, view, index, or trigger, or assigned a pragma that `maxSizeBytes` or `connectionSettings` controls. |
 | `INVALID_EXECUTION_TIMEOUT` | A caller set `executionTimeoutMs` to a value other than an integer from 1 to 2,147,483,647. |
 | `EXECUTION_TIMEOUT` | A call ran past its `executionTimeoutMs`, so SQLite stopped its statement or the implementation refused its next statement or its commit, and the implementation rolled back the call's transaction. The outcome is definite: the call wrote nothing. |
-| `EXECUTION_TIMEOUT_UNSUPPORTED` | A caller set `executionTimeoutMs` on a driver that does not report `executionTimeouts`, or a driver that reports it found at `open` that its engine cannot interrupt a statement. |
+| `EXECUTION_TIMEOUT_UNSUPPORTED` | A caller set `executionTimeoutMs` on a driver that does not report `executionTimeouts`, a driver that reports it found at `open` that its engine cannot interrupt a statement, or a replica was asked to forward a write that sets `executionTimeoutMs`. |
 | `TRANSACTION_ERROR` | SQLite refuses to commit a transaction whose statements all succeed. |
 | `TRANSACTION_CLOSED` | A call reached a `Transaction` after its callback returned or threw. |
 | `WRITER_HELD_BY_CALLBACK` | A call through the database needed the writer while a `transaction` callback held it, on a runtime that cannot tell the calls that the callback makes apart from other callers. |
@@ -48,6 +52,9 @@ An implementation provides a base error type carrying a `code` string. When an e
 | `BACKUP_CHAIN_BROKEN` | No full copy goes back as far as the moment asked for, the chain is missing a piece the restore needs, or no chain record states the name the caller asked to verify. |
 | `BACKUP_RESTORE_NOT_ACCEPTED` | The server was configured with `acceptBackupRestore` false, so it restores no database over the wire. |
 | `BACKUP_RESTORE_IN_PROGRESS` | A restore of that database is already under way and keeps its file to itself. |
+| `COMPACTION_UNSUPPORTED` | A compaction was started on an in-memory database, on a database opened by a URI path, or on a driver that cannot replace the database file. |
+| `COMPACTION_IN_PROGRESS` | A compaction, a key change, or a replication engine was started while a compaction ran. |
+| `COMPACTION_ABORTED` | A compaction stopped before it finished replacing the database file, such as on a schema change or on a write that it could not apply exactly. |
 | `CONNECTION_POOL_ERROR` | The pool is closed, exhausted, or misconfigured. |
 | `MAX_DATABASES` | Opening a database would exceed the configured cap. |
 | `EXTENSION_ERROR` | A native SQLite extension could not be loaded. |
@@ -68,11 +75,11 @@ An implementation provides a base error type carrying a `code` string. When an e
 
 | Code | Description |
 |------|-------------|
-| `INVALID_WRITER_WORKER` | Writer-worker configuration failed validation. |
+| `INVALID_WRITER_WORKER` | Writer-worker configuration or the registry's `writerPoolSize` failed validation. |
 | `WRITER_WORKER_UNSUPPORTED` | The writer worker was enabled with a driver that cannot run the writer this way. |
 | `WRITE_OVERLOADED` | A write was shed before starting; definite outcome, safe to retry, carries a retry-after hint. |
 | `WRITER_WORKER_TIMEOUT` | The writer gave no outcome within twice the write deadline; indeterminate, reconcile before retrying a non-idempotent write. |
-| `WRITER_WORKER_EXIT` | The writer crashed or exited and the in-flight write, or a later statement of the transaction that the crash rolled back, was rejected. |
+| `WRITER_WORKER_EXIT` | The writer, or the shared thread that runs it, crashed or exited and the in-flight write, or a later statement of the transaction that the crash rolled back, was rejected. |
 | `WRITER_WORKER_FATAL` | The writer exceeded its restart budget; writes fail permanently. |
 | `WRITER_WORKER_UNAVAILABLE` | A write was sent while no writer was available. |
 | `WRITER_WORKER_CLOSED` | A write was sent after the writer was closed. |
@@ -94,6 +101,8 @@ A runtime whose writer isolation differs may raise further internal codes for th
 | `MIGRATION_BASELINE_GAP` | A history below a baseline lacks the bridging migrations. |
 | `MIGRATION_CONCURRENT` | A concurrent migration attempt could not be resolved. |
 | `MIGRATION_ROLLBACK_ERROR` | A rollback step failed. |
+| `EXPIRY_RULE_ERROR` | A `DROP INDEX` targets the last non-partial index that starts with an expiry rule's column, or the database lacks a rule that its applied migrations declare. |
+| `ROW_EXPIRY_NOT_LOADED` | A database, a replicated batch, or a first-sync copy holds an expiry rule while the registry has no `rowExpiry`. |
 
 ### Encryption
 
@@ -107,7 +116,7 @@ A runtime whose writer isolation differs may raise further internal codes for th
 | `DATABASE_NOT_ENCRYPTED` | A key was given for a plaintext file. |
 | `ENCRYPTED_PAGE_CORRUPT` | A page after the first failed its authentication check. |
 | `ENCRYPTION_REQUIRED` | A plaintext peer asked an encrypted node for batches or a snapshot. |
-| `ENCRYPTION_CHANGE_IN_PROGRESS` | A key change or a replication engine was started while a key change ran. |
+| `ENCRYPTION_CHANGE_IN_PROGRESS` | A key change, a compaction, or a replication engine was started while a key change ran. |
 | `ENCRYPTION_CHANGE_ABORTED` | A key change met a schema change or a write it could not apply exactly, and left the database as it was. |
 
 ---
@@ -119,8 +128,8 @@ A runtime whose writer isolation differs may raise further internal codes for th
 | `REPLICATION_ERROR` | General replication failure (base code). |
 | `CONFLICT_ERROR` | Conflict resolution failed for a table and row. |
 | `TRANSPORT_ERROR` | Transport-level failure (peer unreachable, send failed). |
-| `BATCH_VALIDATION_ERROR` | Batch checksum mismatch, schema violation, clock drift exceeded, or unsafe DDL. |
-| `WRITE_CONCERN_ERROR` | Write concern not met within the timeout. |
+| `BATCH_VALIDATION_ERROR` | Batch checksum mismatch, schema violation, clock drift exceeded, unsafe DDL, an invalid `rowid`, or a key change that keeps neither key. |
+| `WRITE_CONCERN_ERROR` | Write concern not met within the timeout, or a `majority` or `all` write that changed a row which change capture did not record. |
 | `READ_CONCERN_ERROR` | The requested read concern cannot be satisfied. |
 | `TOPOLOGY_ERROR` | A write on a replica without forwarding, no primary available, an unauthorised peer, a node outside its group's members, or an address option that coordinator mode refuses. |
 | `SYNC_ERROR` | First-sync failure (timeout, manifest mismatch, batch ordering). |
@@ -132,7 +141,7 @@ A runtime whose writer isolation differs may raise further internal codes for th
 | `NODE_DRAINING` | The node is in maintenance drain mode. |
 | `PROTOCOL_VERSION_MISMATCH` | Node compatibility metadata is incompatible with the cluster. |
 | `UNSAFE_RECOVERY_REQUIRED` | Automatic recovery needs explicit operator action. |
-| `REPLICATION_ACTIVE` | A key change or a restore was started on a database that a running replication engine writes to. |
+| `REPLICATION_ACTIVE` | A key change, a compaction, or a restore was started on a database that a running replication engine writes to. |
 
 ---
 

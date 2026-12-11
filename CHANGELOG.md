@@ -1,3 +1,171 @@
+## 0.4.22 (2026-12-11)
+
+### 🚀 Features
+
+- **row-expiry:** delete expired rows from tables that a migration pragma declares ([829a97d5](https://github.com/assetcorp/sirannon-db/commit/829a97d5))
+
+### 🩹 Fixes
+
+- **row-expiry:** sweep on hosted clusters, copy rules in static mode, and keep replicas from deleting ([1cc3df29](https://github.com/assetcorp/sirannon-db/commit/1cc3df29))
+
+### ❤️ Thank You
+
+- assetcorp @assetcorp
+
+## 0.4.21 (2026-12-11)
+
+### 🚀 Features
+
+- **backup:** restore a backup as a new database with no replication history of its source ([1f734601](https://github.com/assetcorp/sirannon-db/commit/1f734601))
+
+### ❤️ Thank You
+
+- assetcorp @assetcorp
+
+## 0.4.20 (2026-12-09)
+
+### 🩹 Fixes
+
+- **coordinator:** reopen a broken etcd watch within a second of etcd answering again ([37e1b643](https://github.com/assetcorp/sirannon-db/commit/37e1b643))
+
+### ❤️ Thank You
+
+- assetcorp @assetcorp
+
+## 0.4.19 (2026-12-09)
+
+### 🩹 Fixes
+
+- **replication:** keep a table rebuilt through drop and rename replicating ([85802c8a](https://github.com/assetcorp/sirannon-db/commit/85802c8a))
+- **replication:** stop watching a dropped table inside the transaction that drops it ([6eae64c2](https://github.com/assetcorp/sirannon-db/commit/6eae64c2))
+
+### ❤️ Thank You
+
+- assetcorp @assetcorp
+
+## 0.4.18 (2026-12-09)
+
+### 🩹 Fixes
+
+- **core:** count a write's end towards the writer's idle time ([707b77e5](https://github.com/assetcorp/sirannon-db/commit/707b77e5))
+- **replication:** recover a group whose voters all restart after a failover ([b7a9a074](https://github.com/assetcorp/sirannon-db/commit/b7a9a074))
+
+### ❤️ Thank You
+
+- assetcorp @assetcorp
+
+## 0.4.17 (2026-12-09)
+
+### 🚀 Features
+
+- **core:** compact a database while every row keeps its rowid ([fe23b77e](https://github.com/assetcorp/sirannon-db/commit/fe23b77e))
+
+### ❤️ Thank You
+
+- assetcorp @assetcorp
+
+## 0.4.16 (2026-12-05)
+
+### 🩹 Fixes
+
+- **replication:** verify write capture and preserve row identity on replicas ([0f7fbb5](https://github.com/assetcorp/sirannon-db/commit/0f7fbb5))
+- **replication:** check committed writes and resolve both ends of a key move ([bb829b5](https://github.com/assetcorp/sirannon-db/commit/bb829b5))
+- **replication:** account for indirect writes and resolve stored destination keys ([350104c](https://github.com/assetcorp/sirannon-db/commit/350104c))
+- **replication:** match rows with the primary key index collations ([8dacda5](https://github.com/assetcorp/sirannon-db/commit/8dacda5))
+- **replication:** preserve index terms and match table names using SQLite case rules ([97f6b40](https://github.com/assetcorp/sirannon-db/commit/97f6b40))
+
+### ❤️ Thank You
+
+- assetcorp @assetcorp
+
+## 0.4.15 (2026-12-04)
+
+### 🩹 Fixes
+
+- **core:** let writer connections close before stopping their thread ([c96050a](https://github.com/assetcorp/sirannon-db/commit/c96050a))
+- **core:** drain timed-out writers and bound channel acquisition ([2ea7eca](https://github.com/assetcorp/sirannon-db/commit/2ea7eca))
+- **core:** settle late write reports when close times out ([537cdf4](https://github.com/assetcorp/sirannon-db/commit/537cdf4))
+- **core:** wait for a retiring writer before closing or reopening ([3a5fe10](https://github.com/assetcorp/sirannon-db/commit/3a5fe10))
+- **replication:** let a returning primary wait for offline in-sync voters ([e065b93](https://github.com/assetcorp/sirannon-db/commit/e065b93))
+- **replication:** verify membership and write readiness during restart ([2cfcf6b](https://github.com/assetcorp/sirannon-db/commit/2cfcf6b))
+
+### ❤️ Thank You
+
+- assetcorp @assetcorp
+
+## 0.4.14 (2026-12-04)
+
+### 🚀 Features
+
+- **release:** reuse verified native binaries from main ([b2173d3](https://github.com/assetcorp/sirannon-db/commit/b2173d3))
+- **release:** stage npm packages for maintainer approval ([d6889cd](https://github.com/assetcorp/sirannon-db/commit/d6889cd))
+- **replication:** send at commit and share flushes across concurrent writes ([9f6e357](https://github.com/assetcorp/sirannon-db/commit/9f6e357))
+
+### 🩹 Fixes
+
+- **ci:** bypass native caches for configured build hooks ([60916bf](https://github.com/assetcorp/sirannon-db/commit/60916bf))
+- **ci:** select pull request checks from changed files ([390fedd](https://github.com/assetcorp/sirannon-db/commit/390fedd))
+- **ci:** run all suites for checked Markdown inputs ([ab30a56](https://github.com/assetcorp/sirannon-db/commit/ab30a56))
+- **release:** bind verified binaries to the selected upload ([214ef34](https://github.com/assetcorp/sirannon-db/commit/214ef34))
+- **release:** build from source for nested pnpm workspaces ([7b8c2e0](https://github.com/assetcorp/sirannon-db/commit/7b8c2e0))
+- **release:** verify the source and tarballs before retrying a release ([bb548db](https://github.com/assetcorp/sirannon-db/commit/bb548db))
+- **replication:** preserve deferred keys on the first queued transaction ([22eeee9](https://github.com/assetcorp/sirannon-db/commit/22eeee9))
+- **replication:** preserve caller limits and recover only rolled-back writes ([ab9e259](https://github.com/assetcorp/sirannon-db/commit/ab9e259))
+- **replication:** roll back timed out migrations and report worker exits ([cfce98e](https://github.com/assetcorp/sirannon-db/commit/cfce98e))
+- **replication:** preserve grouped writes on shared writer threads ([bc7bb56](https://github.com/assetcorp/sirannon-db/commit/bc7bb56))
+
+### ❤️ Thank You
+
+- assetcorp @assetcorp
+
+## 0.4.13 (2026-12-04)
+
+### 🚀 Features
+
+- **core:** cap database size and share writer threads across databases ([cfe8351](https://github.com/assetcorp/sirannon-db/commit/cfe8351))
+
+### 🩹 Fixes
+
+- **cdc:** reuse schema statements during replica replay ([bdc3aad](https://github.com/assetcorp/sirannon-db/commit/bdc3aad))
+- **core:** preserve transaction and connection guarantees under database limits ([8b085a5](https://github.com/assetcorp/sirannon-db/commit/8b085a5))
+- **core:** release failed opens and report pooled writer close failures ([91f9bb9](https://github.com/assetcorp/sirannon-db/commit/91f9bb9))
+- **encryption:** batch schema writes during key changes ([1524a0f](https://github.com/assetcorp/sirannon-db/commit/1524a0f))
+- **replication:** bound replay across transactions and preserve capture columns ([4c3be07](https://github.com/assetcorp/sirannon-db/commit/4c3be07))
+- **sync:** preserve blob checksums on devices without Buffer ([71311d9](https://github.com/assetcorp/sirannon-db/commit/71311d9))
+- **sync:** reuse native statements across size-limited replay transactions ([b93e79e](https://github.com/assetcorp/sirannon-db/commit/b93e79e))
+
+### 🔥 Performance
+
+- **sync:** use native base64 for Node snapshot checksums ([0fb3f5e](https://github.com/assetcorp/sirannon-db/commit/0fb3f5e))
+
+### ❤️ Thank You
+
+- assetcorp @assetcorp
+
+## 0.4.12 (2026-12-04)
+
+### 🚀 Features
+
+- **replication:** host database groups on a shared node ([260e890](https://github.com/assetcorp/sirannon-db/commit/260e890))
+
+### 🩹 Fixes
+
+- **deps:** update ws and terser to patched releases ([c1e335f](https://github.com/assetcorp/sirannon-db/commit/c1e335f))
+- **release:** read the Nx release tag pattern ([1826f6d](https://github.com/assetcorp/sirannon-db/commit/1826f6d))
+- **replication:** verify snapshot history and bound streamed changes ([0149422](https://github.com/assetcorp/sirannon-db/commit/0149422))
+- **replication:** serialize independent writes on each connection ([20d249e](https://github.com/assetcorp/sirannon-db/commit/20d249e))
+- **replication:** preserve concurrent authority reads on private engines ([98081c1](https://github.com/assetcorp/sirannon-db/commit/98081c1))
+- **replication:** recover hosted groups independently after a lease change ([ef54f2e](https://github.com/assetcorp/sirannon-db/commit/ef54f2e))
+- **replication:** preserve migration checksums and report fenced primaries ([995e7d2](https://github.com/assetcorp/sirannon-db/commit/995e7d2))
+- **replication:** fence group moves and preserve acknowledged writes ([2d6371e](https://github.com/assetcorp/sirannon-db/commit/2d6371e))
+- **replication:** register a private primary before proving its term ([8798afd](https://github.com/assetcorp/sirannon-db/commit/8798afd))
+- **replication:** recover peer membership and log positions on rejoin ([e7630d9](https://github.com/assetcorp/sirannon-db/commit/e7630d9))
+- **replication:** fence group upgrades against live member versions ([63dc91f](https://github.com/assetcorp/sirannon-db/commit/63dc91f))
+
+### ❤️ Thank You
+
+- assetcorp @assetcorp
+
 ## 0.4.11 (2026-12-02)
 
 ### 🩹 Fixes

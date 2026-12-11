@@ -8,7 +8,7 @@ import { LifecycleManager } from './lifecycle/manager.js'
 import { MetricsCollector } from './metrics/collector.js'
 import { RegistryMigrationSet } from './migrations/registry-set.js'
 import type { Migration } from './migrations/types.js'
-import { rememberEncryptionKey, withRegistryDefaults } from './registry-defaults.js'
+import { registryWriterPool, rememberEncryptionKey, withRegistryDefaults } from './registry-defaults.js'
 import { type OfflineOutcome, takeDatabaseOffline } from './sirannon-offline.js'
 import { closeEveryDatabase } from './sirannon-shutdown.js'
 import type {
@@ -36,6 +36,7 @@ export class Sirannon {
   private readonly opening = new Set<string>()
   private readonly resolving = new Map<string, Promise<Database | undefined>>()
   private _shutdown = false
+  private readonly writerPool: { size: number } | undefined
 
   private readonly _driver: SQLiteDriver
   private readonly _hookRegistry: HookRegistry
@@ -52,6 +53,7 @@ export class Sirannon {
    * @param options - The driver, hooks, metrics, lifecycle, migrations, and the defaults for every database that the registry opens.
    */
   constructor(options: SirannonOptions) {
+    this.writerPool = registryWriterPool(options.writerPoolSize)
     this.options = options
     this._driver = options.driver
     this._hookRegistry = new HookRegistry(options.hooks)
@@ -100,18 +102,20 @@ export class Sirannon {
 
     this.opening.add(id)
 
-    const resolvedOptions = withRegistryDefaults(this.options, options)
-
+    let resolvedOptions: DatabaseOptions | undefined
     let db: Database
     try {
+      resolvedOptions = withRegistryDefaults(this.options, options)
       if (this._hookRegistry.has('beforeConnect')) {
         this._hookRegistry.invokeSync('beforeConnect', { databaseId: id, path })
       }
 
       db = await Database.create(id, path, this._driver, resolvedOptions, {
+        writerPool: this.writerPool,
         parentHooks: this._hookRegistry,
         metrics: this.metricsCollector ?? undefined,
         onEncryptionChanged: key => rememberEncryptionKey(this.openedWith.get(id), key),
+        rowExpiry: this.options.rowExpiry,
       })
     } catch (err) {
       this.opening.delete(id)
@@ -326,9 +330,7 @@ export class Sirannon {
     if (this._shutdown) return
     this._shutdown = true
 
-    while (this.offlineWork.size > 0) {
-      await Promise.allSettled([...this.offlineWork])
-    }
+    while (this.offlineWork.size > 0) await Promise.allSettled([...this.offlineWork])
 
     this.lifecycleManager?.dispose()
 

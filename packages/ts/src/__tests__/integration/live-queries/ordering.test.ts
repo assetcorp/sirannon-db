@@ -1,6 +1,6 @@
 import { afterEach, beforeEach, describe, expect, it } from 'vitest'
 import type { LiveQuery } from '../../../core/live/types.js'
-import { createWorkspace, replicate, type Workspace, waitFor } from './harness.js'
+import { createWorkspace, type QueryCase, replicate, settleToQueries, type Workspace, waitFor } from './harness.js'
 
 const VALUES: unknown[] = [
   null,
@@ -80,6 +80,46 @@ function shuffled<T>(items: readonly T[], seed: number): T[] {
 }
 
 describe('the order of a live query', () => {
+  it('orders text by the collation that the column declares or the statement names', async () => {
+    const db = await workspace.open('collations')
+    await db.execute(
+      `CREATE TABLE people (
+        id INTEGER PRIMARY KEY,
+        name TEXT COLLATE NOCASE,
+        code TEXT COLLATE RTRIM,
+        plain TEXT,
+        tagline TEXT DEFAULT 'collate nocase' CHECK (tagline <> 'x' COLLATE NOCASE),
+        UNIQUE (id, plain COLLATE NOCASE)
+      )`,
+    )
+    await db.execute("INSERT INTO people VALUES (1, 'delta', 'b  ', 'b', 'b'), (2, 'Bravo', 'b', 'B', 'B')")
+    const cases: QueryCase[] = []
+    for (const sql of [
+      'SELECT name FROM people ORDER BY name, id',
+      'SELECT code, id FROM people ORDER BY code, id',
+      'SELECT plain, id FROM people ORDER BY plain COLLATE NOCASE, id',
+      'SELECT name, id FROM people ORDER BY name COLLATE BINARY DESC, id',
+      'SELECT tagline, id FROM people ORDER BY tagline, id',
+    ]) {
+      const query = await db.live(sql, undefined, { rereadJitterMs: 0 })
+      opened.push(query)
+      cases.push({ query, sql })
+    }
+
+    const arrivals = [
+      [3, 'charlie', 'a ', 'a_b'],
+      [4, 'a_b', 'b ', 'aB'],
+      [5, 'aB', 'B', '[x]'],
+      [6, 'Z', 'a', 'z'],
+      [7, '_lead', '', '`tick'],
+      [8, 'É', 'é ', 'é'],
+    ]
+    for (const arrival of arrivals) {
+      await db.execute('INSERT INTO people VALUES (?, ?, ?, ?, ?)', [...arrival, arrival[3]])
+      await settleToQueries(db, cases)
+    }
+  })
+
   it('matches SQLite for every storage class, collation, direction, and NULLS placement as rows arrive and move one at a time', async () => {
     const db = await workspace.open('storage-classes')
     await db.execute('CREATE TABLE ordering (idx INTEGER PRIMARY KEY, v)')

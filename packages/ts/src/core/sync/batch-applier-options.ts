@@ -2,6 +2,7 @@ import type { ChangeTracker } from '../cdc/change-tracker.js'
 import type { SQLiteConnection } from '../driver/types.js'
 import type { openStreamedRows } from '../system-catalog/streamed-rows-table.js'
 import type { TriggerGuardSource } from './apply-scope.js'
+import type { RowKey } from './row-identity.js'
 import type { ApplyResult, ConflictResolver, ReplicationChange } from './types.js'
 
 /**
@@ -18,6 +19,7 @@ export interface ApplyTally {
   skipped: number
   conflicts: number
   writtenRows: Set<string>
+  keys?: Map<string, RowKey>
   priorRows?: Awaited<ReturnType<typeof openStreamedRows>>
 }
 
@@ -56,6 +58,8 @@ export interface StagedGroupResult extends ApplyResult {
  * @internal
  */
 export interface BatchApplierOptions {
+  /** Allows complete row transactions from one peer to share a flush when the engine uses its built-in resolver. */
+  groupReplicationWrites?: boolean
   watchCreated?: () => boolean
   /** Holds the change tracker whose triggers the applier refreshes after a schema change. */
   tracker?: ChangeTracker
@@ -67,4 +71,6 @@ export interface BatchApplierOptions {
   appliedSchemaChanges?: AppliedSchemaChanges
   /** Says who decides each trigger's guard, which defaults to `'local'`; a replication replica uses `'received'`. */
   triggerGuards?: TriggerGuardSource
+  /** Says whether the registry has row expiry, without which a replica refuses an expiry rule from its primary. */
+  rowExpiry?: boolean
 }

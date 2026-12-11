@@ -271,6 +271,7 @@ export class NodeDrainingError extends ReplicationError {
 export interface NodeInfo {
     encrypted: boolean;
     groupId?: string;
+    historyTermReports?: boolean;
     id: string;
     joinedAt: number;
     lastAckedSeq: bigint;
@@ -402,6 +403,7 @@ export interface ReplicationAck {
     batchId: string;
     copyRequestId?: string;
     groupId?: string;
+    historyTerm?: bigint;
     nodeId: string;
     primaryTerm?: bigint;
 }
@@ -432,7 +434,7 @@ export interface ReplicationChange {
     newData: Record<string, unknown> | null;
     nodeId: string;
     oldData: Record<string, unknown> | null;
-    operation: 'insert' | 'update' | 'delete' | 'ddl' | 'migration';
+    operation: 'insert' | 'update' | 'delete' | 'ddl' | 'migration' | 'expiry';
     primaryKey: Record<string, unknown>;
     rowId: string;
     table: string;
@@ -475,12 +477,11 @@ export interface ReplicationConfig {
 }
 
 // @public
-export class ReplicationEngine extends EventEmitter {
+export class ReplicationEngine extends ReplicationProgress {
+    constructor(database: Database, config: ReplicationConfig);
     constructor(database: Database, writerConn: SQLiteConnection, config: ReplicationConfig, host?: NodeSession);
     // @internal (undocumented)
     readonly ackTimeoutMs: number;
-    // @internal (undocumented)
-    readonly appliedSeqByPeer: Map<string, bigint>;
     // @internal (undocumented)
     readonly batchIntervalMs: number;
     // @internal (undocumented)
@@ -527,14 +528,10 @@ export class ReplicationEngine extends EventEmitter {
         sql: string;
         params?: Params;
     }>, options?: QueryOptions): Promise<ForwardedTransactionResult>;
-    getAppliedSeq(peerId: string): bigint;
     // @internal (undocumented)
     getCurrentPrimaryPeerId(): string | null;
-    getCurrentSeq(): bigint;
     // @internal (undocumented)
     readonly groupStateRefresh: GroupStateRefresh;
-    // @internal (undocumented)
-    highestSourceSeqSeen: bigint;
     // @internal (undocumented)
     readonly history: TermHistory;
     // @internal (undocumented)
@@ -547,10 +544,6 @@ export class ReplicationEngine extends EventEmitter {
     readonly inSync: InSyncState;
     // @internal (undocumented)
     isCoordinatorMode(): boolean;
-    // @internal (undocumented)
-    lastLocalSeq: bigint;
-    // @internal (undocumented)
-    lastSentSeq: bigint;
     // @internal (undocumented)
     liveNodeIds: string[] | null;
     // @internal (undocumented)
@@ -612,6 +605,8 @@ export class ReplicationEngine extends EventEmitter {
     // @internal (undocumented)
     readonly tracker: ChangeTracker | undefined;
     transaction<T>(fn: (tx: Transaction) => Promise<T>, options?: QueryOptions): Promise<T>;
+    // @internal (undocumented)
+    readonly usesDatabaseWriter: boolean;
     // @internal (undocumented)
     verifyPrimaryAuthority(): Promise<ReplicationGroupState>;
     // @internal (undocumented)
@@ -725,7 +720,7 @@ export class ReplicationLog {
     // (undocumented)
     setSyncTableStatus(table: string, status: string, rowCount?: number, pkHash?: string): Promise<void>;
     // (undocumented)
-    stampChanges(tx: SQLiteConnection, afterSeq: bigint, txId: string): Promise<void>;
+    stampChanges(tx: SQLiteConnection, afterSeq: bigint, txId: string, hlc?: string): Promise<void>;
     // (undocumented)
     unregisterActiveSyncSeq(seq: bigint): void;
     // (undocumented)

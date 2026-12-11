@@ -17,3 +17,15 @@ export const ROWID_ALIASES: readonly string[] = ['rowid', 'oid', '_rowid_']
 export function escId(name: string): string {
   return name.replace(/"/g, '""')
 }
+
+/**
+ * Returns the rowid aliases that SQLite exposes on a table.
+ *
+ * @param columns - Every declared column, including generated columns.
+ * @returns The aliases available for addressing the hidden integer key.
+ * @internal
+ */
+export function availableRowidAliases(columns: readonly string[]): string[] {
+  const taken = new Set(columns.map(column => column.toLowerCase()))
+  return ROWID_ALIASES.filter(alias => !taken.has(alias))
+}

@@ -1,5 +1,7 @@
-import { existsSync } from 'node:fs'
+import { once } from 'node:events'
+import { readFileSync } from 'node:fs'
 import { join } from 'node:path'
+import type { Worker } from 'node:worker_threads'
 import { afterEach, beforeEach, describe, expect, it } from 'vitest'
 import type { Sirannon } from '../../../core/sirannon.js'
 import {
@@ -16,6 +18,7 @@ import {
   scratchDirectory,
   serveRegistry,
   waitUntil,
+  within,
 } from '../lib/served-registry.js'
 import { billedAs, Meter, meteredRegistry, rowInserts, rowsIn, SIRANNON_SQLITE_BINDING } from './metered-registry.js'
 
@@ -54,22 +57,22 @@ async function timesOutWhileHeld(route: string, body: unknown): Promise<{ status
 }
 
 describe.skipIf(SIRANNON_SQLITE_BINDING === null)('billing work that SQLite finishes after the writer deadline', () => {
-  beforeEach(async () => {
+  beforeEach(() => {
     dir = scratchDirectory('metered-late-writes')
     releaseFile = join(dir, 'release')
     meter = new Meter()
     sirannon = meteredRegistry(meter, {
       driver: meteringFaultDriver({ sqliteBindingPath: SIRANNON_SQLITE_BINDING ?? '' }),
     })
-    await openNotes()
   })
 
   afterEach(async () => {
-    if (existsSync(dir)) releaseHeldStatement(releaseFile)
+    releaseHeldStatement(releaseFile)
     await releaseServedRegistries()
   })
 
   it('bills a timed-out batch for every row that SQLite wrote before the rollback, in one report', async () => {
+    await openNotes()
     const heldInsert = heldAfterSqlite(INSERT_NOTE, releaseFile)
     const paramsBatch = [
       ['late', 'late-1'],
@@ -93,6 +96,7 @@ describe.skipIf(SIRANNON_SQLITE_BINDING === null)('billing work that SQLite fini
   })
 
   it('bills each statement of a timed-out group commit that committed after the deadline', async () => {
+    await openNotes()
     const heldInsert = heldAfterSqlite(INSERT_NOTE, releaseFile)
     const statements = [
       { sql: INSERT_NOTE, params: ['late', 'late-first'] },
@@ -115,18 +119,35 @@ describe.skipIf(SIRANNON_SQLITE_BINDING === null)('billing work that SQLite fini
   })
 
   it('reports a timed-out write without counts when the registry closes before SQLite finishes it', async () => {
+    const workers = new Map<number, Worker>()
+    const recordWorker = (worker: Worker) => workers.set(worker.threadId, worker)
+    process.on('worker', recordWorker)
+    try {
+      await openNotes()
+    } finally {
+      process.off('worker', recordWorker)
+    }
     const heldInsert = heldAfterSqlite(INSERT_NOTE, releaseFile)
 
     const timedOut = await timesOutWhileHeld('execute', { sql: heldInsert, params: ['late', 'late-closed'] })
     const billedWhileHeld = meter.reports.length
-    await releaseServedRegistries()
-
-    expect(timedOut).toEqual({ status: 500, code: 'WRITER_WORKER_TIMEOUT' })
-    expect(billedWhileHeld).toBe(0)
-    const reports = meter.of('notes')
-    expect(reports).toHaveLength(1)
-    expect(reports[0]).toMatchObject({ sql: heldInsert, error: true })
-    expect(reports[0]).not.toHaveProperty('rowsRead')
-    expect(reports[0]).not.toHaveProperty('rowsWritten')
+    const writer = workers.get(Number(readFileSync(`${releaseFile}.reached`, 'utf8')))
+    if (!writer) throw new Error('The held statement did not identify its writer thread')
+    const exited = once(writer, 'exit')
+    try {
+      await expect(sirannon.shutdown()).rejects.toMatchObject({ code: 'SHUTDOWN_ERROR' })
+      expect(timedOut).toEqual({ status: 500, code: 'WRITER_WORKER_TIMEOUT' })
+      expect(billedWhileHeld).toBe(0)
+      const reports = meter.of('notes')
+      expect(reports).toHaveLength(1)
+      expect(reports[0]).toMatchObject({ sql: heldInsert, error: true })
+      expect(reports[0]).not.toHaveProperty('rowsRead')
+      expect(reports[0]).not.toHaveProperty('rowsWritten')
+    } finally {
+      releaseHeldStatement(releaseFile)
+      await within(exited, 'the writer closing the database and exiting')
+    }
+    expect(await rowsIn(path, 'notes')).toBe(SEEDED_NOTES + 1)
+    expect(meter.of('notes')).toHaveLength(1)
   })
 })

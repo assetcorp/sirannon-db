@@ -52,8 +52,9 @@ export function connectionsHeldOn(path: string): boolean {
   if (!existsSync(path)) return false
   const raw = new BetterSqlite3(path, { fileMustExist: true, timeout: 0 })
   try {
-    const before = raw.pragma('journal_mode', { simple: true })
+    let before: unknown
     try {
+      before = raw.pragma('journal_mode', { simple: true })
       raw.pragma('journal_mode = DELETE')
     } catch (err) {
       if ((err as { code?: string }).code === SQLITE_BUSY) return true

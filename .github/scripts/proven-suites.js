@@ -1,4 +1,4 @@
-const { appendFileSync } = require('node:fs')
+const { appendFileSync, readdirSync, statSync } = require('node:fs')
 const { join } = require('node:path')
 const { matchesRunArtifact } = require('./native-binary-match.js')
 const { createRunLookup, currentRunJobs } = require('./proven-suite-runs.js')
@@ -95,6 +95,19 @@ async function lookUp() {
   const head = resolvedHead()
   const lookup = createLookup(head)
   const proofs = new Map()
+  for (const binary of ['vfs', 'sqlite']) {
+    let source = null
+    try {
+      const { restoreBinaries } = require('./release-binaries.js')
+      source = await restoreBinaries(binary, head, lookup)
+    } catch (error) {
+      console.log(`Cannot reuse ${binary}: ${error.message}`)
+    }
+    const decision = source ? `reused from ${source.html_url}` : 'building from source'
+    console.log(`${binary}: ${decision}`)
+    writeSummary(`- ${binary}: ${decision}\n`)
+    writeOutput(`${binary}_binary_run`, source ? String(source.id) : '')
+  }
   for (const suiteName of Object.keys(SUITES)) proofs.set(suiteName, await settledProofOf(suiteName, head, lookup))
   const rows = [
     '## Suites that main has already passed on these inputs',
@@ -163,6 +176,14 @@ async function gateSuite(suiteName, context) {
 async function gate() {
   const artifacts = process.env.NATIVE_ARTIFACTS ?? ''
   if (artifacts === '') throw new Error('NATIVE_ARTIFACTS must name the directory that holds the binaries to publish')
+  for (const suite of Object.values(SUITES)) {
+    for (const { artifact } of suite.targets ?? []) {
+      const files = readdirSync(join(artifacts, artifact), { withFileTypes: true })
+      if (files.length !== 1 || !files[0].isFile() || !statSync(join(artifacts, artifact, files[0].name)).size) {
+        throw new Error(`${artifact} must contain one nonempty binary`)
+      }
+    }
+  }
   const head = resolvedHead()
   const context = {
     head,

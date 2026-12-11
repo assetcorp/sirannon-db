@@ -1,5 +1,6 @@
+import type { CompactionResult } from './compaction/types.js'
 import { DatabaseChangeFeeds } from './database-change-feeds.js'
-import type { OpenOptions, SQLiteConnection } from './driver/types.js'
+import type { OpenOptions, SQLiteConnection, SQLiteDriver } from './driver/types.js'
 import type { EncryptionChange, EncryptionStatus } from './encryption/types.js'
 import type { FileConnectionHolder } from './file-connections.js'
 import type { ReplicatedWrites } from './replication-engines.js'
@@ -56,8 +57,41 @@ export class DatabaseEncryption extends DatabaseChangeFeeds {
   }
 
   /**
+   * Shrinks the database file to the pages that hold data, while the database stays open for reads and writes, and
+   * keeps the rowid of every row, which a plain `VACUUM` can change.
+   *
+   * Sirannon copies the database the way {@link DatabaseEncryption.changeEncryption} does, under the current key, and
+   * then replaces the file. When the database captures backups, the next capture starts a new chain. Compaction needs
+   * the better-sqlite3 or Expo driver and a database file on disk. In a replication group, stop the engine on one node,
+   * compact that node, start the engine again, and then move to the next node.
+   *
+   * @returns The database size in bytes before the copy and after the replacement.
+   * @throws A `CompactionError` with `COMPACTION_UNSUPPORTED` for an in-memory database, a URI path, or a driver that
+   * cannot replace the file, with `COMPACTION_IN_PROGRESS` while another compaction runs, or with
+   * `COMPACTION_ABORTED` when a schema change or a write that the compaction cannot apply exactly stops it, which
+   * leaves the file unchanged, an `EncryptionError` with `ENCRYPTION_CHANGE_IN_PROGRESS` while a key change runs,
+   * `READ_ONLY` on a read-only database, and a `ReplicationError` with `REPLICATION_ACTIVE` while a replication engine
+   * writes to the database.
+   */
+  async compact(): Promise<CompactionResult> {
+    this.ensureOpen()
+    this.ensureWriterCanWait()
+    return this.runtime.encryption.compact()
+  }
+
+  /**
+   * Returns the driver that applies this database's connection settings during a restore.
+   *
+   * @returns The driver for this database.
+   * @internal
+   */
+  get fileDriver(): SQLiteDriver {
+    return this.runtime.driver
+  }
+
+  /**
    * Opens a connection to this database's file beyond the pool, under the database's current key, which waits while
-   * a key change replaces the file. The caller closes the connection.
+   * a key change or a compaction replaces the file. The caller closes the connection.
    *
    * @param options - The open settings, without a key.
    * @returns The connection.
@@ -70,7 +104,8 @@ export class DatabaseEncryption extends DatabaseChangeFeeds {
 
   /**
    * Registers a part of the server that keeps a connection from {@link DatabaseEncryption.openFileConnection} open
-   * between calls, so that a key change can close it before it replaces the file and reopen it afterwards.
+   * between calls, so that a key change or a compaction can close it before it replaces the file and reopen it
+   * afterwards.
    *
    * @param holder - The release and reopen calls.
    * @returns A function that removes the registration.
@@ -93,12 +128,13 @@ export class DatabaseEncryption extends DatabaseChangeFeeds {
 
   /**
    * Records a replication engine that writes to this database through a separate writer connection, so that a key
-   * change or a restore refuses to replace the file under that connection while the engine runs.
+   * change, a compaction, or a restore refuses to replace the file under that connection while the engine runs.
    *
    * @param writes - The operations that the group handles for the database.
    * @param pooled - Whether the group borrows the registry writer.
    * @returns A function that removes the record, which the engine calls when it stops.
-   * @throws `ENCRYPTION_CHANGE_IN_PROGRESS` while a key change runs, and `DATABASE_CLOSED` on a closed database.
+   * @throws `ENCRYPTION_CHANGE_IN_PROGRESS` while a key change runs, `COMPACTION_IN_PROGRESS` while a compaction runs,
+   * and `DATABASE_CLOSED` on a closed database.
    * @internal
    */
   registerReplicationEngine(writes?: ReplicatedWrites, pooled = false): () => void {
@@ -129,8 +165,21 @@ export class DatabaseEncryption extends DatabaseChangeFeeds {
    * @internal
    */
   withReplicationWriter<T>(operation: (writer: SQLiteConnection) => Promise<T>): Promise<T> {
+    const { writerLock, pool } = this.runtime
+    return writerLock.runWithoutChangeSignal(() => operation(pool.acquireWriter()))
+  }
+
+  /**
+   * Admits one caller through the write gate and supplies the lock that a group of admitted callers can share.
+   * @param operation - The admitted work, which can acquire the writer through its argument.
+   * @returns The value of the operation.
+   * @internal
+   */
+  admitReplicationWrite<T>(
+    operation: (lease: <R>(work: (conn: SQLiteConnection) => Promise<R>) => Promise<R>) => Promise<T>,
+  ): Promise<T> {
     const { writeGate, writerLock, pool } = this.runtime
-    return writeGate.run(() => writerLock.run(() => operation(pool.acquireWriter())))
+    return writeGate.run(() => operation(work => writerLock.run(() => work(pool.acquireWriter()))))
   }
 
   /**
@@ -139,6 +188,14 @@ export class DatabaseEncryption extends DatabaseChangeFeeds {
    */
   get registryMigrations() {
     return this.runtime.replicationEngines.deferred
+  }
+
+  /**
+   * Returns `true` when the registry that opened this database has row expiry.
+   * @internal
+   */
+  get rowExpiryEnabled(): boolean {
+    return this.runtime.rowExpiry
   }
 
   /** Records the registry's migrations until an attached group can apply them as primary.

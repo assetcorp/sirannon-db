@@ -1,6 +1,26 @@
 import type { SQLiteConnection } from '../driver/types.js'
+import { trustedStatement } from '../prepared-statements.js'
+import { escId } from '../sql-identifiers.js'
 
 const RESERVED_NAME_PATTERNS = ['\\_sirannon%', 'sqlite\\_%'] as const
+
+/**
+ * Returns the name that the schema stores for an ordinary table whose name matches `table` in any ASCII letter case, or `null` when no ordinary table matches, so a view or a virtual table yields `null`.
+ *
+ * @param conn - The connection whose `main` schema holds the table.
+ * @param table - The table name that the caller passed, in any letter case.
+ * @returns The stored table name, or `null` when the schema holds no ordinary table of that name.
+ * @internal
+ */
+export async function selectOrdinaryTableName(conn: SQLiteConnection, table: string): Promise<string | null> {
+  const stmt = await trustedStatement(
+    conn,
+    `SELECT name AS name FROM sqlite_master
+     WHERE type = 'table' AND name = ? COLLATE NOCASE AND sql NOT LIKE 'CREATE VIRTUAL TABLE%'`,
+  )
+  const row = (await stmt.get(table)) as { name?: unknown } | undefined
+  return typeof row?.name === 'string' ? row.name : null
+}
 
 /**
  * Holds one view or trigger of the `main` schema with the statement that SQLite stores for it.
@@ -43,14 +63,55 @@ async function selectUserRoutines(
   typeFilter: string,
   typeOrder = '',
 ): Promise<SchemaRoutineRow[]> {
-  const stmt = await conn.prepare(
-    `SELECT type, name, tbl_name, sql FROM main.sqlite_schema
+  const stmt = await trustedStatement(
+    conn,
+    `SELECT type AS type, name AS name, tbl_name AS tbl_name, sql AS sql FROM main.sqlite_schema
      WHERE ${typeFilter} AND sql IS NOT NULL
        AND name NOT LIKE ? ESCAPE '\\' AND name NOT LIKE ? ESCAPE '\\'
        AND tbl_name NOT LIKE ? ESCAPE '\\' AND tbl_name NOT LIKE ? ESCAPE '\\'
      ORDER BY ${typeOrder}rowid`,
   )
   return (await stmt.all(...RESERVED_NAME_PATTERNS, ...RESERVED_NAME_PATTERNS)) as SchemaRoutineRow[]
+}
+
+/**
+ * Holds the type and name of one table or trigger in the `main` schema whose name starts with `_sirannon`.
+ *
+ * @internal
+ */
+export interface SirannonSchemaObject {
+  type: 'table' | 'trigger'
+  name: string
+}
+
+/**
+ * Returns every table and trigger of the `main` schema whose name starts with `_sirannon`, with the triggers first,
+ * so that a caller can drop each trigger before its table.
+ *
+ * @param conn - The connection whose schema to read.
+ * @returns The tables and triggers.
+ * @internal
+ */
+export async function selectSirannonTablesAndTriggers(conn: SQLiteConnection): Promise<SirannonSchemaObject[]> {
+  const stmt = await conn.prepare(
+    `SELECT type AS type, name AS name FROM main.sqlite_schema
+     WHERE type IN ('table', 'trigger') AND name LIKE ? ESCAPE '\\'
+     ORDER BY type = 'table', rowid`,
+  )
+  return (await stmt.all(RESERVED_NAME_PATTERNS[0])) as SirannonSchemaObject[]
+}
+
+/**
+ * Drops one table or trigger of the `main` schema.
+ *
+ * @param conn - The writer connection.
+ * @param object - The table or trigger.
+ * @returns A promise that settles once SQLite has dropped it.
+ * @internal
+ */
+export async function dropSchemaObject(conn: SQLiteConnection, object: SirannonSchemaObject): Promise<void> {
+  const kind = object.type === 'table' ? 'TABLE' : 'TRIGGER'
+  await conn.exec(`DROP ${kind} IF EXISTS main."${escId(object.name)}"`)
 }
 
 /**
@@ -61,7 +122,7 @@ async function selectUserRoutines(
  * @internal
  */
 export async function selectSchemaVersion(conn: SQLiteConnection): Promise<bigint> {
-  const stmt = await conn.prepare('PRAGMA main.schema_version')
+  const stmt = await trustedStatement(conn, 'PRAGMA main.schema_version')
   const row = (await stmt.get()) as { schema_version?: number | bigint } | undefined
   return BigInt(row?.schema_version ?? 0)
 }

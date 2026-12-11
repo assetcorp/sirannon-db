@@ -1,5 +1,8 @@
+import { asCompactionError, CompactionError } from '../compaction/errors.js'
+import type { CompactionResult } from '../compaction/types.js'
 import type { SQLiteConnection } from '../driver/types.js'
 import { ReadOnlyError, SirannonError } from '../errors.js'
+import type { FileReplacement } from '../file-replacement.js'
 import type { RegisteredReplicationEngines } from '../replication-engines.js'
 import { EncryptionError } from './errors.js'
 import type { EncryptionKeySource } from './key.js'
@@ -48,6 +51,24 @@ function engineDuringChange(): EncryptionError {
   )
 }
 
+function compactionInProgress(): CompactionError {
+  return new CompactionError(
+    'A compaction is running on this database; wait for it to end before you compact the database or change its key',
+    'COMPACTION_IN_PROGRESS',
+  )
+}
+
+function engineDuringCompaction(): CompactionError {
+  return new CompactionError(
+    'A compaction is replacing the file of this database, so a replication engine would stay on the replaced file; start the engine once the compaction ends',
+    'COMPACTION_IN_PROGRESS',
+  )
+}
+
+function inProgress(replacement: FileReplacement | null): SirannonError {
+  return replacement === 'compaction' ? compactionInProgress() : changeInProgress()
+}
+
 function describeReopenFailure(err: unknown): { code: string; message: string } {
   if (err instanceof SirannonError) return { code: err.code, message: err.message }
   return {
@@ -89,13 +110,14 @@ async function readCipher(conn: SQLiteConnection): Promise<CipherDescription> {
 }
 
 /**
- * Reports how a database is encrypted, and runs one key change at a time.
+ * Reports how a database is encrypted, and runs one key change or compaction at a time.
  *
  * @internal
  */
 export class DatabaseEncryptionController {
   private change: EncryptionChangeStatus = { state: 'idle' }
   private running: Promise<void> | null = null
+  private runningReplacement: FileReplacement | null = null
   private closing = false
   private described: FileDescription | null = null
 
@@ -132,12 +154,13 @@ export class DatabaseEncryptionController {
    * @param change - The target key function, or `null` for a plaintext file.
    * @returns The status after the change.
    * @throws `READ_ONLY` on a read-only database, `ENCRYPTION_CHANGE_IN_PROGRESS` while another change runs,
-   * `REPLICATION_ACTIVE` while a replication engine writes to the database, and the error that stopped the change.
+   * `COMPACTION_IN_PROGRESS` while a compaction runs, `REPLICATION_ACTIVE` while a replication engine writes to the
+   * database, and the error that stopped the change.
    */
   async changeKey(change: EncryptionChange): Promise<EncryptionStatus> {
     if (this.deps.readOnly) throw new ReadOnlyError(this.deps.databaseId)
     const target = this.targetOf(change)
-    if (this.running !== null) throw changeInProgress()
+    if (this.running !== null) throw inProgress(this.runningReplacement)
     if (!this.deps.driver.capabilities.encryption) {
       throw new EncryptionError(
         'The driver that this Sirannon uses cannot encrypt a database, so it cannot change its key',
@@ -169,16 +192,69 @@ export class DatabaseEncryptionController {
       (err: unknown) => this.failed(err),
     )
     this.running = outcome.then(() => undefined)
+    this.runningReplacement = 'key change'
     try {
       const failure = await outcome
       if (failure !== null) throw failure
     } finally {
       this.running = null
+      this.runningReplacement = null
     }
     return this.status()
   }
 
-  /** Stops a running key change at its next step, and waits for it to leave the database as it was. */
+  /**
+   * Replaces the database file with a copy that leaves out the file's free pages and keeps every rowid, under the
+   * database's current key, and resolves once the replacement ends.
+   *
+   * @returns The size of the database before the copy and after the replacement.
+   * @throws `READ_ONLY` on a read-only database, `COMPACTION_IN_PROGRESS` while a compaction runs,
+   * `ENCRYPTION_CHANGE_IN_PROGRESS` while a key change runs, `REPLICATION_ACTIVE` while a replication engine writes to
+   * the database, `COMPACTION_UNSUPPORTED` when the database or its driver cannot replace the file,
+   * `COMPACTION_ABORTED` when the compaction stops before the replacement, and the failure that follows the
+   * replacement, which leaves the new file in place.
+   */
+  async compact(): Promise<CompactionResult> {
+    if (this.deps.readOnly) throw new ReadOnlyError(this.deps.databaseId)
+    if (this.running !== null) throw inProgress(this.runningReplacement)
+    const endReplacement = this.deps.replicationEngines.beginReplacement('compaction', engineDuringCompaction)
+    try {
+      const run = this.compactionRun()
+      const outcome = run.run().catch((err: unknown) => Promise.reject(asCompactionError(err)))
+      this.running = outcome.then(
+        () => undefined,
+        () => undefined,
+      )
+      this.runningReplacement = 'compaction'
+      try {
+        const failure = await outcome
+        if (failure !== null) throw failure.cause
+      } finally {
+        this.running = null
+        this.runningReplacement = null
+      }
+      return { bytesBefore: run.bytesBefore, bytesAfter: run.bytesAfter }
+    } finally {
+      endReplacement()
+    }
+  }
+
+  private compactionRun(): KeyChangeRun {
+    const isClosing = () => this.closing
+    const progress: KeyChangeProgress = {
+      update: () => undefined,
+      get cancelled() {
+        return isClosing()
+      },
+    }
+    try {
+      return new KeyChangeRun(this.deps, this.deps.keyring.keySource, progress, 'compaction')
+    } catch (err) {
+      throw asCompactionError(err)
+    }
+  }
+
+  /** Stops a running key change or compaction at its next step, and waits for it to leave the database as it was. */
   async cancel(): Promise<void> {
     this.closing = true
     await this.running

@@ -7,8 +7,10 @@ export interface RestartProof {
   readonly sessionLease?: string
   /** Holds the highest sequence that the restarted node has assigned in its change log. */
   highestAssignedSeq: bigint
-  /** Holds the time, in milliseconds since the Unix epoch, after which the node gives up and marks itself repairing while other in-sync voters stay silent. */
-  deadlineMs: number
+  /** Holds the report deadline in milliseconds since the Unix epoch, or null until the session watch shows another in-sync voter. */
+  deadlineMs: number | null
+  /** Lists the voters whose in-sync membership the primary is checking after a session notification. */
+  readonly checkingVoters: Set<string>
   /** Holds the latest applied sequence of this node's log that each other voter has reported. */
   readonly reports: Map<string, bigint>
   /** Is true while the node writes the outcome of the proof to the coordinator. */

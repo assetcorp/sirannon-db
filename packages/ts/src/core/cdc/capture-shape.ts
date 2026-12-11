@@ -12,7 +12,6 @@ import {
   TABLE_XINFO_HIDDEN,
   tableColumnsWithGenerated,
   tableIndexList,
-  tableInfoRows,
 } from '../system-catalog/index.js'
 import { parseIndexDefinition } from './index-definition.js'
 
@@ -91,14 +90,14 @@ export interface CaptureShape {
  * @throws {@link CDCError} when SQLite stores a unique index whose key list cannot be read.
  */
 export async function readCaptureShape(conn: SQLiteConnection, table: string): Promise<CaptureShape> {
-  const info = await tableInfoRows(conn, table)
+  const xinfo = await tableColumnsWithGenerated(conn, table)
+  const info = xinfo.filter(column => column.hidden === TABLE_XINFO_HIDDEN.ordinary)
   const columns = info.map(column => column.name)
   const pkColumns = primaryKeyColumns(info)
   if (columns.length === 0) {
     return { columns, allColumns: [], pkColumns, uniqueKeys: [], generatedColumns: [], withoutRowid: false }
   }
 
-  const xinfo = await tableColumnsWithGenerated(conn, table)
   const allColumns = xinfo.map(column => column.name)
   const uniqueKeys: UniqueKey[] = []
   for (const index of await tableIndexList(conn, table)) {

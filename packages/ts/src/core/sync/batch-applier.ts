@@ -1,8 +1,9 @@
 import type { SQLiteConnection } from '../driver/types.js'
 import { CHANGES_TABLE, isReservedIdentifier } from '../internal-tables.js'
+import { trustedStatement } from '../prepared-statements.js'
 import { insertDdlChange, selectMaxChangeSeq, updateChangeStampsAfterSeqSql } from '../system-catalog/index.js'
 import { openStreamedRows } from '../system-catalog/streamed-rows-table.js'
-import { applyMigrationEntry } from './applied-migration.js'
+import { applyMetadataChange, assertMetadataChangeAllowed, isMetadataChange } from './applied-expiry-rule.js'
 import { ApplyScope } from './apply-scope.js'
 import type {
   ApplyGroupOptions,
@@ -18,10 +19,8 @@ import { BatchValidationError } from './errors.js'
 import type { HLC } from './hlc.js'
 import { persistHlcClock } from './hlc-store.js'
 import { REMOTE_ORIGIN_NODE_ID } from './origins.js'
-import type { PkResolver } from './pk.js'
 import { completeStagedPush, recordAppliedSeqs, StagedPushSource, stagePushedChanges } from './push-staging.js'
 import { RowChangeApplier } from './row-change-applier.js'
-import { RowWriter } from './row-writer.js'
 import {
   receivedSchemaChange,
   runSchemaChange,
@@ -48,12 +47,11 @@ export class BatchApplier {
     private readonly conn: SQLiteConnection,
     localNodeId: string,
     private readonly hlc: HLC,
-    pkResolver: PkResolver,
     private readonly getLastAppliedSeq: (fromNodeId: string) => Promise<bigint>,
     private readonly options: BatchApplierOptions = {},
   ) {
     this.changesTable = options.changesTable ?? CHANGES_TABLE
-    this.rows = new RowChangeApplier(new RowWriter(pkResolver, this.changesTable), localNodeId)
+    this.rows = new RowChangeApplier(this.changesTable, localNodeId)
     this.scope = new ApplyScope(this.changesTable, options.triggerGuards ?? 'local')
   }
 
@@ -67,9 +65,8 @@ export class BatchApplier {
     }
 
     for (const change of batch.changes) {
-      if (change.operation === 'migration' && this.options.triggerGuards !== 'received')
-        throw new BatchValidationError('A device cannot change migration history')
-      if (change.operation !== 'ddl' && change.operation !== 'migration') {
+      assertMetadataChangeAllowed(change, this.options)
+      if (!isMetadataChange(change.operation)) {
         if (!IDENTIFIER_RE.test(change.table) || isReservedIdentifier(change.table)) {
           throw new BatchValidationError(`Invalid table name: ${change.table}`)
         }
@@ -88,6 +85,18 @@ export class BatchApplier {
 
     const plan = await planBatch(this.conn, batch, seqs, lastApplied)
     const total: ApplyResult = { applied: 0, skipped: plan.skipped, conflicts: 0, droppedTables: [] }
+    if (
+      this.options.groupReplicationWrites &&
+      plan.groups.length > 1 &&
+      plan.groups.every(group => group.kind === 'apply') &&
+      batch.changes.every(change => !isMetadataChange(change.operation))
+    ) {
+      const grouped = await this.applyRowsTogether(batch.sourceNodeId, plan.groups, resolver)
+      if (grouped) {
+        await this.mergeHlc(batch.hlcRange.max)
+        return { ...grouped, skipped: grouped.skipped + plan.skipped, droppedTables: [] }
+      }
+    }
     for (const group of plan.groups) {
       const result = await this.applyPlannedGroup(batch.sourceNodeId, group, resolver)
       total.applied += result.applied
@@ -101,6 +110,61 @@ export class BatchApplier {
     return total
   }
 
+  private async applyRowsTogether(source: string, groups: PlannedGroup[], resolver: ApplyGroupOptions['resolver']) {
+    let retrySeparately = false
+    try {
+      return await this.scope.run(
+        this.conn,
+        async tx => {
+          const total = { applied: 0, skipped: 0, conflicts: 0 }
+          try {
+            for (const group of groups) {
+              const result = await this.applyWithin(tx, this.groupOptions(source, group, resolver), {
+                undo: [],
+                droppedTables: [],
+              })
+              total.applied += result.applied
+              total.skipped += result.skipped
+              total.conflicts += result.conflicts
+            }
+          } catch (error) {
+            retrySeparately = true
+            throw error
+          }
+          return total
+        },
+        async tx => {
+          const keys = await tx.prepare(
+            "SELECT 1 FROM main.sqlite_schema WHERE type = 'table' AND instr(upper(sql), 'REFERENCES') > 0 LIMIT 1",
+          )
+          return !(await keys.get())
+        },
+      )
+    } catch (error) {
+      if (!retrySeparately) throw error
+      return null
+    }
+  }
+
+  private groupOptions(
+    sourceNodeId: string,
+    group: PlannedGroup,
+    resolver: ApplyGroupOptions['resolver'],
+  ): ApplyGroupOptions {
+    return {
+      sourceNodeId,
+      txId: group.txId,
+      resolver,
+      changes: group.entries.map(entry => entry.change),
+      withinTx: tx =>
+        recordAppliedSeqs(
+          tx,
+          sourceNodeId,
+          group.entries.flatMap(entry => entry.seqs),
+        ),
+    }
+  }
+
   private async applyPlannedGroup(
     sourceNodeId: string,
     group: PlannedGroup,
@@ -110,51 +174,47 @@ export class BatchApplier {
       await stagePushedChanges(this.conn, sourceNodeId, group.entries)
       return { applied: 0, skipped: 0, conflicts: 0, droppedTables: [] }
     }
-    const seqs = group.entries.flatMap(entry => entry.seqs)
     if (group.kind === 'complete') {
+      const seqs = group.entries.flatMap(entry => entry.seqs)
       return this.applyStagedGroup({
         source: new StagedPushSource(this.conn, sourceNodeId, group.entries),
         resolver,
         withinTx: tx => completeStagedPush(tx, sourceNodeId, seqs),
       })
     }
-    return this.applyGroup({
-      sourceNodeId,
-      txId: group.txId,
-      changes: group.entries.map(entry => entry.change),
-      resolver,
-      withinTx: tx => recordAppliedSeqs(tx, sourceNodeId, seqs),
-    })
+    return this.applyGroup(this.groupOptions(sourceNodeId, group, resolver))
   }
 
   async applyGroup(options: ApplyGroupOptions): Promise<ApplyResult> {
-    const { sourceNodeId, txId, changes, resolver, withinTx } = options
     const effects: SchemaChangeEffects = { undo: [], droppedTables: [] }
 
     try {
-      const result = await this.scope.run(this.conn, async tx => {
-        const seqBefore = await this.selectMaxChangeSeq(tx)
-        if (this.options.beforeApply) {
-          await this.options.beforeApply(tx)
-        }
-        const tally: ApplyTally = { applied: 0, skipped: 0, conflicts: 0, writtenRows: new Set() }
-        for (const change of changes) {
-          await this.applyChange(tx, sourceNodeId, change, effects, tally, resolver)
-        }
-
-        await this.stampAppliedEcho(tx, seqBefore, sourceNodeId, txId, changes)
-
-        if (withinTx) {
-          await withinTx(tx)
-        }
-
-        return { applied: tally.applied, skipped: tally.skipped, conflicts: tally.conflicts }
-      })
+      const result = await this.scope.run(this.conn, tx => this.applyWithin(tx, options, effects))
       return { ...result, droppedTables: effects.droppedTables }
     } catch (err) {
       undoSchemaChangeEffects(effects)
       throw err
     }
+  }
+
+  private async applyWithin(tx: SQLiteConnection, options: ApplyGroupOptions, effects: SchemaChangeEffects) {
+    const { sourceNodeId, txId, changes, resolver, withinTx } = options
+    const seqBefore = await this.selectMaxChangeSeq(tx)
+    if (this.options.beforeApply) {
+      await this.options.beforeApply(tx)
+    }
+    const tally: ApplyTally = { applied: 0, skipped: 0, conflicts: 0, writtenRows: new Set() }
+    for (const change of changes) {
+      await this.applyChange(tx, sourceNodeId, change, effects, tally, resolver)
+    }
+
+    await this.stampAppliedEcho(tx, seqBefore, sourceNodeId, txId, changes)
+
+    if (withinTx) {
+      await withinTx(tx)
+    }
+
+    return { applied: tally.applied, skipped: tally.skipped, conflicts: tally.conflicts }
   }
 
   private async applyChange(
@@ -166,10 +226,8 @@ export class BatchApplier {
     resolver: ApplyGroupOptions['resolver'],
   ): Promise<void> {
     if (change.operation === 'ddl') return this.applySchemaChange(tx, source, change, effects, tally)
-    if (change.operation === 'migration') {
-      if (this.options.triggerGuards !== 'received')
-        throw new BatchValidationError('A device cannot change migration history')
-      await applyMigrationEntry(tx, this.changesTable, change, source)
+    if (change.operation === 'migration' || change.operation === 'expiry') {
+      await applyMetadataChange(tx, this.changesTable, change, source, this.options)
       tally.applied++
       return
     }
@@ -203,6 +261,7 @@ export class BatchApplier {
         hlc: ddl.hlc,
       })
     }
+    tally.keys?.clear()
     tally.applied += 1
   }
 
@@ -236,12 +295,11 @@ export class BatchApplier {
           if (batch.length === 0) break
           for (const entry of batch) {
             const change = entry.change
-            if (!replicationSource && (change.operation === 'ddl' || change.operation === 'migration')) {
+            if (!replicationSource && isMetadataChange(change.operation)) {
               throw new BatchValidationError('A staged device transaction cannot carry a DDL change')
             }
             if (
-              change.operation !== 'ddl' &&
-              change.operation !== 'migration' &&
+              !isMetadataChange(change.operation) &&
               (!IDENTIFIER_RE.test(change.table) || isReservedIdentifier(change.table))
             ) {
               throw new BatchValidationError(`Invalid table name: ${change.table}`)
@@ -327,7 +385,7 @@ export class BatchApplier {
     txId: string,
     maxHlc: string,
   ): Promise<void> {
-    const stmt = await tx.prepare(updateChangeStampsAfterSeqSql(this.changesTable))
+    const stmt = await trustedStatement(tx, updateChangeStampsAfterSeqSql(this.changesTable))
     await stmt.run(sourceNodeId, txId, maxHlc, seqBefore)
   }
 }

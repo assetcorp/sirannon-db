@@ -1,14 +1,20 @@
-import { Worker } from 'node:worker_threads'
+import type { MessagePort, Worker } from 'node:worker_threads'
+import type { ConnectionPolicy } from '../connection-settings.js'
 import type { DatabaseCopyStep, DriverWorkerEntry, OpenOptions, SQLiteConnection } from '../driver/types.js'
 import { SirannonError } from '../errors.js'
+import { busyTimeoutWriters } from '../system-catalog/busy-timeout.js'
+import { rollbackAfterError } from '../writer-transaction.js'
 import { workerHostConnection } from './host-connection.js'
 import { LateReplies } from './late-replies.js'
 import {
+  armPendingTimer,
   clearPendingTimers,
   copyStallDeadline,
   failedReplyError,
   type PendingRequest,
   unresponsiveError,
+  waitForWorkerClose,
+  withinWorkerDeadline,
 } from './pending-request.js'
 import {
   canCarryBegin,
@@ -17,13 +23,14 @@ import {
   type WorkerRequestBody,
   type WorkerResponse,
 } from './protocol.js'
-import { resolveWorkerScript } from './resolve-entry.js'
+import { acquireWriterChannel } from './threads.js'
 
 export const DEFAULT_WRITE_TIMEOUT_MS = 30_000
 const DEFAULT_MAX_RESTARTS = 5
-const CLOSE_GRACE_MS = 1_000
 
 export interface WorkerHostOptions {
+  pool?: { size: number }
+  policy?: ConnectionPolicy
   writeTimeoutMs?: number
   maxRestarts?: number
   countsRows?: boolean
@@ -34,13 +41,15 @@ export interface WorkerHostOptions {
 type OpenRequest = Extract<WorkerRequest, { kind: 'open' }>
 
 export class WriterWorker {
-  private worker: Worker | null = null
+  private worker: Worker | MessagePort | null = null
+  private release?: (close?: Promise<unknown>) => Promise<void>
   private readonly pending = new Map<number, PendingRequest>()
   private readonly late = new LateReplies()
   private nextId = 1
   private ready: Promise<void> = Promise.resolve()
   private starting = true
   private closed = false
+  private waitForClose?: () => Promise<void>
   private fatal: Error | null = null
   private transactionOpen = false
   private beginPending = false
@@ -56,9 +65,14 @@ export class WriterWorker {
     private readonly maxRestarts: number,
     private readonly countsRows: boolean,
     private readonly limitsTime: boolean,
+    private readonly pool: WorkerHostOptions['pool'],
     private readonly encryptionKey: (() => Promise<Uint8Array>) | undefined,
   ) {
     this.connection = this.makeConnection()
+    if (openRequest.policy?.pragmas.busy_timeout !== undefined)
+      busyTimeoutWriters.set(this.connection, async milliseconds => {
+        await this.request({ kind: 'setBusyTimeout', milliseconds })
+      })
   }
 
   static async start(
@@ -68,18 +82,20 @@ export class WriterWorker {
     workerOptions?: WorkerHostOptions,
   ): Promise<WriterWorker> {
     const worker = new WriterWorker(
-      { kind: 'open', entry, path, options },
+      { kind: 'open', entry, path, options, policy: workerOptions?.policy },
       workerOptions?.writeTimeoutMs ?? DEFAULT_WRITE_TIMEOUT_MS,
       workerOptions?.maxRestarts ?? DEFAULT_MAX_RESTARTS,
       workerOptions?.countsRows === true,
       workerOptions?.limitsTime === true,
+      workerOptions?.pool,
       workerOptions?.encryptionKey,
     )
     worker.spawn()
     try {
       await worker.ready
     } catch (err) {
-      await worker.close()
+      const cleanup = worker.close().catch(() => undefined)
+      if (!(err instanceof SirannonError && err.code === 'WRITER_WORKER_TIMEOUT')) await cleanup
       throw err
     }
     worker.starting = false
@@ -87,31 +103,37 @@ export class WriterWorker {
   }
 
   private spawn(): void {
-    const script = resolveWorkerScript()
-    const worker = new Worker(script.url, { execArgv: script.execArgv })
-    this.worker = worker
-    worker.on('message', (res: WorkerResponse) => {
-      if (this.worker === worker) this.onResponse(res)
-    })
-    worker.on('error', err => {
-      if (this.worker === worker) this.fault(err)
-    })
-    worker.on('exit', code => {
-      if (this.worker === worker && !this.closed) {
-        this.fault(new SirannonError(`Writer worker exited with code ${code}`, 'WRITER_WORKER_EXIT'))
+    const opening = new AbortController()
+    const ready = acquireWriterChannel(
+      this.pool,
+      opening.signal,
+      reply => this.onResponse(reply),
+      error => this.fault(error),
+    ).then(async channel => {
+      if (this.closed || opening.signal.aborted) {
+        await channel.release()
+        throw new SirannonError('Writer worker is closed', 'WRITER_WORKER_CLOSED')
       }
+      this.worker = channel.port
+      this.release = channel.release
+      await this.openOnWorker(opening.signal)
     })
-    this.ready = this.openOnWorker().then(() => this.reloadExtensionsOntoRestartedConnection())
+    this.ready = withinWorkerDeadline(ready, this.timeoutMs, 'open', () => opening.abort()).then(() =>
+      this.reloadExtensionsOntoRestartedConnection(),
+    )
     this.ready.catch(() => {})
   }
 
-  private async openOnWorker(): Promise<void> {
+  private async openOnWorker(signal: AbortSignal): Promise<void> {
     if (!this.encryptionKey) {
       await this.send(this.openRequest)
       return
     }
+    const openingWorker = this.worker
     const key = await this.encryptionKey()
     try {
+      if (openingWorker !== this.worker || this.closed || signal.aborted)
+        throw new SirannonError('Writer connection changed during open', 'WRITER_WORKER_EXIT')
       const options = { ...this.openRequest.options, encryption: { key } }
       await this.send({ ...this.openRequest, options }, undefined, [key.buffer as ArrayBuffer])
     } finally {
@@ -159,8 +181,7 @@ export class WriterWorker {
     if (!entry) return
     if (entry.timer) {
       clearTimeout(entry.timer)
-      entry.timer = entry.deadlineMs > 0 ? setTimeout(() => this.onDeadline(id), entry.deadlineMs) : null
-      entry.timer?.unref?.()
+      armPendingTimer(entry, 'timer', entry.deadlineMs, () => this.onDeadline(id))
     }
     try {
       entry.onStep?.(step)
@@ -168,7 +189,7 @@ export class WriterWorker {
       this.pending.delete(id)
       clearPendingTimers(entry)
       try {
-        this.worker?.postMessage({ kind: 'cancel', id })
+        this.worker?.postMessage({ kind: 'cancel', id }, [])
       } catch {}
       entry.reject(err instanceof Error ? err : new Error(String(err)))
     }
@@ -197,21 +218,20 @@ export class WriterWorker {
       return
     }
     try {
-      worker.postMessage({ kind: 'cancel', id })
+      worker.postMessage({ kind: 'cancel', id }, [])
     } catch {
       this.expirePending(id, entry.deadlineMs)
       return
     }
-    entry.graceTimer = setTimeout(() => {
+    armPendingTimer(entry, 'graceTimer', entry.deadlineMs, () => {
       this.expirePending(id, entry.deadlineMs * 2)
-    }, entry.deadlineMs)
-    entry.graceTimer.unref?.()
+    })
   }
 
-  private fault(errLike: unknown): void {
-    if (this.closed || this.fatal) return
-    const err = errLike instanceof Error ? errLike : new SirannonError(String(errLike), 'WRITER_WORKER_ERROR')
-    const dead = this.worker
+  private fault(err: Error): void {
+    if (this.fatal) return
+    const release = this.release
+    this.release = undefined
     this.worker = null
     if (this.transactionOpen) {
       this.lostTransaction = new SirannonError(
@@ -225,7 +245,8 @@ export class WriterWorker {
     }
     this.pending.clear()
     this.late.abandonAll()
-    dead?.terminate().catch(() => {})
+    if (this.closed) return
+    void release?.().catch(() => {})
 
     if (this.starting) {
       this.fatal = err
@@ -265,29 +286,27 @@ export class WriterWorker {
       this.beginCarrier = id
     }
     const message = (carriesBegin ? { ...request, id, begin: true } : { ...request, id }) as WorkerRequest
-    const deadlineMs = copyStallDeadline(request) ?? this.timeoutMs
+    const lifecycle = request.kind === 'open' || request.kind === 'close'
+    const deadlineMs = lifecycle ? 0 : (copyStallDeadline(request) ?? this.timeoutMs)
     return new Promise<unknown>((resolve, reject) => {
-      let timer: NodeJS.Timeout | null = null
-      if (deadlineMs > 0) {
-        timer = setTimeout(() => this.onDeadline(id), deadlineMs)
-        timer.unref?.()
-      }
-      const cancellable = request.kind !== 'open' && request.kind !== 'close' && request.kind !== 'loadExtension'
-      this.pending.set(id, {
+      const cancellable = !lifecycle && request.kind !== 'loadExtension'
+      const entry: PendingRequest = {
         resolve,
         reject,
-        timer,
+        timer: null,
         graceTimer: null,
         deadlineMs,
         cancellable,
         kind: request.kind,
         ...(onStep ? { onStep } : {}),
-      })
+      }
+      if (deadlineMs > 0) armPendingTimer(entry, 'timer', deadlineMs, () => this.onDeadline(id))
+      this.pending.set(id, entry)
       try {
         worker.postMessage(message, transfer)
       } catch (err) {
         this.pending.delete(id)
-        if (timer) clearTimeout(timer)
+        clearPendingTimers(entry)
         const failure = new SirannonError(
           `Failed to hand work to the writer worker: ${err instanceof Error ? err.message : String(err)}`,
           'WRITER_WORKER_POST_FAILED',
@@ -327,9 +346,7 @@ export class WriterWorker {
             if (!this.beginPending) await conn.exec('COMMIT')
             return result
           } catch (err) {
-            try {
-              if (!this.beginPending) await conn.exec('ROLLBACK')
-            } catch {}
+            if (!this.beginPending) await rollbackAfterError(conn, err)
             throw err
           } finally {
             this.transactionOpen = false
@@ -344,28 +361,28 @@ export class WriterWorker {
     return conn
   }
 
-  async close(): Promise<void> {
-    if (this.closed) return
+  close(): Promise<void> {
+    this.worker?.ref()
+    this.waitForClose ??= waitForWorkerClose(this.closeChannel(), this.timeoutMs, () => {
+      this.late.abandonAll()
+      this.worker?.unref()
+    })
+    return this.waitForClose()
+  }
+
+  private async closeChannel(): Promise<void> {
     this.closed = true
-    const worker = this.worker
-    if (worker) {
-      try {
-        await Promise.race([
-          this.send({ kind: 'close' }),
-          new Promise((_, reject) => {
-            const timer = setTimeout(() => reject(new Error('close timed out')), CLOSE_GRACE_MS)
-            timer.unref?.()
-          }),
-        ])
-      } catch {}
-      await worker.terminate().catch(() => {})
+    try {
+      if (this.worker) await this.release?.(this.send({ kind: 'close' }))
+    } finally {
+      this.late.abandonAll()
+      this.release = undefined
+      this.worker = null
+      for (const entry of this.pending.values()) {
+        clearPendingTimers(entry)
+        entry.reject(new SirannonError('Writer worker is closed', 'WRITER_WORKER_CLOSED'))
+      }
+      this.pending.clear()
     }
-    this.late.abandonAll()
-    this.worker = null
-    for (const entry of this.pending.values()) {
-      clearPendingTimers(entry)
-      entry.reject(new SirannonError('Writer worker is closed', 'WRITER_WORKER_CLOSED'))
-    }
-    this.pending.clear()
   }
 }

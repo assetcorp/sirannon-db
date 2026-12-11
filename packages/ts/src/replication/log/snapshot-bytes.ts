@@ -1,4 +1,5 @@
 import type { SQLiteConnection } from '../../core/driver/types.js'
+import { availableRowidAliases } from '../../core/sql-identifiers.js'
 import { checkChangeBytes, rowBytes } from '../../core/sync/change-bytes.js'
 import { primaryKeyColumns, tableColumnsWithGenerated } from '../../core/system-catalog/sqlite-catalog.js'
 
@@ -46,8 +47,8 @@ export async function snapshotPageRows(
   const metadata = await tableColumnsWithGenerated(conn, table)
   const columns = metadata.filter(col => col.hidden !== 1).map(col => col.name)
   const keys = primaryKeyColumns(metadata)
-  const implicit = keys.length === 0
-  if (implicit && !columns.includes('rowid')) columns.push('rowid')
+  const alias = keys.length ? undefined : availableRowidAliases(metadata.map(col => col.name))[0]
+  if (alias) columns.push(alias)
   const keyBytes = columns.reduce((total, col) => total + Buffer.byteLength(col) + 26, 32)
   if (
     storage?.ordinary.has(table) &&
@@ -67,9 +68,9 @@ export async function snapshotPageRows(
   }>()
   const upper = Number(maximum?.bytes ?? 0)
   if (upper > limit) {
-    const primaryKey = implicit ? ['rowid'] : keys
+    const primaryKey = keys.length ? keys : [alias ?? 'rowid']
     const order = primaryKey.map(quote).join(', ')
-    const projection = implicit ? 'rowid, *' : '*'
+    const projection = alias ? `${alias} AS ${alias}, *` : '*'
     const query = `SELECT ${projection} FROM ${quote(table)} WHERE (${size}) > ?`
     const first = await conn.prepare(`${query} ORDER BY ${order} LIMIT 1`)
     const following = await conn.prepare(

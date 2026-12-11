@@ -10,10 +10,18 @@ import {
   permanentReaderCountOf,
   readerCapacityOf,
 } from './connection-pool-open.js'
-import { bothClosed, closeCountingFailures, poolUnavailableError, readsSettleWithin } from './connection-pool-state.js'
+import {
+  closeConnections,
+  finishIdleWriterClose,
+  IdleConnectionCloses,
+  poolUnavailableError,
+  poolUnavailableRejection,
+  readHeldPastDrainTimeout,
+  readsSettleWithin,
+} from './connection-pool-state.js'
 import type { SQLiteConnection } from './driver/types.js'
-import { EncryptionError } from './encryption/errors.js'
-import { ConnectionPoolError } from './errors.js'
+import { ConnectionPoolError, SirannonError } from './errors.js'
+import type { FileReplacement } from './file-replacement.js'
 
 /**
  * Opens one writer connection and a set of reader connections for a single database file, and returns the readers in rotation.
@@ -30,7 +38,7 @@ export class ConnectionPool {
   private readers: SQLiteConnection[]
   private readerIndex = 0
   private closed = false
-  private isSuspended = false
+  private suspendedFor: FileReplacement | null = null
   private readsInFlight = 0
   private readsSettled: (() => void) | null = null
   private reopenFailure: unknown = null
@@ -39,8 +47,8 @@ export class ConnectionPool {
   private readonly readerCapacity: number
   private readonly permanentReaders: number
   private readonly idleClock: ConnectionIdleClock
-  private idleClosing: Promise<void> | null = null
-  private writerClosedWhileIdle = false
+  private readonly idleCloses = new IdleConnectionCloses()
+  private writerNeedsReopen = false
   private writerOpening: Promise<void> | null = null
 
   private constructor(
@@ -60,13 +68,8 @@ export class ConnectionPool {
   }
 
   private ensureAvailable(): void {
-    const unavailable = poolUnavailableError(this.closed, this.isSuspended, this.reopenFailure)
+    const unavailable = poolUnavailableError(this.closed, this.suspendedFor, this.reopenFailure)
     if (unavailable !== null) throw unavailable
-  }
-
-  private rejectionWhenUnavailable(): Promise<never> | null {
-    const unavailable = poolUnavailableError(this.closed, this.isSuspended, this.reopenFailure)
-    return unavailable === null ? null : Promise.reject(unavailable)
   }
 
   /**
@@ -97,7 +100,7 @@ export class ConnectionPool {
    */
   readerReady(): Promise<void> | null {
     if (this.readers.length > 0 || this.readerCapacity === 0) return null
-    const unavailable = this.rejectionWhenUnavailable()
+    const unavailable = poolUnavailableRejection(this.closed, this.suspendedFor, this.reopenFailure)
     if (unavailable !== null) return unavailable
     this.readerOpening ??= this.addReader().finally(() => {
       this.readerOpening = null
@@ -110,7 +113,7 @@ export class ConnectionPool {
     const reader = await openLateReader(this.options)
     let added = false
     const add = (): void => {
-      if (this.closed || this.isSuspended || generation !== this.generation) return
+      if (this.closed || this.suspendedFor !== null || generation !== this.generation) return
       if (this.readers.length >= this.readerCapacity) return
       this.readers.push(reader)
       added = true
@@ -144,17 +147,18 @@ export class ConnectionPool {
    */
   acquireWriter(): SQLiteConnection {
     this.ensureAvailable()
-    if (!this.writer) {
-      if (this.writerClosedWhileIdle) {
-        throw new ConnectionPoolError(
-          'The database closed its idle writer, and the writer opens again only at the start of a writer-lock hold',
-        )
-      }
-      throw new ConnectionPoolError('No write connection available (database is read-only)')
+    if (this.writerNeedsReopen) {
+      throw new ConnectionPoolError(
+        'The database retired its idle writer, and the writer opens again only at the start of a writer-lock hold',
+      )
     }
+    if (!this.writer) throw new ConnectionPoolError('No write connection available (database is read-only)')
     this.idleClock.recordWrite()
     return this.writer
   }
+
+  /** Counts the end of a writer-lock hold as a write, so that the writer goes idle only once a long write ends. */
+  readonly recordHoldEnded = (): void => this.idleClock.recordWrite()
 
   /**
    * Returns `null` while the writer is open, and otherwise opens it again, under the key that the keyring holds now
@@ -164,8 +168,8 @@ export class ConnectionPool {
    * @returns `null`, or the promise that settles once the writer is open.
    */
   writerReady(): Promise<void> | null {
-    if (!this.writerClosedWhileIdle) return null
-    const unavailable = this.rejectionWhenUnavailable()
+    if (!this.writerNeedsReopen) return null
+    const unavailable = poolUnavailableRejection(this.closed, this.suspendedFor, this.reopenFailure)
     if (unavailable !== null) return unavailable
     this.writerOpening ??= this.openWriterAgain().finally(() => {
       this.writerOpening = null
@@ -175,10 +179,15 @@ export class ConnectionPool {
 
   private async openWriterAgain(): Promise<void> {
     const generation = this.generation
-    const writer = await openIdleClosedWriter(this.options)
     const assertCurrent = () => {
       if (this.closed || generation !== this.generation) throw new ConnectionPoolError('Connection pool is closed')
     }
+    if (this.writer) {
+      await finishIdleWriterClose(this.writer)
+      this.writer = null
+      assertCurrent()
+    }
+    const writer = await openIdleClosedWriter(this.options)
     try {
       assertCurrent()
       await this.options.prepareReopened?.([writer])
@@ -188,7 +197,7 @@ export class ConnectionPool {
       throw err
     }
     this.writer = writer
-    this.writerClosedWhileIdle = false
+    this.writerNeedsReopen = false
     this.idleClock.recordWrite()
   }
 
@@ -214,14 +223,14 @@ export class ConnectionPool {
   }
 
   private readonly closeIdleConnections = (): void => {
-    if (this.closed || this.isSuspended || this.readsInFlight > 0) return
-    if (this.readerOpening !== null || this.writerOpening !== null || this.idleClosing !== null) {
+    if (this.closed || this.suspendedFor !== null || this.readsInFlight > 0) return
+    if (this.readerOpening !== null || this.writerOpening !== null || this.idleCloses.pending !== null) {
       this.idleClock.checkAgainLater()
       return
     }
     this.retireIdleReaders()
     const closeExclusively = this.options.closeIdleWriterExclusively
-    if (closeExclusively === undefined || this.writer === null) return
+    if (closeExclusively === undefined || this.writer === null || this.writerNeedsReopen) return
     if (this.options.keepsWriterOpen?.() === true) this.idleClock.checkAgainLater()
     else if (this.idleClock.readsAndWritesExpired) closeExclusively(this.closeIdleWriter)
     else this.idleClock.checkOnceReadsAndWritesExpire()
@@ -231,30 +240,27 @@ export class ConnectionPool {
     const retired = this.readers.splice(this.permanentReaders)
     this.readerIndex = 0
     if (retired.length === 0) return
-    this.trackIdleClose(closeAllSilently(retired))
+    this.idleCloses.track(closeAllSilently(retired))
   }
 
   private readonly closeIdleWriter = async (): Promise<void> => {
-    const writer = this.writer
-    if (this.closed || this.isSuspended || writer === null || this.readsInFlight > 0) return
+    if (this.closed || this.suspendedFor !== null || this.writer === null || this.readsInFlight > 0) return
     if (this.options.keepsWriterOpen?.() === true || !this.idleClock.readsAndWritesExpired) {
       this.idleClock.checkAgainLater()
       return
     }
     this.retireIdleReaders()
-    this.writer = null
-    this.writerClosedWhileIdle = true
-    const closing = closeAllSilently([writer])
-    this.trackIdleClose(closing)
+    const closing = finishIdleWriterClose(this.writer).then(
+      () => {
+        this.writer = null
+        this.writerNeedsReopen = true
+      },
+      error => {
+        this.writerNeedsReopen = error instanceof SirannonError && error.code === 'WRITER_WORKER_TIMEOUT'
+      },
+    )
+    this.idleCloses.track(closing)
     await closing
-  }
-
-  private trackIdleClose(closing: Promise<void>): void {
-    const tracked = bothClosed(this.idleClosing, closing)
-    this.idleClosing = tracked
-    void tracked.finally(() => {
-      if (this.idleClosing === tracked) this.idleClosing = null
-    })
   }
 
   /**
@@ -278,7 +284,7 @@ export class ConnectionPool {
   /** Returns the writer and every reader, so that the caller can apply an operation to every connection in the pool. */
   connections(): readonly SQLiteConnection[] {
     this.ensureAvailable()
-    return this.writer ? [this.writer, ...this.readers] : [...this.readers]
+    return this.writer && !this.writerNeedsReopen ? [this.writer, ...this.readers] : [...this.readers]
   }
 
   /** Returns what `operation` returns, and keeps every connection open until it settles, as a read keeps its reader. */
@@ -292,11 +298,11 @@ export class ConnectionPool {
   }
 
   /**
-   * The most readers that the pool opens, which it opens as reads need them, or zero while a key change has closed
-   * them and for a driver that opens one connection per file.
+   * The most readers that the pool opens, which it opens as reads need them, or zero while a key change or a
+   * compaction has closed them and for a driver that opens one connection per file.
    */
   get readerCount(): number {
-    return this.isSuspended ? 0 : this.readerCapacity
+    return this.suspendedFor !== null ? 0 : this.readerCapacity
   }
 
   get isReadOnly(): boolean {
@@ -306,26 +312,24 @@ export class ConnectionPool {
   /**
    * Waits for every read on a reader to settle, then closes every reader and leaves the writer open, so that a
    * checkpoint on the writer can reach the end of the log. Every acquire fails with `ENCRYPTION_CHANGE_IN_PROGRESS`
-   * until {@link ConnectionPool.reopen} returns.
+   * during a key change, or `COMPACTION_IN_PROGRESS` during a compaction, until {@link ConnectionPool.reopen} returns.
    *
    * @param drainTimeoutMs - How long to wait for the reads to settle.
+   * @param replacement - The operation that replaces the file.
    * @throws An `EncryptionError` with `ENCRYPTION_CHANGE_ABORTED` when a read runs past the timeout, which leaves the
    * readers open and the pool available.
    */
-  async closeReaders(drainTimeoutMs: number): Promise<void> {
-    this.isSuspended = true
+  async closeReaders(drainTimeoutMs: number, replacement: FileReplacement): Promise<void> {
+    this.suspendedFor = replacement
     this.generation++
     const readers = this.readers
     this.readers = []
     await this.readerOpening?.catch(() => undefined)
-    await this.idleClosing
+    await this.idleCloses.pending
     if (!(await this.readsDrained(drainTimeoutMs))) {
       this.readers = readers
-      this.isSuspended = false
-      throw new EncryptionError(
-        `A read held a reader connection for longer than ${drainTimeoutMs} ms, so the key change stopped before it replaced the file`,
-        'ENCRYPTION_CHANGE_ABORTED',
-      )
+      this.suspendedFor = null
+      throw readHeldPastDrainTimeout(drainTimeoutMs, replacement)
     }
     await closeAllSilently(readers)
   }
@@ -339,14 +343,13 @@ export class ConnectionPool {
 
   /** Closes the writer after {@link ConnectionPool.closeReaders}. */
   async closeWriter(): Promise<void> {
-    const writer = this.writer
+    if (this.writer) await this.writer.close()
     this.writer = null
-    if (writer) await writer.close()
   }
 
   /** `true` from {@link ConnectionPool.closeReaders} until {@link ConnectionPool.reopen} returns. */
   get suspended(): boolean {
-    return this.isSuspended
+    return this.suspendedFor !== null
   }
 
   /**
@@ -355,14 +358,14 @@ export class ConnectionPool {
    * every acquire fails with that error until a later reopen succeeds.
    */
   async reopen(): Promise<void> {
-    if (this.closed || !this.isSuspended) return
+    if (this.closed || this.suspendedFor === null) return
     this.generation++
     await this.writerOpening?.catch(() => undefined)
-    await closeAllSilently([...this.readers, this.writer])
-    this.readers = []
-    this.writer = null
     let opened: PoolConnections
     try {
+      await closeConnections([...this.readers, this.writer])
+      this.readers = []
+      this.writer = null
       opened = await openConnections(this.options)
     } catch (err) {
       this.reopenFailure = err
@@ -370,14 +373,14 @@ export class ConnectionPool {
     }
     this.reopenFailure = null
     this.writer = opened.writer
-    this.writerClosedWhileIdle = false
+    this.writerNeedsReopen = false
     this.readers = opened.readers
     this.readerIndex = 0
     this.idleClock.recordRead()
     try {
       await this.options.prepareReopened?.(opened.writer ? [opened.writer, ...opened.readers] : opened.readers)
     } finally {
-      this.isSuspended = false
+      this.suspendedFor = null
     }
   }
 
@@ -388,9 +391,8 @@ export class ConnectionPool {
     this.idleClock.stop()
     await this.readerOpening?.catch(() => undefined)
     await this.writerOpening?.catch(() => undefined)
-    await this.idleClosing
+    await this.idleCloses.pending
 
-    const failures = await closeCountingFailures(this.writer ? [...this.readers, this.writer] : this.readers)
-    if (failures > 0) throw new ConnectionPoolError(`Failed to close ${failures} connection(s)`)
+    await closeConnections([...this.readers, this.writer])
   }
 }

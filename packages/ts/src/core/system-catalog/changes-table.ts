@@ -1,5 +1,6 @@
 import type { SQLiteConnection } from '../driver/types.js'
 import { CHANGES_TABLE, META_TABLE } from '../internal-tables.js'
+import { trustedStatement } from '../prepared-statements.js'
 import { assertSafeIdentifier, ensureColumn } from './columns.js'
 import { ensureMetaTable } from './meta-table.js'
 import { selectTableExists } from './sqlite-catalog.js'
@@ -101,7 +102,7 @@ export function selectNodeChangesAfterSeqSql(tableName: string): string {
  * @internal
  */
 export function selectOutboundChangesSql(tableName: string, excludeDdl: boolean): string {
-  const ddlFilter = excludeDdl ? "AND operation NOT IN ('DDL', 'MIGRATION')" : ''
+  const ddlFilter = excludeDdl ? "AND operation NOT IN ('DDL', 'MIGRATION', 'EXPIRY')" : ''
   return `SELECT ${CHANGE_LOG_COLUMNS} FROM "${tableName}"
           WHERE seq > ? AND node_id = ? ${ddlFilter}
           ORDER BY seq ASC LIMIT ?`
@@ -124,7 +125,7 @@ export async function selectCountOutboundChanges(
   nodeId: string,
 ): Promise<number> {
   const stmt = await conn.prepare(
-    `SELECT COUNT(*) AS pending FROM "${tableName}" WHERE seq > ? AND node_id = ? AND operation NOT IN ('DDL', 'MIGRATION')`,
+    `SELECT COUNT(*) AS pending FROM "${tableName}" WHERE seq > ? AND node_id = ? AND operation NOT IN ('DDL', 'MIGRATION', 'EXPIRY')`,
   )
   const row = (await stmt.get(afterSeq.toString(), nodeId)) as { pending: number | bigint }
   return Number(row.pending)
@@ -144,11 +145,42 @@ export async function insertDdlChange(
   tableName: string,
   entry: { ddlStatement: string; nodeId: string; txId: string; hlc: string },
 ): Promise<void> {
-  const stmt = await conn.prepare(
+  const stmt = await trustedStatement(
+    conn,
     `INSERT INTO "${tableName}" (table_name, operation, row_id, new_data, node_id, tx_id, hlc)
      VALUES ('${DDL_CHANGE_ROW_TABLE}', 'DDL', '', ?, ?, ?, ?)`,
   )
   await stmt.run(JSON.stringify({ ddlStatement: entry.ddlStatement }), entry.nodeId, entry.txId, entry.hlc)
+}
+
+/**
+ * The table name that the change log records an expiry rule change under.
+ *
+ * @internal
+ */
+export const EXPIRY_RULE_CHANGE_TABLE = '__expiry_rule__'
+
+/**
+ * Records an expiry rule change in the change log, stamped with the node, transaction, and timestamp that made it.
+ *
+ * @param conn - The connection to write the change log through.
+ * @param tableName - The change log table.
+ * @param rule - The rule's table, plus its column and unit when the change stores the rule.
+ * @param stamp - The node, transaction, and timestamp of the change.
+ * @returns A promise that settles once SQLite has inserted the change.
+ * @internal
+ */
+export async function insertExpiryChange(
+  conn: SQLiteConnection,
+  tableName: string,
+  rule: { table: string; column?: string; unit?: string },
+  stamp: { nodeId: string; txId: string; hlc: string },
+): Promise<void> {
+  const stmt = await trustedStatement(
+    conn,
+    `INSERT INTO "${tableName}" (table_name,operation,row_id,new_data,node_id,tx_id,hlc) VALUES ('${EXPIRY_RULE_CHANGE_TABLE}','EXPIRY','',?,?,?,?)`,
+  )
+  await stmt.run(JSON.stringify(rule), stamp.nodeId, stamp.txId, stamp.hlc)
 }
 
 export async function insertMigrationChange(
@@ -260,7 +292,7 @@ export async function selectMinChangedAt(conn: SQLiteConnection, tableName: stri
  * @internal
  */
 export async function selectMaxChangeSeq(conn: SQLiteConnection, tableName: string = CHANGES_TABLE): Promise<bigint> {
-  const stmt = await conn.prepare(`SELECT COALESCE(MAX(seq), 0) AS seq FROM "${tableName}"`)
+  const stmt = await trustedStatement(conn, `SELECT COALESCE(MAX(seq), 0) AS seq FROM "${tableName}"`)
   const row = (await stmt.get()) as { seq?: unknown } | undefined
   return seqFromColumn(row?.seq)
 }

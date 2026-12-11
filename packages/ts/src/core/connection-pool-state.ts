@@ -1,32 +1,77 @@
+import { CompactionError } from './compaction/errors.js'
 import type { SQLiteConnection } from './driver/types.js'
 import { EncryptionError } from './encryption/errors.js'
 import { ConnectionPoolError, SirannonError } from './errors.js'
+import type { FileReplacement } from './file-replacement.js'
+
+function replacementInProgress(replacement: FileReplacement): SirannonError {
+  const message = `The database is replacing its file to finish a ${replacement}, so its connections reopen once the replacement ends; retry the call`
+  return replacement === 'compaction'
+    ? new CompactionError(message, 'COMPACTION_IN_PROGRESS')
+    : new EncryptionError(message, 'ENCRYPTION_CHANGE_IN_PROGRESS')
+}
 
 /**
- * Returns the error that a call on a pool fails with: closed, waiting for a key change to replace the file, or left
- * without connections when the reopen after a key change failed, and `null` when the pool can serve the call.
+ * Returns the error that a call on a pool fails with: closed, waiting for a key change or a compaction to replace the
+ * file, or left without connections when the reopen after that replacement failed, and `null` when the pool can serve
+ * the call.
  *
  * @param closed - Whether the pool is closed.
- * @param suspended - Whether a key change has closed the readers and not reopened the pool yet.
+ * @param suspendedFor - The replacement that has closed the readers and not reopened the pool yet, or `null`.
  * @param reopenFailure - The error of the last failed reopen, or `null`.
  * @returns The error, or `null`.
  * @internal
  */
-export function poolUnavailableError(closed: boolean, suspended: boolean, reopenFailure: unknown): Error | null {
+export function poolUnavailableError(
+  closed: boolean,
+  suspendedFor: FileReplacement | null,
+  reopenFailure: unknown,
+): Error | null {
   if (closed) return new ConnectionPoolError('Connection pool is closed')
-  if (suspended && reopenFailure !== null) {
+  if (suspendedFor !== null && reopenFailure !== null) {
     if (reopenFailure instanceof SirannonError) return reopenFailure
     return new ConnectionPoolError(
-      'The database could not open its connections again after a key change replaced its file; close it and open it again under the new key',
+      suspendedFor === 'compaction'
+        ? 'The database could not open its connections again after a compaction replaced its file; close it and open it again'
+        : 'The database could not open its connections again after a key change replaced its file; close it and open it again under the new key',
     )
   }
-  if (suspended) {
-    return new EncryptionError(
-      'The database is replacing its file to finish a key change, so its connections reopen once the replacement ends; retry the call',
-      'ENCRYPTION_CHANGE_IN_PROGRESS',
-    )
-  }
+  if (suspendedFor !== null) return replacementInProgress(suspendedFor)
   return null
+}
+
+/**
+ * Returns a promise that rejects with the error that {@link poolUnavailableError} returns, for a caller that has to
+ * wait on the pool, or `null` while the pool is available.
+ *
+ * @param closed - Whether the pool is closed.
+ * @param suspendedFor - The replacement that has closed the readers and not reopened the pool yet, or `null`.
+ * @param reopenFailure - The error of the last failed reopen, or `null`.
+ * @returns The rejected promise, or `null`.
+ * @internal
+ */
+export function poolUnavailableRejection(
+  closed: boolean,
+  suspendedFor: FileReplacement | null,
+  reopenFailure: unknown,
+): Promise<never> | null {
+  const unavailable = poolUnavailableError(closed, suspendedFor, reopenFailure)
+  return unavailable === null ? null : Promise.reject(unavailable)
+}
+
+/**
+ * Returns the error that stops a key change or a compaction when a read holds a reader past the drain timeout.
+ *
+ * @param drainTimeoutMs - The timeout that the read ran past.
+ * @param replacement - The replacement that waited for the read.
+ * @returns An `EncryptionError` with `ENCRYPTION_CHANGE_ABORTED`, which a compaction reports as `COMPACTION_ABORTED`.
+ * @internal
+ */
+export function readHeldPastDrainTimeout(drainTimeoutMs: number, replacement: FileReplacement): EncryptionError {
+  return new EncryptionError(
+    `A read held a reader connection for longer than ${drainTimeoutMs} ms, so the ${replacement} stopped before it replaced the file`,
+    'ENCRYPTION_CHANGE_ABORTED',
+  )
 }
 
 /**
@@ -56,32 +101,55 @@ export async function readsSettleWithin(
 }
 
 /**
- * Closes each connection in order, and returns how many of the closes failed.
+ * Closes each connection in order and reports any failure after every close has settled.
  *
  * @param connections - The connections to close.
- * @returns The number of failed closes.
+ * @throws The first Sirannon error from a close, or a connection pool error for other failures.
  * @internal
  */
-export async function closeCountingFailures(connections: readonly SQLiteConnection[]): Promise<number> {
+export async function closeConnections(connections: readonly (SQLiteConnection | null)[]): Promise<void> {
   let failures = 0
+  let failure: SirannonError | undefined
   for (const conn of connections) {
+    if (!conn) continue
     try {
       await conn.close()
-    } catch {
+    } catch (error) {
       failures++
+      if (error instanceof SirannonError) failure ??= error
     }
   }
-  return failures
+  if (failure) throw failure
+  if (failures > 0) throw new ConnectionPoolError(`Failed to close ${failures} connection(s)`)
 }
 
 /**
- * Returns a promise that settles once both closes settle, so that a pool can wait for every idle close under way.
+ * Waits for an idle writer to close before its pool replaces it. A worker that exited has released its connection.
  *
- * @param previous - The close already under way, or `null`.
- * @param next - The close that starts now.
- * @returns The promise of both.
+ * @param writer - The connection that the pool is retiring.
+ * @returns A promise that resolves when the connection has closed or its worker has exited.
  * @internal
  */
-export function bothClosed(previous: Promise<void> | null, next: Promise<void>): Promise<void> {
-  return Promise.all([previous, next]).then(() => undefined)
+export async function finishIdleWriterClose(writer: SQLiteConnection): Promise<void> {
+  try {
+    await writer.close()
+  } catch (error) {
+    if (!(error instanceof SirannonError && error.code === 'WRITER_WORKER_EXIT')) throw error
+  }
+}
+
+/**
+ * Tracks the idle connections that a pool is closing.
+ * @internal
+ */
+export class IdleConnectionCloses {
+  pending: Promise<void> | null = null
+
+  track(closing: Promise<void>): void {
+    const tracked = Promise.all([this.pending, closing]).then(() => undefined)
+    this.pending = tracked
+    void tracked.finally(() => {
+      if (this.pending === tracked) this.pending = null
+    })
+  }
 }

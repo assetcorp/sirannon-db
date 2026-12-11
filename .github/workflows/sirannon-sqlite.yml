@@ -5,6 +5,10 @@ on:
     branches: [main]
   workflow_call:
     inputs:
+      binary-bundle:
+        description: The verified sqlite artifacts in this release
+        type: string
+        default: ''
       from-source:
         description: Build every binary from source and leave the cache alone, as a release does
         required: false
@@ -25,13 +29,14 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 5
     outputs:
-      run: ${{ steps.scope.outputs.run }}
+      native_cache: ${{ steps.cache.outputs.allowed }}
+      run: ${{ inputs.binary-bundle == '' && steps.scope.outputs.run || 'false' }}
 
     steps:
       - name: Checkout
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
-          fetch-depth: ${{ github.event_name == 'pull_request' && 0 || 1 }}
+          fetch-depth: ${{ github.event_name == 'pull_request' && '0' || '1' }}
 
       - name: Compare the change with the paths that the Sirannon SQLite checks read
         id: scope
@@ -40,6 +45,11 @@ jobs:
           BASE: ${{ github.event.pull_request.base.sha }}
           HEAD: ${{ github.event.pull_request.head.sha }}
         run: node .github/scripts/ci-scope.js --platform-checks sqlite
+
+      - name: Check whether pnpm hooks require a source build
+        if: steps.scope.outputs.run != 'false'
+        id: cache
+        uses: ./.github/actions/native-cache-policy
 
   build:
     name: Build ${{ matrix.target }}
@@ -101,7 +111,7 @@ jobs:
         with:
           binary: sqlite
           target: ${{ matrix.target }}
-          from-source: ${{ inputs.from-source == true }}
+          from-source: ${{ inputs.from-source == true || needs.scope.outputs.native_cache != 'true' }}
 
       - name: Upload the binary
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
@@ -112,7 +122,8 @@ jobs:
 
   select:
     name: Choose the Sirannon SQLite checks that this run owes
-    needs: build
+    needs: [scope, build]
+    if: ${{ !cancelled() && needs.scope.result == 'success' && (needs.build.result == 'success' || (needs.build.result == 'skipped' && inputs.binary-bundle != '')) }}
     runs-on: ubuntu-latest
     timeout-minutes: 10
     permissions:
@@ -130,6 +141,7 @@ jobs:
         if: inputs.reuse-checks-from-run != ''
         uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
+          artifact-ids: ${{ inputs.binary-bundle }}
           pattern: sirannon-sqlite-*
           path: ${{ runner.temp }}/built
 
@@ -181,8 +193,9 @@ jobs:
         run: pnpm install --frozen-lockfile --ignore-scripts
 
       - name: Download the binary for this runner
-        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        uses: ./.github/actions/platform-binary
         with:
+          bundle: ${{ inputs.binary-bundle }}
           name: ${{ matrix.artifact }}
           path: native/sqlite/out/${{ matrix.target }}
 
@@ -249,8 +262,9 @@ jobs:
         run: pnpm install --frozen-lockfile --ignore-scripts
 
       - name: Download the musl binary
-        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        uses: ./.github/actions/platform-binary
         with:
+          bundle: ${{ inputs.binary-bundle }}
           name: sirannon-sqlite-linux-arm64-musl
           path: native/sqlite/out/linux-arm64-musl
 
@@ -276,8 +290,9 @@ jobs:
         run: pnpm install --frozen-lockfile --ignore-scripts
 
       - name: Download the musl binary
-        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        uses: ./.github/actions/platform-binary
         with:
+          bundle: ${{ inputs.binary-bundle }}
           name: sirannon-sqlite-linux-x64-musl
           path: native/sqlite/out/linux-x64-musl
 

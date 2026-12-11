@@ -52,9 +52,8 @@ export function computeNodeHealth(engine: ReplicationEngine): NodeHealth {
   }
   const canRead = phase === 'ready' && !isSidelined(state, nodeId)
   const session = engine.host?.liveLease
-  const proved =
-    !engine.host || (!!session && state.inSyncSessionLeases?.[nodeId] === session && !engine.inSync.restartProof)
-  const canWrite = canRead && engine.coordinatorAuthority && proved
+  const provedSession = !engine.host || (!!session && state.inSyncSessionLeases?.[nodeId] === session)
+  const canWrite = canRead && engine.coordinatorAuthority && provedSession && !engine.inSync.restartProof
 
   if (state.repairingNodeIds.includes(nodeId)) {
     return { state: 'repairing', reason: 'repairing', canRead, canWrite }

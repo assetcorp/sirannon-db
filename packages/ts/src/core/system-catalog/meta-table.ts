@@ -1,5 +1,6 @@
 import type { SQLiteConnection } from '../driver/types.js'
 import { META_TABLE } from '../internal-tables.js'
+import { trustedStatement } from '../prepared-statements.js'
 
 /**
  * Creates the key and value table that holds Sirannon's settings for a database, where the table is missing.
@@ -95,6 +96,20 @@ export function upsertMetaValueAndMaxChangeSeqSql(changesTable: string): string 
 }
 
 /**
+ * Deletes every value apart from those stored under the keys that you keep.
+ *
+ * @param conn - The writer connection.
+ * @param keptKeys - The keys whose values remain. With an empty list, the function deletes every value.
+ * @returns A promise that settles once SQLite has deleted the rows.
+ * @internal
+ */
+export async function deleteMetaValuesExcept(conn: SQLiteConnection, keptKeys: readonly string[]): Promise<void> {
+  const kept = keptKeys.length === 0 ? '' : ` WHERE key NOT IN (${keptKeys.map(() => '?').join(', ')})`
+  const stmt = await conn.prepare(`DELETE FROM "${META_TABLE}"${kept}`)
+  await stmt.run(...keptKeys)
+}
+
+/**
  * Stores a value under a key and replaces any value already there.
  *
  * @param conn - The writer connection.
@@ -104,6 +119,6 @@ export function upsertMetaValueAndMaxChangeSeqSql(changesTable: string): string 
  * @internal
  */
 export async function upsertMetaValue(conn: SQLiteConnection, key: string, value: string): Promise<void> {
-  const stmt = await conn.prepare(UPSERT_META_VALUE_SQL)
+  const stmt = await trustedStatement(conn, UPSERT_META_VALUE_SQL)
   await stmt.run(key, value)
 }

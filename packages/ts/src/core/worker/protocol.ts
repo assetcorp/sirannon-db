@@ -1,3 +1,5 @@
+import type { ConnectionPolicy } from '../connection-settings.js'
+import type { ColumnReadLimits } from '../driver/column-reads.js'
 import { rowCountsOf, withRowCounts } from '../driver/row-counts.js'
 import type {
   BatchSummary,
@@ -32,11 +34,26 @@ export function toWorkerGroupStatement(statement: GroupRunStatement): WorkerGrou
 }
 
 type WorkerRequestKinds =
-  | { id: number; kind: 'open'; entry: DriverWorkerEntry; path: string; options: OpenOptions }
+  | {
+      id: number
+      kind: 'open'
+      entry: DriverWorkerEntry
+      path: string
+      options: OpenOptions
+      policy?: ConnectionPolicy
+    }
   | { id: number; kind: 'exec'; sql: string }
   | { id: number; kind: 'run'; sql: string; params: unknown[]; timeLimitMs?: number }
   | { id: number; kind: 'get'; sql: string; params: unknown[]; timeLimitMs?: number }
   | { id: number; kind: 'all'; sql: string; params: unknown[]; timeLimitMs?: number }
+  | {
+      id: number
+      kind: 'allWithColumns'
+      sql: string
+      limits: ColumnReadLimits
+      params: unknown[]
+      timeLimitMs?: number
+    }
   | { id: number; kind: 'allRaw'; sql: string; params: unknown[]; timeLimitMs?: number }
   | { id: number; kind: 'allCounted'; sql: string; params: unknown[]; timeLimitMs?: number }
   | { id: number; kind: 'getCounted'; sql: string; params: unknown[]; timeLimitMs?: number }
@@ -55,6 +72,7 @@ type WorkerRequestKinds =
   | { id: number; kind: 'takeCapturedChanges' }
   | { id: number; kind: 'stopChangeCapture' }
   | { id: number; kind: 'close' }
+  | { id: number; kind: 'setBusyTimeout'; milliseconds: number }
 
 export type WorkerRequest = WorkerRequestKinds & { begin?: true }
 
@@ -70,6 +88,7 @@ const KINDS_THAT_CARRY_BEGIN = new Set<WorkerRequestKinds['kind']>([
   'get',
   'all',
   'allRaw',
+  'allWithColumns',
   'allCounted',
   'getCounted',
   'allRawCounted',

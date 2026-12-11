@@ -150,6 +150,25 @@ The local HLC for a row is the highest `hlc` recorded in `_sirannon_column_versi
 
 A deleted row keeps one entry in `_sirannon_column_versions` whose `column_name` is the empty string, holding the `hlc` and `node_id` of the latest delete applied to that row, whether local or remote. The batch applier settles a change against an absent row without a resolver, by the highest `hlc` that `_sirannon_column_versions` holds for that row. A delete writes its HLC to that entry when the entry holds a lower HLC or none, and counts as applied. An insert or an update whose HLC is equal to or above that value inserts the row from `newData`, and one below it is skipped. When the row has no entry, an insert inserts the row and an update is skipped.
 
+**Key changes.** An update whose `oldData` and `newData` hold different primary keys moves its row to the new key, and its `rowId` is the new key's.
+
+- The batch applier must first settle the update at the old key, with the old key's `rowId`, under the rules above.
+- Unless another row with the new key's `rowId` holds the new key, the update must also pass the absent-row rule for an insert at that `rowId`.
+- When another row holds the new key and no earlier change of the transaction wrote it, the resolver must also run against that row, with that row's `rowId`.
+- A row that a resolver returns must hold the old key or the new key, or the batch fails with `BATCH_VALIDATION_ERROR`.
+- A `merge` at the new key sets the values of a settled row that holds the new key.
+- The batch applier must write a settled row that holds the new key over any other row there.
+- The batch applier must write a settled row that holds the old key at the old key.
+- When the row moves, the batch applier must keep only a delete entry, at the update's `hlc` and `nodeId`, for the old key's `rowId` and the replaced row's `rowId` wherever they differ from the new key's.
+- The batch applier must record the update's `hlc` and `nodeId` for each column of the row under the `rowId` of the key that the row holds.
+- The batch applier must skip the whole change when any rule above skips the update.
+
+**Tables without a primary key.** A receiver must find, insert, update, and delete a row of such a table by the `rowid` in `rowId`.
+
+- The receiver must refer to the `rowid` by the first of `rowid`, `oid`, and `_rowid_` that the table leaves free as a column name.
+- A `rowId` that is not a decimal integer in the signed 64-bit range, with an optional leading `-` and no leading zero, fails the batch with `BATCH_VALIDATION_ERROR`.
+- A table that declares all three names uses its column named `rowid` as the key.
+
 **LWW (last-writer-wins), the default.**
 
 ```text
@@ -220,10 +239,10 @@ ReplicationChange {
   ddlStatement?: string
 }
 
-ReplicationAck { batchId: string, groupId?, primaryTerm?, ackedSeq: number, nodeId: string, copyRequestId? }
+ReplicationAck { batchId: string, groupId?, primaryTerm?, ackedSeq: number, nodeId: string, copyRequestId?, historyTerm? }
 ```
 
-A batch holds at most 1000 changes (normative); a sender splits larger sets. A sender sets `afterSeq` to the sequence from which it read the batch, which is the `lastSentSeq` of the peer at that moment; a node that predates the field leaves it out, and a receiver skips the `afterSeq` check for a batch without it. `groupId` and `primaryTerm` are required in coordinator mode and absent or ignored in static mode; a coordinator-mode receiver rejects a batch or acknowledgement whose term does not match its current view with `STALE_PRIMARY`. In coordinator mode `copyRequestId` names the last full copy that the sender completed, and a node that has completed none, or that predates the field, leaves it out (see [History Reconciliation](09-failover.md#history-reconciliation)).
+A batch holds at most 1000 changes (normative); a sender splits larger sets. A sender sets `afterSeq` to the sequence from which it read the batch, which is the `lastSentSeq` of the peer at that moment; a node that predates the field leaves it out, and a receiver skips the `afterSeq` check for a batch without it. `groupId` and `primaryTerm` are required in coordinator mode and absent or ignored in static mode; a coordinator-mode receiver rejects a batch or acknowledgement whose term does not match its current view with `STALE_PRIMARY`. In coordinator mode `copyRequestId` names the last full copy that the sender completed, and a node that has completed none, or that predates the field, leaves it out (see [History Reconciliation](09-failover.md#history-reconciliation)). A replica must set `historyTerm` only on a position report that it sends before it reconciles its history (see [History Reconciliation](09-failover.md#history-reconciliation)).
 
 ### Transactions Across Batches
 
@@ -255,7 +274,7 @@ This canonical form is distinct from the [tagged value encoding](02-core.md#tagg
 
 ## Replication Engine
 
-A replication engine must register with its database when it starts and unregister when it stops, so that the database can refuse an operation that would replace the file under the engine's writer connection. A replication engine that starts while its database runs a key change must fail with `ENCRYPTION_CHANGE_IN_PROGRESS`.
+A replication engine must register with its database when it starts and unregister when it stops, so that the database can refuse an operation that would replace the file under the engine's writer connection. A replication engine that starts while its database runs a key change must fail with `ENCRYPTION_CHANGE_IN_PROGRESS`, and one that starts while its database runs a compaction must fail with `COMPACTION_IN_PROGRESS`.
 
 ### Configuration and Defaults
 
@@ -287,13 +306,38 @@ Static mode generates a `nodeId` when none is given; coordinator mode requires a
 
 When a start fails, an implementation must leave the engine stopped, release whatever that start took, and report the failure to its caller, so that a later start opens the transport afresh.
 
+### Writer Connection
+
+- An engine must write through its database's writer or through a writer connection that the caller supplies, and it must hold a separate writer lock on a supplied connection.
+- An implementation must offer an engine that writes through its database's writer, and with `writerWorker` on, that engine's commits must execute on the writer worker.
+
+### Grouped Commits
+
+- The primary must commit concurrent writes in groups.
+- A write must join the open group only when it sets no `executionTimeoutMs`, holds at least one statement, and holds only statements that [Group Commit](02-core.md#group-commit) groups.
+- `execute`, `executeBatch`, `executeTransaction`, and a forwarded write must be able to join a group.
+- Every other write, including a `transaction` callback, must commit alone and close the open group.
+- A group holds at most 1000 statements (recommended), and a write that would pass that limit must start the next group whatever its size.
+- The primary must give each write in a group a separate `txId` and change-log sequences.
+- The primary must return each write's result only after the group commits, and then wait for that write's write concern against that write's sequence.
+- When a write fails with `QUERY_ERROR`, `FORBIDDEN_SQL`, `REPLICATION_ERROR`, or `DATABASE_SIZE_LIMIT`, the primary must roll the group back, fail that write, and commit each other write in a separate transaction.
+- When a write fails with any other error, the primary must fail every write of the group with that error.
+- When the commit fails and the rollback succeeds, the primary must commit each write in a separate transaction.
+- When the commit fails and the rollback fails, the primary must fail every write of the group and retry none of them.
+- While `PRAGMA defer_foreign_keys` is on or a table declares a `DEFERRABLE` constraint, the primary must commit each write in a separate transaction.
+
 ### Sender Loop
 
-Every `batchIntervalMs`, for each peer the topology replicates to (in coordinator mode, every peer while the node holds authority), the sender expires in-flight batches older than `ackTimeoutMs`, then reads batches from the peer's `lastSentSeq` and sends them until `pendingBatches` reaches `maxPendingBatches` or the log holds no further change for the peer, so that a peer that falls behind receives changes faster than new writes arrive. An expired batch rewinds `lastSentSeq` to retransmit from the lost batch.
+The sender must start a pass when a commit raises the local sequence, when an acknowledgement frees a slot of a connected peer that is behind, and every `batchIntervalMs`. Passes must not overlap, and a signal during a pass must start one more pass after it ends. In each pass, for each peer the topology replicates to (in coordinator mode, every peer while the node holds authority), the sender expires in-flight batches older than `ackTimeoutMs`, then reads batches from the peer's `lastSentSeq` and sends them until `pendingBatches` reaches `maxPendingBatches` or the log holds no further change for the peer, so that a peer that falls behind receives changes faster than new writes arrive. An expired batch rewinds `lastSentSeq` to retransmit from the lost batch.
 
 ### Batch Reception
 
 A receiver accepts a batch only while it is `ready` or `catching-up`, and it processes the batches from one sender one at a time, in the order in which they arrive. The receiver checks that `sourceNodeId` matches the sending peer, that the peer is known, that static-mode topology allows the sender, that the coordinator term is current, that `changes` does not exceed `maxBatchChanges`, and that the wall-clock milliseconds of `hlcRange.max` are no more than `maxClockDriftMs` ahead of the local physical clock. A batch whose `hlcRange.max` is earlier than the local physical clock passes the clock check whatever its age. In coordinator mode a replica that has not reconciled its history with the history of the batch's term discards the batch without applying or acknowledging it and starts that reconciliation, while a repairing node that is copying processes the batch, and a faulted node or a repairing node that has not finished its full copy discards it (see [History Reconciliation](09-failover.md#history-reconciliation)). When `afterSeq` exceeds the highest sequence that the receiver has applied from the sender, the receiver discards the batch without applying it and sends that applied sequence as a `ReplicationAck` with an empty `batchId`. Otherwise the receiver applies the batch, prunes tables dropped by replicated DDL, records the applied sequence, and returns a `ReplicationAck`.
+
+- A receiver without a custom conflict resolver may apply a batch in one SQLite transaction when the batch holds more than one whole transaction and no schema change or migration.
+- The receiver must apply each transaction separately when a table declares a foreign key.
+- When that shared apply fails, the receiver must roll it back and apply each transaction separately.
+- Each transaction must keep a separate `txId` in a shared apply.
 
 ### Write Concern
 
@@ -303,7 +347,7 @@ After a local commit the engine can wait for acknowledgements.
 - `majority`: in static mode the engine waits for `floor(connectedPeers / 2) + 1` peers; in coordinator mode the engine waits until every node in the in-sync set holds the write, counting its local commit, and acknowledges the write only while the voters that the coordinator records in the set, counting the primary, are a majority of the voters (see [In-Sync Set and Promotion](09-failover.md#in-sync-set-and-promotion)).
 - `all`: static mode waits for all connected peers; coordinator mode waits for all configured voting nodes that are not drained.
 
-A concern not met within the timeout (default 5,000 ms) fails with `WRITE_CONCERN_ERROR`. When a write states no concern, static mode returns after the local commit and coordinator mode uses `majority`. A coordinator-mode `majority` write remains durable across automatic failover when only the failed primary is lost and an eligible in-sync replica remains; `local` is an explicit opt-in and is not failover-safe.
+A concern not met within the timeout (default 5,000 ms) fails with `WRITE_CONCERN_ERROR`. A `majority` or `all` write whose transaction changed a row of a table without change-capture triggers, directly or through a trigger or a foreign-key action, must fail with `WRITE_CONCERN_ERROR` once it commits, without waiting for acknowledgements. When a write states no concern, static mode returns after the local commit and coordinator mode uses `majority`. A coordinator-mode `majority` write remains durable across automatic failover when only the failed primary is lost and an eligible in-sync replica remains; `local` is an explicit opt-in and is not failover-safe.
 
 ### Read Concern
 
@@ -319,7 +363,7 @@ A read concern that cannot be met fails rather than returning a weaker result.
 
 ## Write Forwarding
 
-When `writeForwarding` is enabled on a replica, `execute` and `executeBatch` forward to the primary instead of being rejected; `transaction` is never forwarded and fails with `TOPOLOGY_ERROR` on a non-writable node. The forwarder targets the connected primary (in coordinator mode, the current primary for the group) and sends the statements under the current `groupId` and `primaryTerm`; a receiver that no longer holds the term rejects with `STALE_PRIMARY`. With no primary reachable, forwarding fails with `TOPOLOGY_ERROR`. The forwarder sends the caller's write concern with the statements, and the primary waits for that concern, or for the default that the primary sets when the caller states none, before it replies (see [Write Concern](#write-concern)).
+When `writeForwarding` is enabled on a replica, `execute`, `executeBatch`, and an `executeTransaction` call that holds at least one statement forward to the primary instead of being rejected; `transaction` is never forwarded and fails with `TOPOLOGY_ERROR` on a non-writable node. The forwarder targets the connected primary (in coordinator mode, the current primary for the group) and sends the statements under the current `groupId` and `primaryTerm`; a receiver that no longer holds the term rejects with `STALE_PRIMARY`. With no primary reachable, forwarding fails with `TOPOLOGY_ERROR`. A replica must fail a write that sets a valid `executionTimeoutMs` with `EXECUTION_TIMEOUT_UNSUPPORTED` before it forwards the write. The forwarder sends the caller's write concern with the statements, and the primary waits for that concern, or for the default that the primary sets when the caller states none, before it replies (see [Write Concern](#write-concern)).
 
 ```text
 ForwardedTransaction       { statements: List<{ sql, params? }>, requestId, groupId?, primaryTerm?, writeConcern? }
@@ -375,10 +419,12 @@ SyncAck      { requestId, joinerNodeId, table, batchIndex, success, error?, grou
 ### Flow
 
 1. The joiner sends a `SyncRequest`, listing any tables a resumed sync already finished, and always setting `supportsStreamVerification`.
-2. The source holds a read snapshot, records `snapshotSeq` as its current sequence, sends the schema as a first batch, which holds the tables in foreign-key order and then the indexes, the views, and the triggers, each kind in the order in which SQLite stores it, then streams each table's rows in `SyncBatch` messages ordered by `batchIndex` from 0. The schema batch carries `totalTables`, the full count the joiner will receive; a source that predates the field omits it and the joiner reports a total of 0. From feature level 4, the source must send a joiner whose live session registers level 4 or higher, and no other joiner, a table `__migrations__` between the schema batch and the first table. The source must read that table from the same snapshot, with the `version`, `name`, and `checksum` of each `_sirannon_migrations` row in ascending `version` order, and send it with a manifest.
+2. The source holds a read snapshot, records `snapshotSeq` as its current sequence, sends the schema as a first batch, which holds the tables in foreign-key order and then the indexes, the views, and the triggers, each kind in the order in which SQLite stores it, then streams each table's rows in `SyncBatch` messages ordered by `batchIndex` from 0. The schema batch carries `totalTables`, the full count the joiner will receive; a source that predates the field omits it and the joiner reports a total of 0. From feature level 4, the source must send a joiner whose live session registers level 4 or higher, and no other joiner, a table `__migrations__` between the schema batch and the first table. The source must read that table from the same snapshot, with the `version`, `name`, and `checksum` of each `_sirannon_migrations` row in ascending `version` order, and send it with a manifest. From feature level 5, the source must send a joiner whose live session registers level 5 or higher, and no other joiner, a table `__expiry_rules__` after `__migrations__`, holding every `_sirannon_expiry_rules` row from the same snapshot, with a manifest. In static mode, the source must send that table between the schema batch and the first table whenever the snapshot holds an `_sirannon_expiry_rules` row.
 3. When the schema batch can hold views and triggers, the joiner must first drop every view and trigger that it holds, and must create the triggers only after it verifies every manifest and installs change capture, so that no trigger runs while it loads rows. The joiner acknowledges each batch; an out-of-order `batchIndex` is rejected. On the first batch of a table it clears the target table, then inserts each batch's rows after re-verifying the batch checksum.
 4. The source sends `SyncComplete` with a per-table manifest.
-5. The joiner verifies each manifest, stores a received `__migrations__` table as its `_sirannon_migrations` rows with its highest `version` in `PRAGMA user_version` in the transaction that completes the copy, transitions to `catching-up`, and applies changes accumulated since `snapshotSeq`. When its lag falls below `maxSyncLagBeforeReady` (or the catch-up deadline passes), it becomes `ready`.
+5. The joiner verifies each manifest, stores a received `__migrations__` table as its `_sirannon_migrations` rows with its highest `version` in `PRAGMA user_version` in the transaction that completes the copy, transitions to `catching-up`, and applies changes accumulated since `snapshotSeq`. When its lag falls below `maxSyncLagBeforeReady` (or the catch-up deadline passes), it becomes `ready`. The joiner must store a received `__expiry_rules__` table as its `_sirannon_expiry_rules` rows in the transaction that completes the copy. A joiner whose registry has no `rowExpiry` must fail the sync with `ROW_EXPIRY_NOT_LOADED` when that table holds a row.
+
+For a table without a primary key, the source must send each row with the key that [Conflict Resolution](#conflict-resolution) defines, in that key's order. `pkHash` covers those key values.
 
 The source's `maxSyncDurationMs` deadline restarts on every acknowledged batch, so the permitted duration scales with the data; the source aborts when no batch is acknowledged within it. A term change before completion restarts the sync. A `SyncRequest` that carries `historyTail` reconciles a replica's history and receives no copy (see [History Reconciliation](09-failover.md#history-reconciliation)).
 
@@ -397,6 +443,18 @@ From feature level 4, a primary must record a migration's schema changes, its ro
 - A replica must apply an `up` change by inserting an absent version into `_sirannon_migrations`, or by setting the non-null `checksum` on a stored row with the same `name` and a null checksum, and must fail any other `up` change with `BATCH_VALIDATION_ERROR`.
 - A replica must apply a `down` change by deleting the version.
 - A replica must store its highest applied version in `PRAGMA user_version` in the same transaction, and must run no migration body.
+
+---
+
+## Replicated Expiry Rules
+
+From feature level 5, a primary must record one `expiry` change in the transaction of each migration or rollback step that stores or deletes an expiry rule (see [Row Expiry](02-core.md#row-expiry)).
+
+- An `expiry` change must have `table` `__expiry_rule__` and `newData` holding the rule's `table`, plus its `column` and `unit` when the step stores the rule.
+- A replica must store or delete the rule in the transaction that applies the batch.
+- A replica whose registry has no `rowExpiry` must refuse with `ROW_EXPIRY_NOT_LOADED` a batch that holds an `expiry` change.
+- In coordinator mode, a primary must refuse with `REPLICATION_ERROR` a migration or rollback that holds a Sirannon pragma while the group's feature level is below 5.
+- In static mode, an operator must upgrade every replica before the primary (see [DDL Safety](#ddl-safety)).
 
 ---
 

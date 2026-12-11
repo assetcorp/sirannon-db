@@ -4,6 +4,7 @@ import type { ExecutionDeadline } from './execution-deadline.js'
 import type { QueryFailureMeasure, QueryOutcomeMeasure } from './metrics/collector.js'
 import { batchWriteOutcome, failedStatementOutcome, readOutcome, writeOutcome } from './metrics/outcomes.js'
 import { execute, executeBatch, queryMetered, withoutRowCounts } from './query-executor.js'
+import { followExpiryRules } from './row-expiry/expiry-rules.js'
 import type { ExecuteResult, Params } from './types.js'
 import { runWriterTransaction, type WriterTransactionRunner } from './writer-transaction.js'
 
@@ -77,10 +78,11 @@ export class Transaction {
   async execute(sql: string, params?: Params): Promise<ExecuteResult> {
     this.assertOpen()
     const deadline = this.deadline
-    const write =
+    const statement =
       deadline === null || deadline.remainingMs() === undefined
         ? () => execute(this.conn, sql, params)
         : () => deadline.run(timeLimitMs => execute(this.conn, sql, params, false, timeLimitMs))
+    const write = () => followExpiryRules(this.conn, sql, statement)
     const result = this.meter
       ? await this.meter.track(sql, write, writeOutcome, failedStatementOutcome, params)
       : await write()
@@ -96,13 +98,31 @@ export class Transaction {
    * @returns One result per parameter set, in order.
    * @throws A `SirannonError` with code `TRANSACTION_CLOSED` once the transaction has ended.
    */
-  async executeBatch(sql: string, paramsBatch: Params[]): Promise<ExecuteResult[]> {
+  executeBatch(sql: string, paramsBatch: Params[]): Promise<ExecuteResult[]> {
+    return this.executeCheckedBatch(sql, paramsBatch)
+  }
+
+  /**
+   * Executes a batch and lets the replicated transaction check which rows each execution changed.
+   *
+   * @param sql - The statement to execute.
+   * @param paramsBatch - The parameters for each execution, in order.
+   * @param check - The callback that executes one statement and checks its effects.
+   * @returns One result for each set of parameters.
+   * @internal
+   */
+  protected async executeCheckedBatch(
+    sql: string,
+    paramsBatch: Params[],
+    check?: <T>(apply: () => Promise<T>) => Promise<T>,
+  ): Promise<ExecuteResult[]> {
     this.assertOpen()
     const deadline = this.deadline
-    const write =
+    const statements =
       deadline === null || deadline.remainingMs() === undefined
-        ? () => executeBatch(this.conn, sql, paramsBatch)
-        : () => deadline.run(timeLimitMs => executeBatch(this.conn, sql, paramsBatch, timeLimitMs))
+        ? () => executeBatch(this.conn, sql, paramsBatch, undefined, check)
+        : () => deadline.run(timeLimitMs => executeBatch(this.conn, sql, paramsBatch, timeLimitMs, check))
+    const write = () => followExpiryRules(this.conn, sql, statements)
     const results = this.meter
       ? await this.meter.track(sql, write, batchWriteOutcome, failedStatementOutcome)
       : await write()

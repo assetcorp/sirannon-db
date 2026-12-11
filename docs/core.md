@@ -1,6 +1,6 @@
 # Core engine
 
-The core entry point, `@delali/sirannon-db`, holds the database registry, the connection pools, and every operation on a local SQLite file. The [package README](../packages/ts/README.md) covers installation, the first query, and change data capture, while this guide covers the rest.
+The core entry point, `@delali/sirannon-db`, contains the database registry, the connection pools, and every operation on a local SQLite file. The [package README](../packages/ts/README.md) has installation, the first query, and change data capture, while this guide has the rest.
 
 ## Bulk load
 
@@ -21,30 +21,30 @@ const summary = await db.loadAll('INSERT INTO events (id, payload) VALUES (?, ?)
 
 ## Checkpoint
 
-`checkpoint()` asks SQLite to copy the write-ahead log into the database file and empty the log:
+`checkpoint()` copies the write-ahead log into the database file and empties the log:
 
 ```ts
 const result = await db.checkpoint()
 if (!result.emptied) console.warn('The checkpoint is busy; try again after other database activity ends.')
 ```
 
-Sirannon runs the checkpoint on the writer under the writer lock, so it waits for the writes in progress. A reader that holds an open transaction can prevent SQLite from emptying the log, in which case `checkpoint()` reports `busy: true`. Without backups, each try reports busy without waiting for the reader. Call it again once the reader finishes. When another connection holds the checkpoint lock, SQLite reports no counts, so both counts are zero and `busy` is true.
+Sirannon performs the checkpoint on the writer under the writer lock, so it waits for the writes in progress. A reader that has an open transaction can prevent SQLite from emptying the log, in which case `checkpoint()` reports `busy: true`. Without backups, each try reports busy without waiting for the reader. Call it again once the reader finishes. When another connection holds the checkpoint lock, SQLite reports no counts, so both counts are zero and `busy` is true.
 
 Use `backup()` to make a consistent copy while writes continue, because a successful checkpoint allows later writes to begin a new log before a separate file copy finishes.
 
 On a database opened with the `backups` option, `checkpoint()` takes a turn of the backup cycle, because the cycle has to capture the log before any checkpoint. It fails with `BACKUP_ERROR` when the cycle skips that turn, as it does while the replication group is out of reach.
 
-`query` and `execute` refuse `PRAGMA wal_checkpoint` with `FORBIDDEN_SQL`. A checkpoint on a reader connection can return a backup copy to its first page, and on a database with backups, a checkpoint outside the cycle can discard log frames that no backup holds yet.
+`query` and `execute` refuse `PRAGMA wal_checkpoint` with `FORBIDDEN_SQL`. A checkpoint on a reader connection can return a backup copy to its first page, and on a database with backups, a checkpoint outside the cycle can discard log frames that no backup contains yet.
 
 ## Compaction
 
-`compact()` shrinks the database file to the pages that hold data, while your application goes on reading and writing:
+`compact()` shrinks the database file to the pages that contain data, while your application goes on reading and writing:
 
 ```ts
 const { bytesBefore, bytesAfter } = await db.compact()
 ```
 
-Sirannon copies the database to a new file under its current key, with the same steps that [`changeEncryption`](encryption.md#encrypt-change-the-key-of-or-decrypt-a-database-that-is-open) takes, and then replaces the original file. It holds writes only while it applies the last of the writes that committed during the copy. Because Sirannon writes a second copy of the database before it removes the original, keep enough free disk space for that copy. Each row has the same rowid in the new file as in the original. When you back the database up with a backup cycle, Sirannon begins a new chain with a full copy at the next capture.
+Sirannon copies the database to a new file under its current key, with the same steps that [`changeEncryption`](encryption.md#encrypt-change-the-key-of-or-decrypt-a-database-that-is-open) takes, and then replaces the original file. It pauses writes only while it applies the last of the writes that committed during the copy. Because Sirannon writes a second copy of the database before it removes the original, keep enough free disk space for that copy. Each row has the same rowid in the new file as in the original. When you back the database up with a backup cycle, Sirannon begins a new chain with a full copy at the next capture.
 
 When Sirannon watches a table without a primary key, the change log records each change to that table under the row's SQLite rowid. Because SQLite's `VACUUM` can give those rows new rowids, Sirannon refuses a `VACUUM` without `INTO` with `FORBIDDEN_SQL` while it watches such a table, so call `compact()` in its place.
 
@@ -55,12 +55,12 @@ Sirannon can compact a database file on disk that the better-sqlite3 or Expo dri
 | `COMPACTION_IN_PROGRESS` | Another compaction on the same database has not finished |
 | `ENCRYPTION_CHANGE_IN_PROGRESS` | A key change on the same database has not finished |
 | `COMPACTION_ABORTED` | The schema changes during the copy, or a write arrives that the compaction cannot apply exactly; Sirannon deletes the new file |
-| `READ_ONLY` | You opened the database read-only |
+| `READ_ONLY` | The database is open read-only |
 | `REPLICATION_ACTIVE` | A replication engine writes to the database; the [replication guide](replication.md#compact-a-node) shows how to compact a node |
 
 ## Column details and capped reads
 
-`queryWithColumns` returns the details of every result column, together with each row as an array of values in column order. A row from `query` is an object keyed by column name, which loses a value or its place in two cases: when a join selects both `a.id` and `b.id`, the second value replaces the first, and JavaScript moves a column named `"1"` ahead of the others. Because an array keeps one slot for each column, `queryWithColumns` returns every value in the order that the statement selects it. Sirannon runs the read on the same connections as `query`, with the same hooks, metrics, row counts, read concern, and integer handling, and it refuses every statement that `query` refuses:
+`queryWithColumns` returns the details of every result column, together with each row as an array of values in column order. A row from `query` is an object keyed by column name, which loses a value or its place in two cases: when a join selects both `a.id` and `b.id`, the second value replaces the first, and JavaScript moves a column named `"1"` ahead of the others. Because an array has one slot for each column, `queryWithColumns` returns every value in the order that the statement selects it. Sirannon performs the read on the same connections as `query`, with the same hooks, metrics, row counts, read concern, and integer handling, and it refuses every statement that `query` refuses:
 
 ```ts
 const { columns, rows, truncated } = await db.queryWithColumns(
@@ -79,15 +79,15 @@ Each entry of `columns` has five fields: `name`, `declaredType`, `table`, `colum
 | Bun | `name` and `declaredType` |
 | wa-sqlite and Expo | `name` |
 
-Set `maxRows` and `maxBytes` to a whole number from 0 to 2^53-1, because Sirannon refuses any other value with `INVALID_READ_LIMIT` before SQLite reads a row. When you set a limit, Sirannon steps through the result one row at a time and stops at whichever limit the rows reach first, so a recursive query that has no end returns as well. Sirannon then sets `truncated` to `rows` or `bytes`, and it sets `truncated` to `null` when the answer holds every row. To tell a stopped read apart from a complete one, Sirannon reads one row past `maxRows`.
+Set `maxRows` and `maxBytes` to a whole number from 0 to 2^53-1, because Sirannon refuses any other value with `INVALID_READ_LIMIT` before SQLite reads a row. When you set a limit, Sirannon steps through the result one row at a time and stops at whichever limit the rows reach first, so a recursive query that has no end returns as well. Sirannon then sets `truncated` to `rows` or `bytes`, and it sets `truncated` to `null` when the result contains every row. To tell a stopped read apart from a complete one, Sirannon reads one row past `maxRows`.
 
-Sirannon counts 8 bytes towards `maxBytes` for every value, so a result of many NULL or empty values reaches the limit too. On top of those 8 bytes, it adds the length of the UTF-8 encoding of each TEXT value and the length of each BLOB. Sirannon leaves out the first row that would take the total past `maxBytes`, so the answer holds at most `maxBytes` bytes by that count. A read with `maxRows: 0` returns the column details and no rows.
+Sirannon counts 8 bytes towards `maxBytes` for every value, so a result of many NULL or empty values reaches the limit too. On top of those 8 bytes, it adds the length of the UTF-8 encoding of each TEXT value and the length of each BLOB. Sirannon leaves out the first row that takes the total past `maxBytes`, so the result contains at most `maxBytes` bytes by that count. A read with `maxRows: 0` returns the column details and no rows.
 
-Without limits, Sirannon fetches every row in one driver call, as `query` does, while the stepped read keeps in memory only the rows that the answer returns. On better-sqlite3 and Bun, each step of that read can take longer than one row of the single call. On Bun, `queryWithColumns` fails with `COLUMN_DETAILS_UNSUPPORTED` when a read with a limit returns two columns of the same name, because bun:sqlite steps through rows only as objects keyed by column name, where one key holds only one of the two values. Give each column a distinct name with `AS`, or read without limits.
+Without limits, Sirannon fetches every row in one driver call, as `query` does, while a read with a limit keeps in memory only the rows that Sirannon returns. On better-sqlite3 and Bun, each step of that read can take longer than one row of the single call. On Bun, `queryWithColumns` fails with `COLUMN_DETAILS_UNSUPPORTED` when a read with a limit returns two columns of the same name, because bun:sqlite steps through rows only as objects keyed by column name, where one key can store only one of the two values. Give each column a distinct name with `AS`, or read without limits.
 
 ## Execution time limits
 
-Without a limit, a statement keeps its connection until SQLite finishes it, while every caller that needs that connection waits. Set `executionTimeoutMs` on a call to cap how long it can execute. Once the limit passes, SQLite stops the statement that is executing, after which Sirannon rolls back the call's transaction and fails the call with an `ExecutionTimeoutError` whose code is `EXECUTION_TIMEOUT`. Because the call writes nothing, you can retry it. Set the limit to a whole number of milliseconds from 1 to 2147483647, because Sirannon refuses any other value with `INVALID_EXECUTION_TIMEOUT` before it executes a statement.
+Without a limit, SQLite keeps a statement's connection busy until it finishes the statement, while every caller that needs that connection waits. Set `executionTimeoutMs` on a call to cap how long it can execute. Once the limit passes, SQLite stops the statement that is executing, after which Sirannon rolls back the call's transaction and fails the call with an `ExecutionTimeoutError` whose code is `EXECUTION_TIMEOUT`. Because the call writes nothing, you can retry it. Set the limit to a whole number of milliseconds from 1 to 2147483647, because Sirannon refuses any other value with `INVALID_EXECUTION_TIMEOUT` before it executes a statement.
 
 ```ts
 const sirannon = new Sirannon({ driver: betterSqlite3({ executionTimeouts: true }) })
@@ -106,13 +106,13 @@ await db.transaction(
 )
 ```
 
-You can pass the option to `query`, `queryOne`, `queryWithColumns`, `execute`, `executeBatch`, `executeTransaction`, `transaction`, and `bulkLoad`. Sirannon measures the limit from the moment that the call starts to execute on its connection, and in a transaction the one limit covers every statement as well as the time that your callback spends between them. Sirannon checks the time left before each statement and again before `COMMIT`, but it never stops a `COMMIT`, so a call that fails with `EXECUTION_TIMEOUT` commits nothing. After one statement of a transaction times out, Sirannon refuses every later statement of that transaction with `EXECUTION_TIMEOUT` and rolls the transaction back, even when your callback catches the error and returns.
+You can pass the option to `query`, `queryOne`, `queryWithColumns`, `execute`, `executeBatch`, `executeTransaction`, `transaction`, and `bulkLoad`. Sirannon measures the limit from the moment that the call starts to execute on its connection, and in a transaction the one limit applies to every statement as well as to the time that your callback spends between them. Sirannon checks the time left before each statement and again before `COMMIT`, but it never stops a `COMMIT`, so a call that fails with `EXECUTION_TIMEOUT` commits nothing. After one statement of a transaction times out, Sirannon refuses every later statement of that transaction with `EXECUTION_TIMEOUT` and rolls the transaction back, even when your callback catches the error and returns.
 
 Inside a `transaction` callback that has a limit, Sirannon stops a read or a write that you make through `db` at the callback's deadline too. A write through `db` joins the callback's transaction, so when that write times out, Sirannon rolls back the whole transaction, including the writes that the callback made through `tx` before it.
 
-Sirannon commits a write that carries a limit alone, outside group commit, because SQLite rolls back the whole transaction when it stops a write, so a timeout inside a shared commit can undo the writes of other callers. With `writerWorker` on, the worker thread applies the call's limit to each statement that it executes for the call.
+Sirannon commits each write that has a limit in a separate transaction, outside group commit, because SQLite rolls back the whole transaction when it stops a write, so a timeout inside a shared commit can undo the writes of other callers. With `writerWorker` on, the worker thread applies the call's limit to each statement that it executes for the call.
 
-Only the better-sqlite3 driver can stop a statement at a time limit. Install `@delali/sirannon-sqlite`, the package that row counts need, and create the driver with `betterSqlite3({ executionTimeouts: true })`. Before each call that carries a limit, that package's build of better-sqlite3 arms a timer on a watchdog thread that the whole process shares, and it disarms the timer as the call returns, so the watchdog never interrupts a later statement on the same connection. The driver fails `open` with `EXECUTION_TIMEOUT_UNSUPPORTED` when `@delali/sirannon-sqlite` is missing or has no build for your platform. The other drivers report no `executionTimeouts` capability, so Sirannon refuses a call that sets a limit on them with `EXECUTION_TIMEOUT_UNSUPPORTED` before it executes a statement.
+Only the better-sqlite3 driver can stop a statement at a time limit. Install `@delali/sirannon-sqlite`, the package that row counts need, and create the driver with `betterSqlite3({ executionTimeouts: true })`. Before each call that has a limit, that package's build of better-sqlite3 arms a timer on a watchdog thread that the whole process shares, and it disarms the timer as the call returns, so the watchdog never interrupts a later statement on the same connection. The driver fails `open` with `EXECUTION_TIMEOUT_UNSUPPORTED` when `@delali/sirannon-sqlite` is missing or has no build for your platform. The other drivers report no `executionTimeouts` capability, so Sirannon refuses a call that sets a limit on them with `EXECUTION_TIMEOUT_UNSUPPORTED` before it executes a statement.
 
 ## Live queries
 
@@ -127,13 +127,13 @@ const orders = await db.live<{ id: number; total: number }>(
 orders.subscribe(() => render(orders.getState()))
 ```
 
-The [live queries guide](live-queries.md) covers the update kinds, the three cases that trigger a second read, and the statements that a live query can maintain.
+The update kinds, the three cases that trigger a second read, and the statements that a live query can maintain are in the [live queries guide](live-queries.md).
 
 ## Migrations
 
 Sirannon applies each numbered migration file once inside a transaction and records it in `_sirannon_migrations` with a checksum. Versions must be integers from 1 to 2,147,483,647 so that they fit `PRAGMA user_version`, which Sirannon sets to the highest applied version.
 
-Because Sirannon opens and commits the transaction, a pending migration's SQL may not hold `BEGIN`, `COMMIT`, `END`, `ROLLBACK`, `SAVEPOINT`, or `RELEASE`, and it may not create or drop a temporary table, view, index, or trigger, since that object would stay on the writer connection after the migration. Sirannon checks every pending migration before it applies the first one and fails with `FORBIDDEN_SQL` when one breaks either rule, so none of them applies. To rebuild a table, copy its rows into a regular table and drop that table before the migration ends. A migration that is already applied is exempt, so a database whose history holds one opens and migrates as before.
+Because Sirannon opens and commits the transaction, a pending migration's SQL can't contain `BEGIN`, `COMMIT`, `END`, `ROLLBACK`, `SAVEPOINT`, or `RELEASE`, and it can't create or drop a temporary table, view, index, or trigger, since that object remains on the writer connection after the migration. Sirannon checks every pending migration before it applies the first one and fails with `FORBIDDEN_SQL` when one breaks either rule, so none of them applies. To rebuild a table, copy its rows into a regular table and drop that table before the migration ends. A migration that is already applied is exempt, so a database whose history contains one opens and migrates as before.
 
 ```txt
 migrations/
@@ -161,7 +161,7 @@ await db.migrate([
 ])
 ```
 
-Changing a column's type, or placing a new column between others, means copying the table into a new one. SQLite ignores `PRAGMA foreign_keys` inside a transaction, so with foreign keys on, dropping the old table would delete or clear every row that refers to it. Put `PRAGMA foreign_keys = OFF` anywhere among the statements of such a migration, as SQLite's documented procedure for that change does. Sirannon then turns foreign keys off before the migration's transaction, checks every foreign key with `PRAGMA foreign_key_check` before it commits, and turns them back on afterwards. When a row refers to a parent row that the copy lost, the migration rolls back with `MIGRATION_ERROR`, and the error lists the first of those rows:
+Changing a column's type, or placing a new column between others, means copying the table into a new one. SQLite ignores `PRAGMA foreign_keys` inside a transaction, so with foreign keys on, dropping the old table can delete or clear every row that refers to it. Put `PRAGMA foreign_keys = OFF` anywhere among the statements of such a migration, as SQLite's documented procedure for that change does. Sirannon then turns foreign keys off before the migration's transaction, checks every foreign key with `PRAGMA foreign_key_check` before it commits, and turns them back on afterwards. When a row refers to a parent row that the copy lost, the migration rolls back with `MIGRATION_ERROR`, and the error message contains the first of those rows:
 
 ```sql
 PRAGMA foreign_keys = OFF;
@@ -182,7 +182,7 @@ const files = import.meta.glob('./migrations/*.sql', { query: '?raw', import: 'd
 await db.migrate(migrationsFromFiles(files))
 ```
 
-A baseline replaces a long migration history with one file. Write one file that holds the full schema, and mark the highest version that it replaces. Sirannon applies the baseline and every later migration to a fresh database, while a database that already has a history goes on using that history:
+A baseline replaces a long migration history with one file. Write one file that contains the full schema, and mark the highest version that it replaces. Sirannon applies the baseline and every later migration to a fresh database, while a database that already has a history goes on using that history:
 
 ```ts
 const migrations = loadMigrations('./migrations', { baseline: { version: 701, through: 700 } })
@@ -205,6 +205,35 @@ const sirannon = new Sirannon({
 const db = await sirannon.resolve('tenant-42')
 ```
 
+## Row expiry
+
+Sirannon can delete each row of a table once the time in the row's expiry column has passed, which removes old sessions, one-time codes, and cached answers without a scheduled job in your application. Declare the rule in a migration, and give the table an index whose first column is the expiry column and which has no `WHERE` clause:
+
+```sql
+CREATE TABLE sessions (id TEXT PRIMARY KEY, user_id TEXT NOT NULL, expires_at INTEGER);
+CREATE INDEX sessions_expires_at ON sessions (expires_at);
+PRAGMA sirannon_expire_rows = 'sessions(expires_at, seconds)';
+```
+
+The unit is `seconds` or `milliseconds`, and the column contains a Unix time in that unit. Sirannon deletes only the rows whose expiry value is an integer or a real number, so store NULL in a row that you want to keep. `PRAGMA sirannon_keep_rows = 'sessions'` removes the rule, so put that statement in the down SQL of the migration that declares the rule.
+
+Pass `rowExpiry()` from `@delali/sirannon-db/row-expiry` to the registry, so that Sirannon deletes the expired rows in the background. The code that deletes them is only in that entry point, so your bundler leaves it out of any bundle that never imports it:
+
+```ts
+import { Sirannon } from '@delali/sirannon-db'
+import { rowExpiry } from '@delali/sirannon-db/row-expiry'
+
+const sirannon = new Sirannon({ driver, migrations, rowExpiry: rowExpiry() })
+```
+
+Sirannon stores the rule in the database file and starts a sweep when it opens the database. After each sweep, it schedules the next one for the earliest expiry time that remains, at most 60 seconds ahead, so a query that must never return an expired row has to filter on the expiry column as well. On each sweep, Sirannon deletes up to 1,000 rows from one table in a single write transaction before it moves to the next table with a rule, until every one of those tables is free of expired rows.
+
+When you rename the table or its expiry column, Sirannon moves the rule to the new name. When you drop the table, Sirannon deletes its rule as well. Sirannon refuses, with `EXPIRY_RULE_ERROR`, a statement that drops the last index that a rule can use. When the registry has no `rowExpiry`, Sirannon refuses, with `ROW_EXPIRY_NOT_LOADED`, to open a writable database that contains a rule, because only a process with `rowExpiry` deletes expired rows.
+
+SQLite ignores an unrecognised pragma and reports no error, so a misspelt `sirannon_expire_row` can leave a table without its rule. Sirannon therefore refuses a pending migration with `MIGRATION_VALIDATION_ERROR` when one of its pragmas is neither a Sirannon pragma nor one that SQLite's `pragma_list` reports. `query` and `execute` refuse a Sirannon pragma with `FORBIDDEN_SQL`, so you can change a rule only through a migration.
+
+In a replication group, only the primary deletes expired rows, while each replica applies those deletes as replicated changes. Pass `rowExpiry()` on every node, because any replica can become the primary. The feature level that a group needs is in the [replication guide](replication.md#host-many-databases-on-one-node). Leave `rowExpiry` out of a device's registry, so that a device applies both pragmas without storing a rule and receives the server's deletes when it syncs.
+
 ## Backups
 
 `backup()` copies a database to a file while it stays open for reads and writes, because SQLite copies the pages in steps and a write can commit in the gap between two of them:
@@ -213,11 +242,11 @@ const db = await sirannon.resolve('tenant-42')
 await db.backup('./backups/snapshot.db')
 ```
 
-The [backups guide](backups.md) covers the cron schedule, sending a copy to storage that you supply, the chain of changes that follows each full copy, and restoring from a moment that you name.
+The cron schedule, sending a copy to storage that you supply, the chain of changes that follows each full copy, and restoring from a moment that you name are in the [backups guide](backups.md).
 
 ## Hooks and metrics
 
-A before-hook refuses the operation by throwing. Sirannon calls an after-query hook whether the statement succeeds or fails, and when it fails, `ctx.error` holds the error that the caller receives.
+A before-hook refuses the operation by throwing. Sirannon calls an after-query hook whether the statement succeeds or fails, and when it fails, `ctx.error` contains the error that the caller receives.
 
 ```ts
 sirannon.onBeforeQuery(ctx => {
@@ -236,7 +265,7 @@ const withMetrics = new Sirannon({
 })
 ```
 
-The registry has five methods that register a global hook: `onBeforeQuery`, `onAfterQuery`, `onBeforeConnect`, `onDatabaseOpen`, and `onDatabaseClose`. Register `onBeforeSubscribe`, `onBeforeSnapshot`, and `onBeforePush` through the `hooks` constructor option. The server calls the first once for each table that a client subscribes to, the second once for each table that a snapshot reads, and the third once for each table that a pushed device batch writes to. Each of them receives the identity that the `authenticate` hook returns for the request, and throwing from it refuses the request. A substring match on SQL misses a statement that someone rewrites to avoid it, so pair hooks with an allow-list of known statements.
+The registry has five methods that register a global hook: `onBeforeQuery`, `onAfterQuery`, `onBeforeConnect`, `onDatabaseOpen`, and `onDatabaseClose`. Register `onBeforeSubscribe`, `onBeforeSnapshot`, and `onBeforePush` through the `hooks` constructor option. The server calls the first once for each table that a client subscribes to, the second once for each table that a snapshot reads, and the third once for each table that a pushed device batch writes to. Each of them receives the identity that the `authenticate` hook returns for the request, and a hook refuses the request by throwing. A substring match on SQL misses a statement that someone rewrites to avoid it, so pair hooks with an allow-list of known statements.
 
 ### Rows read and rows written
 
@@ -264,7 +293,7 @@ const metered = new Sirannon({
 })
 ```
 
-Sirannon then sets `rowsRead` and `rowsWritten` on every statement that it reports to `onQueryComplete`, including each statement inside a transaction and each statement that fails. For a failed statement, Sirannon reports the rows that SQLite read before the failure, so a tenant pays for a scan that ends in an error. When a write fails with `WRITER_WORKER_TIMEOUT`, SQLite can still finish it, so Sirannon holds that statement's report until the writer worker answers and then reports the rows that SQLite read and wrote, with `error: true`. A tenant therefore pays for a write that it slows past the deadline on purpose. Sirannon leaves both counts out only when the writer worker exits, crashes, or closes before it answers, because Sirannon cannot then tell how much of the statement SQLite executed. Sirannon reports 5,000 rows read for a scan of 5,000 rows that returns five of them, and one row read for a lookup by primary key. Each row that a write inserts, updates, or deletes counts as one row written, and so does each index entry that the write inserts. Both counts include the work of every trigger that the statement fires, including foreign-key actions. Each count is exact up to 2^53 - 1 rows for one statement, which is the largest integer that a JavaScript number holds exactly.
+Sirannon then sets `rowsRead` and `rowsWritten` on every statement that it reports to `onQueryComplete`, including each statement inside a transaction and each statement that fails. For a failed statement, Sirannon reports the rows that SQLite read before the failure, so a tenant pays for a scan that ends in an error. When a write fails with `WRITER_WORKER_TIMEOUT`, SQLite can finish it after the deadline, so Sirannon delays that statement's report until the writer worker answers and then reports the rows that SQLite read and wrote, with `error: true`. A tenant therefore pays for a write that it slows past the deadline on purpose. Sirannon leaves both counts out only when the writer worker exits, crashes, or closes before it answers, because Sirannon cannot then tell how much of the statement SQLite executed. Sirannon reports 5,000 rows read for a scan of 5,000 rows that returns five of them, and one row read for a lookup by primary key. Each row that a write inserts, updates, or deletes counts as one row written, and so does each index entry that the write inserts. Both counts include the work of every trigger that the statement fires, including foreign-key actions. Each count is exact up to 2^53 - 1 rows for one statement, which is the largest integer that a JavaScript number can represent exactly.
 
 Sirannon's build of SQLite leaves the work of the change-capture triggers that Sirannon installs out of both counts. However, SQLite takes a second pass over the changed rows of some statements on any table that has a trigger, so those statements on a watched table read more rows than they read on the same table without change capture. A multi-row `UPDATE` reads each updated row once or twice more, and a `DELETE` that can remove more than one row reads each deleted row once more. A `DELETE` with no `WHERE` clause reads each row twice, while on a table without triggers it reads none, because SQLite then empties the table without visiting its rows. An `INSERT ... SELECT` reads each inserted row once more, because SQLite first copies the selected rows into a temporary table. Rows written stay the same, and so do the rows read by a statement that changes one row through its primary key.
 
@@ -293,6 +322,6 @@ const db = await sirannon.resolve('tenant-42')
 
 An HTTP route returns `400 INVALID_REQUEST` before the resolver runs when the decoded identifier starts with a slash, a backslash, or a drive letter, or when it contains a `.` or `..` path segment. When a request reaches the resolver and the resolver returns `undefined`, the server returns `404 DATABASE_NOT_FOUND`. A client must handle both responses.
 
-`Sirannon.resolve` returns an already-open database before it consults the resolver, so the resolver's path rule applies only to a database that it opens. Register an already-open database under an identifier only when callers may reach that file. The identifier rules block path traversal through the identifier, while the filesystem can follow a symbolic link under `basePath`. Give write access to the tenant directory only to the application account. Keep every tenant database as a regular file under `basePath`.
+`Sirannon.resolve` returns an already-open database before it consults the resolver, so the resolver's path rule applies only to a database that it opens. Register an already-open database under an identifier only when callers may reach that file. Sirannon blocks path traversal through the identifier, but the filesystem can follow a symbolic link under `basePath`. Give write access to the tenant directory only to the application account. Keep every tenant database as a regular file under `basePath`.
 
 The option tables for every constructor above are in the [configuration reference](configuration.md).

@@ -16,7 +16,7 @@ Install the core package, a driver, and the three packages that the gRPC transpo
 pnpm add -E @delali/sirannon-db better-sqlite3 @grpc/grpc-js @bufbuild/protobuf grpc-health-check
 ```
 
-When the process cannot load one of those three packages, `engine.start()` fails with code `TRANSPORT_DEPENDENCY_MISSING` and a message that names the package.
+When the process cannot load one of those three packages, `engine.start()` fails with code `TRANSPORT_DEPENDENCY_MISSING` and a message that contains the name of the package.
 
 ## Create the certificates
 
@@ -127,7 +127,7 @@ With `writeForwarding: true`, when you send a write to the replica's `engine.exe
 
 With `initialSync` on, which is the default, a new node copies the whole database before it serves reads. The source streams the schema and the table data in checksummed batches, and then it sends a manifest. The joining node passes through the phases `pending`, `syncing`, `catching-up`, and `ready`, and `engine.status().syncState.phase` gives the current one. For a database that is too large to copy over the network, copy the file yourself, and then start the replica with `initialSync: false` and with `resumeFromSeq` set to the sequence that your copy reached.
 
-Start `primary.ts` before `replica.ts`. When the primary stops, the replica keeps a reconnection timer pending, so the replica's process stays up while the primary is down. The replica's transport dials the primary again after 250 ms and doubles the wait after each failed attempt, up to 5,000 ms.
+Start `primary.ts` before `replica.ts`. When the primary stops, the replica keeps a reconnection timer pending, so the replica's process stays up while the primary is down. The replica's transport dials the primary again after 250 ms and doubles the wait after each failed try, up to 5,000 ms.
 
 ## Replicate an encrypted database
 
@@ -173,9 +173,9 @@ async function startReplication(key: KeyLoader) {
 let node = await startReplication(loadKey)
 ```
 
-The key file in this example holds the 32 raw key bytes, and a secret store that returns those bytes works in the same way.
+The key file in this example contains the 32 raw key bytes, and a secret store that returns those bytes works in the same way.
 
-A key change replaces the database file, which would leave the engine's writer connection on the old file. While an engine runs on a database, `db.changeEncryption` and a restore of that database therefore fail with `REPLICATION_ACTIVE` before they touch any file. To change the key of a node, stop its engine and close its writer connection, run the change, and then start replication again under the new key:
+A key change replaces the database file, which can leave the engine's writer connection on the old file. While an engine is active on a database, `db.changeEncryption` and a restore of that database therefore fail with `REPLICATION_ACTIVE` before they touch any file. To change the key of a node, stop its engine and close its writer connection, make the change, and then start replication again under the new key:
 
 ```ts
 await node.engine.stop()
@@ -190,7 +190,7 @@ Change one node at a time, so that the rest of the group keeps serving while tha
 
 ## Compact a node
 
-[`compact()`](core.md#compaction) replaces the database file as a key change does, so it fails with `REPLICATION_ACTIVE` while an engine runs. In the same way, an engine that starts during a compaction fails with `COMPACTION_IN_PROGRESS`. Compact one node at a time, so that the rest of the group goes on serving, with the `startReplication` function from the section above:
+[`compact()`](core.md#compaction) replaces the database file as a key change does, so it fails with `REPLICATION_ACTIVE` while an engine is active. In the same way, an engine that starts during a compaction fails with `COMPACTION_IN_PROGRESS`. Compact one node at a time, so that the rest of the group goes on serving, with the `startReplication` function from the section above:
 
 ```ts
 await node.engine.stop()
@@ -299,47 +299,47 @@ await engine.start()
 
 Your etcd cluster has a separate certificate authority, so ask whoever operates that cluster for the three files under `credentials`.
 
-Give every coordinator-mode node a `nodeId` that stays the same across restarts. Put at least three voting data-bearing nodes in the group for automatic write failover, because when one node of a two-node group fails, the remaining node holds no majority and cannot take over writes. In production, connect to etcd over HTTPS with an authenticated identity, and keep the in-memory coordinator and `allowInsecure: true` for tests.
+Give every coordinator-mode node a `nodeId` that stays the same across restarts. Put at least three voting data-bearing nodes in the group for automatic write failover, because when one node of a two-node group fails, the remaining node is short of a majority and cannot take over writes. In production, connect to etcd over HTTPS with an authenticated identity, and keep the in-memory coordinator and `allowInsecure: true` for tests.
 
 Each node publishes two addresses in its coordinator session: `endpoint`, which clients use, and `replicationEndpoint`, which the other members of the group dial. The engine takes every member's address from that member's live session, so it refuses `transportConfig.endpoints` in coordinator mode with `TOPOLOGY_ERROR`, and `toClusterStatusInfo` refuses its `endpoints` option in the same way. A node that moves to another machine keeps its `nodeId` and publishes its new addresses when it starts.
 
 ### Moving a copy to an empty disk
 
-To move one copy of a group, mark its node as draining with `updateNodeMaintenance` and wait until the coordinator names another node as primary and lists this node outside the in-sync set. Then stop the node and start it on the new disk under the same `nodeId`. Because its file holds no completed sync, the node marks itself repairing before it registers its session, and it copies the data from the primary. Once the copy finishes and you clear the drain, the node asks to rejoin the in-sync set, and the coordinator admits it only when the node has applied every write up to the group's durability point.
+To move one copy of a group, mark its node as draining with `updateNodeMaintenance` and wait until the coordinator records another node as primary and lists this node outside the in-sync set. Then stop the node and start it on the new disk under the same `nodeId`. Because its file contains no record of a completed sync, the node marks itself repairing before it registers its session, and it copies the data from the primary. Once the copy finishes and you clear the drain, the node asks to rejoin the in-sync set, and the coordinator admits it only when the node has applied every write up to the group's durability point.
 
 Every restart repeats that proof, because a restarted replica leaves the in-sync set and the primary counts only the acknowledgements that arrive over the replica's current connection. A primary that restarts keeps its duty only when its file records the start of the current term and reaches the durability point. Otherwise it marks itself repairing, and the controller promotes an in-sync replica.
 
 ### Starting a group from a backup
 
-A file that you restore from another group's backups holds that group's change log and replication terms. If you start a new group on that file, Sirannon can reconcile the new group's nodes against the old group's history after a failover. Restore the file with `asNewDatabase: true`, as the [backups guide](backups.md#restoring-as-a-new-database) describes, before you start the new group's first primary on it. The first primary then records the new group's current term with an empty change log, and each replica takes a full copy from it.
+A file that you restore from another group's backups contains that group's change log and replication terms. If you start a new group on that file, Sirannon can reconcile the new group's nodes against the old group's history after a failover. Restore the file with `asNewDatabase: true`, as in the [backups guide](backups.md#restoring-as-a-new-database), before you start the new group's first primary on it. The first primary then records the new group's current term with an empty change log, and each replica takes a full copy from it.
 
 ### Adding and removing voters
 
 `addVoter` and `removeVoter` on the coordinator change the group's voters only while those voters match the list that you pass as `expectedVoterNodeIds`, and they return `changed: false` when another change commits first. `addVoter` records the node as a pending voter and marks it repairing, so the node counts towards no majority until it finishes a full copy and the coordinator admits it to the voters and the in-sync set in one write.
 
-While a node is pending, the coordinator accepts only the removal of that node. The coordinator refuses to remove the current primary, and it refuses to remove a voter when that would leave fewer in-sync voters than a majority of the voters that remain. A pending voter counts in neither number, so you can always remove one, even from a group that has lost its majority. A removed node refuses reads and writes with `TOPOLOGY_ERROR`, and the primary stops sending it changes. When a voter change commits while a write waits for its majority, the primary acknowledges the write only once a majority of the new voters holds it.
+While a node is pending, the coordinator accepts only the removal of that node. The coordinator refuses to remove the current primary, and it refuses to remove a voter when that would leave fewer in-sync voters than a majority of the voters that remain. A pending voter counts in neither number, so you can always remove one, even from a group that has lost its majority. A removed node refuses reads and writes with `TOPOLOGY_ERROR`, and the primary stops sending it changes. When a voter change commits while a write waits for its majority, the primary acknowledges the write only once a majority of the new voters stores it.
 
 ### Restoring etcd from a snapshot
 
 Each node keeps the newest group state that it has read. It orders those states by the etcd revision of the group's record, and it compares revisions only between states from the same etcd cluster, which it recognises by the cluster ID that etcd puts in every reply. A node therefore ignores a reply that etcd sent before a later write, and when it reaches a different etcd cluster, it follows that cluster from its first state without a restart.
 
-Restore etcd from a snapshot with `--bump-revision` and `--mark-compacted`, as the [etcd recovery guide](https://etcd.io/docs/v3.5/op-guide/recovery/) describes:
+Restore etcd from a snapshot with `--bump-revision` and `--mark-compacted`, following the [etcd recovery guide](https://etcd.io/docs/v3.5/op-guide/recovery/):
 
 ```bash
 etcdutl snapshot restore snapshot.db --bump-revision 1000000000 --mark-compacted --data-dir /var/lib/etcd-restored
 ```
 
-The bump keeps every revision of the restored cluster above the revisions that the nodes have already read, and marking those revisions compacted ends every watch that the nodes held, so that each node opens its watches again on the restored cluster. The guide sizes a bump of 1,000,000,000 to cover a snapshot that is a week old on a cluster that takes fewer than 1,500 writes per second.
+The bump keeps every revision of the restored cluster above the revisions that the nodes have already read, and marking those revisions compacted ends every watch that the nodes held, so that each node opens its watches again on the restored cluster. According to the etcd guide, a bump of 1,000,000,000 is enough for a snapshot that is a week old on a cluster that takes fewer than 1,500 writes per second.
 
-When the nodes reach an etcd cluster that holds none of their sessions, such as one that you built anew, each node registers its session again at its next renewal, which comes every third of its session TTL and at least one second apart. Because of that one-second floor, the engine refuses a `sessionTtlMs` of 1,000 or less with a `RangeError`, since such a session lapses between renewals.
+When the nodes reach an etcd cluster that contains none of their sessions, such as one that you built anew, each node registers its session again at its next renewal, which comes every third of its session TTL and at least one second apart. Because of that one-second floor, the engine refuses a `sessionTtlMs` of 1,000 or less with a `RangeError`, since such a session lapses between renewals.
 
 A controller that takes the lease must not promote a replica over a primary whose live session it has not read since taking the lease until one full session lease length, as configured on the controller's node, has passed since it took the lease. That wait gives every node time to register its session again with a coordinator that lost the sessions, such as one restored from a backup or built anew. Once the controller has read the primary's live session, the wait no longer applies to that primary, and the controller can promote a replica on its first check after that session lapses. Every node in a cluster must use the same session lease length, which is `sessionTtlMs`.
 
 ### Upgrading a group from 0.4
 
-Upgrade a group that runs 0.4 one node at a time, and restart each node in place under the same `nodeId`, waiting for it to return to the in-sync set before you move to the next one. Under a steady stream of `majority` writes, a 0.4 primary can keep only itself in the in-sync set, so when it stops the controller can find no replica to promote, and writes fail with `NO_SAFE_PRIMARY` until the primary starts again on the new release with its rows in place. Once every node runs the new release, raise the group's feature level to 2 with `raiseFeatureLevel` on the coordinator, and start no 0.4 node after that.
+Upgrade a group whose nodes are on 0.4 one node at a time, and restart each node in place under the same `nodeId`, waiting for it to return to the in-sync set before you move to the next one. Under a steady stream of `majority` writes, a 0.4 primary can keep only itself in the in-sync set, so when it stops the controller can find no replica to promote, and writes fail with `NO_SAFE_PRIMARY` until the primary starts again on the new release with its rows in place. Once every node is on the new release, raise the group's feature level to 2 with `raiseFeatureLevel` on the coordinator, and start no 0.4 node after that.
 
-[Backups in a replication group](backups.md#backups-in-a-replication-group) describes how each node uses the same coordinator to work out which node takes the group's backups.
+How each node uses the same coordinator to work out which node takes the group's backups is in [Backups in a replication group](backups.md#backups-in-a-replication-group).
 
 ## Host many databases on one node
 
@@ -417,17 +417,17 @@ const server = createServer(sirannon, {
 await server.listen()
 ```
 
-The server answers only a caller that sends the operator token in its `Authorization` header, and `authorizeClusterStatus` lets that caller read `GET /db/{id}/cluster`, which lists the address of every node. `endpoint` is the address that clients use to reach this server, such as a TLS proxy in front of port 9876.
+The server answers only a caller that sends the operator token in its `Authorization` header, and `authorizeClusterStatus` lets that caller read `GET /db/{id}/cluster`, which returns the address of every node. `endpoint` is the address that clients use to reach this server, such as a TLS proxy in front of port 9876.
 
-`node.attach(db, config)` takes `groupId`, `role`, `votingDataBearingNodeIds`, `maxReplicaLagMs`, and the settings of `ReplicationConfig` apart from `nodeId`, `coordinator`, `topology`, `transport`, `transportConfig`, and `maxConcurrentSyncs`, which come from the node. It returns the group's engine, and `node.database(id)` returns the same engine later, so send each write through it, as in `node.database('tenant-lagos')?.execute(sql, params)`. A node creates every new group at feature level 4, at which each node watches every table that the group creates, including the tables of a migration. With `replicated: true`, Sirannon applies the registry's migrations only on the group's primary, once in each primary term, while the replicas receive the result through replication.
+`node.attach(db, config)` takes `groupId`, `role`, `votingDataBearingNodeIds`, `maxReplicaLagMs`, and the settings of `ReplicationConfig` apart from `nodeId`, `coordinator`, `topology`, `transport`, `transportConfig`, and `maxConcurrentSyncs`, which come from the node. It returns the group's engine, and `node.database(id)` returns the same engine later, so send each write through it, as in `node.database('tenant-lagos')?.execute(sql, params)`. A node creates every new group at feature level 5. From level 4, each node watches every table that the group creates, including the tables of a migration, and from level 5, the primary replicates the [expiry rules](core.md#row-expiry) that a migration declares. For a group that an earlier release created at level 4, start every node on 0.4.22 or later, then call `raiseFeatureLevel({ clusterId, groupId, featureLevel: 5 })` on the coordinator, because until then the primary refuses a migration that contains a Sirannon pragma with `REPLICATION_ERROR`. With `replicated: true`, Sirannon applies the registry's migrations only on the group's primary, once in each primary term, while the replicas receive the result through replication.
 
-A new group starts only once one copy requests `role: 'primary'`, which is why only `shop-node-a` requests it. After that, the controller gives each group a preferred voter, which a hash of the group ID selects. While the primary is fit and every voter is eligible, the controller moves primary duty to that voter, so the primaries of the groups spread across the machines. The controller acts only on a group with at least three voters, so a group with fewer voters gets no placement, no failover, and no move off a draining machine. `attach` refuses a read-only database, and a group ID or a database ID that is in use on the node, with `TOPOLOGY_ERROR`. A group's `maxChangeBytes` can be at most the node's, which is 64 MiB by default. The node runs at most `maxConcurrentSyncs` first copies and `maxConcurrentBackups` backup copies at once across all of its groups, and both default to 2.
+A new group starts only once one copy requests `role: 'primary'`, which is why only `shop-node-a` requests it. After that, the controller gives each group a preferred voter, which a hash of the group ID selects. While the primary is fit and every voter is eligible, the controller moves primary duty to that voter, so the primaries of the groups spread across the machines. The controller acts only on a group with at least three voters, so a group with fewer voters gets no placement, no failover, and no move off a draining machine. `attach` refuses a read-only database, and a group ID or a database ID that is in use on the node, with `TOPOLOGY_ERROR`. A group's `maxChangeBytes` can be at most the node's, which is 64 MiB by default. The node performs at most `maxConcurrentSyncs` first copies and `maxConcurrentBackups` backup copies at once across all of its groups, and both default to 2.
 
-With `replicationNode` set, the server takes each database's execution target and cluster status from its group, unless you set `resolveExecutionTarget` or `getClusterStatus`, and it adds `node.status()` to `GET /health/ready`. That status contains the state of the coordinator connection, the state of the controller, and the number of groups in each health state. The readiness status is `unavailable` while the node has no coordinator session or the active controller runs a release without shared sessions, and otherwise it is the least healthy state among the node's groups.
+With `replicationNode` set, the server reads each database's execution target and cluster status from its group, unless you set `resolveExecutionTarget` or `getClusterStatus`, and it adds `node.status()` to `GET /health/ready`. That status contains the state of the coordinator connection, the state of the controller, and the number of groups in each health state. The readiness status is `unavailable` while the node has no coordinator session or the active controller is on a release without shared sessions, and otherwise it is the least healthy state among the node's groups.
 
 To take a machine out of service, call `node.setDraining(true)`, after which the controller moves primary duty off that machine and promotes no voter on it. `setDraining` returns once the coordinator records the drain, before the controller moves any primary, so wait until `node.database(id)?.status().health.canWrite` is `false` for every database on the machine before you stop it. Call `node.setDraining(false)` once the machine is back. `node.detach(groupId)` stops one group, while `node.stop()` stops every group and then releases the session and the listener. To shut a machine down, close the server, call `node.stop()` and `sirannon.shutdown()`, and then call `coordinator.close()`, because `node.stop()` leaves the etcd client open.
 
-To move a group from separate engines onto shared nodes, stop that group's engine on every member and start a `ReplicationNode` for the destination cluster on each of them. Then call `node.moveGroup(sourceClusterId, groupId)` on one node, which moves the group's primary, term, durability point, members, and in-sync set in one coordinator write. `moveGroup` returns `false` and moves nothing when a member has no live session in the destination cluster or has one left in the source cluster, or when the destination holds a group with that ID. Attach the database on every node only after `moveGroup` returns `true`, because an attach with `role: 'primary'` before the move creates a new, empty group in the destination cluster, after which the move fails. The primary proves its restart before it accepts a write in the destination cluster.
+To move a group from separate engines onto shared nodes, stop that group's engine on every member and start a `ReplicationNode` for the destination cluster on each of them. Then call `node.moveGroup(sourceClusterId, groupId)` on one node, which moves the group's primary, term, durability point, members, and in-sync set in one coordinator write. `moveGroup` returns `false` and moves nothing when a member has no live session in the destination cluster or has one left in the source cluster, or when the destination contains a group with that ID. Attach the database on every node only after `moveGroup` returns `true`, because an attach with `role: 'primary'` before the move creates a new, empty group in the destination cluster, after which the move fails. The primary proves its restart before it accepts a write in the destination cluster.
 
 ## Conflict resolution
 
@@ -449,7 +449,7 @@ Write a custom resolver as a class with a `resolve(ctx: ConflictContext): Confli
 | In-Memory | `@delali/sirannon-db/transport/memory` | Use it for tests and for several nodes in one process. |
 | Custom | A module that you write | Write any class that implements the `ReplicationTransport` interface. |
 
-A `ReplicationTransport` moves change batches, acknowledgements, forwarded writes, and first-sync data between nodes. The client's `Transport` interface is a separate contract, which the [client guide](client.md) describes.
+A `ReplicationTransport` moves change batches, acknowledgements, forwarded writes, and first-sync data between nodes. The client's `Transport` interface is a separate contract, which is in the [client guide](client.md).
 
 ## Common questions
 
@@ -461,7 +461,7 @@ No, each node opens a separate local SQLite file. Sirannon moves changes between
 
 Sirannon uses change-log replication, in which it captures each local write and stamps it with a Hybrid Logical Clock timestamp. It then groups those writes into checksummed `ReplicationBatch` messages, which each replica applies by primary key.
 
-A replicated change holds the table, the operation, the primary key, the old row, the new row, the transaction identifier, the node identifier, and the HLC timestamp. A replica applies those row values directly, and it replays SQL only for the schema changes on the allowlist further down this page. A single primary accepts every ordinary write, so Sirannon needs no CRDT.
+A replicated change contains the table, the operation, the primary key, the old row, the new row, the transaction identifier, the node identifier, and the HLC timestamp. A replica applies those row values directly, and it replays SQL only for the schema changes on the allowlist further down this page. A single primary accepts every ordinary write, so Sirannon needs no CRDT.
 
 The WebSocket connection is for applications, which send queries, writes, and CDC subscriptions over it. In production, nodes replicate to each other over `GrpcReplicationTransport`.
 
@@ -469,25 +469,25 @@ The WebSocket connection is for applications, which send queries, writes, and CD
 
 One primary per replication group serialises the ordinary writes before replication. When a receiving node applies a batch that changes a row that already exists, it calls the resolver that you configured. The built-in choices are last-writer-wins by HLC, `PrimaryWins`, and `FieldMerge` with per-column HLCs.
 
-In coordinator mode, a former primary that returns with writes that no other node received undoes those writes and rejoins the group without an operator, as MongoDB's rollback does. The node keeps a copy of each write that it undid, including before it rebuilds itself through a full copy, and `rolledBackChanges(engine)` returns them so that you can review them and apply again the ones that still matter. Once you have reviewed them, `clearRolledBackChanges(engine)` deletes them. Sirannon never acknowledged a `majority` write that a former primary undoes this way, because that write never reached a majority of the voters.
+In coordinator mode, a former primary that returns with writes that no other node received undoes those writes and rejoins the group without an operator, as MongoDB's rollback does. The node keeps a copy of each write that it undid, including before it rebuilds itself through a full copy, and `rolledBackChanges(engine)` returns them so that you can review them and apply again the ones that matter. Once you have reviewed them, `clearRolledBackChanges(engine)` deletes them. Sirannon never acknowledged a `majority` write that a former primary undoes this way, because that write never reached a majority of the voters.
 
 ### What happens under a network partition?
 
-Static primary-replica mode has no automatic failover, so writes fail until an operator or an external system promotes another node and points the clients at it. In coordinator mode, the controller works from the cluster coordinator's primary terms, node leases, and in-sync sets, and it promotes only a replica that the coordinator lists as in sync. When a node cannot confirm with the coordinator that it holds write authority, it rejects every write with an error code.
+Static primary-replica mode has no automatic failover, so writes fail until an operator or an external system promotes another node and points the clients at it. In coordinator mode, the controller works from the cluster coordinator's primary terms, node leases, and in-sync sets, and it promotes only a replica that the coordinator lists as in sync. When a node cannot confirm with the coordinator that it has write authority, it rejects every write with an error code.
 
 ### What does majority write concern mean?
 
-In coordinator mode, Sirannon counts the configured voting data-bearing nodes in the replication group towards `majority`, including the durable commit on the primary. A majority write is still present after an automatic failover that loses only the primary, as long as an eligible in-sync replica remains.
+In coordinator mode, Sirannon counts the configured voting data-bearing nodes in the replication group towards `majority`, including the durable commit on the primary. A majority write remains in the group after an automatic failover that loses only the primary, as long as an eligible in-sync replica remains.
 
 ### Does it replicate schema changes?
 
-Yes. Sirannon replicates `CREATE TABLE`, `DROP TABLE`, `ALTER TABLE` with `ADD COLUMN`, `RENAME TO`, `RENAME COLUMN`, or `DROP COLUMN`, `CREATE INDEX`, `CREATE UNIQUE INDEX`, `DROP INDEX`, `CREATE TRIGGER`, `DROP TRIGGER`, `CREATE VIEW`, and `DROP VIEW`. Before it runs the statement, the primary refuses a string that holds a second statement, `CREATE TABLE ... AS SELECT`, extension loading, and the file and blob functions with `REPLICATION_ERROR`. It refuses a temporary object or a reserved `_sirannon` or `sqlite_` name with `FORBIDDEN_SQL`, so that every replica keeps the same schema as the primary. Change capture follows a renamed table, a renamed column, and a dropped column, so the writes after the change keep replicating.
+Yes. Sirannon replicates `CREATE TABLE`, `DROP TABLE`, `ALTER TABLE` with `ADD COLUMN`, `RENAME TO`, `RENAME COLUMN`, or `DROP COLUMN`, `CREATE INDEX`, `CREATE UNIQUE INDEX`, `DROP INDEX`, `CREATE TRIGGER`, `DROP TRIGGER`, `CREATE VIEW`, and `DROP VIEW`. Before it executes the statement, the primary refuses a string that contains a second statement, `CREATE TABLE ... AS SELECT`, extension loading, and the file and blob functions with `REPLICATION_ERROR`. It refuses a temporary object or a reserved `_sirannon` or `sqlite_` name with `FORBIDDEN_SQL`, so that every replica keeps the same schema as the primary. Change capture follows a renamed table, a renamed column, and a dropped column, so the writes after the change keep replicating.
 
-In a coordinator group, the primary accepts triggers, views, renames, and column drops only once an operator raises the group's feature level to 3, and the coordinator raises it only when every member runs a release that replays them. A static-mode group has no feature level, so upgrade the replicas before the primary: a replica on an older release refuses the batch that carries such a change and applies nothing more from that primary until you upgrade it.
+In a coordinator group, the primary accepts triggers, views, renames, and column drops only once an operator raises the group's feature level to 3, and the coordinator raises it only when every member is on a release that replays them. A static-mode group has no feature level, so upgrade the replicas before the primary: a replica on an older release refuses the batch that contains such a change and applies nothing more from that primary until you upgrade it.
 
 ### Does a trigger run twice when its rows replicate?
 
-No. A trigger runs on the node that takes the write. When every table that a trigger writes to is watched, the rows that it writes reach each replica as changes, so a replica silences the trigger while it applies changes and while it loads a first copy. Sirannon stores such a trigger with an extra `WHEN` condition that reads `_sirannon_trigger_silence`, and every node stores the same statement. When every table that a trigger writes to is unwatched, such as a search index that the trigger keeps in step, its rows never travel, so every node runs the trigger on each change that it applies. The primary refuses a trigger that writes to both kinds with `REPLICATION_ERROR`, and the change tracker refuses, with `CDC_ERROR`, a watch or an unwatch that would leave a trigger writing to both kinds. After a failover, the new primary runs its triggers for every write that it takes.
+No. A trigger fires on the node that takes the write. When every table that a trigger writes to is watched, the rows that it writes reach each replica as changes, so a replica silences the trigger while it applies changes and while it loads a first copy. Sirannon stores such a trigger with an extra `WHEN` condition that reads `_sirannon_trigger_silence`, and every node stores the same statement. When every table that a trigger writes to is unwatched, such as a search index that the trigger keeps in step, the primary never sends its rows, so the trigger fires on every node for each change that the node applies. The primary refuses a trigger that writes to both kinds with `REPLICATION_ERROR`, and the change tracker refuses, with `CDC_ERROR`, a watch or an unwatch that would leave a trigger writing to both kinds. After a failover, the triggers on the new primary fire for every write that it takes.
 
 ### What happens with foreign keys and unique constraints?
 

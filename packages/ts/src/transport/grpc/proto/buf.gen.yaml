@@ -1,0 +1,10 @@
+version: v2
+clean: true
+plugins:
+  - local: protoc-gen-ts_proto
+    out: ../generated
+    opt:
+      - forceLong=bigint
+      - esModuleInterop=true
+      - outputServices=grpc-js
+      - env=node

@@ -921,7 +921,7 @@ BackupSafeToDeleteOptions {
 - With `asNewDatabase`, `restoreBackup` must remove from the rebuilt file every table and trigger whose name starts with `_sirannon`, apart from `_sirannon_meta` and `_sirannon_migrations`, before it renames the file onto the destination.
 - In the same transaction, `restoreBackup` must delete every `_sirannon_meta` entry apart from `encryption_key_id` and `encryption_changed_at`.
 - `restoreBackup` must keep every application table, row, index, view, and trigger, and every row of `_sirannon_migrations`.
-- When its checkpoint leaves frames in the log after that transaction, `restoreBackup` must fail with `BACKUP_ERROR` and leave the destination as it was.
+- When frames remain in the log after the checkpoint that follows that transaction, `restoreBackup` must fail with `BACKUP_ERROR` and leave the destination as it was.
 
 ### Cycle status
 

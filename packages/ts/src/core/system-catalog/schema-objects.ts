@@ -75,7 +75,7 @@ async function selectUserRoutines(
 }
 
 /**
- * Holds one table or trigger of the `main` schema whose name carries Sirannon's prefix.
+ * Holds the type and name of one table or trigger in the `main` schema whose name starts with `_sirannon`.
  *
  * @internal
  */
@@ -85,8 +85,8 @@ export interface SirannonSchemaObject {
 }
 
 /**
- * Returns every table and trigger of the `main` schema whose name carries Sirannon's prefix, triggers first, so that
- * a caller that drops them in order drops each trigger before its table.
+ * Returns every table and trigger of the `main` schema whose name starts with `_sirannon`, with the triggers first,
+ * so that a caller can drop each trigger before its table.
  *
  * @param conn - The connection whose schema to read.
  * @returns The tables and triggers.

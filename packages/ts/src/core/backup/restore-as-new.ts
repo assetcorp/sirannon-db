@@ -14,14 +14,14 @@ const TABLES_KEPT_IN_A_NEW_DATABASE = new Set([META_TABLE, MIGRATIONS_TABLE])
 const META_KEYS_KEPT_IN_A_NEW_DATABASE = [ENCRYPTION_KEY_ID_META_KEY, ENCRYPTION_CHANGED_AT_META_KEY] as const
 
 /**
- * Removes from a rebuilt database every table and trigger that Sirannon created apart from the settings and the
- * applied migrations, and every stored setting apart from the key identifier and the time of the last key change, in
- * one transaction, and then folds the write-ahead log into the file.
+ * Drops every table and trigger whose name starts with `_sirannon` from a rebuilt database, apart from the settings
+ * and migrations tables. In the same transaction, it deletes every setting apart from the key identifier and the time
+ * of the last key change. It then checkpoints the write-ahead log into the file.
  *
  * @param openRebuilt - Opens the rebuilt database under its key.
- * @param buildPath - The rebuilt database, before the restore renames it into place.
- * @returns A promise that settles once the file holds no state of the database that the backups came from.
- * @throws A `SirannonError` with `BACKUP_ERROR` when the checkpoint leaves frames in the log.
+ * @param buildPath - The path of the rebuilt database, before the restore renames it into place.
+ * @returns A promise that settles once SQLite has checkpointed the log into the file.
+ * @throws A `SirannonError` with `BACKUP_ERROR` when frames remain in the log after the checkpoint.
  * @internal
  */
 export async function detachFromSourceHistory(openRebuilt: RebuiltDatabaseOpener, buildPath: string): Promise<void> {
@@ -37,7 +37,7 @@ export async function detachFromSourceHistory(openRebuilt: RebuiltDatabaseOpener
     const checkpoint = await checkpointLog(conn)
     if (!checkpoint.emptied) {
       throw new SirannonError(
-        `The checkpoint after removing the source's replication history left ${checkpoint.framesInLog} frames in the log beside '${buildPath}'`,
+        `${checkpoint.framesInLog} frames remained in the log beside '${buildPath}' after Sirannon removed the replication history of the source database and checkpointed the log`,
         'BACKUP_ERROR',
       )
     }

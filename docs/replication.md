@@ -311,7 +311,7 @@ Every restart repeats that proof, because a restarted replica leaves the in-sync
 
 ### Starting a group from a backup
 
-A file restored from the backups of another group records that group's change log, peers, and replication terms. A new group that starts from such a file can misjudge which writes its nodes hold after a failover, so restore the file with `asNewDatabase: true`, as the [backups guide](backups.md#restoring-as-a-new-database) describes, before you start the new group's first primary on it. The new group then starts at its first term with an empty change log, and its replicas copy the data from that primary.
+A file that you restore from another group's backups holds that group's change log and replication terms. If you start a new group on that file, Sirannon can reconcile the new group's nodes against the old group's history after a failover. Restore the file with `asNewDatabase: true`, as the [backups guide](backups.md#restoring-as-a-new-database) describes, before you start the new group's first primary on it. The first primary then records the new group's current term with an empty change log, and each replica takes a full copy from it.
 
 ### Adding and removing voters
 

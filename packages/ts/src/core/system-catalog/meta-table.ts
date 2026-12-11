@@ -99,7 +99,7 @@ export function upsertMetaValueAndMaxChangeSeqSql(changesTable: string): string 
  * Deletes every value apart from those stored under the keys that you keep.
  *
  * @param conn - The writer connection.
- * @param keptKeys - The keys whose values remain. An empty list deletes every value.
+ * @param keptKeys - The keys whose values remain. With an empty list, the function deletes every value.
  * @returns A promise that settles once SQLite has deleted the rows.
  * @internal
  */

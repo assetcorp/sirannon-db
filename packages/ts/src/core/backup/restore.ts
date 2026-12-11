@@ -103,13 +103,12 @@ function batchesOf(changes: readonly BackupChainChange[], batchSize: number): Ba
  * commits. A database at that path stops the call unless you set
  * `replaceExisting`, because the rename replaces that database entirely.
  *
- * With `asNewDatabase` set, Sirannon removes the change log, the replication
- * and device-sync state, the change-capture triggers, and every stored setting
- * apart from the key identifier and the time of the last key change from the
- * rebuilt file after the last batch, in one transaction, and checkpoints the
- * log before the rename. A new replication group can then start from the file
- * with no history of the group that the backups came from. When that step
- * fails, the call throws and the path keeps its previous contents.
+ * With `asNewDatabase` set, Sirannon drops its change log, its replication and
+ * device-sync state, and its change-capture triggers from the rebuilt file
+ * after the last batch. In the same transaction, it deletes every setting apart
+ * from the key identifier and the time of the last key change. Sirannon then
+ * checkpoints the log before the rename. If any of these steps fails, the
+ * function throws and leaves the path as it was.
  *
  * The restore needs disk space for the finished database, one stored piece,
  * and the log that Sirannon writes for one batch of change pieces, whose size

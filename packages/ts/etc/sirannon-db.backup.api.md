@@ -88,8 +88,12 @@ export type BackupChainRecord = BackupChainBase | BackupChainChange;
 export class BackupCycle {
     // @internal
     constructor(request: BackupCycleRequest);
+    // @internal
+    canReleaseWriter(): Promise<boolean>;
     chains(): Promise<BackupChain[]>;
     forgetChain(): Promise<void>;
+    // @internal
+    logEmpty(): Promise<boolean>;
     runOnce(): Promise<BackupRunReport | undefined>;
     start(): Promise<void>;
     status(): BackupCycleStatus;

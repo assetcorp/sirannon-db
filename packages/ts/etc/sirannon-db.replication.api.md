@@ -202,6 +202,9 @@ export interface CoordinatorPrimary {
 export type CoordinatorWatchDisposer = () => void | Promise<void>;
 
 // @public
+export function executeOnce(engine: ReplicationEngine, request: RetryableWrite, options?: QueryOptions): Promise<ExecuteResult>;
+
+// @public
 export class FailoverError extends ReplicationError {
     constructor(message: string, code?: string, details?: Record<string, unknown>);
 }
@@ -759,6 +762,7 @@ export interface ReplicationNodeOptions extends Pick<CoordinatorModeConfig, 'clu
     maxChangeBytes?: number;
     maxConcurrentBackups?: number;
     maxConcurrentSyncs?: number;
+    maxPendingWrites?: number;
     nodeId: string;
     onError?: (error: Error) => void;
     transport: GrpcReplicationOptions;
@@ -800,6 +804,14 @@ export interface ReplicationTransport {
     sendSyncBatch(peerId: string, batch: SyncBatch): Promise<void>;
     sendSyncComplete(peerId: string, complete: SyncComplete): Promise<void>;
     setPeerEndpoints?(endpoints: ReadonlyMap<string, string>): void;
+}
+
+// @public
+export interface RetryableWrite {
+    params?: Params;
+    requestId: string;
+    scope: string;
+    sql: string;
 }
 
 // @public
@@ -998,6 +1010,9 @@ export interface UpdateNodeMaintenanceInput {
 
 // @public
 export function validateNodeId(id: string): void;
+
+// @public
+export const WRITE_RECEIPTS_SCHEMA = "CREATE TABLE write_receipts (\n  request_key TEXT PRIMARY KEY NOT NULL,\n  fingerprint TEXT NOT NULL,\n  affected INTEGER NOT NULL,\n  row_id TEXT NOT NULL,\n  confirmation INTEGER NOT NULL,\n  created_ms INTEGER NOT NULL\n)";
 
 // @public
 export class WriteConcernError extends ReplicationError {

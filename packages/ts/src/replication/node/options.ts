@@ -48,6 +48,8 @@ export interface ReplicationNodeOptions
    * @public
    */
   maxConcurrentBackups?: number
+  /** Limits outstanding client writes across all groups, including writes awaiting acknowledgement. Defaults to 1024. */
+  maxPendingWrites?: number
   /**
    * Receives errors from the shared coordinator session or controller.
    *

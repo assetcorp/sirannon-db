@@ -34,6 +34,9 @@ From feature level 4, a process that hosts several groups must register one node
 - A node with a new session must prove its position before the primary admits that session.
 - The coordinator must advance the last term in which the in-sync set held a majority only in a write that checks that a majority of the voters hold their recorded leases.
 - A node must prove the restart of each hosted group, and recover it, independently of its other groups.
+- A node must limit outstanding client writes across its groups to `maxPendingWrites`, a positive integer with a default of 1,024.
+- The node must count each transaction once, including forwarded writes and the time it waits for acknowledgement.
+- At the limit, the node must reject the next client write with `WRITE_OVERLOADED` before it executes any statement.
 
 An operator moves a group into a cluster of shared node sessions with one coordinator write.
 

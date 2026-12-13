@@ -12,6 +12,7 @@ import { Sirannon } from '../../core/sirannon.js'
 import { nodeSqlite } from '../../drivers/node/index.js'
 import { createEtcdCoordinator } from '../../replication/coordinator/etcd.js'
 import { ReplicationEngine } from '../../replication/engine.js'
+import { executeOnce, WRITE_RECEIPTS_SCHEMA } from '../../replication/execute-once.js'
 import { ReplicationNode } from '../../replication/node.js'
 import { PrimaryReplicaTopology } from '../../replication/topology/primary-replica.js'
 import { ReplicationChange } from '../../transport/grpc/generated/replication.js'
@@ -142,6 +143,73 @@ describe('databases on a shared replication node', () => {
     await Promise.allSettled(nodes.map((_, index) => stop(index)))
     if (dockerStarted) await cleanupRunResources(dockerPrefix)
     if (directory) await rm(directory, { force: true, recursive: true })
+  })
+  it('recovers a slow replica on a shared connection without another write or a node restart', async () => {
+    const id = 'deliveries-slow'
+    const copies = ids.map(() => new Sirannon({ driver: nodeSqlite({ busyTimeout: 10000 }), writerPoolSize: 1 }))
+    try {
+      for (const [index, registry] of copies.entries()) {
+        const db = await registry.open(id, join(directory, ids[index] + '-' + id + '.sqlite'), { replicated: true })
+        await nodes[index].attach(db, {
+          groupId: id,
+          role: index === 0 ? 'primary' : 'replica',
+          votingDataBearingNodeIds: ids,
+          batchSize: 1,
+          batchIntervalMs: 20,
+          maxPendingBatches: 1,
+          ackTimeoutMs: 150,
+          maxReplicaLagMs: 600,
+        })
+      }
+      await until(() => synced(id) && primary(id) >= 0, 'All three copies must start in sync')
+      const leader = primary(id)
+      const db = copies[leader].get(id)
+      const slow = copies[(leader + 1) % ids.length].get(id)
+      if (!db || !slow) throw new Error('Missing delivery database')
+      const engine = nodes[leader].database(id)
+      if (!engine) throw new Error('Missing delivery group')
+      await db.execute('CREATE TABLE parcels(id INTEGER PRIMARY KEY, weight INTEGER)', undefined, write)
+      await db.execute(WRITE_RECEIPTS_SCHEMA, undefined, write)
+      const request = {
+        scope: 'dispatch',
+        requestId: randomUUID(),
+        sql: 'INSERT INTO parcels(weight) VALUES (?)',
+        params: [35],
+      }
+      const lock = new DatabaseSync(slow.path)
+      try {
+        lock.exec('BEGIN IMMEDIATE')
+        await expect(
+          executeOnce(engine, request, { writeConcern: { level: 'all', timeoutMs: 100 } }),
+        ).rejects.toMatchObject({ code: 'WRITE_CONCERN_ERROR' })
+        expect(rows(leader, id, 'SELECT weight FROM parcels')).toEqual([{ weight: 35 }])
+        await db.execute('INSERT INTO parcels(weight) VALUES (19)', undefined, write)
+        expect(synced(id)).toBe(false)
+        expect(lock.prepare('SELECT id FROM parcels').all()).toEqual([])
+      } finally {
+        lock.close()
+      }
+      await until(() => synced(id), 'Every copy must rejoin after the writer becomes available')
+      for (const index of copies.keys())
+        expect(rows(index, id, 'SELECT weight FROM parcels ORDER BY id')).toEqual([{ weight: 35 }, { weight: 19 }])
+      await nodes[leader].detach(id)
+      const restarted = await nodes[leader].attach(db, { groupId: id, role: 'primary', votingDataBearingNodeIds: ids })
+      await until(() => synced(id) && primary(id) === leader, 'The returning primary must prove its history')
+      await expect(executeOnce(restarted, { ...request, params: [36] })).rejects.toMatchObject({
+        code: 'INVALID_REQUEST',
+      })
+      const all = { writeConcern: { level: 'all', timeoutMs: 10000 } } as const
+      const retries = await Promise.all([executeOnce(restarted, request, all), executeOnce(restarted, request, all)])
+      expect(retries).toEqual(Array(2).fill({ changes: 1, lastInsertRowId: 1 }))
+      for (const index of copies.keys())
+        expect(rows(index, id, 'SELECT id, weight FROM parcels ORDER BY id')).toEqual([
+          { id: 1, weight: 35 },
+          { id: 2, weight: 19 },
+        ])
+    } finally {
+      await Promise.all(nodes.map(node => node.detach(id)))
+      await Promise.all(copies.map(copy => copy.shutdown()))
+    }
   })
   it('catches up every copy when the lease watch arrives before the registration reply', async () => {
     const returning = 2

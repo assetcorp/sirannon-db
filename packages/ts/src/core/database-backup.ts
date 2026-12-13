@@ -109,6 +109,7 @@ export class DatabaseBackupController {
     private readonly sourcePath: string,
     private readonly engine?: BackupEngine,
     private readonly keyId: () => string | undefined = () => undefined,
+    private readonly maintenance?: (needed: () => Promise<boolean>, op: () => Promise<void>) => Promise<void>,
   ) {
     this.copies = new BackupCopyAdmission(runExclusive)
     this.copyWriter = this.copies.writer(acquireWriter)
@@ -148,6 +149,19 @@ export class DatabaseBackupController {
    */
   get copying(): boolean {
     return this.copiesInFlight > 0 || this.copies.copying
+  }
+
+  async canReleaseWriter(): Promise<boolean> {
+    const cycle = this.cycle
+    return !!cycle && this.lastCycleCheckpoint?.emptied === true && (await cycle.canReleaseWriter())
+  }
+
+  async captureOnIdle(): Promise<void> {
+    const cycle = this.cycle
+    if (!cycle || (this.cycleOptions?.intervalMs ?? 1) <= 0) return
+    const status = cycle.status()
+    if (!status.running && (!status.lastError || (status.lastRun?.finishedAt ?? 0) > status.lastError.at))
+      await this.captureChanges()
   }
 
   async backup(destPath: string): Promise<BackupFileReport> {
@@ -211,11 +225,20 @@ export class DatabaseBackupController {
   startCycle(options: BackupCycleOptions): void {
     const engine = this.require()
     this.cycleOptions = options
+    this.lastCycleCheckpoint = undefined
     this.cycle = engine.createCycle({
       ...options,
       databaseId: this.databaseId,
       sourcePath: this.sourcePath,
-      runExclusive: this.runExclusive,
+      runExclusive: op =>
+        this.maintenance
+          ? this.maintenance(async () => {
+              const checkpoint = this.lastCycleCheckpoint
+              if (!checkpoint?.emptied || !(await this.cycle?.logEmpty())) return true
+              this.recordCycleCheckpoint(checkpoint)
+              return false
+            }, op)
+          : this.runExclusive(op),
       acquireWriter: this.acquireWriter,
       fullCopy: copyOptions => this.copyToDestination(copyOptions),
       admitTurn: work => this.admit(work),

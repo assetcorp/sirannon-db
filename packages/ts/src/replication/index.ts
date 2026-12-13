@@ -53,6 +53,7 @@ export {
   UnsafeRecoveryRequiredError,
   WriteConcernError,
 } from './errors.js'
+export { executeOnce, type RetryableWrite, WRITE_RECEIPTS_SCHEMA } from './execute-once.js'
 export { ReplicationLog } from './log.js'
 export { type ReplicationGroupConfig, ReplicationNode, type ReplicationNodeOptions } from './node.js'
 export { generateNodeId, validateNodeId } from './node-id.js'

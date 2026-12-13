@@ -45,6 +45,7 @@ export interface ReplicationNodeOptions extends Pick<CoordinatorModeConfig, 'clu
     maxChangeBytes?: number;
     maxConcurrentBackups?: number;
     maxConcurrentSyncs?: number;
+    maxPendingWrites?: number;
     nodeId: string;
     onError?: (error: Error) => void;
     transport: GrpcReplicationOptions;

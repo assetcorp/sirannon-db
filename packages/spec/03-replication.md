@@ -326,9 +326,25 @@ When a start fails, an implementation must leave the engine stopped, release wha
 - When the commit fails and the rollback fails, the primary must fail every write of the group and retry none of them.
 - While `PRAGMA defer_foreign_keys` is on or a table declares a `DEFERRABLE` constraint, the primary must commit each write in a separate transaction.
 
+### Retryable writes
+
+- An application that uses `executeOnce` must restrict writes to the replicated `write_receipts` table to trusted code and keep each receipt until the last possible retry.
+- The application must supply a stable caller scope and a unique request ID per write, each a non-blank string of at most 1,024 UTF-8 bytes.
+- The coordinator-mode primary must commit one data change and its receipt in the same transaction or roll both back.
+- The primary must identify a receipt by database, caller scope, and request ID.
+- For a matching receipt, the primary must return the original change count and last inserted row ID without repeating the statement.
+- The primary must reject reuse of the key with different SQL or bound values, including their types, with `INVALID_REQUEST`.
+- The primary must confirm each call, including a retry, at `majority` by default or `all` on request.
+- The primary must reject `local` and nested calls with `INVALID_REQUEST`.
+
 ### Sender Loop
 
-The sender must start a pass when a commit raises the local sequence, when an acknowledgement frees a slot of a connected peer that is behind, and every `batchIntervalMs`. Passes must not overlap, and a signal during a pass must start one more pass after it ends. In each pass, for each peer the topology replicates to (in coordinator mode, every peer while the node holds authority), the sender expires in-flight batches older than `ackTimeoutMs`, then reads batches from the peer's `lastSentSeq` and sends them until `pendingBatches` reaches `maxPendingBatches` or the log holds no further change for the peer, so that a peer that falls behind receives changes faster than new writes arrive. An expired batch rewinds `lastSentSeq` to retransmit from the lost batch.
+- The sender must start a pass when a commit raises the local sequence or an acknowledgement frees a slot for a connected peer that is behind.
+- The sender must also start a pass every `batchIntervalMs`, except that a hosted sender may suspend polling while it has nothing to send or confirm.
+- The sender must serialise passes and start another pass after any signal during a pass.
+- For each eligible peer, the sender must retransmit expired batches from the earliest missing sequence before it sends later changes.
+- The sender must send from `lastSentSeq` until it reaches `maxPendingBatches`, exhausts the log, or the transport blocks.
+- A hosted sender must measure `ackTimeoutMs` from the time the transport accepts the batch.
 
 ### Batch Reception
 

@@ -51,6 +51,7 @@ import { SyncJoiner } from './sync-joiner.js'
 import { SyncServer } from './sync-server.js'
 import type { TableStreamDigest } from './sync-verification.js'
 import { TermHistory } from './term-history.js'
+import { activeTransaction } from './transaction-context.js'
 
 /**
  * Coordinates replication for a single database node.
@@ -291,7 +292,7 @@ export class ReplicationEngine extends ReplicationProgress {
    * @returns The number of rows that changed and the ID of the last inserted row.
    */
   execute(sql: string, params?: Params, options?: QueryOptions): Promise<ExecuteResult> {
-    return execute(this, sql, params, options)
+    return this.admitWrite(() => execute(this, sql, params, options))
   }
 
   /**
@@ -304,7 +305,7 @@ export class ReplicationEngine extends ReplicationProgress {
    * @returns One result per parameter set, in order.
    */
   executeBatch(sql: string, paramsBatch: Params[], options?: QueryOptions): Promise<ExecuteResult[]> {
-    return executeBatch(this, sql, paramsBatch, options)
+    return this.admitWrite(() => executeBatch(this, sql, paramsBatch, options))
   }
 
   /**
@@ -319,7 +320,7 @@ export class ReplicationEngine extends ReplicationProgress {
     statements: readonly { sql: string; params?: Params }[],
     options?: QueryOptions,
   ): Promise<ExecuteResult[]> {
-    return executeTransaction(this, statements, options)
+    return this.admitWrite(() => executeTransaction(this, statements, options))
   }
 
   /**
@@ -331,7 +332,7 @@ export class ReplicationEngine extends ReplicationProgress {
    * @returns The value that `fn` resolves to.
    */
   transaction<T>(fn: (tx: Transaction) => Promise<T>, options?: QueryOptions): Promise<T> {
-    return transaction<T>(this, fn, options)
+    return this.admitWrite(() => transaction<T>(this, fn, options))
   }
 
   /**
@@ -346,7 +347,11 @@ export class ReplicationEngine extends ReplicationProgress {
     statements: Array<{ sql: string; params?: Params }>,
     options?: QueryOptions,
   ): Promise<ForwardedTransactionResult> {
-    return forwardStatements(this, statements, options)
+    return this.admitWrite(() => forwardStatements(this, statements, options))
+  }
+
+  private admitWrite<T>(work: () => Promise<T>): Promise<T> {
+    return this.host && !activeTransaction(this) ? this.host.writes.run(work) : work()
   }
 
   /** @internal */

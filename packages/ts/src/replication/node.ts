@@ -2,6 +2,8 @@ import { createHash } from 'node:crypto'
 import type { Database } from '../core/database.js'
 import { maxChangeBytes } from '../core/sync/change-bytes.js'
 import type { NodeHealthState } from '../core/types.js'
+import { DEFAULT_MAX_PENDING_WRITES, DEFAULT_RETRY_AFTER_MS } from '../core/worker/config.js'
+import { WriteGate } from '../core/worker/gate.js'
 import type { NodeTransport } from '../transport/grpc/node-transport.js'
 import { toClusterStatusInfo } from './cluster-status.js'
 import { isGroupMember, ROW_EXPIRY_FEATURE_LEVEL } from './coordinator/group-rules.js'
@@ -59,6 +61,7 @@ export class ReplicationNode {
     boundedId(options.clusterId, 'clusterId')
     maxChangeBytes(options.maxChangeBytes)
     positive(options.maxConcurrentSyncs ?? DEFAULT_MAX_CONCURRENT_SYNCS, 'maxConcurrentSyncs')
+    if (options.maxPendingWrites !== undefined) positive(options.maxPendingWrites, 'maxPendingWrites')
     this.backups = new BackupLimit(positive(options.maxConcurrentBackups ?? 2, 'maxConcurrentBackups'))
     const ttl = options.sessionTtlMs ?? DEFAULT_COORDINATOR_SESSION_TTL_MS
     if (!Number.isSafeInteger(ttl) || ttl <= 1000 || ttl > 2147483647)
@@ -113,6 +116,7 @@ export class ReplicationNode {
       controller,
       error => config.onError?.(error instanceof Error ? error : new Error(String(error))),
       records => network.update(records),
+      new WriteGate(config.maxPendingWrites ?? DEFAULT_MAX_PENDING_WRITES, DEFAULT_RETRY_AFTER_MS),
     )
     this.session = session
     await session.start(positive(controller.tickIntervalMs ?? 1000, 'tickIntervalMs'))

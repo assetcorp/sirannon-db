@@ -1,5 +1,6 @@
 import { type Metadata, Server, type ServerDuplexStream, type ServerUnaryCall, status } from '@grpc/grpc-js'
 import { HealthImplementation } from 'grpc-health-check'
+import { BATCH_ENVELOPE_BYTES, DEFAULT_MAX_CHANGE_BYTES } from '../../core/sync/change-bytes.js'
 import type { ClusterRecords } from '../../replication/coordinator/cluster-records.js'
 import { TransportError } from '../../replication/errors.js'
 import { resolveConnectionTiming } from './connection-timing.js'
@@ -41,6 +42,7 @@ interface PeerCall {
 export class NodeTransport {
   readonly groups = new Map<string, GroupTransport>()
   readonly copies: NodeCopies
+  readonly batchBudget: { available: number }
   private readonly rpc = groupService()
   private readonly peers = new Map<string, MachinePeer>()
   private readonly legacy = new LegacyGroupStreams(this)
@@ -60,6 +62,7 @@ export class NodeTransport {
     if (!options.insecure && !options.tlsCaCert)
       throw new TransportError('A shared replication node requires a certificate authority for mutual TLS')
     const timing = resolveConnectionTiming(options)
+    this.batchBudget = { available: Math.max(DEFAULT_MAX_CHANGE_BYTES, maxChangeBytes) + BATCH_ENVELOPE_BYTES }
     this.helloTimeout = timing.helloTimeoutMs
     this.limits = {
       ...grpcMessageLimits(maxChangeBytes),
@@ -224,7 +227,7 @@ export class NodeTransport {
     })
   }
   private link(id: string, p: MachinePeer, stream: Duplex<ReplicationMessage>): void {
-    const link = new GroupScheduler(stream)
+    const link = new GroupScheduler(stream, this.batchBudget)
     p.link = link
     stream.on('data', (msg: ReplicationMessage) => {
       if (p.link !== link || this.peers.get(id) !== p) return
@@ -259,7 +262,10 @@ export class NodeTransport {
     }
     if (msg.groupOpen) group.opened(peer, msg.groupOpen)
     else if (msg.groupClose) {
-      if (group.offers.get(peer) === msg.groupClose.openId) group.forget(peer)
+      if (group.offers.get(peer) === msg.groupClose.openId) {
+        this.peers.get(peer)?.link?.cancel(group.group)
+        group.forget(peer)
+      }
     } else group.receive(peer, msg)
   }
   send(peer: string, id: string, msg: ReplicationMessage): Promise<void> {

@@ -52,6 +52,7 @@ export interface CopyProof {
 export class InSyncState {
   /** Holds the timer that admits caught-up replicas and checks the restart proof. */
   reconcileTimer: ReturnType<typeof setInterval> | null = null
+  unschedule?: () => void
   /** Holds the timer that removes lagging replicas. */
   lagTimer: ReturnType<typeof setInterval> | null = null
   /** Is true while an admission pass runs. */

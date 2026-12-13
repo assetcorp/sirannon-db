@@ -1,7 +1,9 @@
 import { afterEach, beforeEach, describe, expect, it } from 'vitest'
 import { restoreBackup } from '../../../backup/index.js'
+import { Sirannon } from '../../../core/sirannon.js'
 import { betterSqlite3 } from '../../../drivers/better-sqlite3/index.js'
 import { nodeSqlite } from '../../../drivers/node/index.js'
+import { connectionsHeldOn } from '../registry/sqlite-oracle.js'
 import {
   addOrders,
   changeRecords,
@@ -40,6 +42,31 @@ beforeEach(() => {
 
 afterEach(async () => {
   await workspace.dispose()
+})
+
+it('restores one continuous chain across idle pooled writers and keeps uncaptured changes open', async () => {
+  const registry = new Sirannon({ driver: betterSqlite3(), writerPoolSize: 1 })
+  const destination = workspace.destination()
+  const path = workspace.path('idle.db')
+  try {
+    const db = await registry.open('idle', path, {
+      backups: { destination, intervalMs: 0 },
+      connectionIdleTimeout: 50,
+    })
+    await createOrders(db)
+    await addOrders(db, ['before'])
+    await db.captureBackupChanges()
+    await waitFor(() => !connectionsHeldOn(path), 'the writer to close after capture')
+    await addOrders(db, ['after'])
+    await pause(200)
+    expect(connectionsHeldOn(path)).toBe(true)
+    await db.captureBackupChanges()
+    await waitFor(() => !connectionsHeldOn(path), 'the reopened writer to close after capture')
+    onlyChainId(destination)
+    await expectRestoresTo(workspace, destination, ['before', 'after'], 'idle')
+  } finally {
+    await registry.shutdown()
+  }
 })
 
 describe.each(PLACEMENTS)('the backup cycle with $label', ({ label, driver, writerWorker }) => {

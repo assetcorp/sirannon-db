@@ -1,10 +1,11 @@
 import type { ClientDuplexStream, ServerDuplexStream } from '@grpc/grpc-js'
 import { TransportError } from '../../replication/errors.js'
-import type { ReplicationMessage } from './generated/replication.js'
+import { ReplicationMessage } from './generated/replication.js'
 import { writeWithBackpressure } from './stream-util.js'
 
 export type Duplex<Message> = ClientDuplexStream<Message, Message> | ServerDuplexStream<Message, Message>
 interface Entry {
+  bytes: number
   message: ReplicationMessage
   group: string
   scope?: { valid: boolean; waiting: number }
@@ -19,11 +20,20 @@ export class GroupScheduler {
   private readonly controlGroups = new Map<string, { valid: boolean; waiting: number }>()
   private writing = false
   private closed = false
-  constructor(readonly stream: Duplex<ReplicationMessage>) {}
+  constructor(
+    readonly stream: Duplex<ReplicationMessage>,
+    private readonly budget: { available: number },
+  ) {}
   send(group: string, message: ReplicationMessage): Promise<void> {
     if (this.closed) return Promise.reject(new TransportError('The replication stream is closed'))
     return new Promise((resolve, reject) => {
-      const entry: Entry = { message, resolve, reject, group }
+      const bytes = message.batch && this.writing ? ReplicationMessage.encode(message).finish().byteLength : 0
+      if (bytes > this.budget.available) {
+        reject(new TransportError('The node has no space for another queued replication batch'))
+        return
+      }
+      this.budget.available -= bytes
+      const entry: Entry = { message, resolve, reject, group, bytes }
       if (!message.batch) {
         const scope = this.controlGroups.get(group) ?? { valid: true, waiting: 0 }
         if (!scope.waiting) this.controlGroups.set(group, scope)
@@ -55,6 +65,7 @@ export class GroupScheduler {
     }
     for (const [id, queue] of this.data) {
       const entry = queue.shift()
+      if (entry) this.budget.available += entry.bytes
       this.data.delete(id)
       if (queue.length) this.data.set(id, queue)
       return entry
@@ -80,7 +91,10 @@ export class GroupScheduler {
       scope.valid = false
       this.controlGroups.delete(group)
     }
-    for (const entry of this.data.get(group) ?? []) entry.reject(new TransportError('The replication group closed'))
+    for (const entry of this.data.get(group) ?? []) {
+      this.budget.available += entry.bytes
+      entry.reject(new TransportError('The replication group closed'))
+    }
     this.data.delete(group)
   }
   close(): void {

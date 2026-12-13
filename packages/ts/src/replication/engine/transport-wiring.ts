@@ -30,6 +30,7 @@ async function reportAppliedPosition(engine: ReplicationEngine, peer: NodeInfo, 
   if ((appliedSeq === 0n && !engine.isCoordinatorMode()) || !replicatesFrom(engine, peer)) return
   if (!servesItsData(engine.syncState.phase) || !isAnchoredToCurrentTerm(engine)) return
   if (!servesItsData((await engine.log.getSyncState()).phase)) return
+  if (engine.host && engine.config.transport.peers().get(peer.id) !== peer) return
   await engine.config.transport.sendAck(peer.id, positionReport(engine, appliedSeq))
 }
 
@@ -110,13 +111,15 @@ export function wireTransportHandlers(engine: ReplicationEngine): void {
         engine.highestSourceSeqSeen = committed
       }
 
-      await engine.config.transport.sendAck(fromPeerId, acknowledgement(engine, batch.batchId, committed))
+      if (streams.get(fromPeerId) === stream)
+        await engine.config.transport.sendAck(fromPeerId, acknowledgement(engine, batch.batchId, committed))
     } catch (err: unknown) {
       await abortTransactionStream(engine, fromPeerId)
-      if (err instanceof BatchValidationError && engine.running && engine.config.transport.peers().has(fromPeerId))
-        await engine.config.transport
-          .sendAck(fromPeerId, positionReport(engine, await engine.log.getLastAppliedSeq(fromPeerId)))
-          .catch(() => undefined)
+      if (err instanceof BatchValidationError && engine.running && stream && streams.get(fromPeerId) === stream) {
+        const applied = await engine.log.getLastAppliedSeq(fromPeerId)
+        if (streams.get(fromPeerId) === stream)
+          await engine.config.transport.sendAck(fromPeerId, positionReport(engine, applied)).catch(() => undefined)
+      }
       const wrappedErr = err instanceof Error ? err : new Error(String(err))
       engine.emitError({ error: wrappedErr, operation: 'batch-received', peerId: fromPeerId, recoverable: true })
     }
@@ -128,18 +131,24 @@ export function wireTransportHandlers(engine: ReplicationEngine): void {
     const received = (batchQueues.get(fromPeerId) ?? Promise.resolve()).then(() =>
       receiveBatch(batch, fromPeerId, stream),
     )
-    batchQueues.set(
-      fromPeerId,
-      received.catch(() => undefined),
-    )
+    const settled = received.catch(() => undefined)
+    batchQueues.set(fromPeerId, settled)
+    void settled.then(() => {
+      if (batchQueues.get(fromPeerId) === settled) batchQueues.delete(fromPeerId)
+    })
     return received
   })
 
   engine.config.transport.onAckReceived((ack, fromPeerId) => {
     if (!engine.running) return
+    const stream = streams.get(fromPeerId)
     if (engine.inSync.restartProof && isPositionReport(ack) && ack.nodeId === fromPeerId) {
+      const proof = engine.inSync.restartProof
       assertInboundCoordinatorMessage(engine, ack, fromPeerId, 'ack')
-        .then(() => noteRestartReport(engine, fromPeerId, ack.ackedSeq))
+        .then(() => {
+          if (stream && streams.get(fromPeerId) === stream && engine.inSync.restartProof === proof)
+            return noteRestartReport(engine, fromPeerId, ack.ackedSeq)
+        })
         .catch((err: unknown) => reportEngineError(engine, err, 'restart-proof-report', true))
       return
     }
@@ -165,7 +174,6 @@ export function wireTransportHandlers(engine: ReplicationEngine): void {
       persistAckProgress(engine, ack.nodeId, ack.ackedSeq)
       return
     }
-    const stream = streams.get(fromPeerId)
     assertInboundCoordinatorMessage(engine, ack, fromPeerId, 'ack')
       .then(() => {
         if (!engine.running || !stream || stream !== streams.get(fromPeerId)) return
@@ -204,7 +212,8 @@ export function wireTransportHandlers(engine: ReplicationEngine): void {
         throw new ReplicationError(`Rejected forward from unknown peer: ${fromPeerId}`)
       }
       try {
-        const result = await engine.localExecutor.executeForwardedLocally(request.statements, request.writeConcern)
+        const execute = () => engine.localExecutor.executeForwardedLocally(request.statements, request.writeConcern)
+        const result = await (engine.host ? engine.host.writes.run(execute) : execute())
         return engine.decorate(result)
       } catch (err: unknown) {
         const wrappedErr = err instanceof Error ? err : new Error(String(err))
@@ -215,14 +224,17 @@ export function wireTransportHandlers(engine: ReplicationEngine): void {
   }
 
   engine.config.transport.onPeerConnected(peer => {
-    streams.set(peer.id, {})
+    const stream = {}
+    streams.set(peer.id, stream)
     engine.peerTracker.addPeer(peer.id)
+    if (engine.host) engine.senderLoop.arm()
     engine.log
       .getPeerAckedSeq(peer.id)
       .then(async ackedSeq => {
-        if (!engine.running) return
+        if (!engine.running || stream !== streams.get(peer.id)) return
         if (!engine.isCoordinatorMode()) engine.peerTracker.onAckReceived(peer.id, ackedSeq)
         await engine.log.setLastAppliedSeq(peer.id, ackedSeq)
+        if (stream !== streams.get(peer.id)) return
         await reportAppliedPosition(engine, peer, ackedSeq)
       })
       .catch((err: unknown) => {
@@ -239,7 +251,6 @@ export function wireTransportHandlers(engine: ReplicationEngine): void {
 
   engine.config.transport.onPeerDisconnected(peerId => {
     streams.delete(peerId)
-    batchQueues.delete(peerId)
     void abortTransactionStream(engine, peerId)
     forgetPeerRefusal(engine, peerId)
     engine.peerTracker.removePeer(peerId)

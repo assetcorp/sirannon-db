@@ -31,7 +31,7 @@ import { GrpcReplicationTransport } from './transport.js'
 export class GroupTransport extends GrpcReplicationTransport {
   readonly remoteIds = new Map<string, string>()
   readonly offers = new Map<string, string>()
-  private readonly pending = new Map<string, number>()
+  private readonly pending = new Map<string, { count: number; draining: boolean }>()
   constructor(
     private readonly host: NodeTransport,
     readonly group: string,
@@ -62,7 +62,8 @@ export class GroupTransport extends GrpcReplicationTransport {
   }
   offer(peer: string): void {
     const lease = this.host.lease()
-    if (!this.connected || !lease || !this.member(peer) || this.offers.has(peer)) return
+    if (!this.connected || !lease || !this.member(peer) || this.offers.has(peer) || this.pending.get(peer)?.draining)
+      return
     const openId = lease + '/' + randomUUID()
     this.offers.set(peer, openId)
     void this.host
@@ -164,16 +165,23 @@ export class GroupTransport extends GrpcReplicationTransport {
       )
       return
     }
-    const count = this.pending.get(peer) ?? 0
-    if (count >= this.window) {
+    const pending = this.pending.get(peer) ?? { count: 0, draining: false }
+    if (pending.count >= this.window) {
       void this.refusePeer(peer, new ReplicationError('The peer exceeded the group receive window'))
+      pending.draining = true
+      this.pending.set(peer, pending)
       return
     }
-    const openId = this.remoteIds.get(peer)
-    this.pending.set(peer, count + 1)
+    pending.count++
+    this.pending.set(peer, pending)
     Promise.resolve(this.batchHandler?.(fromBatchPayload(message.batch), peer))
       .finally(() => {
-        if (this.remoteIds.get(peer) === openId) this.pending.set(peer, Math.max(0, (this.pending.get(peer) ?? 1) - 1))
+        if (--pending.count !== 0 || this.pending.get(peer) !== pending) return
+        this.pending.delete(peer)
+        if (pending.draining && this.connected) {
+          if (this.host.legacyPeer(peer)) this.host.refreshGroup(this)
+          else this.offer(peer)
+        }
       })
       .catch(() => undefined)
   }

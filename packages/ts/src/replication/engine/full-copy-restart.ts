@@ -88,11 +88,16 @@ export async function requestHistoryPoint(
   try {
     const tail = await selectHistoryTail(engine)
     if (!history.resumeRequest.matches(requestId)) return
-    if (tail === null) {
+    if (engine.coordinatorState?.primaryTerm !== term || engine.coordinatorState.currentPrimary?.nodeId !== primaryId) {
       history.resumeRequest.clear()
-      if (!(await rebuildStillRequested(engine)) || repairGeneration !== engine.rejoin.repairGeneration) return
-      history.keptBeforeCopyTerm = term
-      await startFullCopy(engine, repairGeneration)
+      return
+    }
+    if (tail === null) {
+      await history.resumeRequest.consume(async () => {
+        if (!(await rebuildStillRequested(engine)) || repairGeneration !== engine.rejoin.repairGeneration) return
+        history.keptBeforeCopyTerm = term
+        await startFullCopy(engine, repairGeneration)
+      })
       return
     }
     await engine.config.transport.requestSync(

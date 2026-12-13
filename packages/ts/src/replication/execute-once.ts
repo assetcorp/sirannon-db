@@ -124,16 +124,17 @@ export async function executeOnce(
       let recorded: ExecuteResult
       if (receipt) {
         if (receipt.fingerprint !== fingerprint) invalid('This request ID belongs to a different write')
-        recorded = await tx.execute(
-          'UPDATE main.write_receipts SET confirmation = 1 - confirmation WHERE request_key = ?',
-          [key],
-        )
         result = {
           changes: receipt.affected,
           lastInsertRowId: receipt.row_id.startsWith('b')
             ? BigInt(receipt.row_id.slice(1))
             : Number(receipt.row_id.slice(1)),
         }
+        if (activeTransaction(engine)?.schema.canConfirmThroughLog('write_receipts')) return result
+        recorded = await tx.execute(
+          'UPDATE main.write_receipts SET confirmation = 1 - confirmation WHERE request_key = ?',
+          [key],
+        )
       } else {
         result = await tx.execute(sql, params)
         const id = result.lastInsertRowId

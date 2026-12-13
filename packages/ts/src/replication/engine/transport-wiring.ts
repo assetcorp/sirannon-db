@@ -205,12 +205,24 @@ export function wireTransportHandlers(engine: ReplicationEngine): void {
     const hold = isPositionReport(ack) ? engine.history.resumeHolds.get(fromPeerId) : undefined
     assertInboundCoordinatorMessage(engine, ack, fromPeerId, 'ack')
       .then(() => {
-        if (!engine.running || !stream || stream !== streams.get(fromPeerId)) return
+        if (
+          !engine.running ||
+          !stream ||
+          stream !== streams.get(fromPeerId) ||
+          ack.primaryTerm !== engine.coordinatorState?.primaryTerm ||
+          !engine.coordinatorAuthority
+        )
+          return
         if ((engine.coordinatorState?.featureLevel ?? 0) >= 4) {
           const sent = engine.peerTracker
             .getPeerState(fromPeerId)
             ?.inFlightBatches.find(frame => frame.batchId === ack.batchId)
-          if (isPositionReport(ack) ? ack.ackedSeq > engine.lastLocalSeq : !sent || ack.ackedSeq > sent.toSeq) return
+          if (
+            isPositionReport(ack)
+              ? ack.ackedSeq > engine.lastLocalSeq && ack.ackedSeq > engine.history.assignedBeforeTerm
+              : !sent || ack.ackedSeq > sent.toSeq
+          )
+            return
         }
         const pending = engine.peerTracker.getPeerState(fromPeerId)?.pendingBatches ?? 0
         if (isPositionReport(ack)) engine.peerTracker.resumeFrom(ack.nodeId, ack.ackedSeq)
@@ -263,13 +275,13 @@ export function wireTransportHandlers(engine: ReplicationEngine): void {
     const stream = {}
     streams.set(peer.id, stream)
     engine.peerTracker.addPeer(peer.id)
-    if (engine.host) engine.senderLoop.arm()
+    if (engine.host) engine.senderLoop.connected(peer.id)
     engine.log
       .getPeerAckedSeq(peer.id)
       .then(async ackedSeq => {
         if (!engine.running || stream !== streams.get(peer.id)) return
         if (!engine.isCoordinatorMode()) engine.peerTracker.onAckReceived(peer.id, ackedSeq)
-        if (!engine.isCoordinatorMode() || !replicatesFrom(engine, peer))
+        if (!engine.isCoordinatorMode() || (!replicatesFrom(engine, peer) && ackedSeq === 0n))
           await engine.log.setLastAppliedSeq(peer.id, ackedSeq)
         if (stream !== streams.get(peer.id)) return
         await reportAppliedPosition(engine, peer, ackedSeq)
@@ -294,6 +306,7 @@ export function wireTransportHandlers(engine: ReplicationEngine): void {
   })
 
   engine.config.transport.onPeerDisconnected(peerId => {
+    if (engine.host && engine.coordinatorState?.currentPrimary?.nodeId === peerId) engine.history.resumeRequest.clear()
     engine.inSync.restartProof?.reports.delete(peerId)
     streams.delete(peerId)
     void abortTransactionStream(engine, peerId)

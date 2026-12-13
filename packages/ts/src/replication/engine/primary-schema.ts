@@ -135,6 +135,8 @@ export class PrimarySchemaWrite {
    * this engine.
    */
   async begin(tx: SQLiteConnection): Promise<void> {
+    if (this.engine.host && (this.engine.history.termStartTerm !== this.term || !this.currentPrimaryState))
+      throwNotCurrentPrimary(this.engine)
     this.cursor = await this.engine.log.getLocalSeq()
     if (!groupReplaysSchemaObjects(this.engine) && !this.checkCapture) return
     this.schemaVersion = await selectSchemaVersion(tx)
@@ -159,6 +161,20 @@ export class PrimarySchemaWrite {
 
   get needsCaptureCheck(): boolean {
     return this.checkCapture && !this.missedCapture && !!this.tables?.unwatched.size
+  }
+
+  canConfirmThroughLog(table: string): boolean {
+    const { host, history, lastLocalSeq } = this.engine
+    return (
+      !!host &&
+      !!this.currentPrimaryState &&
+      this.tables?.watched.includes(table) === true &&
+      !this.missedCapture &&
+      this.cursor === lastLocalSeq &&
+      this.cursor > history.assignedBeforeTerm &&
+      this.cursor > history.termStartSeq &&
+      history.termStartTerm === this.term
+    )
   }
 
   async checkStatement<T>(tx: SQLiteConnection, sql: string, execute: () => Promise<T>): Promise<T> {

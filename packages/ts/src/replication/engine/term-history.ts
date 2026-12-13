@@ -43,6 +43,8 @@ export class TermHistory {
   termStartTerm: bigint | null = null
   /** Holds the newest history position in this node's change log when its term as primary began. */
   termStartSeq = 0n
+  assignedBeforeTerm = 0n
+
   /** Is true from the moment this replica asks a new primary where their histories meet until it holds that history. */
   reconciling = false
   /** Holds the primary term in which this node last kept its unshared changes before a full copy, or null before then. */
@@ -55,6 +57,10 @@ export class TermHistory {
   pendingTermStart: Promise<void> | null = null
   resumeHolds = new Map<string, { seq: bigint; release: () => void }>()
   private exclusiveQueue: Promise<unknown> = Promise.resolve()
+
+  replicatedPosition(seq: bigint): bigint {
+    return this.termStartSeq > 0n && seq > this.termStartSeq && seq <= this.assignedBeforeTerm ? this.termStartSeq : seq
+  }
 
   holdForResume(engine: ReplicationEngine, peer: string, seq: bigint): void {
     const holds = this.resumeHolds
@@ -122,6 +128,7 @@ function historyOriginsFor(nodeId: string, voters: readonly string[]): string[] 
  */
 export async function recordFirstPrimaryTermStart(engine: ReplicationEngine, voters: readonly string[]): Promise<void> {
   const conn = engine.writerConn
+  if (engine.host) engine.history.assignedBeforeTerm = engine.lastLocalSeq
   const seq = await selectMaxHistoryChangeSeq(conn, CHANGES_TABLE, historyOriginsFor(engine.nodeId, voters))
   await deletePeerStates(conn)
   engine.peerTracker.restartProgress(seq)
@@ -210,14 +217,18 @@ export function ensurePrimaryTermStart(engine: ReplicationEngine): Promise<void>
   }
   if (history.termStartTerm === state.primaryTerm) return Promise.resolve()
   if (history.pendingTermStart) return history.pendingTermStart
-  const pending = recordPrimaryTermStart(engine, state).finally(() => {
-    history.pendingTermStart = null
-  })
+  const pending = history
+    .exclusive(() => recordPrimaryTermStart(engine, state))
+    .finally(() => {
+      history.pendingTermStart = null
+    })
   history.pendingTermStart = pending
   return pending
 }
 
 async function recordPrimaryTermStart(engine: ReplicationEngine, state: ReplicationGroupState): Promise<void> {
+  if (!engine.running || !engine.coordinatorAuthority || engine.coordinatorState?.primaryTerm !== state.primaryTerm)
+    return
   const conn = engine.writerConn
   const term = state.primaryTerm
   const recorded = await selectPrimaryTermStart(conn)
@@ -225,6 +236,7 @@ async function recordPrimaryTermStart(engine: ReplicationEngine, state: Replicat
   if (recorded !== null && recorded.term === term) {
     seq = recorded.seq
   } else {
+    if (engine.host) engine.history.assignedBeforeTerm = await selectMaxAssignedChangeSeq(conn)
     seq = await selectMaxHistoryChangeSeq(conn, CHANGES_TABLE, historyOrigins(engine))
     await deletePeerStates(conn)
     engine.peerTracker.restartProgress(seq)
@@ -237,8 +249,9 @@ async function recordPrimaryTermStart(engine: ReplicationEngine, state: Replicat
   engine.history.heldPrimaryInAnchoredTerm = true
   engine.history.termStartSeq = seq
   await engine.log.recoverReadBounds()
-  const localSeq = engine.host ? await selectMaxAssignedChangeSeq(conn) : seq
-  if (engine.lastLocalSeq < localSeq) engine.lastLocalSeq = localSeq
+  if (engine.lastLocalSeq < engine.history.assignedBeforeTerm) engine.lastLocalSeq = engine.history.assignedBeforeTerm
+  if (engine.lastLocalSeq < seq) engine.lastLocalSeq = seq
+  engine.lastLocalSeq = engine.history.replicatedPosition(engine.lastLocalSeq)
   engine.inSync.acknowledgedSeq = seq
   engine.inSync.pendingAdmissions.clear()
   restartLagClock(engine)

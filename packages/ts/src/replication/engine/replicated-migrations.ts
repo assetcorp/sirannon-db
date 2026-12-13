@@ -26,6 +26,7 @@ import { noteAssignedSeq } from './in-sync-lag.js'
 import { PrimarySchemaWrite, PrimaryTriggerGuards } from './primary-schema.js'
 import { ReplicationTransaction } from './replication-transaction.js'
 import { replicatedSchemaChangeOf } from './schema-statement.js'
+import { ensurePrimaryTermStart } from './term-history.js'
 import { activeTransaction, withTransaction } from './transaction-context.js'
 
 interface MigrationStatement {
@@ -172,9 +173,11 @@ async function apply<T>(
 }
 
 export function databaseWrites(engine: ReplicationEngine): ReplicatedWrites {
-  const exclusive = <T>(fn: () => Promise<T>) => {
+  const exclusive = async <T>(fn: () => Promise<T>) => {
     if (activeTransaction(engine))
-      return Promise.reject(new ReplicationError('Migrations require a separate transaction on the primary'))
+      throw new ReplicationError('Migrations require a separate transaction on the primary')
+    if (engine.host && engine.history.termStartTerm !== engine.coordinatorState?.primaryTerm)
+      await ensurePrimaryTermStart(engine)
     return withReplicationLease(engine.writerConn, fn)
   }
   return {

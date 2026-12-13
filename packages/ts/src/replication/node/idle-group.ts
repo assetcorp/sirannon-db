@@ -31,6 +31,7 @@ export class IdleGroup {
   private readonly primary: boolean
   private readonly path: string
   private readonly acknowledged: bigint
+  private readonly assignedBeforeTerm: bigint
   private readonly proofs: Map<string, CopyProof> | undefined
   private identity?: string
 
@@ -41,6 +42,7 @@ export class IdleGroup {
     this.primary = state.currentPrimary?.nodeId === engine.nodeId
     this.path = engine.database.path
     this.acknowledged = engine.lastLocalSeq
+    this.assignedBeforeTerm = engine.history.assignedBeforeTerm
     if (engine.inSync.copyProofs.size) this.proofs = new Map(engine.inSync.copyProofs)
   }
 
@@ -77,7 +79,11 @@ export class IdleGroup {
     const primary = state.currentPrimary?.nodeId === engine.nodeId
     if (state.primaryTerm === idle.term && primary !== idle.primary) return false
     if (!primary) return true
-    if (idle.term === state.primaryTerm && engine.lastLocalSeq !== idle.acknowledged) return false
+    if (idle.term === state.primaryTerm) {
+      const assigned = idle.assignedBeforeTerm > idle.acknowledged ? idle.assignedBeforeTerm : idle.acknowledged
+      if (engine.lastLocalSeq !== assigned) return false
+      engine.history.assignedBeforeTerm = idle.assignedBeforeTerm
+    }
     await ensurePrimaryTermStart(engine)
     if (idle.term === state.primaryTerm && engine.history.termStartTerm === idle.term) {
       engine.inSync.acknowledgedSeq = idle.acknowledged

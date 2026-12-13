@@ -38,6 +38,7 @@ function sampleAssignedSeq(engine: ReplicationEngine, seq: bigint, nowMs: number
  * @internal
  */
 export function noteAssignedSeq(engine: ReplicationEngine, seq: bigint): void {
+  seq = engine.history.replicatedPosition(seq)
   if (seq > engine.lastLocalSeq) {
     engine.lastLocalSeq = seq
     engine.senderLoop.wake()

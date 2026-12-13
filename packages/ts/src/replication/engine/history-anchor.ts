@@ -173,6 +173,7 @@ export function applyInAnchoredTerm<T>(
   if (!tracksTermHistory(engine)) return apply()
   return engine.history.exclusive(async () => {
     if (!servesItsData(engine.syncState.phase)) return null
+    if (engine.coordinatorState?.primaryTerm !== batch.primaryTerm) return null
     if (engine.history.anchoredTerm !== batch.primaryTerm && reconcilesTermHistory(engine)) return null
     return apply()
   })
@@ -199,13 +200,23 @@ export async function handleHistoryAnswer(
   complete: SyncComplete,
   fromPeerId: string,
 ): Promise<boolean> {
-  const repairGeneration = engine.rejoin.repairGeneration
   const history = engine.history
   if (!history.resumeRequest.matches(complete.requestId)) return false
   if (complete.primaryTerm !== history.resumeRequest.term) return false
   if (engine.coordinatorState?.currentPrimary?.nodeId !== fromPeerId) return false
+  if (engine.coordinatorState.primaryTerm !== complete.primaryTerm) return false
   const keepsBeforeCopy = history.resumeRequest.keepsBeforeCopy
-  history.resumeRequest.clear()
+  return history.resumeRequest.consume(() => applyHistoryAnswer(engine, complete, fromPeerId, keepsBeforeCopy))
+}
+
+async function applyHistoryAnswer(
+  engine: ReplicationEngine,
+  complete: SyncComplete,
+  fromPeerId: string,
+  keepsBeforeCopy: boolean,
+): Promise<boolean> {
+  const repairGeneration = engine.rejoin.repairGeneration
+  const history = engine.history
   if (
     !keepsBeforeCopy &&
     complete.resumed === true &&
@@ -217,7 +228,8 @@ export async function handleHistoryAnswer(
     engine.appliedSeqByPeer.set(fromPeerId, complete.snapshotSeq)
     engine.highestSourceSeqSeen = durabilityPointSeq > complete.snapshotSeq ? durabilityPointSeq : complete.snapshotSeq
     engine.syncState.sourcePeerId = fromPeerId
-    await reportSnapshotPosition(engine, fromPeerId, complete.snapshotSeq)
+    if (engine.coordinatorState?.primaryTerm === complete.primaryTerm)
+      await reportSnapshotPosition(engine, fromPeerId, complete.snapshotSeq)
     return true
   }
   if (!(await rebuildStillRequested(engine))) return true
@@ -270,11 +282,12 @@ export async function handleHistoryCopyBatch(engine: ReplicationEngine, requestI
   const request = engine.history.resumeRequest
   if (!request.matches(requestId)) return false
   const term = request.term
-  request.clear()
-  if (!(await rebuildStillRequested(engine))) return true
-  if (term !== null) await keepUnsharedChanges(engine, undefined, term, repairGeneration)
-  await startFullCopy(engine, repairGeneration)
-  return true
+  return request.consume(async () => {
+    if (!(await rebuildStillRequested(engine))) return true
+    if (term !== null) await keepUnsharedChanges(engine, undefined, term, repairGeneration)
+    await startFullCopy(engine, repairGeneration)
+    return true
+  })
 }
 
 async function rollBack(engine: ReplicationEngine, complete: SyncComplete, fromPeerId: string): Promise<boolean> {

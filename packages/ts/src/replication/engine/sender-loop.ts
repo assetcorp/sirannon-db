@@ -21,6 +21,7 @@ export class SenderLoop {
   private sending: Promise<void> | null = null
   private timer: ReturnType<typeof setInterval> | null = null
   private dispatch: (() => void) | null = null
+  private readonly awaitingPosition = new Map<string, number>()
 
   constructor(private readonly engine: ReplicationEngine) {}
 
@@ -45,6 +46,18 @@ export class SenderLoop {
       this.checkProgress()
     }, this.engine.batchIntervalMs)
     this.timer.unref?.()
+  }
+
+  connected(peerId: string): void {
+    const engine = this.engine
+    this.awaitingPosition.delete(peerId)
+    if (
+      engine.coordinatorAuthority &&
+      engine.inSync.acknowledgedSeq > 0n &&
+      engine.coordinatorState?.inSyncNodeIds.includes(peerId)
+    )
+      this.awaitingPosition.set(peerId, Date.now() + Math.min(engine.ackTimeoutMs, engine.batchIntervalMs))
+    this.arm()
   }
 
   checkProgress(): void {
@@ -78,7 +91,7 @@ export class SenderLoop {
     this.arm()
     const peer = this.engine.peerTracker.getPeerState(peerId)
     if (
-      previousPending > (peer?.pendingBatches ?? 0) &&
+      (this.awaitingPosition.delete(peerId) || previousPending > (peer?.pendingBatches ?? 0)) &&
       peer?.connected &&
       peer.lastSentSeq < this.engine.lastLocalSeq &&
       peer.pendingBatches < this.engine.maxPendingBatches
@@ -144,6 +157,9 @@ export class SenderLoop {
       }
 
       const peerState = engine.peerTracker.getPeerState(peerId)
+      const deadline = this.awaitingPosition.get(peerId)
+      if (deadline !== undefined && nowMs < deadline) continue
+      this.awaitingPosition.delete(peerId)
       if (!peerState) {
         await this.sendNextBatch(peerId, undefined, origins, nowMs)
         continue

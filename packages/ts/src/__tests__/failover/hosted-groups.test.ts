@@ -293,10 +293,12 @@ describe('databases on a shared replication node', () => {
       const lock = new DatabaseSync(slow.path)
       try {
         lock.exec('BEGIN IMMEDIATE')
-        await expect(
-          executeOnce(engine, request, { writeConcern: { level: 'all', timeoutMs: 100 } }),
-        ).rejects.toMatchObject({ code: 'WRITE_CONCERN_ERROR' })
-        expect(rows(leader, id, 'SELECT weight FROM parcels')).toEqual([{ weight: 35 }])
+        for (let call = 0; call < 2; call++) {
+          await expect(
+            executeOnce(engine, request, { writeConcern: { level: 'all', timeoutMs: 100 } }),
+          ).rejects.toMatchObject({ code: 'WRITE_CONCERN_ERROR' })
+          expect(rows(leader, id, 'SELECT weight FROM parcels')).toEqual([{ weight: 35 }])
+        }
         await db.execute('INSERT INTO parcels(weight) VALUES (19)', undefined, write)
         expect(synced(id)).toBe(false)
         expect(lock.prepare('SELECT id FROM parcels').all()).toEqual([])

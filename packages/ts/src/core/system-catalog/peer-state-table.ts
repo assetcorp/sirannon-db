@@ -22,8 +22,7 @@ CREATE TABLE IF NOT EXISTS "${PEER_STATE_TABLE}" (
 }
 
 /**
- * Records a peer's acknowledgement and keeps the higher of the stored and the acknowledged sequence. The stored time
- * changes only when the acknowledged sequence is at least the stored one.
+ * Records a peer's first acknowledgement and updates the row only when the peer advances.
  *
  * @param conn - The writer connection.
  * @param peerNodeId - The peer.
@@ -44,11 +43,9 @@ export async function upsertPeerAckedSeq(
      VALUES (?, ?, ?)
      ON CONFLICT(peer_node_id)
      DO UPDATE SET
-       last_acked_seq = max(${PEER_STATE_TABLE}.last_acked_seq, excluded.last_acked_seq),
-       updated_at = CASE
-         WHEN excluded.last_acked_seq >= ${PEER_STATE_TABLE}.last_acked_seq THEN excluded.updated_at
-         ELSE ${PEER_STATE_TABLE}.updated_at
-       END`,
+       last_acked_seq = excluded.last_acked_seq,
+       updated_at = excluded.updated_at
+     WHERE excluded.last_acked_seq > ${PEER_STATE_TABLE}.last_acked_seq`,
   )
   await stmt.run(peerNodeId, seq.toString(), updatedAt)
 }

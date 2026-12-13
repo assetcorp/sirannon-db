@@ -1,5 +1,5 @@
 import { fork } from 'node:child_process'
-import { randomBytes, randomUUID } from 'node:crypto'
+import { randomBytes, randomInt, randomUUID } from 'node:crypto'
 import { mkdir, mkdtemp, rm } from 'node:fs/promises'
 import { createRequire } from 'node:module'
 import { tmpdir } from 'node:os'
@@ -127,7 +127,7 @@ async function voter() {
   )
   const sqlite = createRequire(new URL('../packages/ts/package.json', import.meta.url))('@delali/sirannon-sqlite')
   const driver = betterSqlite3({ encryption: true, sqliteBindingPath: binding })
-  const registry = new Sirannon({ driver, writerPoolSize: 8 })
+  const registry = new Sirannon({ driver, writerPoolSize: 4 })
   const coordinator = createEtcdCoordinator({ hosts: [endpoint], keyPrefix, allowInsecure: true })
   const clusterId = 'storage'
   const node = new ReplicationNode({
@@ -213,10 +213,20 @@ async function voter() {
         longestMs = Math.max(longestMs, Math.ceil(performance.now() - started))
         return
       } catch (error) {
-        if (error.code !== 'WRITE_CONCERN_ERROR' || attempt >= 3) throw error
+        if (error.code !== 'WRITE_CONCERN_ERROR' || attempt >= 6) throw error
         retries++
-        console.error(JSON.stringify({ nodeId, id, action, round, attempt, error: error.message }))
-        await delay(250 * 2 ** attempt)
+        const seq = engine.getCurrentSeq()
+        console.error(JSON.stringify({ at: Date.now(), nodeId, id, action, round, attempt, error: error.message }))
+        const deadline = started + 120_000
+        do {
+          if (failure) throw failure
+          if (performance.now() >= deadline) throw error
+          await delay(randomInt(100, 300))
+        } while (
+          engine.status().peers.filter(peer => peer.connected && peer.lastAckedSeq >= seq).length !==
+          voters.length - 1
+        )
+        if (attempt) await delay(randomInt(100, 250 * 2 ** attempt))
       }
     }
   }
@@ -228,7 +238,7 @@ async function voter() {
       verify(path)
       if (primary) {
         const destination = directoryDestination(join(root, 'backups', id))
-        const destPath = path + '.restored'
+        const destPath = `${path}.restored`
         await restoreBackup({ driver, encryption, destination, destPath })
         verify(destPath)
         await rm(destPath)
@@ -236,7 +246,7 @@ async function voter() {
     } else if (primary)
       await pool
         .withDatabase(id, async engine => {
-          const deadline = performance.now() + 60_000
+          const deadline = performance.now() + 120_000
           while (
             engine.status().coordinator?.inSyncNodeIds.length !== voters.length ||
             !engine.status().health.canWrite

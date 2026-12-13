@@ -10,7 +10,13 @@ import { restoreBackup } from '../packages/ts/dist/backup/index.mjs'
 import { Sirannon } from '../packages/ts/dist/core/index.mjs'
 import { betterSqlite3 } from '../packages/ts/dist/driver/better-sqlite3.mjs'
 import { createEtcdCoordinator } from '../packages/ts/dist/replication/coordinator/etcd.mjs'
-import { coordinatorBackupGroup, ReplicationNode, ReplicationPool } from '../packages/ts/dist/replication/index.mjs'
+import {
+  coordinatorBackupGroup,
+  executeOnce,
+  ReplicationNode,
+  ReplicationPool,
+  WRITE_RECEIPTS_SCHEMA,
+} from '../packages/ts/dist/replication/index.mjs'
 import { directoryDestination } from '../packages/ts/src/__tests__/failover/directory-destination.ts'
 
 const endpoint = process.env.SIRANNON_ETCD_ENDPOINT
@@ -58,8 +64,8 @@ async function measure() {
   const root = await mkdtemp(join(tmpdir(), 'sirannon-hosted-'))
   const prefix = `hosted-${randomUUID()}`
   const children = []
-  async function send(action, start) {
-    const request = { action, start }
+  async function send(action, start, round) {
+    const request = { action, start, round }
     const replies = await Promise.allSettled(children.map(child => command(child, request)))
     return replies.map(reply => {
       if (reply.status === 'rejected') throw reply.reason
@@ -69,7 +75,7 @@ async function measure() {
   async function phase(action, round = 0) {
     const since = performance.now()
     for (let start = 0; start < databases; start += batch) {
-      const readings = await send(action, start)
+      const readings = await send(action, start, round)
       const completed = Math.min(databases, start + batch)
       console.log(
         JSON.stringify({ action, round, completed, elapsedMs: Math.round(performance.now() - since), readings }),
@@ -135,6 +141,8 @@ async function voter() {
   })
   let failure
   let backups = 0
+  let retries = 0
+  let longestMs = 0
   await node.start()
   function onError(error) {
     failure ??= error
@@ -148,7 +156,8 @@ async function voter() {
     try {
       reader.pragma(`key = "x'${key.toString('hex')}'"`)
       const rows = reader.prepare('SELECT id, quantity FROM orders').all()
-      if (rows.length !== 1 || rows[0].id !== 1 || rows[0].quantity !== rounds)
+      const receipts = reader.prepare('SELECT count(*) AS total FROM write_receipts').get()
+      if (rows.length !== 1 || rows[0].id !== 1 || rows[0].quantity !== rounds || receipts.total !== rounds)
         throw new Error(`Incorrect orders on ${nodeId} in ${path}`)
     } finally {
       reader.close()
@@ -164,7 +173,11 @@ async function voter() {
     if (!catalogue.has(id)) return
     return {
       path: join(root, nodeId, `${id}.sqlite`),
-      replication: { role: isPrimary(id) ? 'primary' : 'replica', votingDataBearingNodeIds: voters },
+      replication: {
+        role: isPrimary(id) ? 'primary' : 'replica',
+        votingDataBearingNodeIds: voters,
+        ackTimeoutMs: 1000,
+      },
       options: {
         connectionIdleTimeout: 5000,
         connectionSettings: { cacheSizeKiB: 64 },
@@ -180,7 +193,34 @@ async function voter() {
       },
     }
   }
-  async function apply(action, index) {
+  async function confirm(engine, id, action, round) {
+    const started = performance.now()
+    const sql = 'CREATE TABLE IF NOT EXISTS orders(id INTEGER PRIMARY KEY, quantity INTEGER NOT NULL)'
+    const request = {
+      scope: id,
+      requestId: String(round),
+      sql: 'INSERT INTO orders VALUES(1,1) ON CONFLICT(id) DO UPDATE SET quantity=quantity+1',
+    }
+    for (let attempt = 0; ; attempt++) {
+      try {
+        if (action === 'create') {
+          if (attempt === 0) await engine.executeTransaction([{ sql }, { sql: WRITE_RECEIPTS_SCHEMA }], write)
+          else {
+            await engine.query('SELECT count(*) FROM write_receipts')
+            await engine.execute(sql, undefined, write)
+          }
+        } else await executeOnce(engine, request, write)
+        longestMs = Math.max(longestMs, Math.ceil(performance.now() - started))
+        return
+      } catch (error) {
+        if (error.code !== 'WRITE_CONCERN_ERROR' || attempt >= 3) throw error
+        retries++
+        console.error(JSON.stringify({ nodeId, id, action, round, attempt, error: error.message }))
+        await delay(250 * 2 ** attempt)
+      }
+    }
+  }
+  async function apply(action, index, round) {
     const id = `orders-${index}`
     const path = join(root, nodeId, `${id}.sqlite`)
     const primary = isPrimary(id)
@@ -208,18 +248,7 @@ async function voter() {
               )
             await delay(20)
           }
-          if (action === 'create')
-            await engine.execute(
-              'CREATE TABLE orders(id INTEGER PRIMARY KEY, quantity INTEGER NOT NULL)',
-              undefined,
-              write,
-            )
-          else
-            await engine.execute(
-              'INSERT INTO orders VALUES(1,1) ON CONFLICT(id) DO UPDATE SET quantity=quantity+1',
-              undefined,
-              write,
-            )
+          await confirm(engine, id, action, round)
         })
         .catch(error => {
           const state = node.database(id)?.status()
@@ -232,7 +261,7 @@ async function voter() {
         })
   }
   process.on('disconnect', () => process.exit(1))
-  process.on('message', async ({ action, start }) => {
+  process.on('message', async ({ action, start, round }) => {
     try {
       if (action === 'start') await pool.start()
       else if (action === 'idle') {
@@ -251,7 +280,7 @@ async function voter() {
         let next = start
         const end = Math.min(databases, start + batch)
         async function consume() {
-          while (next < end) await apply(action, next++)
+          while (next < end) await apply(action, next++, round)
         }
         await Promise.all(Array.from({ length: concurrency }, consume))
       }
@@ -261,6 +290,8 @@ async function voter() {
         peakBytes: process.resourceUsage().maxRSS * 1024,
         heapBytes: process.memoryUsage().heapUsed,
         backups,
+        retries,
+        longestMs,
         open: pool.size,
       })
     } catch (error) {

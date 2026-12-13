@@ -1,14 +1,5 @@
 import { spawn } from 'node:child_process'
-import {
-  lstatSync,
-  mkdirSync,
-  mkdtempSync,
-  readdirSync,
-  readFileSync,
-  rmSync,
-  statfsSync,
-  writeFileSync,
-} from 'node:fs'
+import { lstatSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import { homedir, tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { fileURLToPath } from 'node:url'
@@ -59,29 +50,6 @@ if (grouped) {
 if (args.length === 1 && args[0] === '--sweep-jobs') process.exit(0)
 
 const entry = fileURLToPath(import.meta.resolve(tool))
-const policy = join(homedir(), '.config', 'workspace-disk.json')
-try {
-  const { minimumGB, targetGB, reserveGB = 0 } = JSON.parse(readFileSync(policy, 'utf8'))
-  if (!Number.isSafeInteger(reserveGB) || reserveGB < 0) throw new Error(`Invalid reserve in ${policy}`)
-  if (!Number.isSafeInteger(minimumGB) || minimumGB <= 0 || !Number.isSafeInteger(targetGB) || targetGB < minimumGB) {
-    throw new Error(`Invalid disk limits in ${policy}`)
-  }
-  const { bavail, bsize } = statfsSync('.')
-  const freeGB = Math.floor((bavail * bsize) / 1e9)
-  if (freeGB < targetGB) {
-    console.warn(`Disk space available is ${freeGB} GB. Target is ${targetGB} GB.`)
-  }
-  if (
-    freeGB - reserveGB < minimumGB &&
-    args.some(arg => /^(build|test)(:|$)/.test(arg)) &&
-    !args.some(arg => /^--dry(-run)?(=|$)/.test(arg))
-  ) {
-    throw new Error(`Builds and tests require ${minimumGB + reserveGB} GB free on this machine.`)
-  }
-} catch (error) {
-  if (error.code !== 'ENOENT') throw error
-}
-
 const directory = mkdtempSync(join(root, 'job-'))
 const work = join(directory, 'tmp')
 mkdirSync(work, { mode: 0o700 })

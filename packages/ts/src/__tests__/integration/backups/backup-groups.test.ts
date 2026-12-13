@@ -190,6 +190,30 @@ describe('backups across the nodes of one replication group', () => {
     await expectRestoresTo(workspace, node.destination, ['before-the-failover', 'while-node-b-is-primary'], 'failover')
   })
 
+  it('restores writes after another voter took a full copy while the first voter was offline', async () => {
+    const destination = directoryDestination(workspace.path('orders'))
+    const open = (id: string) =>
+      openCycleNode(workspace, id, {
+        destination,
+        backups: {
+          preferredNode: 'primary',
+          replicationGroup: controlledGroup(id, { primaryNodeId: id, nodeIds: NODES }),
+        },
+      })
+    const first = await open('node-a')
+    await createOrders(first.db)
+    await addOrders(first.db, ['paid'])
+    await first.db.close()
+    const second = await open('node-b')
+    await createOrders(second.db)
+    await addOrders(second.db, ['paid', 'packed'])
+    await second.db.close()
+    const returning = await open('node-a')
+    await addOrders(returning.db, ['packed', 'sent'])
+    await returning.db.close()
+    await expectRestoresTo(workspace, destination, ['paid', 'packed', 'sent'], 'returned')
+  })
+
   it('sends its staged capture before it stands down, keeps it while the destination refuses, and offers it once a turn', async () => {
     const group = controlledGroup('node-b', { primaryNodeId: 'node-a', nodeIds: ['node-a', 'node-b'] })
     const node = await openCycleNode(workspace, 'node-b', {

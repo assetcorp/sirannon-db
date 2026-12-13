@@ -1,6 +1,6 @@
 import { mkdir, rm, stat } from 'node:fs/promises'
 import { SirannonError } from '../errors.js'
-import { type BackupChain, DEFAULT_CHAIN_NAME, readBackupChains } from './chain.js'
+import { type BackupChain, DEFAULT_CHAIN_NAME, hasLaterChain, readBackupChains } from './chain.js'
 import { captureAndCheckpointTurn, stagedCapturePath } from './cycle-capture.js'
 import { decideBackupTurn, previousRunStillActive, startsAFreshChain, unclaimableChainList } from './cycle-guard.js'
 import {
@@ -157,6 +157,7 @@ export class BackupCycle {
     await this.runTurn(async () => {
       if (!this.state) return
       try {
+        if (!(await this.takesTheTurn())) return
         await this.turn()
         const state = this.state
         if (!state) return
@@ -325,7 +326,10 @@ export class BackupCycle {
     if (!state) return this.replaceChain()
 
     let last = await this.sendWaitingCapture()
-    if (Date.now() - state.chainStartedAt >= this.fullCopyIntervalMs) {
+    if (
+      Date.now() - state.chainStartedAt >= this.fullCopyIntervalMs ||
+      (this.request.replicationGroup && (await hasLaterChain(this.request.destination, this.chainName, state)))
+    ) {
       return (await this.replaceChain()) ?? last
     }
 

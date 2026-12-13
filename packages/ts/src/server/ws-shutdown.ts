@@ -25,11 +25,22 @@ export const SHUTTING_DOWN_MESSAGE =
  * @internal
  */
 export class InFlightRequests {
+  private closed = false
+  constructor(private readonly lease?: { release(): void }) {}
   private count = 0
   private onIdle: (() => void) | null = null
   private readonly settle = (): void => {
     this.count--
-    if (this.count === 0) this.release()
+    if (this.count === 0) {
+      this.release()
+      if (this.closed) this.lease?.release()
+    }
+  }
+
+  close(): void {
+    this.closed = true
+    this.release()
+    if (!this.count) this.lease?.release()
   }
 
   /**

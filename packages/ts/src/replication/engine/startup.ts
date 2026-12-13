@@ -9,6 +9,7 @@ import { startCoordinatorMode, stopCoordinatorMode, stopCoordinatorTimers } from
 import { prepareCoordinatorRejoinIfNeeded } from './coordinator-membership.js'
 import { validateExistingRows } from './copy-snapshot.js'
 import type { ReplicationEngine } from './engine.js'
+import { ensureAnchoredToCurrentTerm } from './history-anchor.js'
 import { refreshMemberAddresses } from './member-addresses.js'
 import { applyRegistryMigrations, databaseWrites } from './replicated-migrations.js'
 import { reportEngineError } from './report-error.js'
@@ -54,6 +55,7 @@ export async function startEngine(engine: ReplicationEngine): Promise<void> {
   engine.history.active = false
   await startEngineSteps(engine)
   engine.history.active = true
+  if (engine.host) ensureAnchoredToCurrentTerm(engine)
   await applyRegistryMigrations(engine)
 }
 

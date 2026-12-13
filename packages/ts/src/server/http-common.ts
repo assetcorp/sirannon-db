@@ -1,5 +1,6 @@
 import type { HttpRequest, HttpResponse } from 'uWebSockets.js'
 import { SirannonError, WriteOverloadError } from '../core/errors.js'
+import type { ServerOptions } from '../core/server-options.js'
 import type { Sirannon } from '../core/sirannon.js'
 import type { ReadConcern, ServerExecutionTarget, ServerExecutionTargetResolver, WriteConcern } from '../core/types.js'
 import { clientErrorMessage, sharesErrorDetails } from './client-error.js'
@@ -17,15 +18,18 @@ export const DEVICE_SYNC_NOT_ACCEPTED_MESSAGE =
   'This server keeps device sync off; the server has to set acceptDeviceSync before a device can sync'
 
 export interface ResponseAbort {
+  acquire?: (id: string) => Promise<void>
   readonly aborted: boolean
   onAbort(fn: () => void): void
 }
 
 export interface ResponseGuard extends ResponseAbort {
+  release(): void
   claim(): boolean
 }
 
-export function initAbortHandler(res: HttpResponse): ResponseGuard {
+export function initAbortHandler(res: HttpResponse, pool?: ServerOptions['databasePool']): ResponseGuard {
+  let lease: { release(): void } | undefined
   const listeners: (() => void)[] = []
   let aborted = false
   let claimed = false
@@ -38,6 +42,15 @@ export function initAbortHandler(res: HttpResponse): ResponseGuard {
   markAbortWatched(res)
 
   return {
+    acquire: pool
+      ? async id => {
+          lease ??= await pool.acquire(id)
+        }
+      : undefined,
+    release() {
+      lease?.release()
+      lease = undefined
+    },
     get aborted() {
       return aborted
     },
@@ -336,6 +349,8 @@ export async function resolveExecutionTarget(
 ): Promise<ServerExecutionTarget | null> {
   let target: ServerExecutionTarget | null | undefined
   try {
+    if (abort.acquire) await abort.acquire(id)
+    if (abort.aborted) return null
     target = resolver ? await resolver(id) : await sirannon.resolve(id)
   } catch (err) {
     if (abort.aborted) return null

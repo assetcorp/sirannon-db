@@ -36,7 +36,7 @@ export function wrapDbRoute<Identity>(
         refuseUndecodablePathSegments(res, [id])
         return
       }
-      const abort = initAbortHandler(res)
+      const abort = initAbortHandler(res, deps.databasePool)
       readBody(res, maxBodyBytes, abort)
         .then(async rawBody => {
           if (!abort.claim()) return
@@ -46,13 +46,15 @@ export function wrapDbRoute<Identity>(
             if (!abort.aborted) {
               sendError(res, 500, 'INTERNAL_ERROR', 'An unexpected error occurred')
             }
+          } finally {
+            abort.release()
           }
         })
         .catch(() => {})
       return
     }
 
-    const abort = initAbortHandler(res)
+    const abort = initAbortHandler(res, deps.databasePool)
     const bodyPromise = readBody(res, maxBodyBytes, abort)
 
     const ctx: RequestContext = {
@@ -79,6 +81,8 @@ export function wrapDbRoute<Identity>(
           if (!abort.aborted) {
             sendError(res, 500, 'INTERNAL_ERROR', 'An unexpected error occurred')
           }
+        } finally {
+          abort.release()
         }
       })
       .catch(() => {})

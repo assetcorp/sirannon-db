@@ -79,30 +79,36 @@ export async function requestHistoryPoint(
   term: bigint,
   keepsBeforeCopy: boolean,
 ): Promise<void> {
+  if (engine.host && !engine.config.transport.peers().has(primaryId)) return
   const history = engine.history
   const repairGeneration = engine.rejoin.repairGeneration
   const requestId = randomUUID()
   if (!keepsBeforeCopy) history.reconciling = true
   history.resumeRequest.start(requestId, term, keepsBeforeCopy)
-  const tail = await selectHistoryTail(engine)
-  if (!history.resumeRequest.matches(requestId)) return
-  if (tail === null) {
-    history.resumeRequest.clear()
-    if (!(await rebuildStillRequested(engine)) || repairGeneration !== engine.rejoin.repairGeneration) return
-    history.keptBeforeCopyTerm = term
-    await startFullCopy(engine, repairGeneration)
-    return
+  try {
+    const tail = await selectHistoryTail(engine)
+    if (!history.resumeRequest.matches(requestId)) return
+    if (tail === null) {
+      history.resumeRequest.clear()
+      if (!(await rebuildStillRequested(engine)) || repairGeneration !== engine.rejoin.repairGeneration) return
+      history.keptBeforeCopyTerm = term
+      await startFullCopy(engine, repairGeneration)
+      return
+    }
+    await engine.config.transport.requestSync(
+      primaryId,
+      engine.decorate({
+        requestId,
+        joinerNodeId: engine.nodeId,
+        completedTables: [],
+        supportsStreamVerification: true,
+        historyTail: tail,
+      }),
+    )
+  } catch (error) {
+    if (history.resumeRequest.matches(requestId)) history.resumeRequest.clear()
+    throw error
   }
-  await engine.config.transport.requestSync(
-    primaryId,
-    engine.decorate({
-      requestId,
-      joinerNodeId: engine.nodeId,
-      completedTables: [],
-      supportsStreamVerification: true,
-      historyTail: tail,
-    }),
-  )
 }
 
 /**

@@ -45,7 +45,10 @@ A node that pools hosted groups must count groups that it opens or closes toward
 - Before it releases an idle group, the primary must receive each other member's acknowledgement of its latest write on the current connection.
 - A replica must keep the group open while it has a connection to the primary for that group.
 - Each member must finish any pending backup capture before it releases the group.
-- A node must reopen only registered groups and apply the restart rules on each open.
+- A node must reopen only registered groups.
+- A node must apply the restart rules unless it can prove that its complete copy has stayed unchanged since it closed the group under the same live in-sync lease.
+- A node that resumes the same primary term must preserve its acknowledgement position and the proof that it requires for each full copy.
+- A node that became primary while the group was closed must record the start of its term before it accepts a write.
 
 An operator moves a group into a cluster of shared node sessions with one coordinator write.
 

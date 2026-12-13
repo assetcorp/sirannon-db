@@ -1,6 +1,7 @@
 import { ROW_EXPIRY_FEATURE_LEVEL, SHARED_NODE_FEATURE_LEVEL } from '../coordinator/group-rules.js'
 import type { CoordinatorWatchDisposer, ReplicationGroupState } from '../coordinator/types.js'
 import { CoordinatorError } from '../errors.js'
+import { IdleGroup } from '../node/idle-group.js'
 import type { CoordinatorModeConfig } from '../types.js'
 import { reportPositionForAdmission } from './admission-report.js'
 import {
@@ -98,7 +99,8 @@ export async function startCoordinatorMode(engine: ReplicationEngine): Promise<v
     throw new CoordinatorError(`A shared node requires a group at feature level ${SHARED_NODE_FEATURE_LEVEL} or higher`)
   engine.coordinatorState = opened.state
   engine.coordinatorAuthority = hasCurrentPrimaryAuthorityFor(engine, opened.state)
-  const state = opened.created ? opened.state : await applyCoordinatorRestartRules(engine, opened.state)
+  const restart = !opened.created && !(await IdleGroup.continueSession(engine, opened.state))
+  const state = restart ? await applyCoordinatorRestartRules(engine, opened.state) : opened.state
   if (!engine.host) {
     const session = await registerPrivateSession(engine, config, state, sessionTtlMs(config))
     engine.nodeSessionLeaseId = session.lease.id
@@ -106,7 +108,7 @@ export async function startCoordinatorMode(engine: ReplicationEngine): Promise<v
     observeSession(engine, session.lease.id)
     noteCoordinatorContact(engine)
   }
-  if (!opened.created) await beginRestartProof(engine, state)
+  if (restart) await beginRestartProof(engine, state)
   engine.memberAddresses.noteGroupState(engine.coordinatorState ?? state)
   if (opened.created) {
     await ensurePrimaryTermStart(engine)

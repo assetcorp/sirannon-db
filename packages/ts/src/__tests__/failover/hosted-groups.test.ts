@@ -7,6 +7,7 @@ import { setTimeout as delay } from 'node:timers/promises'
 import { InterceptingCall, type Interceptor } from '@grpc/grpc-js'
 import type { ITxnRequest } from 'etcd3'
 import { afterAll, beforeAll, describe, expect, it } from 'vitest'
+import { SirannonClient } from '../../client/index.js'
 import { ChangeTracker } from '../../core/cdc/change-tracker.js'
 import { Sirannon } from '../../core/sirannon.js'
 import { nodeSqlite } from '../../drivers/node/index.js'
@@ -18,6 +19,7 @@ import { ReplicationPool } from '../../replication/replication-pool.js'
 import { PrimaryReplicaTopology } from '../../replication/topology/primary-replica.js'
 import { ReplicationChange } from '../../transport/grpc/generated/replication.js'
 import { GrpcReplicationTransport } from '../../transport/grpc/index.js'
+import { listenOnLoopback } from '../e2e/lib/listening-server.js'
 import {
   allocatePorts,
   cleanupRunResources,
@@ -156,7 +158,7 @@ describe('databases on a shared replication node', () => {
           registry: copies[index],
           maxOpen: 1,
           idleTimeoutMs: 200,
-          resolve: group =>
+          resolve: async group =>
             group === id || group === 'packages'
               ? {
                   path: join(directory, ids[index] + '-' + group + '.sqlite'),
@@ -189,7 +191,41 @@ describe('databases on a shared replication node', () => {
         await executeOnce(engine, request, all)
       })
       await until(() => pools.every(pool => pool.size === 0), 'Every voter must release its file after the retry')
-      for (const index of ids.keys()) expect(rows(index, id, 'SELECT * FROM invoices')).toEqual([{ id: 27, total: 55 }])
+      const server = await listenOnLoopback(copies[0], {
+        databasePool: pools[0],
+        acceptSql: true,
+        resolveExecutionTarget: databaseId => copies[0].resolve(databaseId),
+      })
+      const url = `http://127.0.0.1:${server.listeningPort}`
+      const http = new SirannonClient(url, { transport: 'http' })
+      const socket = new SirannonClient(url, { transport: 'websocket', autoReconnect: false })
+      try {
+        await http.database(id).execute('UPDATE invoices SET total = total + 1 WHERE id = 27')
+        await until(() => pools.every(pool => pool.size === 0), 'The HTTP request must release its database')
+        const sql = 'SELECT total FROM invoices WHERE id = 27'
+        expect(await socket.database(id).query(sql)).toEqual([{ total: 56 }])
+        await delay(600)
+        await expect(http.database('packages').query('SELECT 1')).rejects.toMatchObject({ code: 'WRITE_OVERLOADED' })
+        expect(await socket.database(id).query(sql)).toEqual([{ total: 56 }])
+      } finally {
+        socket.close()
+        http.close()
+        await server.close()
+      }
+      await until(() => pools.every(pool => pool.size === 0), 'The closed socket must release its database')
+      await nodes[0].setDraining(true)
+      try {
+        await until(() => pools[1].groupState(id)?.currentPrimary?.nodeId === ids[1], 'A closed replica must take over')
+        await pools[1].withDatabase(id, async (engine, database) => {
+          await until(() => primary(id) === 1, 'The promoted copy must accept writes')
+          await executeOnce(engine, request, write)
+          await database.execute('UPDATE invoices SET total = total + 1 WHERE id = 27', undefined, write)
+        })
+      } finally {
+        await nodes[0].setDraining(false)
+      }
+      await until(() => pools.every(pool => pool.size === 0), 'Every copy must close after promotion')
+      for (const index of ids.keys()) expect(rows(index, id, 'SELECT * FROM invoices')).toEqual([{ id: 27, total: 57 }])
     } finally {
       await Promise.allSettled(pools.map(pool => pool.stop()))
       await Promise.allSettled(copies.map(registry => registry.shutdown()))

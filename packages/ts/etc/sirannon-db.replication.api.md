@@ -747,7 +747,10 @@ export class ReplicationLog {
 export class ReplicationNode {
     constructor(options: ReplicationNodeOptions);
     // @internal
-    acceptGroups(activate: (id: string) => void): () => void;
+    acceptGroups(activate: (id: string) => void): {
+        session: NodeSession;
+        disconnect: () => void;
+    };
     attach(db: Database, config: ReplicationGroupConfig): Promise<ReplicationEngine>;
     // @internal
     connectGroup(id: string): void;
@@ -784,19 +787,27 @@ export interface ReplicationNodeOptions extends Pick<CoordinatorModeConfig, 'clu
 // @public
 export class ReplicationPool {
     constructor(options: ReplicationPoolOptions);
+    acquire(groupId: string): Promise<{
+        engine: ReplicationEngine;
+        database: Database;
+        release(): void;
+    }>;
+    groupState(groupId: string): ReplicationGroupState | undefined;
+    get registry(): Sirannon;
     get size(): number;
     start(): Promise<void>;
     stop(): Promise<void>;
-    withDatabase<T>(groupId: string, work: (engine: ReplicationEngine) => Promise<T>): Promise<T>;
+    withDatabase<T>(groupId: string, work: (engine: ReplicationEngine, database: Database) => Promise<T>): Promise<T>;
 }
 
 // @public
 export interface ReplicationPoolOptions {
     idleTimeoutMs: number;
     maxOpen: number;
+    maxRecovering?: number;
     node: ReplicationNode;
     registry: Sirannon;
-    resolve: (groupId: string) => PooledGroup | undefined;
+    resolve: (groupId: string) => PooledGroup | undefined | Promise<PooledGroup | undefined>;
 }
 
 // @public

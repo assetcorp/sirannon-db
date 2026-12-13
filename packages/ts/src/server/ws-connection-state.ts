@@ -21,3 +21,14 @@ export interface ConnectionState {
   overloaded: boolean
   operationContext?: WSOperationContext
 }
+
+/**
+ * Stops all subscriptions for one socket.
+ * @param state - The socket whose subscriptions should end.
+ * @returns Nothing.
+ * @internal
+ */
+export function stopSubscriptions(state: ConnectionState): void {
+  for (const sub of state.subscriptions.values()) sub.unsubscribe()
+  state.subscriptions.clear()
+}

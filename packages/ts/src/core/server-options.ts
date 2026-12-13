@@ -1,4 +1,5 @@
 import type { ReplicationNodeStatus } from './replication-node-status.js'
+import type { Sirannon } from './sirannon.js'
 
 export type { ReplicationNodeStatus } from './replication-node-status.js'
 
@@ -166,6 +167,14 @@ export type ServerExecutionTargetResolver = (
  * @public
  */
 export interface ServerOptions<Identity = unknown> {
+  /**
+   * Keeps a replicated database open for each statement or sync request and for the life of a WebSocket.
+   * Pass a ReplicationPool that uses the server's registry. Start it before the server accepts requests.
+   */
+  databasePool?: {
+    readonly registry: Sirannon
+    acquire(databaseId: string): Promise<{ release(): void }>
+  }
   /** The address that the server binds to; the default is '127.0.0.1'. */
   host?: string
   /** The port that the server binds to; the default is 9876. */
@@ -324,6 +333,7 @@ export interface CorsOptions {
  * @internal
  */
 export interface WSHandlerOptions<Identity = unknown> {
+  databasePool?: ServerOptions['databasePool']
   /** The largest message, in bytes; the default is 1_048_576 (1 MB). */
   maxPayloadLength?: number
   /** The outbound bytes that a socket may buffer before the server pauses a device stream; the default is 16 MB. */

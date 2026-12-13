@@ -140,12 +140,12 @@ export class ReplicationNode {
    * Connects requests for dormant groups to the pool on this node.
    *
    * @param activate - Opens a registered database for a group member.
-   * @returns A function that disconnects the pool.
+   * @returns The shared session and a function that disconnects the pool.
    * @internal
    */
-  acceptGroups(activate: (id: string) => void): () => void {
+  acceptGroups(activate: (id: string) => void) {
     const network = this.network
-    if (!network || network.activate || this.closed)
+    if (!network || !this.session || network.activate || this.closed)
       throw new TopologyError('A pool needs a started node without another pool')
     network.activate = (id, peer) => {
       const state = this.session?.records?.groups.get(id)
@@ -159,9 +159,10 @@ export class ReplicationNode {
         return
       if (state.currentPrimary?.nodeId === peer || state.currentPrimary?.nodeId === this.options.nodeId) activate(id)
     }
-    return () => {
+    const disconnect = () => {
       network.activate = undefined
     }
+    return { session: this.session, disconnect }
   }
   /**
    * Invites any disconnected members to open this group.

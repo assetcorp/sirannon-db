@@ -23,17 +23,24 @@ const pool = new ReplicationPool({
   node,
   registry: sirannon,
   maxOpen: 512,
+  maxRecovering: 24,
   idleTimeoutMs: 5000,
   resolve: id => catalogue.get(id),
 })
 await pool.start()
 ```
 
-Set `role: 'replica'` on the other voters. Send the first request to the primary. Use `pool.withDatabase` for every request and await all database work inside the callback. Check `engine.status().health.canWrite` before you write because the primary must prove its position each time it reopens.
+Set `role: 'replica'` on the other voters. Give the pool exclusive access to each file. The resolver can look up the registration asynchronously. Let the pool attach each group when a caller or a peer needs it.
+
+Send the first request to the configured primary. Once the group exists, use `pool.groupState(id)?.currentPrimary?.nodeId` to route requests even when the file is closed. Check `engine.status().health.canWrite` before you write because the primary can change after the lookup.
+
+Pass `databasePool: pool` to the server that uses the same registry. The server keeps the database open while it handles a statement or sync request. A WebSocket holds its place until it closes and its last request finishes. For background work, use `pool.withDatabase` and await all database operations inside the callback.
+
+By default, the pool recovers a group on demand after a restart. Set `maxRecovering` on each voter to let it catch up in the background. In this example, recovery can use up to 24 of the 512 places in the pool.
 
 The pool counts groups that it opens or closes towards `maxOpen`. If the pool is full, a request to open another group fails with `WRITE_OVERLOADED`. Leave room for replicas that need to catch up and groups that need to finish a backup. Groups with row expiry stay open so that the primary can delete expired rows.
 
-Once all callers finish, call `await pool.stop()` before you close the node and the registry.
+Close the server and finish any background work before you call `await pool.stop()`. Then close the node and the registry.
 
 ## Write concerns
 

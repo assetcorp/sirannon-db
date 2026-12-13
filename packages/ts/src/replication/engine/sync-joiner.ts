@@ -275,7 +275,7 @@ export class SyncJoiner {
       this.heldTriggers = []
 
       const previousApplied = engine.appliedSeqByPeer.get(fromPeerId) ?? 0n
-      if (complete.snapshotSeq > previousApplied) {
+      if (engine.isCoordinatorMode() || complete.snapshotSeq > previousApplied) {
         engine.appliedSeqByPeer.set(fromPeerId, complete.snapshotSeq)
       }
 

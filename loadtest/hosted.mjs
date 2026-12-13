@@ -1,5 +1,4 @@
-import { fork } from 'node:child_process'
-import { randomBytes, randomInt, randomUUID } from 'node:crypto'
+import { createHash, createHmac, randomBytes, randomInt, randomUUID } from 'node:crypto'
 import { mkdir, mkdtemp, rm } from 'node:fs/promises'
 import { createRequire } from 'node:module'
 import { tmpdir } from 'node:os'
@@ -19,10 +18,11 @@ import {
 } from '../packages/ts/dist/replication/index.mjs'
 import { directoryDestination } from '../packages/ts/src/__tests__/failover/directory-destination.ts'
 
+import { launch, mixed, recovery, seed, serve, verifyTraffic, voters } from './hosted-traffic.mjs'
+
 const endpoint = process.env.SIRANNON_ETCD_ENDPOINT
 if (!endpoint || !/^http:\/\/127\.0\.0\.1:\d+$/.test(endpoint))
   throw new Error('Set SIRANNON_ETCD_ENDPOINT to a disposable local etcd instance')
-const voters = ['east', 'north', 'west']
 const concurrency = 8
 const batch = process.argv.includes('--smoke') ? 24 : 240
 const databases = process.argv.includes('--smoke') ? batch : process.argv.includes('--pilot') ? 960 : 60_000
@@ -33,43 +33,23 @@ const write = { writeConcern: { level: 'all', timeoutMs: 5000 } }
 const rounds = 2
 const capacity = 2 * 1024 ** 3
 
-function command(child, request) {
-  return new Promise((resolve, reject) => {
-    function finish(reply) {
-      child.off('message', finish)
-      child.off('exit', exited)
-      child.off('error', failed)
-      clearTimeout(timer)
-      if (reply.error) reject(new Error(reply.error))
-      else resolve(reply)
-    }
-    function exited(code, signal) {
-      finish({ error: `Voter exited with ${signal ?? code}` })
-    }
-    function failed(error) {
-      finish({ error: error.message })
-    }
-    const timer = setTimeout(
-      () => finish({ error: `Voter timed out during ${request.action}` }),
-      request.action === 'close' ? 900_000 : 360_000,
-    )
-    if (!child.connected) return exited(child.exitCode, child.signalCode)
-    child.once('message', finish)
-    child.once('exit', exited)
-    child.once('error', failed)
-    child.send(request, error => {
-      if (error) failed(error)
-    })
-  })
-}
-
 async function measure() {
   const root = await mkdtemp(join(tmpdir(), 'sirannon-hosted-'))
   const prefix = `hosted-${randomUUID()}`
   const children = []
+  const master = randomBytes(32).toString('hex')
+  function voterProcess(id) {
+    return launch([id, root, prefix, ...process.argv.slice(2)])
+  }
+  async function restart() {
+    const child = voterProcess(voters[0])
+    children[0] = child
+    const reading = await child.request({ action: 'start', master, returning: true })
+    console.log(JSON.stringify({ action: 'returned', reading }))
+  }
   async function send(action, start, round) {
-    const request = { action, start, round }
-    const replies = await Promise.allSettled(children.map(child => command(child, request)))
+    const request = { action, start, round, master: action === 'start' ? master : undefined }
+    const replies = await Promise.allSettled(children.map(child => child.request(request)))
     return replies.map(reply => {
       if (reply.status === 'rejected') throw reply.reason
       return reply.value
@@ -91,14 +71,15 @@ async function measure() {
   try {
     for (const id of voters) {
       await mkdir(join(root, id))
-      children.push(fork(new URL(import.meta.url), [id, root, prefix, ...process.argv.slice(2)]))
+      children.push(voterProcess(id))
     }
-    await send('start')
+    console.log(JSON.stringify({ action: 'start', readings: await send('start') }))
     await phase('create')
     if (databases === batch) await send('idle')
     for (let i = 1; i <= rounds; i++) {
       await phase('write', i)
-      if (databases === batch) await send('idle')
+      if (databases === batch || (recovery && i === 1)) await send('idle')
+      if (recovery && i === 1) await mixed(children, restart)
     }
     if (databases > batch) await send('idle')
     await phase('verify')
@@ -125,13 +106,16 @@ async function measure() {
 
 async function voter() {
   const [nodeId, root, keyPrefix] = process.argv.slice(2)
-  const key = randomBytes(32)
+  let master
+  function keyFor(id) {
+    return createHmac('sha256', master).update(id).digest()
+  }
   const binding = fileURLToPath(
     new URL(`../native/sqlite/out/${process.platform}-${process.arch}/better_sqlite3.node`, import.meta.url),
   )
   const sqlite = createRequire(new URL('../packages/ts/package.json', import.meta.url))('@delali/sirannon-sqlite')
   const driver = betterSqlite3({ encryption: true, sqliteBindingPath: binding })
-  const registry = new Sirannon({ driver, writerPoolSize: 4 })
+  const registry = new Sirannon({ driver, writerPoolSize: recovery ? 2 : 4 })
   const coordinator = createEtcdCoordinator({ hosts: [endpoint], keyPrefix, allowInsecure: true })
   const clusterId = 'storage'
   const node = new ReplicationNode({
@@ -139,7 +123,8 @@ async function voter() {
     clusterId,
     coordinator,
     transport: { host: '127.0.0.1', insecure: true },
-    maxConcurrentSyncs: concurrency * voters.length,
+    maxConcurrentSyncs: recovery ? 8 : concurrency * voters.length,
+    controller: true,
     maxConcurrentBackups: 8,
     onError,
   })
@@ -148,23 +133,33 @@ async function voter() {
   let retries = 0
   let waits = 0
   let longestMs = 0
-  await node.start()
+
   function onError(error) {
     failure ??= error
   }
   function onRun() {
     backups++
   }
-  const encryption = { key: () => key }
-  function verify(path) {
+  function verify(path, index, id) {
+    const key = keyFor(id)
     const reader = new sqlite(path, { readonly: true, nativeBinding: binding })
     try {
       reader.pragma(`key = "x'${key.toString('hex')}'"`)
       if (smallPages && reader.pragma('page_size', { simple: true }) !== 1024)
         throw new Error(`Unexpected SQLite page size in ${path}`)
       const rows = reader.prepare('SELECT id, quantity FROM orders').all()
-      const receipts = reader.prepare('SELECT count(*) AS total FROM write_receipts').get()
-      if (rows.length !== 1 || rows[0].id !== 1 || rows[0].quantity !== rounds || receipts.total !== rounds)
+      const keys = [
+        ...Array.from({ length: rounds }, (_, round) => String(round + 1)),
+        ...verifyTraffic(reader, index, path),
+      ]
+      const receipts = new Set(reader.prepare('SELECT request_key FROM write_receipts').pluck().all())
+      for (const requestId of keys) {
+        const digest = createHash('sha256')
+          .update(JSON.stringify([id, requestId]))
+          .digest('hex')
+        if (!receipts.delete(digest)) throw new Error(`Missing receipt for ${id} request ${requestId}`)
+      }
+      if (rows.length !== 1 || rows[0].id !== index + 1 || rows[0].quantity !== rounds || receipts.size)
         throw new Error(`Incorrect orders on ${nodeId} in ${path}`)
     } finally {
       reader.close()
@@ -175,21 +170,21 @@ async function voter() {
     return voters[hash % voters.length] === nodeId
   }
   const catalogue = new Set(Array.from({ length: databases }, (_, index) => `orders-${index}`))
-  const pool = new ReplicationPool({ node, registry, maxOpen, idleTimeoutMs: 5000, resolve })
-  function resolve(id) {
+  let pool
+  async function resolve(id) {
     if (!catalogue.has(id)) return
     return {
       path: join(root, nodeId, `${id}.sqlite`),
       replication: {
         role: isPrimary(id) ? 'primary' : 'replica',
         votingDataBearingNodeIds: voters,
-        ackTimeoutMs: 1000,
+        ...(recovery ? {} : { ackTimeoutMs: 1000 }),
       },
       options: {
         connectionIdleTimeout: 5000,
-        connectionSettings: { cacheSizeKiB: 64 },
+        connectionSettings: { cacheSizeKiB: 64, secureDelete: true },
         synchronous: 'full',
-        encryption,
+        encryption: { key: () => keyFor(id) },
         backups: {
           destination: directoryDestination(join(root, 'backups', id)),
           replicationGroup: coordinatorBackupGroup({ coordinator, clusterId, groupId: id, nodeId }),
@@ -206,12 +201,17 @@ async function voter() {
     const request = {
       scope: id,
       requestId: String(round),
-      sql: 'INSERT INTO orders VALUES(1,1) ON CONFLICT(id) DO UPDATE SET quantity=quantity+1',
+      sql: 'INSERT INTO orders VALUES(?,1) ON CONFLICT(id) DO UPDATE SET quantity=quantity+1',
+      params: [Number(id.slice(7)) + 1],
     }
     for (let attempt = 0; ; attempt++) {
       try {
         if (action === 'create') {
-          if (attempt === 0) await engine.executeTransaction([{ sql }, { sql: WRITE_RECEIPTS_SCHEMA }], write)
+          if (attempt === 0)
+            await engine.executeTransaction(
+              [{ sql }, { sql: WRITE_RECEIPTS_SCHEMA }, ...seed(Number(id.slice(7)))],
+              write,
+            )
           else {
             await engine.query('SELECT count(*) FROM write_receipts')
             await engine.execute(sql, undefined, write)
@@ -263,8 +263,9 @@ async function voter() {
     const id = `orders-${index}`
     const path = join(root, nodeId, `${id}.sqlite`)
     const primary = isPrimary(id)
+    const encryption = { key: () => keyFor(id) }
     if (action === 'provision') {
-      const file = await driver.open(path, { encryption: { key }, synchronous: 'full', walMode: false })
+      const file = await driver.open(path, { encryption: { key: keyFor(id) }, synchronous: 'full', walMode: false })
       try {
         await file.exec('PRAGMA page_size = 1024; PRAGMA journal_mode = WAL')
       } finally {
@@ -272,12 +273,12 @@ async function voter() {
       }
       await yieldToIO()
     } else if (action === 'verify') {
-      verify(path)
+      verify(path, index, id)
       if (primary) {
         const destination = directoryDestination(join(root, 'backups', id))
         const destPath = `${path}.restored`
         await restoreBackup({ driver, encryption, destination, destPath })
-        verify(destPath)
+        verify(destPath, index, id)
         await rm(destPath)
       }
     } else if (primary)
@@ -306,10 +307,25 @@ async function voter() {
       })
   }
   process.on('disconnect', () => process.exit(1))
-  process.on('message', async ({ action, start, round }) => {
+  process.on('message', async ({ action, start, round, serial, position, master: secret, returning }) => {
     try {
-      if (action === 'start') await pool.start()
-      else if (action === 'idle') {
+      if (action === 'start') {
+        master = Buffer.from(secret, 'hex')
+        pool = new ReplicationPool({
+          node,
+          registry,
+          maxOpen,
+          idleTimeoutMs: 5000,
+          resolve,
+          maxRecovering: returning ? 24 : 0,
+        })
+        await pool.start()
+      } else if (action === 'request') {
+        if (failure) throw failure
+        const reply = await serve(pool, nodeId, position)
+        process.send({ serial, ...reply })
+        return
+      } else if (action === 'idle') {
         const deadline = performance.now() + 60_000
         while (pool.size) {
           if (failure) throw failure
@@ -331,6 +347,8 @@ async function voter() {
       }
       if (failure) throw failure
       process.send({
+        serial,
+        pid: process.pid,
         nodeId,
         peakBytes: process.resourceUsage().maxRSS * 1024,
         heapBytes: process.memoryUsage().heapUsed,
@@ -341,7 +359,7 @@ async function voter() {
         open: pool.size,
       })
     } catch (error) {
-      process.send({ error: error.stack ?? String(error) })
+      process.send({ serial, error: error.stack ?? String(error) })
     }
   })
 }

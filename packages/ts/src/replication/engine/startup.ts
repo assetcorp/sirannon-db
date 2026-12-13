@@ -171,6 +171,7 @@ export function stopEngine(engine: ReplicationEngine): Promise<void> {
 async function stopRegisteredEngine(engine: ReplicationEngine): Promise<void> {
   if (!engine.running) return
   engine.running = false
+  engine.history.cancelResumes()
   engine.peerTracker.recheckWaiters()
   try {
     await stopEngineSteps(engine)

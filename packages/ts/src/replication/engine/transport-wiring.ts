@@ -34,10 +34,20 @@ async function reportAppliedPosition(engine: ReplicationEngine, peer: NodeInfo, 
   await engine.config.transport.sendAck(peer.id, positionReport(engine, appliedSeq))
 }
 
-function persistAckProgress(engine: ReplicationEngine, nodeId: string, ackedSeq: bigint, credited = true): void {
+function persistAckProgress(
+  engine: ReplicationEngine,
+  nodeId: string,
+  ackedSeq: bigint,
+  credited = true,
+  releaseResume?: () => void,
+): void {
   engine.log
     .setLastAppliedSeq(nodeId, ackedSeq)
-    .then(() => (credited ? handleCoordinatorAckProgress(engine, nodeId, ackedSeq) : undefined))
+    .then(() => {
+      if (!credited) return
+      releaseResume?.()
+      return handleCoordinatorAckProgress(engine, nodeId, ackedSeq)
+    })
     .catch((err: unknown) => {
       const wrappedErr = err instanceof Error ? err : new Error(String(err))
       engine.emitError({ error: wrappedErr, operation: 'ack-state-persist', peerId: nodeId, recoverable: true })
@@ -175,6 +185,7 @@ export function wireTransportHandlers(engine: ReplicationEngine): void {
       persistAckProgress(engine, ack.nodeId, ack.ackedSeq)
       return
     }
+    const hold = isPositionReport(ack) ? engine.history.resumeHolds.get(fromPeerId) : undefined
     assertInboundCoordinatorMessage(engine, ack, fromPeerId, 'ack')
       .then(() => {
         if (!engine.running || !stream || stream !== streams.get(fromPeerId)) return
@@ -189,7 +200,13 @@ export function wireTransportHandlers(engine: ReplicationEngine): void {
         const credited = creditsAcknowledgement(engine, ack)
         engine.peerTracker.onAckReceived(ack.nodeId, ack.ackedSeq, credited, ack.batchId)
         engine.senderLoop.noteAck(fromPeerId, isPositionReport(ack) ? 0 : pending)
-        persistAckProgress(engine, ack.nodeId, ack.ackedSeq, credited)
+        persistAckProgress(
+          engine,
+          ack.nodeId,
+          ack.ackedSeq,
+          credited,
+          hold && ack.ackedSeq >= hold.seq ? hold.release : undefined,
+        )
       })
       .catch((err: unknown) => {
         const wrappedErr = err instanceof Error ? err : new Error(String(err))

@@ -53,7 +53,30 @@ export class TermHistory {
   readonly resumeRequest = new ResumeRequest()
   /** Holds the term-start recording in progress, so that concurrent callers wait for one recording. */
   pendingTermStart: Promise<void> | null = null
+  resumeHolds = new Map<string, { seq: bigint; release: () => void }>()
   private exclusiveQueue: Promise<unknown> = Promise.resolve()
+
+  holdForResume(engine: ReplicationEngine, peer: string, seq: bigint): void {
+    const holds = this.resumeHolds
+    const previous = holds.get(peer)
+    const earliest = previous && previous.seq < seq ? previous.seq : seq
+    engine.log.registerActiveSyncSeq(earliest)
+    previous?.release()
+    const release = () => {
+      if (holds.get(peer)?.release !== release) return
+      clearTimeout(timer)
+      holds.delete(peer)
+      engine.log.unregisterActiveSyncSeq(earliest)
+    }
+    const timer = setTimeout(release, engine.maxSyncDurationMs)
+    unrefTimer(timer)
+    holds.set(peer, { seq: earliest, release })
+  }
+
+  cancelResumes(): void {
+    for (const hold of this.resumeHolds.values()) hold.release()
+    this.resumeHolds = new Map()
+  }
 
   /**
    * Runs `fn` after every function that an earlier call queued has settled, so that an inbound batch and a history
@@ -315,7 +338,9 @@ export async function answerSyncFromHistory(
   fromPeerId: string,
 ): Promise<boolean> {
   if (request.historyTail && engine.history.termStartTerm !== engine.coordinatorState?.primaryTerm) return true
+  const holds = engine.history.resumeHolds
   const shared = await selectSharedHistoryPoint(engine, request.historyTail)
+  if (!engine.running || holds !== engine.history.resumeHolds) return true
   if (shared === null) {
     await resetJoinerForCopy(engine, fromPeerId, request)
     await removeJoinerFromInSyncSet(engine, fromPeerId)
@@ -328,8 +353,7 @@ export async function answerSyncFromHistory(
   }
   const heldSeq = shared.seq
   const point = shared.point
-  engine.log.registerActiveSyncSeq(heldSeq)
-  unrefTimer(setTimeout(() => engine.log.unregisterActiveSyncSeq(heldSeq), engine.maxSyncDurationMs))
+  engine.history.holdForResume(engine, fromPeerId, heldSeq)
   await engine.config.transport.sendSyncComplete(
     fromPeerId,
     engine.decorate({

@@ -68,8 +68,10 @@ export async function serve(pool, nodeId, position) {
   const id = `orders-${index}`
   const target = pool.groupState(id)?.currentPrimary?.nodeId
   if (target !== nodeId) return { target, retry: 'route' }
+  let serving
   try {
     return await pool.withDatabase(id, async (engine, database) => {
+      serving = engine
       if (!engine.status().health.canWrite) return { retry: 'election' }
       if (position % 3 === 0) {
         await executeOnce(
@@ -89,6 +91,10 @@ export async function serve(pool, nodeId, position) {
       return { nodeId }
     })
   } catch (error) {
+    if (error.code === 'TOPOLOGY_ERROR' && serving) {
+      const current = serving.status().coordinator?.currentPrimary?.nodeId
+      if (current && current !== nodeId) return { target: current, retry: error.code }
+    }
     if (!retryable.has(error.code)) throw error
     return { retry: error.code }
   }

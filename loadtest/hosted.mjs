@@ -217,10 +217,11 @@ async function voter() {
               [{ sql }, { sql: WRITE_RECEIPTS_SCHEMA }, ...seed(Number(id.slice(7)))],
               write,
             )
-          else {
-            await engine.query('SELECT count(*) FROM write_receipts')
-            await engine.execute(sql, undefined, write)
-          }
+          else
+            await engine.transaction(async tx => {
+              await tx.query('SELECT count(*) FROM orders')
+              await tx.query('SELECT count(*) FROM write_receipts')
+            }, write)
         } else await executeOnce(engine, request, write)
         longestMs = Math.max(longestMs, Math.ceil(performance.now() - started))
         return

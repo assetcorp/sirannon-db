@@ -28,6 +28,8 @@ export class SyncRecovery {
   ) {}
 
   beginRequest(requestId: string, sourcePeerId: string): void {
+    this.clearResponseTimer()
+    this.cancelRetry()
     this.activeRequestId = requestId
     this.activeSourcePeerId = sourcePeerId
   }
@@ -96,6 +98,8 @@ export class SyncRecovery {
   }
 
   stop(): void {
+    this.activeRequestId = null
+    this.activeSourcePeerId = null
     this.clearResponseTimer()
     this.cancelRetry()
   }

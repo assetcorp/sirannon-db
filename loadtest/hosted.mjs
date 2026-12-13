@@ -4,7 +4,7 @@ import { mkdir, mkdtemp, rm } from 'node:fs/promises'
 import { createRequire } from 'node:module'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
-import { setTimeout as delay } from 'node:timers/promises'
+import { setTimeout as delay, setImmediate as yieldToIO } from 'node:timers/promises'
 import { fileURLToPath } from 'node:url'
 import { restoreBackup } from '../packages/ts/dist/backup/index.mjs'
 import { Sirannon } from '../packages/ts/dist/core/index.mjs'
@@ -25,7 +25,10 @@ if (!endpoint || !/^http:\/\/127\.0\.0\.1:\d+$/.test(endpoint))
 const voters = ['east', 'north', 'west']
 const concurrency = 8
 const batch = process.argv.includes('--smoke') ? 24 : 240
-const databases = process.argv.includes('--smoke') ? batch : 60_000
+const databases = process.argv.includes('--smoke') ? batch : process.argv.includes('--pilot') ? 960 : 60_000
+const smallPages = process.argv.includes('--small-pages')
+const maxOpen = 384
+const reserve = concurrency * voters.length
 const write = { writeConcern: { level: 'all', timeoutMs: 5000 } }
 const rounds = 2
 const capacity = 2 * 1024 ** 3
@@ -75,6 +78,7 @@ async function measure() {
   async function phase(action, round = 0) {
     const since = performance.now()
     for (let start = 0; start < databases; start += batch) {
+      if (smallPages && action === 'create') await send('provision', start)
       const readings = await send(action, start, round)
       const completed = Math.min(databases, start + batch)
       console.log(
@@ -142,6 +146,7 @@ async function voter() {
   let failure
   let backups = 0
   let retries = 0
+  let waits = 0
   let longestMs = 0
   await node.start()
   function onError(error) {
@@ -155,6 +160,8 @@ async function voter() {
     const reader = new sqlite(path, { readonly: true, nativeBinding: binding })
     try {
       reader.pragma(`key = "x'${key.toString('hex')}'"`)
+      if (smallPages && reader.pragma('page_size', { simple: true }) !== 1024)
+        throw new Error(`Unexpected SQLite page size in ${path}`)
       const rows = reader.prepare('SELECT id, quantity FROM orders').all()
       const receipts = reader.prepare('SELECT count(*) AS total FROM write_receipts').get()
       if (rows.length !== 1 || rows[0].id !== 1 || rows[0].quantity !== rounds || receipts.total !== rounds)
@@ -168,7 +175,7 @@ async function voter() {
     return voters[hash % voters.length] === nodeId
   }
   const catalogue = new Set(Array.from({ length: databases }, (_, index) => `orders-${index}`))
-  const pool = new ReplicationPool({ node, registry, maxOpen: 512, idleTimeoutMs: 5000, resolve })
+  const pool = new ReplicationPool({ node, registry, maxOpen, idleTimeoutMs: 5000, resolve })
   function resolve(id) {
     if (!catalogue.has(id)) return
     return {
@@ -230,11 +237,41 @@ async function voter() {
       }
     }
   }
+  async function withCapacity(id, work) {
+    const deadline = performance.now() + 120_000
+    let pause = 25
+    for (;;) {
+      if (failure) throw failure
+      if (pool.size < maxOpen - reserve) {
+        let started = false
+        try {
+          return await pool.withDatabase(id, engine => {
+            started = true
+            return work(engine)
+          })
+        } catch (error) {
+          if (started || error.code !== 'WRITE_OVERLOADED') throw error
+        }
+      }
+      if (performance.now() > deadline) throw new Error(`${nodeId} has no capacity for ${id}`)
+      if (pause === 25) waits++
+      await delay(randomInt(1, pause + 1))
+      pause = Math.min(500, pause * 2)
+    }
+  }
   async function apply(action, index, round) {
     const id = `orders-${index}`
     const path = join(root, nodeId, `${id}.sqlite`)
     const primary = isPrimary(id)
-    if (action === 'verify') {
+    if (action === 'provision') {
+      const file = await driver.open(path, { encryption: { key }, synchronous: 'full', walMode: false })
+      try {
+        await file.exec('PRAGMA page_size = 1024; PRAGMA journal_mode = WAL')
+      } finally {
+        await file.close()
+      }
+      await yieldToIO()
+    } else if (action === 'verify') {
       verify(path)
       if (primary) {
         const destination = directoryDestination(join(root, 'backups', id))
@@ -244,31 +281,29 @@ async function voter() {
         await rm(destPath)
       }
     } else if (primary)
-      await pool
-        .withDatabase(id, async engine => {
-          const deadline = performance.now() + 120_000
-          while (
-            engine.status().coordinator?.inSyncNodeIds.length !== voters.length ||
-            !engine.status().health.canWrite
-          ) {
-            if (failure) throw failure
-            if (performance.now() > deadline)
-              throw new Error(
-                `${nodeId} failed to join ${id}: ${JSON.stringify(engine.status(), (_, value) => (typeof value === 'bigint' ? String(value) : value))}`,
-              )
-            await delay(20)
-          }
-          await confirm(engine, id, action, round)
-        })
-        .catch(error => {
-          const state = node.database(id)?.status()
-          console.error(
-            JSON.stringify({ nodeId, id, action, state }, (_, value) =>
-              typeof value === 'bigint' ? String(value) : value,
-            ),
-          )
-          throw error
-        })
+      await withCapacity(id, async engine => {
+        const deadline = performance.now() + 120_000
+        while (
+          engine.status().coordinator?.inSyncNodeIds.length !== voters.length ||
+          !engine.status().health.canWrite
+        ) {
+          if (failure) throw failure
+          if (performance.now() > deadline)
+            throw new Error(
+              `${nodeId} failed to join ${id}: ${JSON.stringify(engine.status(), (_, value) => (typeof value === 'bigint' ? String(value) : value))}`,
+            )
+          await delay(20)
+        }
+        await confirm(engine, id, action, round)
+      }).catch(error => {
+        const state = node.database(id)?.status()
+        console.error(
+          JSON.stringify({ nodeId, id, action, state }, (_, value) =>
+            typeof value === 'bigint' ? String(value) : value,
+          ),
+        )
+        throw error
+      })
   }
   process.on('disconnect', () => process.exit(1))
   process.on('message', async ({ action, start, round }) => {
@@ -301,6 +336,7 @@ async function voter() {
         heapBytes: process.memoryUsage().heapUsed,
         backups,
         retries,
+        waits,
         longestMs,
         open: pool.size,
       })

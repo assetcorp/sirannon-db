@@ -5,6 +5,30 @@ import { fromProtoChange } from './codec.js'
 import { type ReplicationClient, ReplicationMessage, ReplicationService } from './generated/replication.js'
 
 const sizes = new WeakMap<ReplicationMessage, number>()
+const encoded = new WeakMap<ReplicationMessage, Buffer>()
+
+function encode(message: ReplicationMessage): Buffer {
+  const cached = encoded.get(message)
+  if (cached) {
+    encoded.delete(message)
+    return cached
+  }
+  const bytes = ReplicationMessage.encode(message).finish()
+  return Buffer.from(bytes.buffer, bytes.byteOffset, bytes.byteLength)
+}
+
+/**
+ * Keeps a queued message's encoded bytes for the gRPC serialiser.
+ * @param message - The outgoing message.
+ * @returns The number of bytes that the message occupies.
+ * @internal
+ */
+export function queueMessage(message: ReplicationMessage): number {
+  const bytes = encode(message)
+  encoded.set(message, bytes)
+  return bytes.length
+}
+
 function decode(bytes: Buffer): ReplicationMessage {
   const message = ReplicationMessage.decode(bytes)
   if (message.batch) sizes.set(message, bytes.length)
@@ -14,7 +38,13 @@ function decode(bytes: Buffer): ReplicationMessage {
 export function groupService() {
   const service = {
     ...ReplicationService,
-    replicate: { ...ReplicationService.replicate, requestDeserialize: decode, responseDeserialize: decode },
+    replicate: {
+      ...ReplicationService.replicate,
+      requestDeserialize: decode,
+      responseDeserialize: decode,
+      requestSerialize: encode,
+      responseSerialize: encode,
+    },
   }
   const Client = makeGenericClientConstructor(
     service,

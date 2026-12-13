@@ -42,7 +42,7 @@ interface PeerCall {
 export class NodeTransport {
   readonly groups = new Map<string, GroupTransport>()
   readonly copies: NodeCopies
-  readonly batchBudget: { available: number }
+  readonly queueBudget: { data: number; control: number }
   private readonly rpc = groupService()
   private readonly peers = new Map<string, MachinePeer>()
   private readonly legacy = new LegacyGroupStreams(this)
@@ -62,7 +62,10 @@ export class NodeTransport {
     if (!options.insecure && !options.tlsCaCert)
       throw new TransportError('A shared replication node requires a certificate authority for mutual TLS')
     const timing = resolveConnectionTiming(options)
-    this.batchBudget = { available: Math.max(DEFAULT_MAX_CHANGE_BYTES, maxChangeBytes) + BATCH_ENVELOPE_BYTES }
+    this.queueBudget = {
+      data: Math.max(DEFAULT_MAX_CHANGE_BYTES, maxChangeBytes) + BATCH_ENVELOPE_BYTES,
+      control: DEFAULT_MAX_CHANGE_BYTES + BATCH_ENVELOPE_BYTES,
+    }
     this.helloTimeout = timing.helloTimeoutMs
     this.limits = {
       ...grpcMessageLimits(maxChangeBytes),
@@ -227,7 +230,7 @@ export class NodeTransport {
     })
   }
   private link(id: string, p: MachinePeer, stream: Duplex<ReplicationMessage>): void {
-    const link = new GroupScheduler(stream, this.batchBudget)
+    const link = new GroupScheduler(stream, this.queueBudget)
     p.link = link
     stream.on('data', (msg: ReplicationMessage) => {
       if (p.link !== link || this.peers.get(id) !== p) return
@@ -301,7 +304,10 @@ export class NodeTransport {
   async detach(group: GroupTransport): Promise<void> {
     if (this.groups.get(group.group) !== group) return
     this.groups.delete(group.group)
-    for (const id of this.peers.keys()) this.legacy.drop(group.group, id)
+    for (const [id, peer] of this.peers) {
+      this.legacy.drop(group.group, id)
+      peer.link?.cancel(group.group)
+    }
     for (const [id, openId] of group.remoteIds) {
       this.reject(id, group.group, openId, 'TOPOLOGY_ERROR', 'The database group closed')
       group.forget(id)

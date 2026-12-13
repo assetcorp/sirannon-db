@@ -88,6 +88,7 @@ async function open(index: number) {
     transport: { host: '127.0.0.1', insecure: true },
     sessionTtlMs: 3500,
     maxConcurrentSyncs: 2,
+    maxPendingWrites: 2,
     controller: { tickIntervalMs: 100 },
   })
   nodes[index] = node
@@ -171,10 +172,37 @@ describe('databases on a shared replication node', () => {
       await db.execute('CREATE TABLE parcels(id INTEGER PRIMARY KEY, weight INTEGER)', undefined, write)
       await db.execute(WRITE_RECEIPTS_SCHEMA, undefined, write)
       const request = {
-        scope: 'dispatch',
-        requestId: randomUUID(),
+        scope: 'é'.repeat(512),
+        requestId: 'w'.repeat(1024),
         sql: 'INSERT INTO parcels(weight) VALUES (?)',
         params: [35],
+      }
+      const invalid = { code: 'INVALID_REQUEST' }
+      await expect(executeOnce(engine, { ...request, scope: request.scope + 'x' })).rejects.toMatchObject(invalid)
+      await expect(executeOnce(engine, { ...request, requestId: request.requestId + 'x' })).rejects.toMatchObject(
+        invalid,
+      )
+      await expect(executeOnce(engine, request, { writeConcern: { level: 'local' } })).rejects.toMatchObject(invalid)
+      await engine.transaction(async () => {
+        await expect(executeOnce(engine, request)).rejects.toMatchObject(invalid)
+      })
+      const other = tenants.find(group => primary(group) === leader)
+      const busy = other && nodes[leader].database(other)
+      const replica = nodes[(leader + 1) % ids.length].database(id)
+      if (!busy || !replica) throw new Error('Expected two groups on one primary')
+      let release = () => {}
+      const hold = new Promise<void>(resolve => {
+        release = resolve
+      })
+      const slots = [busy.transaction(() => hold), busy.transaction(() => hold)]
+      try {
+        const overloaded = { code: 'WRITE_OVERLOADED' }
+        await expect(engine.execute(request.sql, [73])).rejects.toMatchObject(overloaded)
+        await expect(replica.forwardStatements([{ sql: request.sql, params: [74] }])).rejects.toMatchObject(overloaded)
+        expect(rows(leader, id, 'SELECT id FROM parcels')).toEqual([])
+      } finally {
+        release()
+        await Promise.all(slots)
       }
       const lock = new DatabaseSync(slow.path)
       try {

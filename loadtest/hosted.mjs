@@ -6,6 +6,7 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { setTimeout as delay } from 'node:timers/promises'
 import { fileURLToPath } from 'node:url'
+import { restoreBackup } from '../packages/ts/dist/backup/index.mjs'
 import { Sirannon } from '../packages/ts/dist/core/index.mjs'
 import { betterSqlite3 } from '../packages/ts/dist/driver/better-sqlite3.mjs'
 import { createEtcdCoordinator } from '../packages/ts/dist/replication/coordinator/etcd.mjs'
@@ -86,7 +87,9 @@ async function measure() {
     await phase('create')
     for (let i = 1; i <= rounds; i++) await phase('write', i)
     await phase('verify')
-    await send('close')
+    const readings = await send('close')
+    console.log(JSON.stringify({ action: 'close', readings }))
+    if (readings.some(reading => reading.peakBytes > capacity)) throw new Error('A voter exceeded 2 GiB at shutdown')
   } finally {
     await Promise.all(
       children.map(
@@ -116,7 +119,13 @@ async function voter() {
   const registry = new Sirannon({ driver, writerPoolSize: 2 })
   const coordinator = createEtcdCoordinator({ hosts: [endpoint], keyPrefix, allowInsecure: true })
   const clusterId = 'storage'
-  const node = new ReplicationNode({ nodeId, clusterId, coordinator, transport: { host: '127.0.0.1', insecure: true } })
+  const node = new ReplicationNode({
+    nodeId,
+    clusterId,
+    coordinator,
+    transport: { host: '127.0.0.1', insecure: true },
+    onError,
+  })
   let failure
   let backups = 0
   await node.start()
@@ -127,6 +136,17 @@ async function voter() {
     backups++
   }
   const encryption = { key: () => key }
+  function verify(path) {
+    const reader = new sqlite(path, { readonly: true, nativeBinding: binding })
+    try {
+      reader.pragma(`key = "x'${key.toString('hex')}'"`)
+      const rows = reader.prepare('SELECT id, quantity FROM orders').all()
+      if (rows.length !== 1 || rows[0].id !== 1 || rows[0].quantity !== rounds)
+        throw new Error(`Incorrect orders on ${nodeId} in ${path}`)
+    } finally {
+      reader.close()
+    }
+  }
   async function apply(action, index) {
     const id = `orders-${index}`
     const path = join(root, nodeId, `${id}.sqlite`)
@@ -160,13 +180,14 @@ async function voter() {
       await delay(50)
     }
     if (action === 'verify') {
-      const reader = new sqlite(path, { readonly: true, nativeBinding: binding })
-      try {
-        reader.pragma(`key = "x'${key.toString('hex')}'"`)
-        if (reader.prepare('SELECT quantity FROM orders WHERE id=1').get()?.quantity !== rounds)
-          throw new Error(`Incorrect quantity on ${nodeId} in ${id}`)
-      } finally {
-        reader.close()
+      verify(path)
+      if (primary) {
+        await registry.get(id).captureBackupChanges()
+        const destination = directoryDestination(join(root, 'backups', id))
+        const destPath = path + '.restored'
+        await restoreBackup({ driver, encryption, destination, destPath })
+        verify(destPath)
+        await rm(destPath)
       }
     } else if (primary) {
       if (action === 'create')

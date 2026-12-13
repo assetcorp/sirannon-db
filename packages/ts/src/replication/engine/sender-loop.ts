@@ -98,6 +98,7 @@ export class SenderLoop {
         await this.updatePruneBoundary()
       }
     } catch (error) {
+      this.pruneDirty = true
       engine.emitError({
         error: error instanceof Error ? error : new Error(String(error)),
         operation: 'sender-loop',

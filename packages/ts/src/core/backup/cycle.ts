@@ -119,6 +119,15 @@ export class BackupCycle {
     return (await this.logEmpty()) && this.started && !this.stopped && !this.busy && !this.state?.pending
   }
 
+  /** Captures pending changes before a scheduled backup if the writer is idle.
+   * @internal
+   */
+  async captureOnIdle(): Promise<void> {
+    if (!this.started || this.stopped || this.busy || this.queued || this.intervalMs <= 0) return
+    const { lastError, lastRun } = this.status()
+    if (!lastError || (lastRun?.finishedAt ?? 0) > lastError.at) await this.runOnce()
+  }
+
   /**
    * Sends any staged capture, captures new frames, and checkpoints the log.
    * Calls during a turn share one queued turn. Other nodes in the group report a skip.
@@ -146,10 +155,11 @@ export class BackupCycle {
     this.stopped = true
     this.timer.disarm()
     await this.runTurn(async () => {
-      const state = this.state
-      if (!state) return
+      if (!this.state) return
       try {
         await this.turn()
+        const state = this.state
+        if (!state) return
         state.closedCleanly = state.pending === null
         await writeCycleState(this.stagingDir, state)
       } catch (err) {
@@ -324,12 +334,6 @@ export class BackupCycle {
     return last
   }
 
-  /**
-   * Reports a failure to the operator and records it as the outcome of the
-   * turn, against the chain that the cycle holds now.
-   *
-   * @param err - The error that stops the turn.
-   */
   private report(err: unknown): void {
     this.turnLog.failed(err, this.state?.chainId)
   }

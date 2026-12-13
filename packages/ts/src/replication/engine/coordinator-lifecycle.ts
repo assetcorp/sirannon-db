@@ -139,6 +139,7 @@ function sessionTtlMs(config: CoordinatorModeConfig): number {
 }
 
 function startInSyncReconcileLoop(engine: ReplicationEngine): void {
+  let reporting = false
   const reconcile = () => {
     if (engine.host) {
       engine.senderLoop.checkProgress()
@@ -154,10 +155,14 @@ function startInSyncReconcileLoop(engine: ReplicationEngine): void {
       reconcileInSyncSet(engine).catch((err: unknown) =>
         reportEngineError(engine, err, 'coordinator-in-sync-reconcile', true),
       )
-    else if (state && !state.inSyncNodeIds.includes(engine.nodeId))
-      reportPositionForAdmission(engine).catch((err: unknown) =>
-        reportEngineError(engine, err, 'coordinator-admission-report', true),
-      )
+    else if (state && !state.inSyncNodeIds.includes(engine.nodeId) && !reporting) {
+      reporting = true
+      reportPositionForAdmission(engine)
+        .catch((err: unknown) => reportEngineError(engine, err, 'coordinator-admission-report', true))
+        .finally(() => {
+          reporting = false
+        })
+    }
     keepRejoinCurrent(engine)
     keepMemberSessionsCurrent(engine)
   }

@@ -86,6 +86,7 @@ export class DatabaseBackupController {
   private readonly copies: BackupCopyAdmission
   private readonly copyWriter: SQLiteConnection
   private cycleCheckpoints = 0
+  private checkpointRequests = 0
   private lastCycleCheckpoint: CheckpointResult | undefined
   private copiesInFlight = 0
   private admit: <T>(work: () => Promise<T>) => Promise<T> = work => work()
@@ -157,11 +158,7 @@ export class DatabaseBackupController {
   }
 
   async captureOnIdle(): Promise<void> {
-    const cycle = this.cycle
-    if (!cycle || (this.cycleOptions?.intervalMs ?? 1) <= 0) return
-    const status = cycle.status()
-    if (!status.running && (!status.lastError || (status.lastRun?.finishedAt ?? 0) > status.lastError.at))
-      await this.captureChanges()
+    await this.cycle?.captureOnIdle()
   }
 
   async backup(destPath: string): Promise<BackupFileReport> {
@@ -232,12 +229,11 @@ export class DatabaseBackupController {
       sourcePath: this.sourcePath,
       runExclusive: op =>
         this.maintenance
-          ? this.maintenance(async () => {
-              const checkpoint = this.lastCycleCheckpoint
-              if (!checkpoint?.emptied || !(await this.cycle?.logEmpty())) return true
-              this.recordCycleCheckpoint(checkpoint)
-              return false
-            }, op)
+          ? this.maintenance(
+              async () =>
+                this.checkpointRequests > 0 || !this.lastCycleCheckpoint?.emptied || !(await this.cycle?.logEmpty()),
+              op,
+            )
           : this.runExclusive(op),
       acquireWriter: this.acquireWriter,
       fullCopy: copyOptions => this.copyToDestination(copyOptions),
@@ -258,9 +254,15 @@ export class DatabaseBackupController {
     return this.cycleStarted.then(() => cycle.runOnce())
   }
 
-  checkpoint(): Promise<CheckpointResult> {
+  async checkpoint(): Promise<CheckpointResult> {
     const cycle = this.cycle
-    return cycle ? this.checkpointThroughCycle(cycle) : this.checkpointWriter()
+    if (!cycle) return this.checkpointWriter()
+    this.checkpointRequests++
+    try {
+      return await this.checkpointThroughCycle(cycle)
+    } finally {
+      this.checkpointRequests--
+    }
   }
 
   private async checkpointWriter(): Promise<CheckpointResult> {

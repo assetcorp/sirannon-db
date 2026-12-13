@@ -67,7 +67,7 @@ export class LegacyGroupStreams {
 
   private bind(group: GroupTransport, peer: string, stream: Duplex<ReplicationMessage>): Link {
     const key = this.key(group.group, peer)
-    const link = { group, peer, stream, scheduler: new GroupScheduler(stream, this.host.batchBudget), connected: false }
+    const link = { group, peer, stream, scheduler: new GroupScheduler(stream, this.host.queueBudget), connected: false }
     this.links.set(key, link)
     stream.on('data', (msg: ReplicationMessage) => {
       if (!link.connected || this.links.get(key) !== link) return

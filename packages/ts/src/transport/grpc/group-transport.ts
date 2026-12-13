@@ -112,6 +112,10 @@ export class GroupTransport extends GrpcReplicationTransport {
       return
     }
     if (this.remoteIds.get(peer) === frame.openId) return
+    if (this.pending.get(peer)?.draining) {
+      this.host.reject(peer, this.group, frame.openId, 'REPLICATION_ERROR', 'The previous batches have not settled')
+      return
+    }
     this.forget(peer, false)
     if (offer) this.offer(peer)
     this.remoteIds.set(peer, frame.openId)
@@ -135,7 +139,8 @@ export class GroupTransport extends GrpcReplicationTransport {
   forget(peer: string, clearOffer = true): void {
     if (clearOffer) this.offers.delete(peer)
     this.remoteIds.delete(peer)
-    this.pending.delete(peer)
+    const pending = this.pending.get(peer)
+    if (pending) pending.draining = false
     this.host.copies?.closeGroup(this.group, peer)
     if (this.connectedPeers.delete(peer)) this.peerDisconnectedHandler?.(peer)
   }
@@ -172,9 +177,10 @@ export class GroupTransport extends GrpcReplicationTransport {
       this.pending.set(peer, pending)
       return
     }
+    const batch = fromBatchPayload(message.batch)
     pending.count++
     this.pending.set(peer, pending)
-    Promise.resolve(this.batchHandler?.(fromBatchPayload(message.batch), peer))
+    Promise.resolve(this.batchHandler?.(batch, peer))
       .finally(() => {
         if (--pending.count !== 0 || this.pending.get(peer) !== pending) return
         this.pending.delete(peer)

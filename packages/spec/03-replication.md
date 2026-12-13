@@ -330,7 +330,7 @@ When a start fails, an implementation must leave the engine stopped, release wha
 
 - An application that uses `executeOnce` must restrict writes to the replicated `write_receipts` table to trusted code and keep each receipt until the last possible retry.
 - The application must supply a stable caller scope and a unique request ID per write, each a non-blank string of at most 1,024 UTF-8 bytes.
-- The coordinator-mode primary must commit one data change and its receipt in the same transaction or roll both back.
+- The coordinator-mode primary must commit the statement and its receipt in one transaction or roll both back.
 - The primary must identify a receipt by database, caller scope, and request ID.
 - For a matching receipt, the primary must return the original change count and last inserted row ID without repeating the statement.
 - The primary must reject reuse of the key with different SQL or bound values, including their types, with `INVALID_REQUEST`.
@@ -342,6 +342,7 @@ When a start fails, an implementation must leave the engine stopped, release wha
 - The sender must start a pass when a commit raises the local sequence or an acknowledgement frees a slot for a connected peer that is behind.
 - The sender must also start a pass every `batchIntervalMs`, except that a hosted sender may suspend polling while it has nothing to send or confirm.
 - The sender must serialise passes and start another pass after any signal during a pass.
+- The sender must follow the topology's choice of peers, except in coordinator mode, where only the primary with authority must send to every other group member.
 - For each eligible peer, the sender must retransmit expired batches from the earliest missing sequence before it sends later changes.
 - The sender must send from `lastSentSeq` until it reaches `maxPendingBatches`, exhausts the log, or the transport blocks.
 - A hosted sender must measure `ackTimeoutMs` from the time the transport accepts the batch.

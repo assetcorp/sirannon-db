@@ -23,6 +23,8 @@ import { PrimaryReplicaTopology } from './topology/primary-replica.js'
 
 export type { ReplicationGroupConfig, ReplicationNodeOptions } from './node/options.js'
 
+const GROUPS_PER_SHUTDOWN_BATCH = 64
+
 function positive(value: number, label: string): number {
   if (!Number.isSafeInteger(value) || value < 1) throw new RangeError(label + ' must be a positive integer')
   return value
@@ -49,6 +51,7 @@ export class ReplicationNode {
   private stopping?: Promise<void>
   private closed = false
   private readonly backups: BackupLimit
+  private readonly maxPendingWrites: number
   /**
    * Holds the settings for this machine's coordinator and transport.
    *
@@ -61,7 +64,10 @@ export class ReplicationNode {
     boundedId(options.clusterId, 'clusterId')
     maxChangeBytes(options.maxChangeBytes)
     positive(options.maxConcurrentSyncs ?? DEFAULT_MAX_CONCURRENT_SYNCS, 'maxConcurrentSyncs')
-    if (options.maxPendingWrites !== undefined) positive(options.maxPendingWrites, 'maxPendingWrites')
+    this.maxPendingWrites = positive(
+      options.maxPendingWrites === undefined ? DEFAULT_MAX_PENDING_WRITES : options.maxPendingWrites,
+      'maxPendingWrites',
+    )
     this.backups = new BackupLimit(positive(options.maxConcurrentBackups ?? 2, 'maxConcurrentBackups'))
     const ttl = options.sessionTtlMs ?? DEFAULT_COORDINATOR_SESSION_TTL_MS
     if (!Number.isSafeInteger(ttl) || ttl <= 1000 || ttl > 2147483647)
@@ -116,7 +122,7 @@ export class ReplicationNode {
       controller,
       error => config.onError?.(error instanceof Error ? error : new Error(String(error))),
       records => network.update(records),
-      new WriteGate(config.maxPendingWrites ?? DEFAULT_MAX_PENDING_WRITES, DEFAULT_RETRY_AFTER_MS),
+      new WriteGate(this.maxPendingWrites, DEFAULT_RETRY_AFTER_MS),
     )
     this.session = session
     await session.start(positive(controller.tickIntervalMs ?? 1000, 'tickIntervalMs'))
@@ -327,7 +333,14 @@ export class ReplicationNode {
     await this.starting?.catch(() => undefined)
     await Promise.allSettled(this.attaching.values())
     try {
-      await Promise.all([...this.groups.keys()].map(id => this.detach(id)))
+      const groups = [...this.groups.keys()]
+      const failures: unknown[] = []
+      for (let start = 0; start < groups.length; start += GROUPS_PER_SHUTDOWN_BATCH) {
+        const batch = groups.slice(start, start + GROUPS_PER_SHUTDOWN_BATCH)
+        const results = await Promise.allSettled(batch.map(id => this.detach(id)))
+        for (const result of results) if (result.status === 'rejected') failures.push(result.reason)
+      }
+      if (failures.length) throw failures[0]
     } finally {
       await this.release()
     }

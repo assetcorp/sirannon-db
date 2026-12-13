@@ -1,4 +1,5 @@
 import { createHash } from 'node:crypto'
+import { splitMigrationScript } from '../core/cdc/migration-statements.js'
 import { SirannonError } from '../core/errors.js'
 import type { ExecuteResult, Params, QueryOptions } from '../core/types.js'
 import type { ReplicationEngine } from './engine/engine.js'
@@ -102,7 +103,8 @@ export async function executeOnce(
   const { scope, requestId, sql } = request
   const key = digest([bounded(scope), bounded(requestId)])
   const target = typeof sql === 'string' && writeTarget(sql)
-  if (!target || target === 'write_receipts') invalid('Expected a data change outside the receipt table')
+  if (!target || target === 'write_receipts' || sql.includes('\0') || splitMigrationScript(sql).length !== 1)
+    invalid('Expected one data change outside the receipt table')
   const params = bindings(request.params)
   const fingerprint = digest([sql, params])
   const writeConcern =

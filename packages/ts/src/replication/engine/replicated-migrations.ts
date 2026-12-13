@@ -217,6 +217,7 @@ export async function applyRegistryMigrations(engine: ReplicationEngine): Promis
   if (
     !run ||
     !engine.running ||
+    engine.database.closed ||
     !engine.history.active ||
     !state ||
     !engine.coordinatorAuthority ||
@@ -226,11 +227,15 @@ export async function applyRegistryMigrations(engine: ReplicationEngine): Promis
     return
   const previous = migrations.get(engine)
   if (previous?.term === state.primaryTerm) return previous.done
+  engine.backgroundWrites++
   const done = Promise.resolve()
     .then(run)
     .catch(error => {
       if (migrations.get(engine)?.done === done) migrations.delete(engine)
       throw error
+    })
+    .finally(() => {
+      engine.backgroundWrites--
     })
   migrations.set(engine, { term: state.primaryTerm, done })
   return done

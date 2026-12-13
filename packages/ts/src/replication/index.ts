@@ -58,6 +58,7 @@ export { ReplicationLog } from './log.js'
 export { type ReplicationGroupConfig, ReplicationNode, type ReplicationNodeOptions } from './node.js'
 export { generateNodeId, validateNodeId } from './node-id.js'
 export { PeerTracker } from './peer-tracker.js'
+export { type PooledGroup, ReplicationPool, type ReplicationPoolOptions } from './replication-pool.js'
 export { clearRolledBackChanges, rolledBackChanges } from './rolled-back-changes.js'
 export { PrimaryReplicaTopology } from './topology/primary-replica.js'
 export type {

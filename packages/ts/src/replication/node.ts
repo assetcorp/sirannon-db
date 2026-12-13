@@ -137,6 +137,43 @@ export class ReplicationNode {
     return this.network?.port ?? 0
   }
   /**
+   * Connects requests for dormant groups to the pool on this node.
+   *
+   * @param activate - Opens a registered database for a group member.
+   * @returns A function that disconnects the pool.
+   * @internal
+   */
+  acceptGroups(activate: (id: string) => void): () => void {
+    const network = this.network
+    if (!network || network.activate || this.closed)
+      throw new TopologyError('A pool needs a started node without another pool')
+    network.activate = (id, peer) => {
+      const state = this.session?.records?.groups.get(id)
+      if (
+        !state ||
+        !this.session?.liveLease ||
+        state.retiredToClusterId !== undefined ||
+        !isGroupMember(state, peer) ||
+        !isGroupMember(state, this.options.nodeId)
+      )
+        return
+      if (state.currentPrimary?.nodeId === peer || state.currentPrimary?.nodeId === this.options.nodeId) activate(id)
+    }
+    return () => {
+      network.activate = undefined
+    }
+  }
+  /**
+   * Invites any disconnected members to open this group.
+   *
+   * @param id - The group identifier.
+   * @internal
+   */
+  connectGroup(id: string): void {
+    const group = this.network?.groups.get(id)
+    if (group) this.network?.refreshGroup(group)
+  }
+  /**
    * Attaches the database to a group and starts its engine.
    *
    * @param db - The writable database to replicate.

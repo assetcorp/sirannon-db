@@ -83,15 +83,9 @@ export class GroupTransport extends GrpcReplicationTransport {
       })
   }
   opened(peer: string, frame: GroupOpen, offer = true): void {
-    const lease = this.host.peerLease(peer)
+    const opening = this.host.validateOpening(peer, frame)
     if (this.remoteIds.has(peer) && this.remoteIds.get(peer) !== frame.openId) this.forget(peer, false)
-    if (
-      !this.member(peer) ||
-      !lease ||
-      !frame.openId.startsWith(lease + '/') ||
-      !/^[0-9a-f-]{36}$/.test(frame.openId.slice(lease.length + 1)) ||
-      (frame.role !== 'primary' && frame.role !== 'replica')
-    ) {
+    if (!this.member(peer) || !opening) {
       this.host.reject(
         peer,
         this.group,
@@ -122,7 +116,7 @@ export class GroupTransport extends GrpcReplicationTransport {
     const now = Date.now()
     const info = {
       id: peer,
-      role: frame.role,
+      role: opening.role,
       groupId: this.group,
       primaryTerm: frame.primaryTerm,
       protocolVersion: frame.protocolVersion,
@@ -131,7 +125,7 @@ export class GroupTransport extends GrpcReplicationTransport {
       joinedAt: now,
       lastSeenAt: now,
       lastAckedSeq: 0n,
-      sessionLeaseId: lease,
+      sessionLeaseId: opening.lease,
     } as const
     this.connectedPeers.set(peer, info)
     this.peerConnectedHandler?.(info)

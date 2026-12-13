@@ -208,6 +208,8 @@ export function wireTransportHandlers(engine: ReplicationEngine): void {
       if (!knownPeers.has(fromPeerId)) {
         throw new ReplicationError(`Rejected forward from unknown peer: ${fromPeerId}`)
       }
+      if (!engine.running || engine.database.closed) throw new ReplicationError('The replication group has closed')
+      engine.backgroundWrites++
       try {
         const execute = () => engine.localExecutor.executeForwardedLocally(request.statements, request.writeConcern)
         const result = await (engine.host ? engine.host.writes.run(execute) : execute())
@@ -216,6 +218,8 @@ export function wireTransportHandlers(engine: ReplicationEngine): void {
         const wrappedErr = err instanceof Error ? err : new Error(String(err))
         engine.emitError({ error: wrappedErr, operation: 'forward-execution', peerId: fromPeerId, recoverable: true })
         throw wrappedErr
+      } finally {
+        engine.backgroundWrites--
       }
     })
   }

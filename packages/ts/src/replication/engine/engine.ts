@@ -122,6 +122,8 @@ export class ReplicationEngine extends ReplicationProgress {
   /** @internal */
   running = false
   /** @internal */
+  backgroundWrites = 0
+  /** @internal */
   coordinatorState: ReplicationGroupState | null = null
   /** @internal */
   coordinatorAuthority = false

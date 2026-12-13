@@ -14,6 +14,7 @@ import { createEtcdCoordinator } from '../../replication/coordinator/etcd.js'
 import { ReplicationEngine } from '../../replication/engine.js'
 import { executeOnce, WRITE_RECEIPTS_SCHEMA } from '../../replication/execute-once.js'
 import { ReplicationNode } from '../../replication/node.js'
+import { ReplicationPool } from '../../replication/replication-pool.js'
 import { PrimaryReplicaTopology } from '../../replication/topology/primary-replica.js'
 import { ReplicationChange } from '../../transport/grpc/generated/replication.js'
 import { GrpcReplicationTransport } from '../../transport/grpc/index.js'
@@ -144,6 +145,55 @@ describe('databases on a shared replication node', () => {
     await Promise.allSettled(nodes.map((_, index) => stop(index)))
     if (dockerStarted) await cleanupRunResources(dockerPrefix)
     if (directory) await rm(directory, { force: true, recursive: true })
+  })
+  it('reopens every voter for a retry without applying the same invoice twice', async () => {
+    const id = 'invoices-1'
+    const copies = ids.map(() => new Sirannon({ driver: nodeSqlite(), writerPoolSize: 1 }))
+    const pools = nodes.map(
+      (node, index) =>
+        new ReplicationPool({
+          node,
+          registry: copies[index],
+          maxOpen: 1,
+          idleTimeoutMs: 200,
+          resolve: group =>
+            group === id || group === 'packages'
+              ? {
+                  path: join(directory, ids[index] + '-' + group + '.sqlite'),
+                  replication: { role: index === 0 ? 'primary' : 'replica', votingDataBearingNodeIds: ids },
+                }
+              : undefined,
+        }),
+    )
+    const request = {
+      scope: 'billing',
+      requestId: 'invoice-27',
+      sql: 'UPDATE invoices SET total = total + 12 WHERE id = 27',
+    }
+    const all = { writeConcern: { level: 'all', timeoutMs: 5000 } } as const
+    try {
+      await Promise.all(pools.map(pool => pool.start()))
+      await pools[0].withDatabase(id, async engine => {
+        await until(() => synced(id) && primary(id) === 0, 'Every voter must join')
+        await engine.execute(WRITE_RECEIPTS_SCHEMA, undefined, all)
+        await engine.execute('CREATE TABLE invoices(id INTEGER PRIMARY KEY, total INTEGER)', undefined, all)
+        await engine.execute('INSERT INTO invoices VALUES(27, 43)', undefined, all)
+        await executeOnce(engine, request, all)
+        await expect(pools[0].withDatabase('packages', async () => {})).rejects.toMatchObject({
+          code: 'WRITE_OVERLOADED',
+        })
+      })
+      await until(() => pools.every(pool => pool.size === 0), 'Every voter must close its idle copy')
+      await pools[0].withDatabase(id, async engine => {
+        await until(() => synced(id) && primary(id) === 0, 'Every voter must rejoin')
+        await executeOnce(engine, request, all)
+      })
+      await until(() => pools.every(pool => pool.size === 0), 'Every voter must release its file after the retry')
+      for (const index of ids.keys()) expect(rows(index, id, 'SELECT * FROM invoices')).toEqual([{ id: 27, total: 55 }])
+    } finally {
+      await Promise.allSettled(pools.map(pool => pool.stop()))
+      await Promise.allSettled(copies.map(registry => registry.shutdown()))
+    }
   })
   it('recovers a slow replica on a shared connection without another write or a node restart', async () => {
     const id = 'deliveries-slow'

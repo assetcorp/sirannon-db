@@ -38,6 +38,15 @@ From feature level 4, a process that hosts several groups must register one node
 - The node must count each transaction once, including forwarded writes and the time it waits for acknowledgement.
 - At the limit, the node must reject the next client write with `WRITE_OVERLOADED` before it executes any statement.
 
+A node that pools hosted groups must count groups that it opens or closes towards `maxOpen`.
+
+- At capacity, the pool must reject a request for another group with `WRITE_OVERLOADED` before it opens the file.
+- The pool must keep a group open until its last caller returns and `idleTimeoutMs` elapses.
+- Before it releases an idle group, the primary must receive each other member's acknowledgement of its latest write on the current connection.
+- A replica must keep the group open while it has a connection to the primary for that group.
+- Each member must finish any pending backup capture before it releases the group.
+- A node must reopen only registered groups and apply the restart rules on each open.
+
 An operator moves a group into a cluster of shared node sessions with one coordinator write.
 
 - The coordinator must refuse the move unless the source state is unchanged since the operator read it and is not retired, the destination holds no state for the group, and every member holds a live destination session at level 4 or higher and no source session.

@@ -353,6 +353,13 @@ export class PeerTracker {
 }
 
 // @public
+export interface PooledGroup {
+    options?: DatabaseOptions;
+    path: string;
+    replication: Omit<ReplicationGroupConfig, 'groupId'>;
+}
+
+// @public
 export class PrimaryReplicaTopology implements Topology {
     constructor(role: 'primary' | 'replica');
     canWrite(): boolean;
@@ -485,6 +492,8 @@ export class ReplicationEngine extends ReplicationProgress {
     constructor(database: Database, writerConn: SQLiteConnection, config: ReplicationConfig, host?: NodeSession);
     // @internal (undocumented)
     readonly ackTimeoutMs: number;
+    // @internal (undocumented)
+    backgroundWrites: number;
     // @internal (undocumented)
     readonly batchIntervalMs: number;
     // @internal (undocumented)
@@ -737,7 +746,11 @@ export class ReplicationLog {
 // @public
 export class ReplicationNode {
     constructor(options: ReplicationNodeOptions);
+    // @internal
+    acceptGroups(activate: (id: string) => void): () => void;
     attach(db: Database, config: ReplicationGroupConfig): Promise<ReplicationEngine>;
+    // @internal
+    connectGroup(id: string): void;
     database(id: string): ReplicationEngine | undefined;
     detach(groupId: string): Promise<void>;
     getClusterStatus(id: string): ClusterStatusInfo | null;
@@ -766,6 +779,24 @@ export interface ReplicationNodeOptions extends Pick<CoordinatorModeConfig, 'clu
     nodeId: string;
     onError?: (error: Error) => void;
     transport: GrpcReplicationOptions;
+}
+
+// @public
+export class ReplicationPool {
+    constructor(options: ReplicationPoolOptions);
+    get size(): number;
+    start(): Promise<void>;
+    stop(): Promise<void>;
+    withDatabase<T>(groupId: string, work: (engine: ReplicationEngine) => Promise<T>): Promise<T>;
+}
+
+// @public
+export interface ReplicationPoolOptions {
+    idleTimeoutMs: number;
+    maxOpen: number;
+    node: ReplicationNode;
+    registry: Sirannon;
+    resolve: (groupId: string) => PooledGroup | undefined;
 }
 
 // @public

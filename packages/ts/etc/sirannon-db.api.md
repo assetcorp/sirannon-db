@@ -670,6 +670,8 @@ export class DatabaseBackups extends DatabaseLifecycle {
     backupLocation(): BackupChainLocation;
     backupPiecesSafeToDelete(options?: BackupSafeToDeleteOptions): Promise<BackupChainRecord[]>;
     backupRestorePlan(moment: number): Promise<BackupRestorePlan>;
+    // @internal
+    backupSettled(): Promise<boolean>;
     backupStatus(): BackupCycleStatus;
     backupTo(options: BackupToDestinationOptions): Promise<BackupRunReport>;
     captureBackupChanges(): Promise<BackupRunReport | undefined>;

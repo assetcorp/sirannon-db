@@ -10,15 +10,16 @@ import { restoreBackup } from '../packages/ts/dist/backup/index.mjs'
 import { Sirannon } from '../packages/ts/dist/core/index.mjs'
 import { betterSqlite3 } from '../packages/ts/dist/driver/better-sqlite3.mjs'
 import { createEtcdCoordinator } from '../packages/ts/dist/replication/coordinator/etcd.mjs'
-import { coordinatorBackupGroup, ReplicationNode } from '../packages/ts/dist/replication/index.mjs'
+import { coordinatorBackupGroup, ReplicationNode, ReplicationPool } from '../packages/ts/dist/replication/index.mjs'
 import { directoryDestination } from '../packages/ts/src/__tests__/failover/directory-destination.ts'
 
 const endpoint = process.env.SIRANNON_ETCD_ENDPOINT
 if (!endpoint || !/^http:\/\/127\.0\.0\.1:\d+$/.test(endpoint))
   throw new Error('Set SIRANNON_ETCD_ENDPOINT to a disposable local etcd instance')
 const voters = ['east', 'north', 'west']
-const concurrency = 24
-const databases = process.argv.includes('--smoke') ? concurrency : 60_000
+const concurrency = 8
+const batch = process.argv.includes('--smoke') ? 24 : 240
+const databases = process.argv.includes('--smoke') ? batch : 60_000
 const write = { writeConcern: { level: 'all', timeoutMs: 5000 } }
 const rounds = 2
 const capacity = 2 * 1024 ** 3
@@ -41,7 +42,7 @@ function command(child, request) {
     }
     const timer = setTimeout(
       () => finish({ error: `Voter timed out during ${request.action}` }),
-      request.action === 'close' ? 900_000 : 120_000,
+      request.action === 'close' ? 900_000 : 360_000,
     )
     if (!child.connected) return exited(child.exitCode, child.signalCode)
     child.once('message', finish)
@@ -67,14 +68,12 @@ async function measure() {
   }
   async function phase(action, round = 0) {
     const since = performance.now()
-    for (let start = 0; start < databases; start += concurrency) {
-      if (action === 'create') await send('open', start)
+    for (let start = 0; start < databases; start += batch) {
       const readings = await send(action, start)
-      const completed = Math.min(databases, start + concurrency)
-      if (completed % 240 === 0 || completed === databases)
-        console.log(
-          JSON.stringify({ action, round, completed, elapsedMs: Math.round(performance.now() - since), readings }),
-        )
+      const completed = Math.min(databases, start + batch)
+      console.log(
+        JSON.stringify({ action, round, completed, elapsedMs: Math.round(performance.now() - since), readings }),
+      )
       if (readings.some(reading => reading.peakBytes > capacity))
         throw new Error(`A voter exceeded 2 GiB at ${completed} databases`)
     }
@@ -84,8 +83,14 @@ async function measure() {
       await mkdir(join(root, id))
       children.push(fork(new URL(import.meta.url), [id, root, prefix, ...process.argv.slice(2)]))
     }
+    await send('start')
     await phase('create')
-    for (let i = 1; i <= rounds; i++) await phase('write', i)
+    if (databases === batch) await send('idle')
+    for (let i = 1; i <= rounds; i++) {
+      await phase('write', i)
+      if (databases === batch) await send('idle')
+    }
+    if (databases > batch) await send('idle')
     await phase('verify')
     const readings = await send('close')
     console.log(JSON.stringify({ action: 'close', readings }))
@@ -116,7 +121,7 @@ async function voter() {
   )
   const sqlite = createRequire(new URL('../packages/ts/package.json', import.meta.url))('@delali/sirannon-sqlite')
   const driver = betterSqlite3({ encryption: true, sqliteBindingPath: binding })
-  const registry = new Sirannon({ driver, writerPoolSize: 2 })
+  const registry = new Sirannon({ driver, writerPoolSize: 8 })
   const coordinator = createEtcdCoordinator({ hosts: [endpoint], keyPrefix, allowInsecure: true })
   const clusterId = 'storage'
   const node = new ReplicationNode({
@@ -124,6 +129,8 @@ async function voter() {
     clusterId,
     coordinator,
     transport: { host: '127.0.0.1', insecure: true },
+    maxConcurrentSyncs: concurrency * voters.length,
+    maxConcurrentBackups: 8,
     onError,
   })
   let failure
@@ -147,14 +154,18 @@ async function voter() {
       reader.close()
     }
   }
-  async function apply(action, index) {
-    const id = `orders-${index}`
-    const path = join(root, nodeId, `${id}.sqlite`)
+  function isPrimary(id) {
     const hash = Array.from(id).reduce((n, c) => (Math.imul(n, 31) + c.charCodeAt(0)) >>> 0, 0)
-    const primary = voters[hash % voters.length] === nodeId
-    if (action === 'open') {
-      const db = await registry.open(id, path, {
-        replicated: true,
+    return voters[hash % voters.length] === nodeId
+  }
+  const catalogue = new Set(Array.from({ length: databases }, (_, index) => `orders-${index}`))
+  const pool = new ReplicationPool({ node, registry, maxOpen: 512, idleTimeoutMs: 5000, resolve })
+  function resolve(id) {
+    if (!catalogue.has(id)) return
+    return {
+      path: join(root, nodeId, `${id}.sqlite`),
+      replication: { role: isPrimary(id) ? 'primary' : 'replica', votingDataBearingNodeIds: voters },
+      options: {
         connectionIdleTimeout: 5000,
         connectionSettings: { cacheSizeKiB: 64 },
         synchronous: 'full',
@@ -166,51 +177,83 @@ async function voter() {
           onRun,
           onError,
         },
-      })
-      await node.attach(db, { groupId: id, role: primary ? 'primary' : 'replica', votingDataBearingNodeIds: voters })
-      return
+      },
     }
-    const engine = node.database(id)
-    const deadline = performance.now() + 60_000
-    while (
-      engine.status().coordinator?.inSyncNodeIds.length !== voters.length ||
-      (primary && !engine.status().health.canWrite)
-    ) {
-      if (performance.now() > deadline) throw new Error(`${nodeId} failed to join ${id}`)
-      await delay(50)
-    }
+  }
+  async function apply(action, index) {
+    const id = `orders-${index}`
+    const path = join(root, nodeId, `${id}.sqlite`)
+    const primary = isPrimary(id)
     if (action === 'verify') {
       verify(path)
       if (primary) {
-        await registry.get(id).captureBackupChanges()
         const destination = directoryDestination(join(root, 'backups', id))
         const destPath = path + '.restored'
         await restoreBackup({ driver, encryption, destination, destPath })
         verify(destPath)
         await rm(destPath)
       }
-    } else if (primary) {
-      if (action === 'create')
-        await engine.execute('CREATE TABLE orders(id INTEGER PRIMARY KEY, quantity INTEGER NOT NULL)', undefined, write)
-      else
-        await engine.execute(
-          'INSERT INTO orders VALUES(1,1) ON CONFLICT(id) DO UPDATE SET quantity=quantity+1',
-          undefined,
-          write,
-        )
-    }
+    } else if (primary)
+      await pool
+        .withDatabase(id, async engine => {
+          const deadline = performance.now() + 60_000
+          while (
+            engine.status().coordinator?.inSyncNodeIds.length !== voters.length ||
+            !engine.status().health.canWrite
+          ) {
+            if (failure) throw failure
+            if (performance.now() > deadline)
+              throw new Error(
+                `${nodeId} failed to join ${id}: ${JSON.stringify(engine.status(), (_, value) => (typeof value === 'bigint' ? String(value) : value))}`,
+              )
+            await delay(20)
+          }
+          if (action === 'create')
+            await engine.execute(
+              'CREATE TABLE orders(id INTEGER PRIMARY KEY, quantity INTEGER NOT NULL)',
+              undefined,
+              write,
+            )
+          else
+            await engine.execute(
+              'INSERT INTO orders VALUES(1,1) ON CONFLICT(id) DO UPDATE SET quantity=quantity+1',
+              undefined,
+              write,
+            )
+        })
+        .catch(error => {
+          const state = node.database(id)?.status()
+          console.error(
+            JSON.stringify({ nodeId, id, action, state }, (_, value) =>
+              typeof value === 'bigint' ? String(value) : value,
+            ),
+          )
+          throw error
+        })
   }
   process.on('disconnect', () => process.exit(1))
   process.on('message', async ({ action, start }) => {
     try {
-      if (action === 'close') {
+      if (action === 'start') await pool.start()
+      else if (action === 'idle') {
+        const deadline = performance.now() + 60_000
+        while (pool.size) {
+          if (failure) throw failure
+          if (performance.now() > deadline) throw new Error(`${nodeId} has ${pool.size} groups left open`)
+          await delay(50)
+        }
+      } else if (action === 'close') {
+        await pool.stop()
         await node.stop()
         await registry.shutdown()
         await coordinator.close()
       } else {
-        await Promise.all(
-          Array.from({ length: Math.min(concurrency, databases - start) }, (_, i) => apply(action, start + i)),
-        )
+        let next = start
+        const end = Math.min(databases, start + batch)
+        async function consume() {
+          while (next < end) await apply(action, next++)
+        }
+        await Promise.all(Array.from({ length: concurrency }, consume))
       }
       if (failure) throw failure
       process.send({
@@ -218,6 +261,7 @@ async function voter() {
         peakBytes: process.resourceUsage().maxRSS * 1024,
         heapBytes: process.memoryUsage().heapUsed,
         backups,
+        open: pool.size,
       })
     } catch (error) {
       process.send({ error: error.stack ?? String(error) })

@@ -58,7 +58,8 @@ export async function startEngine(engine: ReplicationEngine): Promise<void> {
 }
 
 async function startEngineSteps(engine: ReplicationEngine): Promise<void> {
-  await engine.log.ensureReplicationTables()
+  if (engine.host) await engine.writerConn.transaction(() => engine.log.ensureReplicationTables())
+  else await engine.log.ensureReplicationTables()
   const tables = await validateExistingRows(engine)
   if (engine.host) for (const table of tables) await engine.tracker?.watch(engine.writerConn, table)
   await recoverHlcFromDurableState(engine)

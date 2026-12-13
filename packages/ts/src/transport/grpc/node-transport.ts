@@ -7,6 +7,7 @@ import { resolveConnectionTiming } from './connection-timing.js'
 import type {
   ForwardRequest,
   ForwardResponse,
+  GroupOpen,
   Hello,
   ReplicationClient,
   ReplicationMessage,
@@ -40,6 +41,7 @@ interface PeerCall {
 }
 
 export class NodeTransport {
+  activate?: (groupId: string, peer: string) => void
   readonly groups = new Map<string, GroupTransport>()
   readonly copies: NodeCopies
   readonly queueBudget: { data: number; control: number }
@@ -120,6 +122,16 @@ export class NodeTransport {
   }
   peerLease(peer: string): string | undefined {
     return this.peers.get(peer)?.lease
+  }
+  validateOpening(peer: string, frame: GroupOpen): { lease: string; role: 'primary' | 'replica' } | undefined {
+    const lease = this.peerLease(peer)
+    if (
+      lease &&
+      frame.openId.startsWith(lease + '/') &&
+      /^[0-9a-f-]{36}$/.test(frame.openId.slice(lease.length + 1)) &&
+      (frame.role === 'primary' || frame.role === 'replica')
+    )
+      return { lease, role: frame.role }
   }
   update(records: ClusterRecords): void {
     if (this.stopped) return
@@ -259,8 +271,10 @@ export class NodeTransport {
     if (!frame) return
     const group = this.groups.get(frame.groupId)
     if (!group) {
-      if (msg.groupOpen)
+      if (msg.groupOpen) {
         this.reject(peer, frame.groupId, msg.groupOpen.openId, 'TOPOLOGY_ERROR', 'The requested group is not attached')
+        if (this.validateOpening(peer, msg.groupOpen)) this.activate?.(frame.groupId, peer)
+      }
       return
     }
     if (msg.groupOpen) group.opened(peer, msg.groupOpen)

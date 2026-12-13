@@ -114,6 +114,7 @@ inside SQLite3 Multiple Ciphers.
 +    sqlite3_mutex_leave(pSrc->mutex);
 +    return SQLITE_OK;
 +  }
++  pageSize = sqlite3mcGetPageSizeReadCipher(srcCodec);
 +  codec = (Codec*) sqlite3_malloc(sizeof(Codec));
 +  rc = (codec != NULL) ? sqlite3mcCodecInit(codec) : SQLITE_NOMEM;
 +  if (rc == SQLITE_OK)
@@ -139,7 +140,6 @@ inside SQLite3 Multiple Ciphers.
 +  pBt = pDest->aDb[0].pBt;
 +  sqlite3mcSetDb(codec, pDest);
 +  sqlite3mcSetBtree(codec, pBt);
-+  pageSize = sqlite3mcGetPageSizeWriteCipher(codec);
 +  reserved = sqlite3mcGetReservedWriteCipher(codec);
 +  rc = mcAdjustBtree(pBt, pageSize, reserved, sqlite3mcGetLegacyWriteCipher(codec));
 +  if (rc == SQLITE_OK)

@@ -162,7 +162,14 @@ describe.skipIf(binding === null)('backups of an encrypted database', () => {
     const stagingDir = workspace.path('staging')
     const errors: Error[] = []
     const path = workspace.path('chained.db')
-    const sirannon = workspace.registry(encryptingDriver(false))
+    const driver = encryptingDriver(false)
+    const file = await driver.open(path, { encryption: { key }, walMode: false, synchronous: 'full' })
+    try {
+      await file.exec('PRAGMA page_size = 1024; PRAGMA journal_mode = WAL')
+    } finally {
+      await file.close()
+    }
+    const sirannon = workspace.registry(driver)
     const db = await sirannon.open('chained', path, {
       ...keyed(key, 'invoices-2026'),
       backups: { destination, intervalMs: 0, stagingDir, onError: err => errors.push(err) },
@@ -196,6 +203,7 @@ describe.skipIf(binding === null)('backups of an encrypted database', () => {
 
     const restored = workspace.path('restored.db')
     await restore(restored, { key: () => Uint8Array.from(key) })
+    expect(readWithIndependentAegis(restored, key, 'PRAGMA page_size')).toEqual([{ page_size: 1024 }])
     expectCiphertextCopy(restored, key, range(1, SEEDED_INVOICES + 50))
   })
 

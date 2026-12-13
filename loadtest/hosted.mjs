@@ -1,4 +1,5 @@
 import { createHash, createHmac, randomBytes, randomInt, randomUUID } from 'node:crypto'
+import { rmSync } from 'node:fs'
 import { mkdir, mkdtemp, rm } from 'node:fs/promises'
 import { createRequire } from 'node:module'
 import { tmpdir } from 'node:os'
@@ -82,10 +83,14 @@ async function measure() {
       if (recovery && i === 1) await mixed(children, restart)
     }
     if (databases > batch) await send('idle')
+    console.log(JSON.stringify({ action: 'idle', databases }))
     await phase('verify')
     const readings = await send('close')
     console.log(JSON.stringify({ action: 'close', readings }))
     if (readings.some(reading => reading.peakBytes > capacity)) throw new Error('A voter exceeded 2 GiB at shutdown')
+  } catch (error) {
+    console.error(error)
+    throw error
   } finally {
     await Promise.all(
       children.map(
@@ -100,7 +105,7 @@ async function measure() {
           }),
       ),
     )
-    await rm(root, { recursive: true, force: true })
+    rmSync(root, { recursive: true, force: true })
   }
 }
 
@@ -157,7 +162,7 @@ async function voter() {
         const digest = createHash('sha256')
           .update(JSON.stringify([id, requestId]))
           .digest('hex')
-        if (!receipts.delete(digest)) throw new Error(`Missing receipt for ${id} request ${requestId}`)
+        if (!receipts.delete(digest)) throw new Error(`Missing receipt in ${path} for request ${requestId}`)
       }
       if (rows.length !== 1 || rows[0].id !== index + 1 || rows[0].quantity !== rounds || receipts.size)
         throw new Error(`Incorrect orders on ${nodeId} in ${path}`)
@@ -341,7 +346,15 @@ async function voter() {
         let next = start
         const end = Math.min(databases, start + batch)
         async function consume() {
-          while (next < end) await apply(action, next++, round)
+          while (next < end) {
+            const index = next++
+            try {
+              await apply(action, index, round)
+            } catch (error) {
+              console.error(JSON.stringify({ action, nodeId, index, error: error.message }))
+              throw error
+            }
+          }
         }
         await Promise.all(Array.from({ length: concurrency }, consume))
       }

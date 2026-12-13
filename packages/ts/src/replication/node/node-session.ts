@@ -24,6 +24,8 @@ export class NodeSession {
   records: ClusterRecords | null = null
   lease: string | null = null
   private readonly groups = new Map<string, AttachedGroup>()
+  private readonly recent = new Set<string>()
+  private peakAttached = 0
   private disposeWatch: CoordinatorWatchDisposer | undefined
   private disposeContact: CoordinatorWatchDisposer | undefined
   private timer: ReturnType<typeof setInterval> | undefined
@@ -54,6 +56,7 @@ export class NodeSession {
       registration.ttlMs,
       controller,
       report,
+      () => [...this.groups.keys(), ...this.recent],
     )
   }
 
@@ -229,9 +232,16 @@ export class NodeSession {
     engine.nodeSessionLeaseId = this.lease
     const attached = { engine, changed }
     this.groups.set(id, attached)
+    this.recent.delete(id)
+    this.peakAttached = Math.max(this.peakAttached, this.groups.size)
     this.refresh(id, attached, true)
     return () => {
       this.groups.delete(id)
+      this.recent.add(id)
+      if (this.recent.size > this.peakAttached) {
+        const oldest = this.recent.values().next()
+        if (!oldest.done) this.recent.delete(oldest.value)
+      }
       this.pendingProofs.delete(id)
       this.retryProofs.delete(id)
     }

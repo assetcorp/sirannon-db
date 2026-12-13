@@ -8,10 +8,9 @@ import { executeOnce } from '../packages/ts/dist/replication/index.mjs'
 export const voters = ['east', 'north', 'west']
 export const recovery = process.argv.includes('--recovery')
 const smoke = process.argv.includes('--smoke')
-const pilot = process.argv.includes('--pilot')
 const active = smoke ? 24 : 333
-const healthy = smoke ? 600 : pilot ? 2400 : 12_000
-const requests = recovery ? healthy + (smoke ? 3600 : pilot ? 6000 : 12_000) : 0
+const healthy = smoke ? 600 : 12_000
+const requests = recovery ? healthy + (smoke ? 3600 : 12_000) : 0
 const retryable = new Set([
   'STALE_PRIMARY',
   'AUTHORITY_LOST',
@@ -153,12 +152,15 @@ export async function mixed(children, restart) {
   let failure
   const routes = new Map()
   const retries = {}
+  const timedOutWrites = new Set()
   const latency = []
   let outstanding = 0
   let peak = 0
   let confirmed = 0
   let duringOutage = 0
   let promoted = 0
+  let outageStarted
+  let firstPromotionWriteMs
   const start = performance.now()
   async function issue(position) {
     const index = indexFor(position)
@@ -180,9 +182,12 @@ export async function mixed(children, restart) {
         latency.push(performance.now() - scheduled)
         if (position % 3 === 0) {
           confirmed++
-          if (children[0] === stopped) {
+          if (position >= healthy && children[0] === stopped && child !== stopped) {
             duringOutage++
-            if (previous === 0) promoted++
+            if (previous === 0) {
+              promoted++
+              firstPromotionWriteMs ??= Math.ceil(performance.now() - outageStarted)
+            }
           }
         }
         return
@@ -194,6 +199,7 @@ export async function mixed(children, restart) {
         continue
       }
       retries[reply.retry] = (retries[reply.retry] ?? 0) + 1
+      if (reply.retry === 'WRITE_CONCERN_ERROR') timedOutWrites.add(position)
       await delay(randomInt(1, pause + 1))
       pause = Math.min(2000, pause * 2)
     }
@@ -209,6 +215,8 @@ export async function mixed(children, restart) {
         confirmed,
         duringOutage,
         promoted,
+        firstPromotionWriteMs,
+        timedOutWrites: timedOutWrites.size,
         retries,
         outstanding,
         peak,
@@ -224,10 +232,11 @@ export async function mixed(children, restart) {
       report('healthy', position)
       stopped = children[0]
       const exited = once(stopped, 'exit')
+      outageStarted = performance.now()
       stopped.kill('SIGKILL')
       await exited
     }
-    if (position === healthy + (smoke ? 2400 : pilot ? 3600 : 8000)) {
+    if (position === healthy + (smoke ? 2400 : 8000)) {
       report('outage', position)
       restarting = restart().catch(error => {
         failure = error

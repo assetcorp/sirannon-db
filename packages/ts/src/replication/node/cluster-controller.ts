@@ -11,6 +11,7 @@ import type { CoordinatorWatchDisposer, ReplicationGroupState } from '../coordin
 import type { CoordinatorControllerConfig } from '../types.js'
 
 const PROMOTION_CONCURRENCY = 64
+const GROUPS_PER_PROMOTION = 8
 const FULL_PASS_INTERVAL_MS = 60_000
 
 export class ClusterController {
@@ -37,6 +38,7 @@ export class ClusterController {
     private readonly sessionTtlMs: number,
     private readonly config: CoordinatorControllerConfig,
     private readonly report: (error: unknown) => void,
+    private readonly activeGroups: () => Iterable<string>,
   ) {
     this.enabled = config.enabled !== false
   }
@@ -51,7 +53,10 @@ export class ClusterController {
     if (records.controller?.id !== this.lease) return
     for (const id of records.sessions.keys()) this.seen.add(id)
     if (groupId !== undefined) this.queued.add(groupId)
-    else for (const id of records.groups.keys()) this.queued.add(id)
+    else {
+      for (const id of this.activeGroups()) this.queued.add(id)
+      for (const id of records.groups.keys()) this.queued.add(id)
+    }
     this.pump()
   }
 
@@ -122,11 +127,24 @@ export class ClusterController {
   private pump(): void {
     const session = this.sessionLease()
     if (this.stopped || !session || !this.lease || this.view?.controller?.id !== this.lease) return
+    const records = this.view
+    const lease = this.lease
+    let batch: { group: ReplicationGroupState; target: string }[] = []
+    const submit = () => {
+      const groups = batch
+      batch = []
+      void this.store
+        .promote(records, groups, lease, this.nodeId, session)
+        .catch(this.report)
+        .finally(() => {
+          for (const { group } of groups) this.working.delete(group.groupId)
+          this.pump()
+        })
+    }
     for (const id of this.queued) {
       if (this.working.size >= PROMOTION_CONCURRENCY) break
       if (this.working.has(id)) continue
       this.queued.delete(id)
-      const records = this.view
       const group = records.groups.get(id)
       if (
         !group ||
@@ -138,14 +156,10 @@ export class ClusterController {
       const target = this.target(records, group)
       if (!target) continue
       this.working.add(id)
-      void this.store
-        .promote(records, group, target, this.lease, this.nodeId, session)
-        .catch(this.report)
-        .finally(() => {
-          this.working.delete(id)
-          this.pump()
-        })
+      batch.push({ group, target })
+      if (batch.length === GROUPS_PER_PROMOTION) submit()
     }
+    if (batch.length) submit()
   }
 
   private target(records: ClusterRecords, group: ReplicationGroupState): string | undefined {

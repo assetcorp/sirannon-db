@@ -56,7 +56,9 @@ export class EtcdLeaseRegistry {
       controller.ttlSeconds >= session.ttlSeconds
     )
       return
-    await session.lease.keepaliveOnce({ deadline: Date.now() + controller.ttlMs })
+    const reply = await session.lease.keepaliveOnce({ deadline: Date.now() + controller.ttlMs })
+    if (reply.ID === sessionId && this.entries.get(sessionId) === session && !session.lease.revoked())
+      session.lease.emit('keepaliveSucceeded', reply)
   }
 
   forget(leaseId: string): void {

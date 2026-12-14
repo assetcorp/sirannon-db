@@ -7,7 +7,7 @@ export class BackupLimit {
   private active = 0
   private readonly waiting = new Set<() => void>()
   private readonly held = new AsyncLocalStorage<{ active: boolean }>()
-  constructor(private readonly capacity: number) {}
+  constructor(readonly capacity: number) {}
 
   share(db: Database, groupId: string): void {
     const phase = createHash('sha256').update(groupId).digest().readUInt32BE() / 2 ** 32

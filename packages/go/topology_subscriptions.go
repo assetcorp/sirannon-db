@@ -103,11 +103,11 @@ func (s *topologySubscriptions) openOnCurrent(ctx context.Context, open openSubs
 	return &topologyHandle{set: s, tracked: tracked}, nil
 }
 
-func (s *topologySubscriptions) migrate(ctx context.Context) error {
+func (s *topologySubscriptions) migrate(ctx context.Context, routing *clusterRouting) error {
 	if !s.owner.client.coordinated() || s.count() == 0 {
 		return nil
 	}
-	url, err := s.owner.client.readEndpoint(ctx, s.owner.id, s.owner.client.readConcern)
+	url, err := s.owner.client.routedReadEndpoint(routing, s.owner.id, s.owner.client.readConcern)
 	if err != nil {
 		return err
 	}

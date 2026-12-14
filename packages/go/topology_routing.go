@@ -180,10 +180,25 @@ func (c *TopologyClient) discoveryCandidates(databaseID string) []string {
 		}
 	}
 	add(c.base)
-	return candidates
+	var available, deferred []string
+	for _, url := range candidates {
+		if c.reachable(url) {
+			available = append(available, url)
+		} else {
+			deferred = append(deferred, url)
+		}
+	}
+	return append(available, deferred...)
 }
 
 func (c *TopologyClient) refreshRouting(ctx context.Context, databaseID string) error {
+	c.mutex.Lock()
+	previous := c.routing[databaseID]
+	c.mutex.Unlock()
+	return c.refreshSince(ctx, databaseID, previous)
+}
+
+func (c *TopologyClient) refreshSince(ctx context.Context, databaseID string, observed *clusterRouting) error {
 	gate := c.refreshGate(databaseID)
 	select {
 	case gate <- struct{}{}:
@@ -191,6 +206,12 @@ func (c *TopologyClient) refreshRouting(ctx context.Context, databaseID string) 
 		return contextFailure(ctx.Err(), "the cluster routing of "+databaseID)
 	}
 	defer func() { <-gate }()
+	c.mutex.Lock()
+	latest := c.routing[databaseID]
+	c.mutex.Unlock()
+	if latest != nil && latest != observed {
+		return nil
+	}
 	for _, candidate := range c.discoveryCandidates(databaseID) {
 		next, err := c.fetchClusterRouting(ctx, candidate, databaseID)
 		if err != nil {
@@ -210,7 +231,7 @@ func (c *TopologyClient) refreshRouting(ctx context.Context, databaseID string) 
 		if transport == nil {
 			return nil
 		}
-		if err := transport.routingChanged(ctx); err != nil {
+		if err := transport.subscriptions.migrate(ctx, next); err != nil {
 			c.mutex.Lock()
 			if previous != nil {
 				c.routing[databaseID] = previous
@@ -236,14 +257,14 @@ func (c *TopologyClient) refreshGate(databaseID string) chan struct{} {
 	return gate
 }
 
-func (c *TopologyClient) ensureRouting(ctx context.Context, databaseID string) (*clusterRouting, error) {
+func (c *TopologyClient) ensureRouting(ctx context.Context, databaseID string, needsPrimary bool) (*clusterRouting, error) {
 	c.mutex.Lock()
 	existing := c.routing[databaseID]
 	c.mutex.Unlock()
-	if existing != nil {
+	if existing != nil && (existing.primary != "" || (!needsPrimary && len(existing.reads) != 0)) {
 		return existing, nil
 	}
-	if err := c.refreshRouting(ctx, databaseID); err != nil {
+	if err := c.refreshSince(ctx, databaseID, existing); err != nil {
 		return nil, err
 	}
 	c.mutex.Lock()

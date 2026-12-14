@@ -12,6 +12,7 @@ import type { CoordinatorControllerConfig } from '../types.js'
 
 const PROMOTION_CONCURRENCY = 64
 const GROUPS_PER_PROMOTION = 8
+const GROUPS_PER_TURN = 512
 const FULL_PASS_INTERVAL_MS = 60_000
 
 export class ClusterController {
@@ -20,6 +21,9 @@ export class ClusterController {
   private bid: Promise<void> | null = null
   private view: ClusterRecords | null = null
   private readonly queued = new Set<string>()
+  private scan: IterableIterator<string> | undefined
+  private scanAgain = false
+  private continuation: ReturnType<typeof setImmediate> | undefined
   private readonly working = new Set<string>()
   private readonly seen = new Set<string>()
   private heldSince = 0
@@ -55,7 +59,9 @@ export class ClusterController {
     if (groupId !== undefined) this.queued.add(groupId)
     else {
       for (const id of this.activeGroups()) this.queued.add(id)
-      for (const id of records.groups.keys()) this.queued.add(id)
+      for (const id of this.working) this.queued.add(id)
+      if (this.scan) this.scanAgain = true
+      else this.scan = records.groups.keys()
     }
     this.pump()
   }
@@ -97,12 +103,22 @@ export class ClusterController {
       () => {},
       () => {
         if (this.lease !== acquired.lease.id) return
-        this.lease = null
-        this.queued.clear()
+        this.clearLease()
       },
     )
-    this.graceTimer = setTimeout(() => this.fullPass(), this.sessionTtlMs)
-    this.graceTimer.unref()
+    this.scheduleGraceCheck()
+    if (this.view?.controller?.id === this.lease) this.changed(this.view)
+    this.fullPass()
+  }
+
+  private scheduleGraceCheck(): void {
+    const remaining = this.sessionTtlMs - (performance.now() - this.heldSince)
+    if (remaining > 0) {
+      this.graceTimer = setTimeout(() => this.scheduleGraceCheck(), Math.ceil(remaining))
+      this.graceTimer.unref()
+      return
+    }
+    if (this.view && this.view.controller?.id === this.lease) this.changed(this.view)
     this.fullPass()
   }
 
@@ -125,6 +141,7 @@ export class ClusterController {
   }
 
   private pump(): void {
+    if (this.continuation) return
     const session = this.sessionLease()
     if (this.stopped || !session || !this.lease || this.view?.controller?.id !== this.lease) return
     const records = this.view
@@ -141,10 +158,7 @@ export class ClusterController {
           this.pump()
         })
     }
-    for (const id of this.queued) {
-      if (this.working.size >= PROMOTION_CONCURRENCY) break
-      if (this.working.has(id)) continue
-      this.queued.delete(id)
+    const consider = (id: string) => {
       const group = records.groups.get(id)
       if (
         !group ||
@@ -152,14 +166,45 @@ export class ClusterController {
         group.featureLevel < SHARED_NODE_FEATURE_LEVEL ||
         group.votingDataBearingNodeIds.length < MIN_AUTOMATIC_FAILOVER_VOTERS
       )
-        continue
+        return
       const target = this.target(records, group)
-      if (!target) continue
+      if (!target) return
       this.working.add(id)
       batch.push({ group, target })
       if (batch.length === GROUPS_PER_PROMOTION) submit()
     }
+    let remaining = GROUPS_PER_TURN
+    let deferred = false
+    for (const id of this.queued) {
+      if (this.working.size >= PROMOTION_CONCURRENCY) break
+      if (this.working.has(id)) continue
+      const reserveForScan =
+        this.scan && (remaining <= GROUPS_PER_TURN / 2 || this.working.size === PROMOTION_CONCURRENCY - 1)
+      if (!remaining || reserveForScan) {
+        deferred = true
+        break
+      }
+      remaining--
+      this.queued.delete(id)
+      consider(id)
+    }
+    while (this.scan && remaining && this.working.size < PROMOTION_CONCURRENCY) {
+      const next = this.scan.next()
+      if (next.done) {
+        this.scan = this.scanAgain ? records.groups.keys() : undefined
+        this.scanAgain = false
+        continue
+      }
+      remaining--
+      if (!this.working.has(next.value)) consider(next.value)
+    }
     if (batch.length) submit()
+    if ((deferred || this.scan) && this.working.size < PROMOTION_CONCURRENCY) {
+      this.continuation = setImmediate(() => {
+        this.continuation = undefined
+        this.pump()
+      })
+    }
   }
 
   private target(records: ClusterRecords, group: ReplicationGroupState): string | undefined {
@@ -188,16 +233,23 @@ export class ClusterController {
 
   async stop(): Promise<void> {
     this.stopped = true
-    this.queued.clear()
-    if (this.graceTimer) clearTimeout(this.graceTimer)
     await this.bid
     await this.release()
     await this.listing
   }
-  private async release(): Promise<void> {
-    const lease = this.lease
+  private clearLease(): void {
     this.lease = null
     this.queued.clear()
+    this.scan = undefined
+    this.scanAgain = false
+    if (this.continuation) clearImmediate(this.continuation)
+    this.continuation = undefined
+    if (this.graceTimer) clearTimeout(this.graceTimer)
+    this.graceTimer = null
+  }
+  private async release(): Promise<void> {
+    const lease = this.lease
+    this.clearLease()
     await this.observing?.()
     if (lease) await this.coordinator.releaseLease(lease)
   }

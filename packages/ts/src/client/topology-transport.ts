@@ -26,6 +26,7 @@ export class TopologyAwareTransport implements Transport {
   private readTransportRequest: Promise<Transport> | null = null
   private writeTransportRequest: Promise<Transport> | null = null
   private readonly subscriptionSet: TopologySubscriptionSet
+  private readonly inFlight = new Map<Transport, number>()
   private currentReadUrl = ''
   private currentWriteUrl = ''
 
@@ -48,7 +49,7 @@ export class TopologyAwareTransport implements Transport {
     const transport = await this.getReadTransport(readConcern)
     const endpointUsed = this.currentReadUrl
     try {
-      return await read(transport, readConcern)
+      return await this.use(transport, current => read(current, readConcern))
     } catch (err) {
       const unreachable = isEndpointUnreachable(err)
       if (this.routing._usesCoordinatorDiscovery() && shouldRefreshRouting(err)) {
@@ -56,26 +57,46 @@ export class TopologyAwareTransport implements Transport {
           this.routing._setEndpointAside(endpointUsed)
         }
         await this.routing._refreshClusterRouting(this.databaseId)
-        this.clearReadTransport()
+        if (this.readTransport === transport) this.clearReadTransport()
         const refreshed = await this.getReadTransport(readConcern)
-        return read(refreshed, readConcern)
+        return this.use(refreshed, current => read(current, readConcern))
       }
+      if (!unreachable) throw err
       const writeEndpoint = await this.routing._getWriteEndpoint(this.databaseId)
-      if (unreachable && endpointUsed && endpointUsed !== writeEndpoint) {
+      if (endpointUsed && endpointUsed !== writeEndpoint) {
         this.routing._setEndpointAside(endpointUsed)
         if (this.currentReadUrl === endpointUsed) {
           this.clearReadTransport()
         }
         const fallback = await this.getReadTransport()
-        return read(fallback, undefined)
+        return this.use(fallback, current => read(current, undefined))
       }
       throw err
     }
   }
 
   private clearReadTransport(): void {
+    if (this.readTransport) this.retire(this.readTransport)
     this.readTransport = null
     this.currentReadUrl = ''
+  }
+
+  private async use<T>(transport: Transport, operation: (current: Transport) => Promise<T>): Promise<T> {
+    this.assertOpen()
+    this.inFlight.set(transport, (this.inFlight.get(transport) ?? 0) + 1)
+    try {
+      return await operation(transport)
+    } finally {
+      const count = this.inFlight.get(transport)
+      if (count === 1) {
+        this.inFlight.delete(transport)
+        if (transport !== this.readTransport && transport !== this.writeTransport) transport.close()
+      } else if (count) this.inFlight.set(transport, count - 1)
+    }
+  }
+
+  private retire(transport: Transport): void {
+    if (!this.inFlight.has(transport)) transport.close()
   }
 
   async execute(sql: string, params?: Params): Promise<ExecuteResponse> {
@@ -105,13 +126,18 @@ export class TopologyAwareTransport implements Transport {
 
   private async onWriteTransport<T>(operation: (transport: Transport) => Promise<T>): Promise<T> {
     const transport = await this.getWriteTransport()
+    const endpointUsed = this.currentWriteUrl
     try {
-      return await operation(transport)
+      return await this.use(transport, operation)
     } catch (err) {
       if (this.routing._usesCoordinatorDiscovery() && shouldRefreshRouting(err)) {
+        if (isEndpointUnreachable(err) && endpointUsed) this.routing._setEndpointAside(endpointUsed)
+        if (this.writeTransport === transport) {
+          this.writeTransport = null
+          this.currentWriteUrl = ''
+          this.retire(transport)
+        }
         await this.routing._refreshClusterRouting(this.databaseId)
-        this.writeTransport = null
-        this.currentWriteUrl = ''
       }
       throw err
     }
@@ -161,15 +187,13 @@ export class TopologyAwareTransport implements Transport {
 
   close(): void {
     this.closed = true
-    const sameTransport = this.readTransport !== null && this.readTransport === this.writeTransport
     this.subscriptionSet.closeAll()
-    if (this.readTransport) {
-      this.readTransport.close()
-      this.readTransport = null
-    }
-    if (this.writeTransport && !sameTransport) {
-      this.writeTransport.close()
-    }
+    const transports = new Set(this.inFlight.keys())
+    if (this.readTransport) transports.add(this.readTransport)
+    if (this.writeTransport) transports.add(this.writeTransport)
+    this.inFlight.clear()
+    for (const transport of transports) transport.close()
+    this.readTransport = null
     this.writeTransport = null
     this.onClose(this)
   }
@@ -177,6 +201,11 @@ export class TopologyAwareTransport implements Transport {
   private async getReadTransport(readConcern?: ReadConcernLevel): Promise<Transport> {
     this.assertOpen()
 
+    if (this.readTransportRequest && readConcern === 'linearizable') {
+      const transport = await this.readTransportRequest
+      this.assertOpen()
+      return transport
+    }
     while (this.readTransportRequest) {
       await this.readTransportRequest.catch(() => undefined)
       this.assertOpen()
@@ -206,9 +235,7 @@ export class TopologyAwareTransport implements Transport {
     this.readTransport = nextTransport
     this.currentReadUrl = endpoint
 
-    if (oldTransport) {
-      oldTransport.close()
-    }
+    if (oldTransport) this.retire(oldTransport)
 
     return this.readTransport
   }
@@ -216,9 +243,10 @@ export class TopologyAwareTransport implements Transport {
   private async getWriteTransport(): Promise<Transport> {
     this.assertOpen()
 
-    while (this.writeTransportRequest) {
-      await this.writeTransportRequest.catch(() => undefined)
+    if (this.writeTransportRequest) {
+      const transport = await this.writeTransportRequest
       this.assertOpen()
+      return transport
     }
 
     const request = this.resolveWriteTransport()
@@ -245,9 +273,7 @@ export class TopologyAwareTransport implements Transport {
     this.writeTransport = nextTransport
     this.currentWriteUrl = endpoint
 
-    if (oldTransport) {
-      oldTransport.close()
-    }
+    if (oldTransport) this.retire(oldTransport)
 
     return this.writeTransport
   }

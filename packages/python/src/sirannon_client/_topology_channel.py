@@ -112,6 +112,8 @@ class TopologyChannel:
             return await self._pool.get(url).run(work)
         except SirannonError as error:
             if self._router.coordinator and refreshes_routing(error):
+                if error.code in UNREACHABLE_FOR_READS:
+                    self._router.set_aside(url)
                 with suppress(SirannonError):
                     await self._router.refresh(self._database_id)
             raise

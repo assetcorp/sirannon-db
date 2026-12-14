@@ -71,8 +71,11 @@ func (t *topologyTransport) onRead(ctx context.Context, level ReadConcernLevel, 
 		}
 		return t.readOn(retryURL, read)
 	}
+	if !unreachable {
+		return err
+	}
 	writeURL, writeErr := client.writeEndpoint(ctx, t.id)
-	if writeErr != nil || !unreachable || url == writeURL {
+	if writeErr != nil || url == writeURL {
 		return err
 	}
 	client.setAside(url)
@@ -94,6 +97,9 @@ func (t *topologyTransport) onWrite(ctx context.Context, write func(databaseTran
 	}
 	err = write(transport)
 	if err != nil && ctx.Err() == nil && t.client.coordinated() && shouldRefreshRouting(err) {
+		if endpointUnreachable(err) {
+			t.client.setAside(url)
+		}
 		_ = t.client.refreshRouting(ctx, t.id)
 	}
 	return err
@@ -189,10 +195,6 @@ func (t *topologyTransport) live(ctx context.Context, spec liveSpec) (closer, er
 		return transport.live(ctx, spec)
 	}
 	return t.subscriptions.track(ctx, open)
-}
-
-func (t *topologyTransport) routingChanged(ctx context.Context) error {
-	return t.subscriptions.migrate(ctx)
 }
 
 func (t *topologyTransport) close() {

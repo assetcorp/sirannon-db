@@ -15,6 +15,7 @@ const retryable = new Set([
   'STALE_PRIMARY',
   'AUTHORITY_LOST',
   'NODE_NOT_IN_SYNC',
+  'NODE_DRAINING',
   'WRITE_CONCERN_ERROR',
   'WRITE_OVERLOADED',
   'NO_SAFE_PRIMARY',
@@ -63,10 +64,30 @@ export function verifyTraffic(reader, index, path) {
   return writes.map(id => `entry-${id}`)
 }
 
-export async function serve(pool, nodeId, position) {
+const waiting = new Map()
+
+async function waitForReplacement(pool, id, unavailable) {
+  const deadline = performance.now() + 1000
+  for (;;) {
+    const target = pool.groupState(id)?.currentPrimary?.nodeId
+    if ((target && target !== unavailable) || performance.now() >= deadline) return target
+    await delay(50)
+  }
+}
+
+export async function serve(pool, nodeId, position, unavailable) {
   const index = indexFor(position)
   const id = `orders-${index}`
-  const target = pool.groupState(id)?.currentPrimary?.nodeId
+  let target = pool.groupState(id)?.currentPrimary?.nodeId
+  if (unavailable && (!target || target === unavailable)) {
+    if (!waiting.has(id)) {
+      waiting.set(
+        id,
+        waitForReplacement(pool, id, unavailable).finally(() => waiting.delete(id)),
+      )
+    }
+    target = await waiting.get(id)
+  }
   if (target !== nodeId) return { target, retry: 'route' }
   let serving
   try {
@@ -153,6 +174,23 @@ export function launch(args) {
   return child
 }
 
+export async function drain(node, pool, nodeId, catalogue) {
+  const pending = new Set(catalogue)
+  const deadline = performance.now() + 120_000
+  await node.setDraining(true)
+  while (pending.size) {
+    let checked = 0
+    for (const id of pending) {
+      const state = pool.groupState(id)
+      const primary = state?.currentPrimary?.nodeId
+      if (state?.drainingNodeIds.includes(nodeId) && primary && primary !== nodeId) pending.delete(id)
+      if (++checked % 512 === 0) await delay(0)
+    }
+    if (performance.now() > deadline) throw new Error(`Waiting for ${pending.size} groups to drain`)
+    if (pending.size) await delay(50)
+  }
+}
+
 export async function mixed(children, restart) {
   let stopped
   let failure
@@ -164,34 +202,44 @@ export async function mixed(children, restart) {
   let peak = 0
   let confirmed = 0
   let duringOutage = 0
-  let promoted = 0
+  const affected = new Set()
+  const promoted = new Set()
+  const planned = process.argv.includes('--drain')
+  let controller
+  let drainMs
   let outageStarted
+  let firstAffectedWriteMs
+  let firstReplacementReplyMs
   let firstPromotionWriteMs
   const start = performance.now()
   async function issue(position) {
     const index = indexFor(position)
     const scheduled = start + position * 10
+    const displaced = position >= healthy && affected.has(index)
+    if (displaced && position % 3 === 0) firstAffectedWriteMs ??= Math.ceil(performance.now() - outageStarted)
     let pause = 50
     let target = routes.get(index) ?? 1
-    const previous = routes.get(index)
     for (;;) {
       if (performance.now() - scheduled > 180_000)
         throw new Error(`Request ${position} to orders-${index} did not finish on ${voters[target]}`)
       if (children[target] === stopped) target = 1
       const child = children[target]
-      const reply = await child.request({ action: 'request', position }).catch(error => {
+      const unavailable = stopped && children[0] === stopped ? voters[0] : undefined
+      const reply = await child.request({ action: 'request', position, unavailable }).catch(error => {
         if (child === stopped) return { retry: 'lost reply' }
         throw error
       })
       if (!reply.retry) {
         routes.set(index, target)
         latency.push(performance.now() - scheduled)
+        if (displaced && target !== 0 && !restarting)
+          firstReplacementReplyMs ??= Math.ceil(performance.now() - outageStarted)
         if (position % 3 === 0) {
           confirmed++
-          if (position >= healthy && children[0] === stopped && child !== stopped) {
-            duringOutage++
-            if (previous === 0) {
-              promoted++
+          if (position >= healthy && target !== 0 && !restarting) {
+            if (children[0] === stopped) duringOutage++
+            if (displaced) {
+              promoted.add(index)
               firstPromotionWriteMs ??= Math.ceil(performance.now() - outageStarted)
             }
           }
@@ -205,6 +253,7 @@ export async function mixed(children, restart) {
         continue
       }
       retries[reply.retry] = (retries[reply.retry] ?? 0) + 1
+      if (reply.retry === 'route' && unavailable) continue
       if (reply.retry === 'WRITE_CONCERN_ERROR') timedOutWrites.add(position)
       await delay(randomInt(1, pause + 1))
       pause = Math.min(2000, pause * 2)
@@ -220,7 +269,14 @@ export async function mixed(children, restart) {
         completed: latency.length,
         confirmed,
         duringOutage,
-        promoted,
+        planned,
+        shortLease: process.argv.includes('--short-lease'),
+        controller,
+        drainMs,
+        affected: affected.size,
+        promoted: promoted.size,
+        firstAffectedWriteMs,
+        firstReplacementReplyMs,
         firstPromotionWriteMs,
         timedOutWrites: timedOutWrites.size,
         retries,
@@ -231,18 +287,33 @@ export async function mixed(children, restart) {
     )
   }
   let restarting
+  let stopping
+  async function stop() {
+    const east = children[0]
+    controller = (await east.request({ action: 'status' })).controller
+    if (planned) {
+      await east.request({ action: 'drain' })
+      drainMs = Math.ceil(performance.now() - outageStarted)
+    }
+    stopped = east
+    const exited = once(east, 'exit')
+    east.kill('SIGKILL')
+    await exited
+  }
   for (let position = 0; position < requests; position++) {
     await delay(Math.max(0, start + position * 10 - performance.now()))
     if (failure) throw failure
     if (position === healthy) {
       report('healthy', position)
-      stopped = children[0]
-      const exited = once(stopped, 'exit')
+      for (const [index, target] of routes) if (target === 0) affected.add(index)
       outageStarted = performance.now()
-      stopped.kill('SIGKILL')
-      await exited
+      stopping = stop().catch(error => {
+        failure = error
+      })
     }
     if (position === healthy + (smoke ? 2400 : 8000)) {
+      await stopping
+      if (failure) throw failure
       report('outage', position)
       restarting = restart().catch(error => {
         failure = error
@@ -262,6 +333,6 @@ export async function mixed(children, restart) {
   while (outstanding && !failure) await delay(50)
   if (failure) throw failure
   report('mixed', requests)
-  if (!duringOutage || !promoted || latency.length !== requests)
+  if (!duringOutage || !promoted.size || promoted.size !== affected.size || latency.length !== requests)
     throw new Error('The remaining voters did not take over')
 }

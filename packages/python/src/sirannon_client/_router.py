@@ -99,8 +99,9 @@ class TopologyRouter:
 
     async def capabilities(self, database_id: str, refresh: bool) -> CapabilityReport:
         if self.coordinator:
-            routing = await self.routing(database_id)
-            url = routing.current_primary or await self.read_endpoint(database_id, None)
+            wanted = self.read_concern or "majority"
+            routing = await self.routing(database_id, needs_primary=wanted == "linearizable")
+            url = routing.current_primary or self._routed_read(routing, wanted)
         else:
             url = await self.write_endpoint(database_id)
         return await self.server(url).capabilities(refresh)
@@ -108,14 +109,16 @@ class TopologyRouter:
     async def write_endpoint(self, database_id: str) -> str:
         if not self.coordinator:
             return self._primary or self._base
-        routing = await self.routing(database_id)
+        routing = await self.routing(database_id, needs_primary=True)
         if routing.current_primary is None:
             raise SirannonError(ErrorCodes.NO_SAFE_PRIMARY, "No current primary is available")
         return routing.current_primary
 
     async def read_endpoint(self, database_id: str, level: str | None) -> str:
         if self.coordinator:
-            return await self._routed_read(database_id, level)
+            wanted = level or self.read_concern or "majority"
+            routing = await self.routing(database_id, needs_primary=wanted == "linearizable")
+            return self._routed_read(routing, wanted)
         fallback = self._primary or self._base
         if self.read_preference == "primary":
             return fallback
@@ -126,9 +129,7 @@ class TopologyRouter:
         reachable = [entry for entry in self._latencies if self.usable(entry[0])]
         return min(reachable, key=lambda entry: entry[1])[0] if reachable else fallback
 
-    async def _routed_read(self, database_id: str, level: str | None) -> str:
-        routing = await self.routing(database_id)
-        wanted = level or self.read_concern or "majority"
+    def _routed_read(self, routing: ClusterRouting, wanted: str) -> str:
         if wanted == "linearizable":
             if routing.current_primary is not None:
                 return routing.current_primary
@@ -149,10 +150,13 @@ class TopologyRouter:
                 return endpoint.url
         raise SirannonError(ErrorCodes.ROUTING_ERROR, "No usable read endpoint is available")
 
-    async def routing(self, database_id: str) -> ClusterRouting:
+    async def routing(self, database_id: str, *, needs_primary: bool = False) -> ClusterRouting:
         existing = self._routing.get(database_id)
         if existing is not None:
-            return existing
+            if existing.current_primary is not None or (not needs_primary and existing.read_endpoints):
+                return existing
+            if self._refreshing.get(database_id) is asyncio.current_task():
+                return existing
         await self.refresh(database_id)
         refreshed = self._routing.get(database_id)
         if refreshed is None:
@@ -216,7 +220,7 @@ class TopologyRouter:
             listed.update(dict.fromkeys(sorted(existing.urls())))
         if self._base:
             listed[self._base] = None
-        return list(listed)
+        return sorted(listed, key=lambda url: not self.usable(url))
 
     async def _measure_latency(self) -> None:
         if self._latencies and time.monotonic() - self._latency_measured_at < LATENCY_TTL_SECONDS:

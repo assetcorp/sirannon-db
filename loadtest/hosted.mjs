@@ -19,7 +19,7 @@ import {
 } from '../packages/ts/dist/replication/index.mjs'
 import { directoryDestination } from '../packages/ts/src/__tests__/failover/directory-destination.ts'
 
-import { launch, mixed, recovery, seed, serve, verifyTraffic, voters } from './hosted-traffic.mjs'
+import { drain, launch, mixed, recovery, seed, serve, verifyTraffic, voters } from './hosted-traffic.mjs'
 
 const endpoint = process.env.SIRANNON_ETCD_ENDPOINT
 if (!endpoint || !/^http:\/\/127\.0\.0\.1:\d+$/.test(endpoint))
@@ -129,7 +129,9 @@ async function voter() {
     coordinator,
     transport: { host: '127.0.0.1', insecure: true },
     maxConcurrentSyncs: recovery ? 8 : concurrency * voters.length,
-    controller: true,
+    ...(process.argv.includes('--short-lease')
+      ? { sessionTtlMs: 5000, controller: { leaseTtlMs: 5000 } }
+      : { controller: true }),
     maxConcurrentBackups: 8,
     onError,
   })
@@ -313,7 +315,7 @@ async function voter() {
       })
   }
   process.on('disconnect', () => process.exit(1))
-  process.on('message', async ({ action, start, round, serial, position, master: secret, returning }) => {
+  process.on('message', async ({ action, start, round, serial, position, master: secret, returning, unavailable }) => {
     try {
       if (action === 'start') {
         master = Buffer.from(secret, 'hex')
@@ -326,9 +328,15 @@ async function voter() {
           maxRecovering: returning ? 24 : 0,
         })
         await pool.start()
+        if (returning && process.argv.includes('--drain')) await node.setDraining(false)
+      } else if (action === 'drain') {
+        await drain(node, pool, nodeId, catalogue)
+      } else if (action === 'status') {
+        process.send({ serial, controller: node.status().controller })
+        return
       } else if (action === 'request') {
         if (failure) throw failure
-        const reply = await serve(pool, nodeId, position)
+        const reply = await serve(pool, nodeId, position, unavailable)
         process.send({ serial, ...reply })
         return
       } else if (action === 'idle') {

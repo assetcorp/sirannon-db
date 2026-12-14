@@ -155,6 +155,33 @@ describe('a topology client routing between nodes it is given', () => {
 })
 
 describe('a topology client discovering its group from a coordinator', () => {
+  it('resumes writes and linearizable reads after an election without replaying a refused write', async () => {
+    const holder = routingHolder()
+    const replica = await coordinatedNode('replica-row', holder)
+    const primary = await coordinatedNode('primary-row', holder)
+    holder.current = healthyRouting(null, [readable('replica', replica.base, 'local', 'majority')])
+    const options = { endpoints: [replica.base], discovery: 'coordinator' as const, transport: 'http' as const }
+    const writer = new TopologyAwareClient(options)
+    const reader = new TopologyAwareClient({ ...options, readConcern: 'linearizable' })
+    const db = writer.database(DATABASE_ID)
+    try {
+      expect(await codeOf(db.execute(INSERT_ORDER, ['refused', 1]))).toBe('NO_SAFE_PRIMARY')
+      expect(await codeOf(answeringNode(reader))).toBe('NO_SAFE_PRIMARY')
+      const discoveries = () => replica.tally.requests.filter(ctx => ctx.path.endsWith('/cluster')).length
+      const beforeElection = discoveries()
+      holder.current = healthyRouting(primary.base, [readable('primary', primary.base, 'local', 'linearizable')])
+      const orders = ['delivery', 'collection']
+      await Promise.all(orders.map(order => db.execute(INSERT_ORDER, [order, 2])))
+      expect(await Promise.all([answeringNode(reader), answeringNode(reader)])).toEqual(['primary-row', 'primary-row'])
+      expect(discoveries() - beforeElection).toBe(2)
+      expect(storedCustomers(primary.shop.path).sort()).toEqual(['collection', 'delivery', 'primary-row'])
+      expect(storedCustomers(replica.shop.path)).toEqual(['replica-row'])
+    } finally {
+      reader.close()
+      writer.close()
+    }
+  })
+
   it('routes writes to the current primary and each read to a node that serves its read concern', async () => {
     const holder = routingHolder()
     const discoveries: string[] = []

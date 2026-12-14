@@ -125,6 +125,7 @@ export class ReplicationNode {
       new WriteGate(this.maxPendingWrites, DEFAULT_RETRY_AFTER_MS),
     )
     this.session = session
+    network.peerLost = (id, peer) => session.peerLost?.(id, peer)
     await session.start(positive(controller.tickIntervalMs ?? 1000, 'tickIntervalMs'))
   }
   /**

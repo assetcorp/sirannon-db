@@ -3,7 +3,7 @@ import type { Database } from '../core/database.js'
 import { DatabaseNotFoundError, SirannonError } from '../core/errors.js'
 import type { Sirannon } from '../core/sirannon.js'
 import type { DatabaseOptions } from '../core/types.js'
-import { groupMemberIds, isGroupMember } from './coordinator/group-rules.js'
+import { isGroupMember } from './coordinator/group-rules.js'
 import type { ReplicationGroupState } from './coordinator/types.js'
 import type { ReplicationEngine } from './engine/engine.js'
 import { TopologyError } from './errors.js'
@@ -52,36 +52,6 @@ interface Entry {
   backups: boolean
 }
 
-function settled(engine: ReplicationEngine): boolean {
-  const state = engine.coordinatorState
-  const primary = state?.currentPrimary?.nodeId
-  if (
-    !state ||
-    !primary ||
-    !engine.running ||
-    engine.syncState.phase !== 'ready' ||
-    !engine.host?.liveLease ||
-    !state.inSyncNodeIds.includes(engine.nodeId) ||
-    engine.database.rowExpiryEnabled ||
-    engine.backgroundWrites ||
-    engine.history.reconciling ||
-    engine.history.anchoredTerm !== state.primaryTerm ||
-    engine.history.pendingTermStart ||
-    engine.inSync.restartProof ||
-    engine.inSync.pendingAdmissions.size
-  )
-    return false
-  if (primary !== engine.nodeId) return !engine.config.transport.peers().has(primary)
-  return (
-    engine.coordinatorAuthority &&
-    groupMemberIds(state).every(
-      id =>
-        id === primary ||
-        (state.inSyncNodeIds.includes(id) && (engine.peerTracker.connectionAckedSeq(id) ?? -1n) >= engine.lastLocalSeq),
-    )
-  )
-}
-
 /**
  * Keeps a bounded set of replicated files open on a node. Start a pool on each voter with the same group IDs.
  * Give the pool exclusive use of those files and access them through {@link ReplicationPool.withDatabase}.
@@ -123,6 +93,11 @@ export class ReplicationPool {
       .then(() => {
         const { session, disconnect } = this.node.acceptGroups(id => this.activate(id))
         this.session = session
+        session.peerLost = (id, peer) => {
+          const entry = this.entries.get(id)
+          if (entry?.engine?.coordinatorState?.currentPrimary?.nodeId === peer)
+            entry.idleAt = performance.now() + this.options.idleTimeoutMs
+        }
         this.disconnect = disconnect
         this.timer = setInterval(() => this.sweep(), Math.min(250, this.options.idleTimeoutMs))
         this.timer.unref()
@@ -314,7 +289,7 @@ export class ReplicationPool {
         !state?.inSyncNodeIds.includes(engine.nodeId)
       )
         this.node.connectGroup(id)
-      if (entry.users || now < entry.idleAt || !settled(engine)) continue
+      if (entry.users || now < entry.idleAt || !IdleGroup.settled(engine)) continue
       entry.maintenance = this.context
         .run(id, () => this.release(id, entry, engine))
         .catch(error => this.report(error))
@@ -339,7 +314,7 @@ export class ReplicationPool {
         throw error
       }
     }
-    if (entry.users || idleAt !== entry.idleAt || !settled(engine)) return
+    if (entry.users || idleAt !== entry.idleAt || !IdleGroup.settled(engine)) return
     const state = engine.coordinatorState
     if (!state) return
     entry.closing = true
@@ -379,6 +354,7 @@ export class ReplicationPool {
 
   private async shutdown(): Promise<void> {
     await this.starting
+    if (this.session) this.session.peerLost = undefined
     this.disconnect?.()
     clearInterval(this.timer)
     const results = await Promise.allSettled(

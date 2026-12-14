@@ -42,6 +42,7 @@ interface PeerCall {
 
 export class NodeTransport {
   activate?: (groupId: string, peer: string) => void
+  peerLost?: (groupId: string, peer: string) => void
   readonly groups = new Map<string, GroupTransport>()
   readonly copies: NodeCopies
   readonly queueBudget: { data: number; control: number }
@@ -256,7 +257,7 @@ export class NodeTransport {
       if (p.link !== link || this.peers.get(id) !== p) return
       p.link = undefined
       link.close()
-      for (const group of this.groups.values()) group.forget(id)
+      for (const group of this.groups.values()) this.disconnectGroup(group, id)
     }
     stream.once('end', () => {
       close()
@@ -328,6 +329,10 @@ export class NodeTransport {
     }
     this.copies.closeGroup(group.group)
   }
+  private disconnectGroup(group: GroupTransport, id: string): void {
+    if (group.remoteIds.has(id)) this.peerLost?.(group.group, id)
+    group.forget(id)
+  }
   private drop(id: string, p: MachinePeer): void {
     clearTimeout(p.retry)
     p.link?.close()
@@ -335,7 +340,7 @@ export class NodeTransport {
     p.client?.close()
     for (const group of this.groups.values()) {
       this.legacy.drop(group.group, id)
-      group.forget(id)
+      this.disconnectGroup(group, id)
     }
   }
   async stop(): Promise<void> {

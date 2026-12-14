@@ -21,6 +21,7 @@ export class NodeSession {
   readonly schedule = new GroupSchedule(1000, 20)
   readonly authority: AuthorityReads
   readonly controller: ClusterController
+  peerLost?: (groupId: string, peer: string) => void
   records: ClusterRecords | null = null
   lease: string | null = null
   private readonly groups = new Map<string, AttachedGroup>()

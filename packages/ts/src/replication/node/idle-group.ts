@@ -1,6 +1,7 @@
 import { stat } from 'node:fs/promises'
 import type { Database } from '../../core/database.js'
 import { selectAnchoredTerm } from '../../core/system-catalog/index.js'
+import { groupMemberIds } from '../coordinator/group-rules.js'
 import type { ReplicationGroupState } from '../coordinator/types.js'
 import type { ReplicationEngine } from '../engine/engine.js'
 import type { CopyProof } from '../engine/in-sync-state.js'
@@ -44,6 +45,37 @@ export class IdleGroup {
     this.acknowledged = engine.lastLocalSeq
     this.assignedBeforeTerm = engine.history.assignedBeforeTerm
     if (engine.inSync.copyProofs.size) this.proofs = new Map(engine.inSync.copyProofs)
+  }
+
+  static settled(engine: ReplicationEngine): boolean {
+    const state = engine.coordinatorState
+    const primary = state?.currentPrimary?.nodeId
+    if (
+      !state ||
+      !primary ||
+      !engine.running ||
+      engine.syncState.phase !== 'ready' ||
+      !engine.host?.liveLease ||
+      !state.inSyncNodeIds.includes(engine.nodeId) ||
+      engine.database.rowExpiryEnabled ||
+      engine.backgroundWrites ||
+      engine.history.reconciling ||
+      engine.history.anchoredTerm !== state.primaryTerm ||
+      engine.history.pendingTermStart ||
+      engine.inSync.restartProof ||
+      engine.inSync.pendingAdmissions.size
+    )
+      return false
+    if (primary !== engine.nodeId) return !engine.config.transport.peers().has(primary)
+    return (
+      engine.coordinatorAuthority &&
+      groupMemberIds(state).every(
+        id =>
+          id === primary ||
+          (state.inSyncNodeIds.includes(id) &&
+            (engine.peerTracker.connectionAckedSeq(id) ?? -1n) >= engine.lastLocalSeq),
+      )
+    )
   }
 
   async remember(): Promise<boolean> {

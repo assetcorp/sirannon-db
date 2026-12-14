@@ -120,7 +120,7 @@ export function wireTransportHandlers(engine: ReplicationEngine): void {
         await refreshTriggersAfterDdl(engine)
       }
 
-      if (!applyResult.staged) await engine.log.setLastAppliedSeq(fromPeerId, committed)
+      if (!applyResult.staged && !applyResult.recorded) await engine.log.setLastAppliedSeq(fromPeerId, committed)
       engine.peerTracker.onBatchApplied(fromPeerId, batch.hlcRange.max)
 
       const previousApplied = engine.appliedSeqByPeer.get(fromPeerId) ?? 0n
@@ -229,6 +229,7 @@ export function wireTransportHandlers(engine: ReplicationEngine): void {
         const credited = creditsAcknowledgement(engine, ack)
         engine.peerTracker.onAckReceived(ack.nodeId, ack.ackedSeq, credited, ack.batchId)
         engine.senderLoop.noteAck(fromPeerId, isPositionReport(ack) ? 0 : pending)
+        if (hold && credited && ack.ackedSeq >= hold.seq && ack.ackedSeq < engine.lastLocalSeq) engine.senderLoop.wake()
         persistAckProgress(
           engine,
           ack.nodeId,

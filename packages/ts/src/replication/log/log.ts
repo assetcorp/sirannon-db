@@ -108,8 +108,9 @@ export class ReplicationLog {
   applyBatch(
     batch: ReplicationBatch,
     resolver: ConflictResolver | ((table: string) => ConflictResolver),
+    recordProgress?: (tx: SQLiteConnection) => Promise<void>,
   ): Promise<ApplyResult> {
-    return this.batchApplier.applyBatch(batch, resolver)
+    return this.batchApplier.applyBatch(batch, resolver, recordProgress)
   }
 
   applyStream(options: ApplyStagedGroupOptions) {

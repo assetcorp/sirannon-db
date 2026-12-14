@@ -679,7 +679,7 @@ export type ReplicationGroupWatcher = (state: ReplicationGroupState) => void;
 export class ReplicationLog {
     constructor(conn: SQLiteConnection, localNodeId: string, hlc: HLC, options?: Omit<BatchApplierOptions, 'beforeApply'>, maxChangeBytes?: number);
     // (undocumented)
-    applyBatch(batch: ReplicationBatch, resolver: ConflictResolver | ((table: string) => ConflictResolver)): Promise<ApplyResult>;
+    applyBatch(batch: ReplicationBatch, resolver: ConflictResolver | ((table: string) => ConflictResolver), recordProgress?: (tx: SQLiteConnection) => Promise<void>): Promise<ApplyResult>;
     // (undocumented)
     applyStream(options: ApplyStagedGroupOptions): Promise<StagedGroupResult>;
     // (undocumented)

@@ -42,6 +42,16 @@ The pool counts groups that it opens or closes towards `maxOpen`. If the pool is
 
 Close the server and finish any background work before you call `await pool.stop()`. Then close the node and the registry.
 
+## Measure when writes resume after a crash
+
+Measure the time from the crash until each affected database confirms a majority write. A replacement primary can answer a read while the other voter checks which transactions the two copies share. On a three-voter cluster with one voter down, both survivors must hold the write before the primary can confirm it.
+
+The node session and the controller lease each default to ten seconds. To test shorter leases, give every `ReplicationNode` the same settings. The hosted failover test requests `sessionTtlMs: 2000` and `controller: { leaseTtlMs: 1000, tickIntervalMs: 100 }`. Check the lease lengths that etcd grants. Check that the nodes can renew both leases under peak load. If a busy node misses a renewal deadline, the controller can replace it while the process is alive.
+
+The test shares eight writer threads across databases on each voter. Each node allows 24 concurrent syncs and eight concurrent backups. Each group allows five seconds of replica lag. Keep backups on during the test so that the measurements include the disk writes that backups need.
+
+Test a crash that takes out the controller as well as one that leaves it in place. If the new controller hasn't seen the former primary's live session since it took the lease, it must wait a full session period before it can promote a replica. The write timeout limits how long the primary waits for acknowledgements. It sets no deadline for a new primary to take over.
+
 ## Write concerns
 
 In static mode, a write without `writeConcern` returns after the local commit, while in coordinator mode it waits for `'majority'`. In coordinator mode, the engine counts the configured voting nodes towards `'majority'`, including the durable commit on the primary, so a majority write survives an automatic failover that loses only the primary.

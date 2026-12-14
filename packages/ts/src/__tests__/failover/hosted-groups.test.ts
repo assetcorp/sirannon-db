@@ -479,23 +479,24 @@ describe('databases on a shared replication node', () => {
           (error: Error & { code?: string }) => error.code,
         )
       await started
-      const previous = statements.engine.status().coordinator?.primaryTerm ?? 0n
+      const statementsTerm = statements.engine.status().coordinator?.primaryTerm ?? 0n
+      const billingTerm = billing.engine.status().coordinator?.primaryTerm ?? 0n
       try {
         await coordinator.deregisterNodeSession(clusterId, nodeId)
-        await until(
-          () => (statements.engine.status().coordinator?.primaryTerm ?? 0n) > previous,
-          'The free group must renew its term',
-        )
+        await until(() => {
+          const status = statements.engine.status()
+          return (status.coordinator?.primaryTerm ?? 0n) > statementsTerm && status.health.canWrite
+        }, 'The free group must accept writes in its new term')
         expect(billing.engine.status().health).toMatchObject({ state: 'failing_over', canWrite: false })
         await statements.db.execute('INSERT INTO receipts VALUES (2)', undefined, write)
       } finally {
         release()
       }
       expect(await held).toBe('STALE_PRIMARY')
-      await until(
-        () => (billing.engine.status().coordinator?.primaryTerm ?? 0n) > previous,
-        'The held group must renew its term',
-      )
+      await until(() => {
+        const status = billing.engine.status()
+        return (status.coordinator?.primaryTerm ?? 0n) > billingTerm && status.health.canWrite
+      }, 'The held group must accept writes in its new term')
       await billing.db.execute('INSERT INTO receipts VALUES (3)', undefined, write)
       for (const [group, id] of [
         ['billing', 3],

@@ -21,6 +21,7 @@ type Promotion = (tx: ReturnType<Namespace['if']>) => ReturnType<Namespace['put'
 
 export class EtcdClusterStore {
   private readonly ns: Namespace
+  private readonly watched = new WeakSet<ClusterRecords>()
 
   constructor(
     private readonly root: Namespace,
@@ -32,7 +33,7 @@ export class EtcdClusterStore {
     this.ns = root.namespace(`clusters/${encodeURIComponent(clusterId)}/`)
   }
 
-  async list(prefix: '' | 'nodes/' = ''): Promise<ClusterRecords> {
+  async list(prefix: '' | 'nodes/' = '', current?: ClusterRecords | null): Promise<ClusterRecords> {
     const namespace = prefix ? this.ns.namespace(prefix) : this.ns
     let records: ClusterRecords | undefined
     let start = Buffer.from([0])
@@ -44,6 +45,14 @@ export class EtcdClusterStore {
         .sort('Key', 'Ascend')
       if (records) read.revision(records.revision.toString())
       const page = await read.exec()
+      if (
+        !prefix &&
+        current &&
+        this.watched.has(current) &&
+        page.header.cluster_id === current.storeId &&
+        current.revision >= BigInt(page.header.revision)
+      )
+        return current
       records ??= new ClusterRecords(page.header.cluster_id, BigInt(page.header.revision))
       if (page.header.cluster_id !== records.storeId)
         throw new CoordinatorError('The etcd cluster changed during a range read')
@@ -67,6 +76,7 @@ export class EtcdClusterStore {
         )
         try {
           assertReadFromWatchedCluster(opened, records.storeId)
+          this.watched.add(records)
           const apply = (kv: IKeyValue, deleted: boolean) => {
             try {
               const group = records.update(
@@ -76,6 +86,7 @@ export class EtcdClusterStore {
               )
               change(records, group)
             } catch (error) {
+              this.watched.delete(records)
               this.report?.(error instanceof Error ? error : new Error(String(error)))
             }
           }

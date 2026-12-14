@@ -124,7 +124,6 @@ export class NodeSession {
       return
     }
     const id = session.lease.id
-    this.lease = id
     this.disposeContact = this.coordinator.observeLease(
       id,
       () => {
@@ -135,6 +134,7 @@ export class NodeSession {
         this.lose(id)
       },
     )
+    this.lease = id
     for (const [group, { engine }] of this.groups) {
       engine.nodeSessionLeaseId = id
       this.pendingProofs.add(group)

@@ -46,7 +46,7 @@ Close the server and finish any background work before you call `await pool.stop
 
 Measure the time from the crash until each affected database confirms a majority write. A replacement primary can answer a read while the other voter checks which transactions the two copies share. On a three-voter cluster with one voter down, both survivors must hold the write before the primary can confirm it.
 
-The node session and the controller lease each default to ten seconds. To test shorter leases, give every `ReplicationNode` the same settings. The hosted failover test requests `sessionTtlMs: 2000` and `controller: { leaseTtlMs: 1000, tickIntervalMs: 100 }`. Check the lease lengths that etcd grants. Check that the nodes can renew both leases under peak load. If a busy node misses a renewal deadline, the controller can replace it while the process is alive.
+The node session and the controller lease each default to ten seconds. To test shorter leases, give every `ReplicationNode` the same settings. The hosted failover test requests `sessionTtlMs: 3000` and `controller: { leaseTtlMs: 2000, tickIntervalMs: 100 }`. Check the lease lengths that etcd grants. Check that the nodes can renew both leases under peak load. If a busy node misses a renewal deadline, the controller can replace it while the process is alive.
 
 The test shares eight writer threads across databases on each voter. Each node allows 24 concurrent syncs and eight concurrent backups. Each group allows five seconds of replica lag. Keep backups on during the test so that the measurements include the disk writes that backups need.
 

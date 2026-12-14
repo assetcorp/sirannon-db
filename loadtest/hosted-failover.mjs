@@ -5,7 +5,7 @@ const standby = process.argv.includes('--lose-standby')
 export const failover = controller || standby
 export const active = process.argv.includes('--smoke') ? 24 : 333
 export const leases = failover
-  ? { sessionTtlMs: 2000, controller: { leaseTtlMs: 1000, tickIntervalMs: 100 } }
+  ? { sessionTtlMs: 3000, controller: { leaseTtlMs: 2000, tickIntervalMs: 100 } }
   : process.argv.includes('--short-lease')
     ? { sessionTtlMs: 5000, controller: { leaseTtlMs: 5000 } }
     : { controller: true }

@@ -1,4 +1,3 @@
-import { createHash } from 'node:crypto'
 import type { Database } from '../core/database.js'
 import { maxChangeBytes } from '../core/sync/change-bytes.js'
 import type { NodeHealthState } from '../core/types.js'
@@ -123,6 +122,7 @@ export class ReplicationNode {
       error => config.onError?.(error instanceof Error ? error : new Error(String(error))),
       records => network.update(records),
       new WriteGate(this.maxPendingWrites, DEFAULT_RETRY_AFTER_MS),
+      this.backups,
     )
     this.session = session
     network.peerLost = (id, peer) => session.peerLost?.(id, peer)
@@ -252,8 +252,7 @@ export class ReplicationNode {
       await engine.stop()
       throw new TopologyError('The database or its node closed while the group was starting')
     }
-    const phase = createHash('sha256').update(group.groupId).digest().readUInt32BE() / 2 ** 32
-    db.shareBackupLimit(work => this.backups.run(work), phase)
+    this.backups.share(db, group.groupId)
     this.groups.set(group.groupId, engine)
     this.byDatabase.set(db.id, engine)
     this.closeListeners.set(

@@ -216,8 +216,17 @@ describe('databases on a shared replication node', () => {
       await nodes[0].setDraining(true)
       try {
         await until(() => pools[1].groupState(id)?.currentPrimary?.nodeId === ids[1], 'A closed replica must take over')
+        await Promise.all(coordinators.map((coordinator, i) => coordinator.deregisterNodeSession('warehouse', ids[i])))
+        await until(
+          () => pools.every(pool => pool.groupState(id)?.inSyncNodeIds.length === 0),
+          'All three voters must replace their sessions before the next request',
+        )
         await pools[1].withDatabase(id, async (engine, database) => {
-          await until(() => primary(id) === 1, 'The promoted copy must accept writes')
+          await until(
+            () => primary(id) === 1 && engine.status().coordinator?.inSyncNodeIds.includes(ids[2]) === true,
+            'The new primary must recover and admit the voter that is not draining',
+          )
+          expect(nodes.map(node => node.database(id)?.status().health.canWrite)).toEqual([false, true, false])
           await executeOnce(engine, request, write)
           await database.execute('UPDATE invoices SET total = total + 1 WHERE id = 27', undefined, write)
         })

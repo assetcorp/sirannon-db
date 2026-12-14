@@ -9,6 +9,7 @@ import { applyCoordinatorRestartRules } from '../engine/local-membership.js'
 import { beginRestartProof } from '../engine/restart-proof.js'
 import type { CoordinatorControllerConfig } from '../types.js'
 import { AuthorityReads } from './authority-reads.js'
+import type { BackupLimit } from './backup-limit.js'
 import { ClusterController } from './cluster-controller.js'
 import { GroupSchedule } from './group-schedule.js'
 
@@ -22,6 +23,7 @@ export class NodeSession {
   readonly authority: AuthorityReads
   readonly controller: ClusterController
   peerLost?: (groupId: string, peer: string) => void
+  idleChanged?: (groupId?: string) => void
   records: ClusterRecords | null = null
   lease: string | null = null
   private readonly groups = new Map<string, AttachedGroup>()
@@ -46,6 +48,7 @@ export class NodeSession {
     private readonly report: (error: unknown) => void,
     private readonly updatePeers: (sessions: ClusterRecords) => void,
     readonly writes: WriteGate,
+    readonly backups: BackupLimit,
   ) {
     this.authority = new AuthorityReads(store, registration.nodeId, () => this.lease)
     this.controller = new ClusterController(
@@ -90,6 +93,7 @@ export class NodeSession {
 
   private changed(view: ClusterRecords, id?: string): void {
     if (this.stopped) return
+    const replaced = this.records !== view
     this.records = view
     this.controller.changed(view, id)
     if (id === undefined) {
@@ -97,9 +101,11 @@ export class NodeSession {
       this.resumeProofs()
       this.updatePeers(view)
       for (const [group, attached] of this.groups) this.refresh(group, attached, true)
+      if (replaced) this.idleChanged?.()
     } else {
       const attached = this.groups.get(id)
       if (attached) this.refresh(id, attached, false)
+      else this.idleChanged?.(id)
     }
     this.controller.tick()
   }

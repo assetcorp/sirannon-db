@@ -335,7 +335,8 @@ export class EtcdClusterCoordinator implements ClusterCoordinator {
    */
   async clusterStore(clusterId: string): Promise<EtcdClusterStore> {
     const { namespace } = await this.connect()
-    return new EtcdClusterStore(namespace, clusterId, this.watchers, this.onWatcherError)
+    const refresh = this.leases.refreshControllerSession.bind(this.leases, clusterId)
+    return new EtcdClusterStore(namespace, clusterId, this.watchers, refresh, this.onWatcherError)
   }
 
   /**
@@ -359,7 +360,6 @@ export class EtcdClusterCoordinator implements ClusterCoordinator {
   /** Stops every watch, revokes every lease that this coordinator granted, and closes the etcd client. */
   async close(): Promise<void> {
     await this.watchers.cancelAll()
-
     await this.leases.revokeAll()
     const connection = this.connection
     if (!connection) return

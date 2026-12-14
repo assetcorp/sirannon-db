@@ -139,17 +139,22 @@ export function wireTransportHandlers(engine: ReplicationEngine): void {
         await engine.config.transport.sendAck(fromPeerId, acknowledgement(engine, batch.batchId, committed))
     } catch (err: unknown) {
       await abortTransactionStream(engine, fromPeerId)
+      const wrappedErr = err instanceof Error ? err : new Error(String(err))
+      engine.emitError({ error: wrappedErr, operation: 'batch-received', peerId: fromPeerId, recoverable: true })
       const reportPosition = err instanceof BatchValidationError || err instanceof HlcOverflowError
       if (reportPosition && engine.running && stream && streams.get(fromPeerId) === stream) {
-        const applied = await engine.log.getLastAppliedSeq(fromPeerId)
+        const applied = await engine.log.getLastAppliedSeq(fromPeerId).catch((cause: unknown) => {
+          const error = cause instanceof Error ? cause : new Error(String(cause))
+          engine.emitError({ error, operation: 'position-read', peerId: fromPeerId, recoverable: true })
+        })
         if (
+          applied !== undefined &&
+          engine.running &&
           streams.get(fromPeerId) === stream &&
           (!engine.isCoordinatorMode() || batch.primaryTerm === engine.coordinatorState?.primaryTerm)
         )
           await engine.config.transport.sendAck(fromPeerId, positionReport(engine, applied)).catch(() => undefined)
       }
-      const wrappedErr = err instanceof Error ? err : new Error(String(err))
-      engine.emitError({ error: wrappedErr, operation: 'batch-received', peerId: fromPeerId, recoverable: true })
     }
   }
 

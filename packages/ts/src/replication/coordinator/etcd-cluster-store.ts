@@ -27,6 +27,7 @@ export class EtcdClusterStore {
     private readonly root: Namespace,
     readonly clusterId: string,
     private readonly watchers: EtcdWatchers,
+    readonly refreshControllerSession: (nodeId: string, sessionId: string, controllerId: string) => Promise<void>,
     private readonly report?: (error: Error) => void,
   ) {
     assertNonEmpty(clusterId, 'clusterId')

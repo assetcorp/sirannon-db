@@ -38,6 +38,27 @@ export class EtcdLeaseRegistry {
     return this.entries.get(leaseId)
   }
 
+  async refreshControllerSession(
+    clusterId: string,
+    nodeId: string,
+    sessionId: string,
+    controllerId: string,
+  ): Promise<void> {
+    const session = this.entries.get(sessionId)
+    const controller = this.entries.get(controllerId)
+    if (
+      session?.kind !== 'node-session' ||
+      session.clusterId !== clusterId ||
+      session.holderId !== nodeId ||
+      controller?.kind !== 'controller' ||
+      controller.clusterId !== clusterId ||
+      controller.metadata?.nodeId !== nodeId ||
+      controller.ttlSeconds >= session.ttlSeconds
+    )
+      return
+    await session.lease.keepaliveOnce({ deadline: Date.now() + controller.ttlMs })
+  }
+
   forget(leaseId: string): void {
     this.entries.delete(leaseId)
   }

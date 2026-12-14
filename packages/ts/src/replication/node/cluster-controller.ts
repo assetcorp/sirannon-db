@@ -19,6 +19,7 @@ export class ClusterController {
   private lease: string | null = null
   private observing: CoordinatorWatchDisposer | undefined
   private bid: Promise<void> | null = null
+  private refreshingSession: Promise<void> | null = null
   private view: ClusterRecords | null = null
   private readonly queued = new Set<string>()
   private scan: IterableIterator<string> | undefined
@@ -107,19 +108,34 @@ export class ClusterController {
     }
     this.observing = this.coordinator.observeLease(
       acquired.lease.id,
-      () => {},
+      () => this.refreshSession(acquired.lease.id),
       () => {
         if (this.lease !== acquired.lease.id) return
         this.clearLease()
       },
     )
     this.lease = acquired.lease.id
+    this.refreshSession(acquired.lease.id)
     this.seen.clear()
     this.heldSince = performance.now()
     this.scheduleGraceCheck()
     this.lastPass = this.heldSince
     this.awaitingWatch = true
     if (this.view?.controller?.id === this.lease) this.changed(this.view)
+  }
+
+  private refreshSession(controller: string): void {
+    if (this.stopped || this.lease !== controller || this.refreshingSession) return
+    const session = this.sessionLease()
+    if (!session) return
+    this.refreshingSession = this.store
+      .refreshControllerSession(this.nodeId, session, controller)
+      .catch(error => {
+        if (this.lease === controller && this.sessionLease() === session) this.report(error)
+      })
+      .finally(() => {
+        this.refreshingSession = null
+      })
   }
 
   private scheduleGraceCheck(): void {
@@ -259,6 +275,7 @@ export class ClusterController {
     this.stopped = true
     await this.bid
     await this.release()
+    await this.refreshingSession
     await this.listing
   }
   private clearLease(): void {

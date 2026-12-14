@@ -329,7 +329,7 @@ export class NodeTransport {
     }
     this.copies.closeGroup(group.group)
   }
-  private disconnectGroup(group: GroupTransport, id: string): void {
+  disconnectGroup(group: GroupTransport, id: string): void {
     if (group.remoteIds.has(id)) this.peerLost?.(group.group, id)
     group.forget(id)
   }
@@ -339,8 +339,8 @@ export class NodeTransport {
     p.link?.stream.end()
     p.client?.close()
     for (const group of this.groups.values()) {
-      this.legacy.drop(group.group, id)
       this.disconnectGroup(group, id)
+      this.legacy.drop(group.group, id)
     }
   }
   async stop(): Promise<void> {

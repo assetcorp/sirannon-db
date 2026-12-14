@@ -23,7 +23,7 @@ export class ClusterController {
   private readonly queued = new Set<string>()
   private scan: IterableIterator<string> | undefined
   private scanAgain = false
-  private scanning = false
+  private backgroundPromotion: { started: number } | undefined
   private continuation: ReturnType<typeof setImmediate> | undefined
   private readonly working = new Set<string>()
   private readonly seen = new Set<string>()
@@ -76,9 +76,14 @@ export class ClusterController {
       return
     }
     if (this.lease) {
-      const elapsed = performance.now() - this.lastPass
-      if (elapsed >= FULL_PASS_INTERVAL_MS || (this.awaitingWatch && elapsed >= (this.config.tickIntervalMs ?? 1000)))
-        this.fullPass()
+      const now = performance.now()
+      const interval = this.config.tickIntervalMs ?? 1000
+      if (this.backgroundPromotion && now - this.backgroundPromotion.started >= interval) {
+        this.backgroundPromotion = undefined
+        this.pump()
+      }
+      const elapsed = now - this.lastPass
+      if (elapsed >= FULL_PASS_INTERVAL_MS || (this.awaitingWatch && elapsed >= interval)) this.fullPass()
     } else if (!this.view.controller && !this.bid) {
       this.bid = this.acquire()
         .catch(this.report)
@@ -157,16 +162,18 @@ export class ClusterController {
     let background = false
     const submit = () => {
       const groups = batch
-      const scanning =
+      const throttle =
         background &&
         groups.some(({ group }) => group.currentPrimary && !records.sessions.has(group.currentPrimary.nodeId))
-      if (scanning) this.scanning = true
+      const promotion = throttle ? { started: performance.now() } : undefined
+      if (promotion) this.backgroundPromotion = promotion
       batch = []
       void this.store
         .promote(records, groups, lease, this.nodeId, session)
         .catch(this.report)
         .finally(() => {
-          if (scanning) this.scanning = false
+          if (this.lease !== lease) return
+          if (this.backgroundPromotion === promotion) this.backgroundPromotion = undefined
           for (const { group } of groups) this.working.delete(group.groupId)
           this.pump()
         })
@@ -193,7 +200,7 @@ export class ClusterController {
       if (this.working.has(id)) continue
       const reserveForScan =
         this.scan &&
-        !this.scanning &&
+        !this.backgroundPromotion &&
         (remaining <= GROUPS_PER_TURN / 2 || this.working.size === PROMOTION_CONCURRENCY - 1)
       if (!remaining || reserveForScan) {
         deferred = true
@@ -205,7 +212,7 @@ export class ClusterController {
     }
     if (batch.length) submit()
     background = true
-    while (this.scan && !this.scanning && remaining && this.working.size < PROMOTION_CONCURRENCY) {
+    while (this.scan && !this.backgroundPromotion && remaining && this.working.size < PROMOTION_CONCURRENCY) {
       const next = this.scan.next()
       if (next.done) {
         this.scan = this.scanAgain ? records.groups.keys() : undefined
@@ -216,7 +223,7 @@ export class ClusterController {
       if (!this.working.has(next.value)) consider(next.value)
     }
     if (batch.length) submit()
-    if ((deferred || (this.scan && !this.scanning)) && this.working.size < PROMOTION_CONCURRENCY) {
+    if ((deferred || (this.scan && !this.backgroundPromotion)) && this.working.size < PROMOTION_CONCURRENCY) {
       this.continuation = setImmediate(() => {
         this.continuation = undefined
         this.pump()
@@ -256,6 +263,8 @@ export class ClusterController {
   }
   private clearLease(): void {
     this.lease = null
+    this.backgroundPromotion = undefined
+    this.working.clear()
     this.queued.clear()
     this.scan = undefined
     this.scanAgain = false

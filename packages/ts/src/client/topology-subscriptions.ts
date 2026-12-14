@@ -1,6 +1,7 @@
 import type { ChangeEvent, ReadConcernLevel } from '../core/types.js'
 import type { TopologyRouting } from './cluster-routing.js'
 import { shouldRefreshRouting } from './cluster-routing.js'
+import type { TransportLifetime } from './server-capabilities.js'
 import type { LiveHandlers, RegistryDigestSource, RemoteSubscription, SubscribeOptions, Transport } from './types.js'
 import { RemoteError } from './types.js'
 
@@ -24,7 +25,7 @@ export class TopologySubscriptionSet {
   constructor(
     private readonly databaseId: string,
     private readonly routing: TopologyRouting,
-    private readonly assertOpen: () => void,
+    private readonly lifetime: TransportLifetime,
     private readonly digest: (url: string, refresh?: boolean) => Promise<string | undefined>,
   ) {}
 
@@ -64,7 +65,7 @@ export class TopologySubscriptionSet {
         if (!hadActiveSubscriptions) {
           this.closeTransport()
         }
-        await this.routing._refreshClusterRouting(this.databaseId)
+        await this.lifetime.wait(() => this.routing._refreshClusterRouting(this.databaseId))
         if (!hadActiveSubscriptions) {
           this.closeTransport()
         }
@@ -77,7 +78,11 @@ export class TopologySubscriptionSet {
   async handleRoutingChanged(): Promise<void> {
     if (!this.routing._usesCoordinatorDiscovery()) return
     if (this.subscriptions.size === 0) return
-    await this.withOperation(() => this.migrateToCurrentEndpoint())
+    try {
+      await this.withOperation(() => this.migrateToCurrentEndpoint())
+    } catch (error) {
+      if (!this.lifetime.closed) throw error
+    }
   }
 
   closeAll(): void {
@@ -95,7 +100,8 @@ export class TopologySubscriptionSet {
   ): Promise<RemoteSubscription> {
     return this.withOperation(async () => {
       const transport = await this.getTransport(this.routing._getReadConcern())
-      const remote = await open(transport, this.currentUrl)
+      const remote = await this.lifetime.wait(() => open(transport, this.currentUrl))
+      this.lifetime.assertOpen()
       const subscription: TrackedRemoteSubscription = {
         id: ++this.nextSubscriptionId,
         reopen,
@@ -121,13 +127,13 @@ export class TopologySubscriptionSet {
   }
 
   private async migrateToCurrentEndpoint(): Promise<void> {
-    this.assertOpen()
+    this.lifetime.assertOpen()
     const subscriptions = [...this.subscriptions.values()].filter(subscription => subscription.active)
     if (subscriptions.length === 0) return
 
     const readConcern = this.routing._getReadConcern()
-    const endpoint = await this.routing._getReadEndpoint(this.databaseId, readConcern)
-    this.assertOpen()
+    const endpoint = await this.lifetime.wait(() => this.routing._getReadEndpoint(this.databaseId, readConcern))
+    this.lifetime.assertOpen()
     if (this.transport && this.currentUrl === endpoint) {
       return
     }
@@ -137,7 +143,8 @@ export class TopologySubscriptionSet {
     try {
       for (const subscription of subscriptions) {
         if (!subscription.active) continue
-        const remote = await subscription.reopen(nextTransport, endpoint)
+        const remote = await this.lifetime.wait(() => subscription.reopen(nextTransport, endpoint))
+        this.lifetime.assertOpen()
         if (!subscription.active) {
           remote.unsubscribe()
           continue
@@ -149,6 +156,7 @@ export class TopologySubscriptionSet {
         remote.unsubscribe()
       }
       nextTransport.close()
+      this.lifetime.assertOpen()
       throw toSubscriptionRoutingError(err, this.databaseId)
     }
 
@@ -174,7 +182,7 @@ export class TopologySubscriptionSet {
   }
 
   private async getTransport(readConcern?: ReadConcernLevel): Promise<Transport> {
-    this.assertOpen()
+    this.lifetime.assertOpen()
 
     if (this.transport) {
       return this.transport
@@ -182,7 +190,7 @@ export class TopologySubscriptionSet {
 
     while (this.transportRequest) {
       await this.transportRequest.catch(() => undefined)
-      this.assertOpen()
+      this.lifetime.assertOpen()
       if (this.transport) {
         return this.transport
       }
@@ -204,8 +212,8 @@ export class TopologySubscriptionSet {
       return this.transport
     }
 
-    const endpoint = await this.routing._getReadEndpoint(this.databaseId, readConcern)
-    this.assertOpen()
+    const endpoint = await this.lifetime.wait(() => this.routing._getReadEndpoint(this.databaseId, readConcern))
+    this.lifetime.assertOpen()
 
     if (this.transport) {
       return this.transport

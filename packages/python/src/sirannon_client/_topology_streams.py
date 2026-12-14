@@ -24,10 +24,14 @@ class Tracked:
 
 
 class TopologyStreams:
-    def __init__(self, router: TopologyRouter, database_id: str) -> None:
+    def __init__(
+        self, router: TopologyRouter, database_id: str, endpoint_digest: Callable[[str, bool], Awaitable[str | None]]
+    ) -> None:
         self._router = router
         self._database_id = database_id
+        self._endpoint_digest = endpoint_digest
         self._socket: AsyncWebSocketTransport | None = None
+        self._migrating: AsyncWebSocketTransport | None = None
         self._url = ""
         self._tracked: dict[str, Tracked] = {}
         self._lock = asyncio.Lock()
@@ -56,8 +60,7 @@ class TopologyStreams:
     ) -> str:
         def opener(socket: AsyncWebSocketTransport, url: str) -> Awaitable[str]:
             async def endpoint_digest(refresh: bool = False) -> str | None:
-                report = await self._router.endpoint_capabilities(self._database_id, url, refresh)
-                return report.registry_digest
+                return await self._endpoint_digest(url, refresh)
 
             return socket.open_live(name, args, handlers, endpoint_digest if digest is not None else None)
 
@@ -90,6 +93,8 @@ class TopologyStreams:
         async with self._lock:
             socket = self._socket_for(url)
             remote_id = await opener(socket, self._url)
+            if self._closed:
+                raise closed_error()
             self._counter += 1
             tracked_id = f"t_{self._counter}"
             self._tracked[tracked_id] = Tracked(opener, socket, remote_id)
@@ -123,7 +128,7 @@ class TopologyStreams:
             return
         url = await self._router.read_endpoint(self._database_id, self._router.read_concern)
         async with self._lock:
-            if self._closed or not self._tracked or (self._socket is not None and self._url == url):
+            if not self._tracked or (self._socket is not None and self._url == url):
                 return
             for tracked_id in [key for key, item in self._tracked.items() if not item.socket.holds(item.remote_id)]:
                 del self._tracked[tracked_id]
@@ -131,18 +136,27 @@ class TopologyStreams:
             if not moving:
                 return
             fresh = self._open_socket(url)
+            self._migrating = fresh
             reopened: dict[str, str] = {}
             try:
                 for tracked_id, tracked in moving:
                     reopened[tracked_id] = await tracked.reopen(fresh, url)
+                    if self._closed:
+                        return
             except SirannonError as error:
-                await fresh.aclose()
+                if self._closed:
+                    return
                 raise SirannonError(
                     ErrorCodes.ROUTING_ERROR,
                     "Could not re-establish active subscriptions on refreshed routing for database "
                     f"'{self._database_id}': {error.message}",
                 ) from None
-            previous, self._socket, self._url = self._socket, fresh, url
+            else:
+                previous, self._socket, self._url = self._socket, fresh, url
+            finally:
+                self._migrating = None
+                if self._socket is not fresh:
+                    await fresh.aclose()
             for tracked_id, remote_id in reopened.items():
                 current = self._tracked.get(tracked_id)
                 if current is None:
@@ -156,5 +170,7 @@ class TopologyStreams:
         self._closed = True
         self._tracked.clear()
         socket, self._socket = self._socket, None
+        if self._migrating is not None:
+            await self._migrating.aclose()
         if socket is not None:
             await socket.aclose()

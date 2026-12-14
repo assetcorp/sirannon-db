@@ -1,4 +1,4 @@
-import { HLC } from '../../core/sync/hlc.js'
+import { HLC, HlcOverflowError } from '../../core/sync/hlc.js'
 import { setForeignKeysEnabled } from '../../core/system-catalog/index.js'
 import { BatchValidationError, ReplicationError } from '../errors.js'
 import type { NodeInfo, ReplicationBatch } from '../types.js'
@@ -139,7 +139,8 @@ export function wireTransportHandlers(engine: ReplicationEngine): void {
         await engine.config.transport.sendAck(fromPeerId, acknowledgement(engine, batch.batchId, committed))
     } catch (err: unknown) {
       await abortTransactionStream(engine, fromPeerId)
-      if (err instanceof BatchValidationError && engine.running && stream && streams.get(fromPeerId) === stream) {
+      const reportPosition = err instanceof BatchValidationError || err instanceof HlcOverflowError
+      if (reportPosition && engine.running && stream && streams.get(fromPeerId) === stream) {
         const applied = await engine.log.getLastAppliedSeq(fromPeerId)
         if (
           streams.get(fromPeerId) === stream &&

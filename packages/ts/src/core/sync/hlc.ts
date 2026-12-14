@@ -3,6 +3,12 @@ import type { HLCTimestamp } from './types.js'
 
 const MAX_LOGICAL = 0xffff
 
+export class HlcOverflowError extends ReplicationError {
+  constructor() {
+    super('HLC logical counter overflow')
+  }
+}
+
 /**
  * Generates hybrid logical clock (HLC) timestamps that order events across nodes.
  *
@@ -42,7 +48,7 @@ export class HLC {
     } else {
       this.logical += 1
       if (this.logical > MAX_LOGICAL) {
-        throw new ReplicationError('HLC logical counter overflow')
+        throw new HlcOverflowError()
       }
     }
 
@@ -71,7 +77,7 @@ export class HLC {
     }
 
     if (this.logical > MAX_LOGICAL) {
-      throw new ReplicationError('HLC logical counter overflow')
+      throw new HlcOverflowError()
     }
 
     return HLC.encode(this.wallMs, this.logical, this.nodeId)

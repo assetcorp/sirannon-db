@@ -135,13 +135,22 @@ class AsyncTopologyAwareClient:
         existing = self._databases.get(database_id)
         if existing is not None:
             return existing
-        pool = EndpointPool(self._router, database_id)
-        streams = TopologyStreams(self._router, database_id) if self._router.settings.transport == "websocket" else None
         router = self._router
+        pool = EndpointPool(router, database_id)
+
+        async def endpoint_digest(url: str, refresh: bool) -> str | None:
+            report: CapabilityReport = await opened._guarded(router.endpoint_capabilities(database_id, url, refresh))
+            return report.registry_digest
+
+        streams = None
+        if router.settings.transport == "websocket":
+            streams = TopologyStreams(router, database_id, endpoint_digest)
 
         async def routing_changed() -> None:
             if streams is not None:
                 await streams.migrate()
+            if self._databases.get(database_id) is not opened:
+                return
             routing = await router.routing(database_id)
             await pool.retire_except(routing.urls())
 

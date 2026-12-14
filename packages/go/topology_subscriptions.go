@@ -5,7 +5,7 @@ import (
 	"fmt"
 )
 
-type openSubscription func(ctx context.Context, transport databaseTransport) (closer, error)
+type openSubscription func(ctx context.Context, transport databaseTransport, url string) (closer, error)
 
 type trackedSubscription struct {
 	open   openSubscription
@@ -87,7 +87,7 @@ func (s *topologySubscriptions) openOnCurrent(ctx context.Context, open openSubs
 	if err != nil {
 		return nil, err
 	}
-	remote, err := open(ctx, transport)
+	remote, err := open(ctx, transport, url)
 	if err != nil {
 		return nil, err
 	}
@@ -133,7 +133,7 @@ func (s *topologySubscriptions) migrate(ctx context.Context, routing *clusterRou
 	}
 	reopened := make(map[*trackedSubscription]closer, len(active))
 	for _, tracked := range active {
-		remote, err := tracked.open(ctx, transport)
+		remote, err := tracked.open(ctx, transport, url)
 		if err != nil {
 			for _, opened := range reopened {
 				_ = opened.unsubscribe(ctx)

@@ -27,6 +27,7 @@ type clusterRouting struct {
 	primary string
 	term    string
 	reads   []readEndpoint
+	stale   bool
 }
 
 func shouldRefreshRouting(err error) bool {
@@ -260,8 +261,9 @@ func (c *TopologyClient) refreshGate(databaseID string) chan struct{} {
 func (c *TopologyClient) ensureRouting(ctx context.Context, databaseID string, needsPrimary bool) (*clusterRouting, error) {
 	c.mutex.Lock()
 	existing := c.routing[databaseID]
+	usable := existing != nil && !existing.stale && (existing.primary != "" || (!needsPrimary && len(existing.reads) != 0))
 	c.mutex.Unlock()
-	if existing != nil && (existing.primary != "" || (!needsPrimary && len(existing.reads) != 0)) {
+	if usable {
 		return existing, nil
 	}
 	if err := c.refreshSince(ctx, databaseID, existing); err != nil {
@@ -273,6 +275,22 @@ func (c *TopologyClient) ensureRouting(ctx context.Context, databaseID string, n
 		return refreshed, nil
 	}
 	return nil, newError(CodeRoutingError, "No endpoint answered with the cluster routing of database "+databaseID)
+}
+
+func (c *TopologyClient) capabilityFailure(databaseID, url string, err error) {
+	if !c.coordinated() || (!shouldRefreshRouting(err) && !endpointUnreachable(err)) {
+		return
+	}
+	c.mutex.Lock()
+	defer c.mutex.Unlock()
+	current := c.routing[databaseID]
+	if current == nil || (current.primary != "" && current.primary != url) {
+		return
+	}
+	current.stale = true
+	if endpointUnreachable(err) {
+		c.aside[url] = time.Now().Add(unreachableSetAside)
+	}
 }
 
 func (c *TopologyClient) setAside(url string) {

@@ -39,7 +39,20 @@ func (t *topologyTransport) endpoint(url string) (databaseTransport, error) {
 	return created, nil
 }
 
-func (t *topologyTransport) readOn(url string, read func(databaseTransport) error) error {
+func (t *topologyTransport) requireSQL(ctx context.Context, url string) error {
+	err := t.client.server(url).capabilities.requireSQL(ctx, t.client.lifetime.Done())
+	if err != nil && ctx.Err() == nil {
+		t.client.capabilityFailure(t.id, url, err)
+	}
+	return err
+}
+
+func (t *topologyTransport) readOn(ctx context.Context, url string, statement bool, read func(databaseTransport) error) error {
+	if statement {
+		if err := t.requireSQL(ctx, url); err != nil {
+			return err
+		}
+	}
 	transport, err := t.endpoint(url)
 	if err != nil {
 		return err
@@ -47,13 +60,13 @@ func (t *topologyTransport) readOn(url string, read func(databaseTransport) erro
 	return read(transport)
 }
 
-func (t *topologyTransport) onRead(ctx context.Context, level ReadConcernLevel, read func(databaseTransport) error) error {
+func (t *topologyTransport) onRead(ctx context.Context, level ReadConcernLevel, statement bool, read func(databaseTransport) error) error {
 	client := t.client
 	url, err := client.readEndpoint(ctx, t.id, level)
 	if err != nil {
 		return err
 	}
-	err = t.readOn(url, read)
+	err = t.readOn(ctx, url, statement, read)
 	if err == nil || ctx.Err() != nil {
 		return err
 	}
@@ -69,7 +82,7 @@ func (t *topologyTransport) onRead(ctx context.Context, level ReadConcernLevel, 
 		if routeErr != nil {
 			return routeErr
 		}
-		return t.readOn(retryURL, read)
+		return t.readOn(ctx, retryURL, statement, read)
 	}
 	if !unreachable {
 		return err
@@ -83,13 +96,18 @@ func (t *topologyTransport) onRead(ctx context.Context, level ReadConcernLevel, 
 	if routeErr != nil {
 		return routeErr
 	}
-	return t.readOn(fallbackURL, read)
+	return t.readOn(ctx, fallbackURL, statement, read)
 }
 
-func (t *topologyTransport) onWrite(ctx context.Context, write func(databaseTransport) error) error {
+func (t *topologyTransport) onWrite(ctx context.Context, statement bool, write func(databaseTransport) error) error {
 	url, err := t.client.writeEndpoint(ctx, t.id)
 	if err != nil {
 		return err
+	}
+	if statement {
+		if err := t.requireSQL(ctx, url); err != nil {
+			return err
+		}
 	}
 	transport, err := t.endpoint(url)
 	if err != nil {
@@ -112,7 +130,7 @@ func (t *topologyTransport) query(ctx context.Context, call statementCall) ([]Ro
 		return nil, newError(CodeInvalidArgument, perQueryReadConcernRefused)
 	}
 	var rows []Row
-	err := t.onRead(ctx, "", func(transport databaseTransport) error {
+	err := t.onRead(ctx, "", call.name == "", func(transport databaseTransport) error {
 		var err error
 		rows, err = transport.query(ctx, call)
 		return err
@@ -125,7 +143,7 @@ func (t *topologyTransport) queryColumns(ctx context.Context, call columnsCall) 
 		return QueryColumnsResponse{}, newError(CodeInvalidArgument, perQueryReadConcernRefused)
 	}
 	var answer QueryColumnsResponse
-	err := t.onRead(ctx, "", func(transport databaseTransport) error {
+	err := t.onRead(ctx, "", true, func(transport databaseTransport) error {
 		var err error
 		answer, err = transport.queryColumns(ctx, call)
 		return err
@@ -135,7 +153,7 @@ func (t *topologyTransport) queryColumns(ctx context.Context, call columnsCall) 
 
 func (t *topologyTransport) execute(ctx context.Context, call statementCall) ([]ExecuteResult, error) {
 	var results []ExecuteResult
-	err := t.onWrite(ctx, func(transport databaseTransport) error {
+	err := t.onWrite(ctx, call.name == "", func(transport databaseTransport) error {
 		var err error
 		results, err = transport.execute(ctx, call)
 		return err
@@ -145,7 +163,7 @@ func (t *topologyTransport) execute(ctx context.Context, call statementCall) ([]
 
 func (t *topologyTransport) transaction(ctx context.Context, statements []Statement, concern *WriteConcern) ([]ExecuteResult, error) {
 	var results []ExecuteResult
-	err := t.onWrite(ctx, func(transport databaseTransport) error {
+	err := t.onWrite(ctx, true, func(transport databaseTransport) error {
 		var err error
 		results, err = transport.transaction(ctx, statements, concern)
 		return err
@@ -155,7 +173,7 @@ func (t *topologyTransport) transaction(ctx context.Context, statements []Statem
 
 func (t *topologyTransport) batch(ctx context.Context, sql string, paramsBatch []any, concern *WriteConcern) ([]ExecuteResult, error) {
 	var results []ExecuteResult
-	err := t.onWrite(ctx, func(transport databaseTransport) error {
+	err := t.onWrite(ctx, true, func(transport databaseTransport) error {
 		var err error
 		results, err = transport.batch(ctx, sql, paramsBatch, concern)
 		return err
@@ -165,7 +183,7 @@ func (t *topologyTransport) batch(ctx context.Context, sql string, paramsBatch [
 
 func (t *topologyTransport) load(ctx context.Context, sql string, paramsBatch []any, options LoadOptions) (LoadResult, error) {
 	var result LoadResult
-	err := t.onWrite(ctx, func(transport databaseTransport) error {
+	err := t.onWrite(ctx, true, func(transport databaseTransport) error {
 		var err error
 		result, err = transport.load(ctx, sql, paramsBatch, options)
 		return err
@@ -175,7 +193,7 @@ func (t *topologyTransport) load(ctx context.Context, sql string, paramsBatch []
 
 func (t *topologyTransport) ack(ctx context.Context, deviceID string, seq int64) (*AckResponse, error) {
 	var answer *AckResponse
-	err := t.onWrite(ctx, func(transport databaseTransport) error {
+	err := t.onWrite(ctx, false, func(transport databaseTransport) error {
 		var err error
 		answer, err = transport.ack(ctx, deviceID, seq)
 		return err
@@ -184,15 +202,19 @@ func (t *topologyTransport) ack(ctx context.Context, deviceID string, seq int64)
 }
 
 func (t *topologyTransport) subscribe(ctx context.Context, spec subscriptionSpec) (closer, error) {
-	open := func(ctx context.Context, transport databaseTransport) (closer, error) {
+	open := func(ctx context.Context, transport databaseTransport, _ string) (closer, error) {
 		return transport.subscribe(ctx, spec)
 	}
 	return t.subscriptions.track(ctx, open)
 }
 
 func (t *topologyTransport) live(ctx context.Context, spec liveSpec) (closer, error) {
-	open := func(ctx context.Context, transport databaseTransport) (closer, error) {
-		return transport.live(ctx, spec)
+	open := func(ctx context.Context, transport databaseTransport, url string) (closer, error) {
+		routed := spec
+		routed.digest = func(ctx context.Context, refresh bool) (string, error) {
+			return t.client.server(url).capabilities.registryDigest(ctx, refresh, t.client.lifetime.Done())
+		}
+		return transport.live(ctx, routed)
 	}
 	return t.subscriptions.track(ctx, open)
 }
@@ -231,9 +253,7 @@ func (c *TopologyClient) Database(id string) (*RemoteDatabase, error) {
 	}
 	transport := newTopologyTransport(c, id)
 	var database *RemoteDatabase
-	database = newRemoteDatabase(c.lifetime, id, transport, func(ctx context.Context) (*capabilityCache, error) {
-		return c.capabilitiesFor(ctx, id)
-	}, func() {
+	database = newRemoteDatabase(c.lifetime, id, transport, nil, func() {
 		c.mutex.Lock()
 		if c.databases[id] == database {
 			delete(c.databases, id)

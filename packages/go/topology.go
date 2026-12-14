@@ -298,23 +298,6 @@ func (c *TopologyClient) routedReadEndpoint(routing *clusterRouting, databaseID 
 	return "", newError(CodeRoutingError, "No usable read endpoint is available for database "+databaseID)
 }
 
-func (c *TopologyClient) capabilitiesFor(ctx context.Context, databaseID string) (*capabilityCache, error) {
-	if !c.coordinated() {
-		return c.server(c.staticPrimary()).capabilities, nil
-	}
-	routing, err := c.ensureRouting(ctx, databaseID, c.readConcern == ReadConcernLevelLinearizable)
-	if err != nil {
-		return nil, err
-	}
-	target := routing.primary
-	if target == "" {
-		if target, err = c.routedReadEndpoint(routing, databaseID, c.readConcern); err != nil {
-			return nil, err
-		}
-	}
-	return c.server(target).capabilities, nil
-}
-
 func (c *TopologyClient) measuredLatencies(ctx context.Context) ([]endpointLatency, error) {
 	c.mutex.Lock()
 	if len(c.latencies) > 0 && time.Since(c.measuredAt) < latencyCacheWindow {

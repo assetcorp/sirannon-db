@@ -12,7 +12,7 @@ import httpx
 
 from sirannon_client._errors import ErrorCodes, SirannonError
 from sirannon_client._exchange import Exchange, path_segment
-from sirannon_client._http import AsyncHttp, CapabilityReport
+from sirannon_client._http import AsyncHttp, CapabilityReport, refuse_sql
 from sirannon_client._options import ClientSettings
 from sirannon_client._routing import (
     ClusterRouting,
@@ -20,6 +20,7 @@ from sirannon_client._routing import (
     ReadConcernLevel,
     ReadPreference,
     parse_cluster_routing,
+    refreshes_routing,
 )
 from sirannon_client._tasks import shared_task
 
@@ -59,6 +60,7 @@ class TopologyRouter:
         self._latency_measured_at = 0.0
         self._measuring: asyncio.Task[None] | None = None
         self._routing: dict[str, ClusterRouting] = {}
+        self._stale: set[str] = set()
         self._refreshing: dict[str, asyncio.Task[None]] = {}
         self._listeners: dict[str, RoutingListener] = {}
 
@@ -98,13 +100,29 @@ class TopologyRouter:
         return True
 
     async def capabilities(self, database_id: str, refresh: bool) -> CapabilityReport:
-        if self.coordinator:
-            wanted = self.read_concern or "majority"
-            routing = await self.routing(database_id, needs_primary=wanted == "linearizable")
-            url = routing.current_primary or self._routed_read(routing, wanted)
-        else:
+        if not self.coordinator:
             url = await self.write_endpoint(database_id)
-        return await self.server(url).capabilities(refresh)
+            return await self.server(url).capabilities(refresh)
+        wanted = self.read_concern or "majority"
+        routing = await self.routing(database_id, needs_primary=wanted == "linearizable")
+        url = routing.current_primary or self._routed_read(routing, wanted)
+        return await self.endpoint_capabilities(database_id, url, refresh)
+
+    async def require_sql(self, database_id: str, url: str) -> None:
+        refuse_sql(await self.endpoint_capabilities(database_id, url, False))
+
+    async def endpoint_capabilities(self, database_id: str, url: str, refresh: bool) -> CapabilityReport:
+        routing = self._routing.get(database_id)
+        try:
+            return await self.server(url).capabilities(refresh)
+        except SirannonError as error:
+            retryable = refreshes_routing(error) or error.code == ErrorCodes.TIMEOUT
+            if retryable and routing is not None and self._routing.get(database_id) is routing:
+                if error.code in (ErrorCodes.CONNECTION_ERROR, ErrorCodes.TIMEOUT):
+                    self.set_aside(url)
+                if routing.current_primary in (None, url):
+                    self._stale.add(database_id)
+            raise
 
     async def write_endpoint(self, database_id: str) -> str:
         if not self.coordinator:
@@ -153,7 +171,8 @@ class TopologyRouter:
     async def routing(self, database_id: str, *, needs_primary: bool = False) -> ClusterRouting:
         existing = self._routing.get(database_id)
         if existing is not None:
-            if existing.current_primary is not None or (not needs_primary and existing.read_endpoints):
+            usable = existing.current_primary is not None or (not needs_primary and existing.read_endpoints)
+            if usable and database_id not in self._stale:
                 return existing
             if self._refreshing.get(database_id) is asyncio.current_task():
                 return existing
@@ -178,6 +197,7 @@ class TopologyRouter:
                 continue
             previous = self._routing.get(database_id)
             self._routing[database_id] = found
+            self._stale.discard(database_id)
             if previous is not None and previous.fingerprint() == found.fingerprint():
                 return
             listener = self._listeners.get(database_id)
@@ -190,6 +210,7 @@ class TopologyRouter:
                     self._routing.pop(database_id, None)
                 else:
                     self._routing[database_id] = previous
+                    self._stale.add(database_id)
                 raise
             return
         raise _undiscovered(database_id)

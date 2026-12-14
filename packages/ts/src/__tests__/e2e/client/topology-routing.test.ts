@@ -155,6 +155,32 @@ describe('a topology client routing between nodes it is given', () => {
 })
 
 describe('a topology client discovering its group from a coordinator', () => {
+  it('finds the new primary when the old one disappears before the first SQL capability check', async () => {
+    const holder = routingHolder()
+    const silent = await droppingListener()
+    const replacement = await coordinatedNode('primary-row', holder)
+    const replica = await coordinatedNode('replica-row', holder, { acceptSql: false })
+    const client = new TopologyAwareClient({
+      endpoints: [replacement.base],
+      discovery: 'coordinator',
+      readPreference: 'replica',
+      transport: 'http',
+    })
+    const db = client.database(DATABASE_ID)
+    try {
+      holder.current = healthyRouting(silent.base, [readable('replica', replacement.base, 'local', 'majority')])
+      expect(await codeOf(db.execute(INSERT_ORDER, ['before', 1]))).toBe('CONNECTION_ERROR')
+      holder.current = healthyRouting(replacement.base, [readable('replica', replica.base, 'local', 'majority')])
+      await db.execute(INSERT_ORDER, ['after', 2])
+      expect(storedCustomers(replacement.shop.path)).toEqual(['primary-row', 'after'])
+      expect(dataRequests(replacement, 'execute')).toBe(1)
+      expect(await codeOf(db.query('SELECT customer FROM orders'))).toBe('SQL_NOT_ACCEPTED')
+      expect(dataRequests(replica, 'query')).toBe(0)
+    } finally {
+      client.close()
+    }
+  })
+
   it('resumes writes and linearizable reads after an election without replaying a refused write', async () => {
     const holder = routingHolder()
     const replica = await coordinatedNode('replica-row', holder)

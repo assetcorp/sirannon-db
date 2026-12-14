@@ -4,7 +4,7 @@ import { shouldRefreshRouting } from './cluster-routing.js'
 import type { LiveHandlers, RegistryDigestSource, RemoteSubscription, SubscribeOptions, Transport } from './types.js'
 import { RemoteError } from './types.js'
 
-type OpenSubscription = (transport: Transport) => Promise<RemoteSubscription>
+type OpenSubscription = (transport: Transport, url: string) => Promise<RemoteSubscription>
 
 interface TrackedRemoteSubscription {
   id: number
@@ -25,6 +25,7 @@ export class TopologySubscriptionSet {
     private readonly databaseId: string,
     private readonly routing: TopologyRouting,
     private readonly assertOpen: () => void,
+    private readonly digest: (url: string, refresh?: boolean) => Promise<string | undefined>,
   ) {}
 
   get size(): number {
@@ -49,7 +50,8 @@ export class TopologySubscriptionSet {
     handlers: LiveHandlers,
     registryDigest?: RegistryDigestSource,
   ): Promise<RemoteSubscription> {
-    const open: OpenSubscription = transport => transport.liveSubscribe(name, args, handlers, registryDigest)
+    const open: OpenSubscription = (transport, url) =>
+      transport.liveSubscribe(name, args, handlers, registryDigest && (refresh => this.digest(url, refresh)))
     return this.track(open, open)
   }
 
@@ -93,7 +95,7 @@ export class TopologySubscriptionSet {
   ): Promise<RemoteSubscription> {
     return this.withOperation(async () => {
       const transport = await this.getTransport(this.routing._getReadConcern())
-      const remote = await open(transport)
+      const remote = await open(transport, this.currentUrl)
       const subscription: TrackedRemoteSubscription = {
         id: ++this.nextSubscriptionId,
         reopen,
@@ -135,7 +137,7 @@ export class TopologySubscriptionSet {
     try {
       for (const subscription of subscriptions) {
         if (!subscription.active) continue
-        const remote = await subscription.reopen(nextTransport)
+        const remote = await subscription.reopen(nextTransport, endpoint)
         if (!subscription.active) {
           remote.unsubscribe()
           continue

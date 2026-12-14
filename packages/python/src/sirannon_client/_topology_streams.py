@@ -13,7 +13,7 @@ from sirannon_client._routing import refreshes_routing
 from sirannon_client._ws import AsyncWebSocketTransport
 from sirannon_client._ws_state import DigestSource, LiveHandlers
 
-Opener = Callable[[AsyncWebSocketTransport], Awaitable[str]]
+Opener = Callable[[AsyncWebSocketTransport, str], Awaitable[str]]
 
 
 @dataclass
@@ -42,7 +42,7 @@ class TopologyStreams:
         on_error: ErrorHandler | None,
         on_reset: Callable[[], Any] | None,
     ) -> str:
-        def opener(socket: AsyncWebSocketTransport) -> Awaitable[str]:
+        def opener(socket: AsyncWebSocketTransport, _url: str) -> Awaitable[str]:
             return socket.subscribe(table, filter_values, callback, on_error, on_reset)
 
         return await self._track(opener)
@@ -54,8 +54,12 @@ class TopologyStreams:
         handlers: LiveHandlers,
         digest: DigestSource | None,
     ) -> str:
-        def opener(socket: AsyncWebSocketTransport) -> Awaitable[str]:
-            return socket.open_live(name, args, handlers, digest)
+        def opener(socket: AsyncWebSocketTransport, url: str) -> Awaitable[str]:
+            async def endpoint_digest(refresh: bool = False) -> str | None:
+                report = await self._router.endpoint_capabilities(self._database_id, url, refresh)
+                return report.registry_digest
+
+            return socket.open_live(name, args, handlers, endpoint_digest if digest is not None else None)
 
         return await self._track(opener)
 
@@ -85,7 +89,7 @@ class TopologyStreams:
         url = await self._router.read_endpoint(self._database_id, self._router.read_concern)
         async with self._lock:
             socket = self._socket_for(url)
-            remote_id = await opener(socket)
+            remote_id = await opener(socket, self._url)
             self._counter += 1
             tracked_id = f"t_{self._counter}"
             self._tracked[tracked_id] = Tracked(opener, socket, remote_id)
@@ -130,7 +134,7 @@ class TopologyStreams:
             reopened: dict[str, str] = {}
             try:
                 for tracked_id, tracked in moving:
-                    reopened[tracked_id] = await tracked.reopen(fresh)
+                    reopened[tracked_id] = await tracked.reopen(fresh, url)
             except SirannonError as error:
                 await fresh.aclose()
                 raise SirannonError(

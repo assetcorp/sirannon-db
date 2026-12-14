@@ -4,6 +4,10 @@ import type { CapabilityReport } from './sync-capabilities.js'
 import { fetchCapabilityReport } from './sync-capabilities.js'
 import { RemoteError } from './types.js'
 
+export abstract class RoutedTransport {
+  abstract checkLoadEndpoint(): Promise<void>
+}
+
 /**
  * The message that the client throws when the server accepts no SQL over the network.
  *
@@ -125,4 +129,39 @@ export class ServerCapabilities implements ServerCapabilityCheck {
 
 function isMissingEndpoint(err: unknown): boolean {
   return err instanceof RemoteError && err.code === 'NOT_FOUND'
+}
+
+export class EndpointCapabilities {
+  private readonly servers = new Map<string, { server: ServerCapabilities; readers: number }>()
+
+  constructor(private readonly create: (url: string) => ServerCapabilities) {}
+
+  async read<T>(url: string, signal: AbortSignal, read: (server: ServerCapabilities) => Promise<T>): Promise<T> {
+    if (signal.aborted) throw new RemoteError('TRANSPORT_ERROR', 'Transport is closed')
+    let entry = this.servers.get(url)
+    if (!entry) {
+      entry = { server: this.create(url), readers: 0 }
+      this.servers.set(url, entry)
+    }
+    entry.readers++
+    let cancel = () => {}
+    try {
+      return await new Promise<T>((resolve, reject) => {
+        cancel = () => reject(new RemoteError('TRANSPORT_ERROR', 'Transport is closed'))
+        signal.addEventListener('abort', cancel, { once: true })
+        read(entry.server).then(resolve, reject)
+      })
+    } finally {
+      signal.removeEventListener('abort', cancel)
+      entry.readers--
+      if (signal.aborted && entry.readers === 0) {
+        this.servers.delete(url)
+        entry.server.close()
+      }
+    }
+  }
+
+  acceptsSql(url: string): boolean {
+    return this.servers.get(url)?.server.knownToAcceptSql() === true
+  }
 }

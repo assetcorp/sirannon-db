@@ -153,9 +153,10 @@ export interface DatabaseOptions {
    * connection while its subscriptions and devices stay connected, and the
    * next read, write, or change to the file opens a connection again. A
    * read-only database keeps its first reader open. A database keeps its
-   * writer open when it has `backups` or a dedicated writer thread, an in-memory or URI
-   * path, a running replication engine, or a backup copy or key change under
-   * way. A setting that a `PRAGMA` statement changes on a
+   * writer open for a dedicated writer thread, an in-memory or URI path, a private
+   * replication engine, or a backup copy or key change in progress. With continuous
+   * backups, only a shared writer pool can release the writer after the backup cycle
+   * empties the log and sends any staged changes. A setting that a `PRAGMA` statement changes on a
    * connection lasts until that connection closes. `0` keeps every connection
    * open until the database closes.
    */

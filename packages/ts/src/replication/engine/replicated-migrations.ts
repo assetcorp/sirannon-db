@@ -26,6 +26,7 @@ import { noteAssignedSeq } from './in-sync-lag.js'
 import { PrimarySchemaWrite, PrimaryTriggerGuards } from './primary-schema.js'
 import { ReplicationTransaction } from './replication-transaction.js'
 import { replicatedSchemaChangeOf } from './schema-statement.js'
+import { ensurePrimaryTermStart } from './term-history.js'
 import { activeTransaction, withTransaction } from './transaction-context.js'
 
 interface MigrationStatement {
@@ -172,9 +173,11 @@ async function apply<T>(
 }
 
 export function databaseWrites(engine: ReplicationEngine): ReplicatedWrites {
-  const exclusive = <T>(fn: () => Promise<T>) => {
+  const exclusive = async <T>(fn: () => Promise<T>) => {
     if (activeTransaction(engine))
-      return Promise.reject(new ReplicationError('Migrations require a separate transaction on the primary'))
+      throw new ReplicationError('Migrations require a separate transaction on the primary')
+    if (engine.host && engine.history.termStartTerm !== engine.coordinatorState?.primaryTerm)
+      await ensurePrimaryTermStart(engine)
     return withReplicationLease(engine.writerConn, fn)
   }
   return {
@@ -217,6 +220,7 @@ export async function applyRegistryMigrations(engine: ReplicationEngine): Promis
   if (
     !run ||
     !engine.running ||
+    engine.database.closed ||
     !engine.history.active ||
     !state ||
     !engine.coordinatorAuthority ||
@@ -226,11 +230,15 @@ export async function applyRegistryMigrations(engine: ReplicationEngine): Promis
     return
   const previous = migrations.get(engine)
   if (previous?.term === state.primaryTerm) return previous.done
+  engine.backgroundWrites++
   const done = Promise.resolve()
     .then(run)
     .catch(error => {
       if (migrations.get(engine)?.done === done) migrations.delete(engine)
       throw error
+    })
+    .finally(() => {
+      engine.backgroundWrites--
     })
   migrations.set(engine, { term: state.primaryTerm, done })
   return done

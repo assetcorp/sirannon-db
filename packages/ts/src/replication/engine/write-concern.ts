@@ -128,6 +128,7 @@ export async function waitForWriteConcern(
   }
 
   const deadline = Date.now() + timeoutMs
+  seq = engine.history.replicatedPosition(seq)
   const holdsAt = level === 'majority' ? inSyncVotersHold : eligibleVotersHold
   for (;;) {
     await waitForVoters(engine, seq, level, write, deadline)

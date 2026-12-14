@@ -198,6 +198,7 @@ export async function copyLogRange(
         at += bytesRead
         written += bytesRead
       }
+      await dest.sync()
       return written
     } finally {
       await dest.close()

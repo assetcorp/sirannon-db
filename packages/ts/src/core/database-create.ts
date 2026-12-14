@@ -118,14 +118,24 @@ export async function createDatabaseRuntime(
   const interrupted = await recoverInterruptedKeyChange(driver, path, readOnly)
   const extensions = new LoadedExtensions(driver)
   const replicationEngines = new RegisteredReplicationEngines(id)
+  const pooledBackup = options?.backups !== undefined && writerWorker.enabled && internals?.writerPool !== undefined
   const closesIdleWriter =
     !readOnly &&
-    options?.backups === undefined &&
+    (options?.backups === undefined || pooledBackup) &&
     (!writerWorker.enabled || internals?.writerPool !== undefined) &&
     driver.capabilities.multipleConnections &&
     isPlainFilePath(path)
   const closeIdleWriterExclusively = (close: () => Promise<void>): void => {
-    void writerLock.detached(() => writerLock.runWithoutChangeSignal(close)).catch(() => undefined)
+    void writerLock
+      .detached(async () => {
+        const needsCapture = await writerLock.runWithoutChangeSignal(async () => {
+          if (pooledBackup && !(await backups.canReleaseWriter())) return true
+          await close()
+          return false
+        })
+        if (needsCapture) await backups.captureOnIdle()
+      })
+      .catch(() => undefined)
   }
   let opening = true
   let pool: ConnectionPool
@@ -142,6 +152,7 @@ export async function createDatabaseRuntime(
     path,
     driver.createBackupEngine?.(driver),
     () => keyring.keyId,
+    closesIdleWriter && pooledBackup ? (needed, op) => writerLock.runMaintenance(needed, op) : undefined,
   )
   try {
     pool = await ConnectionPool.create({

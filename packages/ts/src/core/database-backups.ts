@@ -22,6 +22,15 @@ import type { BackupScheduleOptions } from './types.js'
  */
 export class DatabaseBackups extends DatabaseLifecycle {
   /**
+   * Checks that the last checkpoint emptied the log and the cycle has sent every capture.
+   *
+   * @returns Whether the pool can release this database.
+   * @internal
+   */
+  async backupSettled(): Promise<boolean> {
+    return this.runtime.backups.canReleaseWriter()
+  }
+  /**
    * Copies this database to a file while it stays open for reads and writes.
    *
    * Sirannon holds the writer only until SQLite copies the first step of pages,

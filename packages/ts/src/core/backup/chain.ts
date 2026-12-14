@@ -179,6 +179,25 @@ async function listRecordIndices(destination: BackupDestination, name: string): 
   }
 }
 
+/**
+ * Checks whether another voter published a full copy while this voter was away.
+ *
+ * @param destination - The destination that the voters share.
+ * @param chainName - The list of chains for the group.
+ * @param state - The chain that this voter last extended.
+ * @returns True when the destination lists a later chain.
+ * @internal
+ */
+export async function hasLaterChain(
+  destination: BackupDestination,
+  chainName: string,
+  state: { headIndex?: number; chainId: string },
+): Promise<boolean> {
+  const index = state.headIndex
+  if (index === undefined) return (await readChainHeads(destination, chainName))[0]?.chainId !== state.chainId
+  return (await listRecordIndices(destination, chainName)).some(position => position > index)
+}
+
 async function readRecord(destination: BackupDestination, name: string, index: number): Promise<unknown> {
   let bytes: Uint8Array
   try {

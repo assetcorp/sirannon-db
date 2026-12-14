@@ -20,7 +20,14 @@ export interface ReplicationGroupConfig extends Omit<ReplicationConfig, 'nodeId'
 // @public
 export class ReplicationNode {
     constructor(options: ReplicationNodeOptions);
+    // @internal
+    acceptGroups(activate: (id: string) => void): {
+        session: NodeSession;
+        disconnect: () => void;
+    };
     attach(db: Database, config: ReplicationGroupConfig): Promise<ReplicationEngine>;
+    // @internal
+    connectGroup(id: string): void;
     database(id: string): ReplicationEngine | undefined;
     detach(groupId: string): Promise<void>;
     getClusterStatus(id: string): ClusterStatusInfo | null;
@@ -45,6 +52,7 @@ export interface ReplicationNodeOptions extends Pick<CoordinatorModeConfig, 'clu
     maxChangeBytes?: number;
     maxConcurrentBackups?: number;
     maxConcurrentSyncs?: number;
+    maxPendingWrites?: number;
     nodeId: string;
     onError?: (error: Error) => void;
     transport: GrpcReplicationOptions;

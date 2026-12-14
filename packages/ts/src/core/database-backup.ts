@@ -86,6 +86,7 @@ export class DatabaseBackupController {
   private readonly copies: BackupCopyAdmission
   private readonly copyWriter: SQLiteConnection
   private cycleCheckpoints = 0
+  private checkpointRequests = 0
   private lastCycleCheckpoint: CheckpointResult | undefined
   private copiesInFlight = 0
   private admit: <T>(work: () => Promise<T>) => Promise<T> = work => work()
@@ -109,6 +110,7 @@ export class DatabaseBackupController {
     private readonly sourcePath: string,
     private readonly engine?: BackupEngine,
     private readonly keyId: () => string | undefined = () => undefined,
+    private readonly maintenance?: (needed: () => Promise<boolean>, op: () => Promise<void>) => Promise<void>,
   ) {
     this.copies = new BackupCopyAdmission(runExclusive)
     this.copyWriter = this.copies.writer(acquireWriter)
@@ -148,6 +150,15 @@ export class DatabaseBackupController {
    */
   get copying(): boolean {
     return this.copiesInFlight > 0 || this.copies.copying
+  }
+
+  async canReleaseWriter(): Promise<boolean> {
+    const cycle = this.cycle
+    return !!cycle && this.lastCycleCheckpoint?.emptied === true && (await cycle.canReleaseWriter())
+  }
+
+  async captureOnIdle(): Promise<void> {
+    await this.cycle?.captureOnIdle()
   }
 
   async backup(destPath: string): Promise<BackupFileReport> {
@@ -211,11 +222,19 @@ export class DatabaseBackupController {
   startCycle(options: BackupCycleOptions): void {
     const engine = this.require()
     this.cycleOptions = options
+    this.lastCycleCheckpoint = undefined
     this.cycle = engine.createCycle({
       ...options,
       databaseId: this.databaseId,
       sourcePath: this.sourcePath,
-      runExclusive: this.runExclusive,
+      runExclusive: op =>
+        this.maintenance
+          ? this.maintenance(
+              async () =>
+                this.checkpointRequests > 0 || !this.lastCycleCheckpoint?.emptied || !(await this.cycle?.logEmpty()),
+              op,
+            )
+          : this.runExclusive(op),
       acquireWriter: this.acquireWriter,
       fullCopy: copyOptions => this.copyToDestination(copyOptions),
       admitTurn: work => this.admit(work),
@@ -235,9 +254,15 @@ export class DatabaseBackupController {
     return this.cycleStarted.then(() => cycle.runOnce())
   }
 
-  checkpoint(): Promise<CheckpointResult> {
+  async checkpoint(): Promise<CheckpointResult> {
     const cycle = this.cycle
-    return cycle ? this.checkpointThroughCycle(cycle) : this.checkpointWriter()
+    if (!cycle) return this.checkpointWriter()
+    this.checkpointRequests++
+    try {
+      return await this.checkpointThroughCycle(cycle)
+    } finally {
+      this.checkpointRequests--
+    }
   }
 
   private async checkpointWriter(): Promise<CheckpointResult> {

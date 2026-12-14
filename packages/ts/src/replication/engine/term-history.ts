@@ -43,6 +43,8 @@ export class TermHistory {
   termStartTerm: bigint | null = null
   /** Holds the newest history position in this node's change log when its term as primary began. */
   termStartSeq = 0n
+  assignedBeforeTerm = 0n
+
   /** Is true from the moment this replica asks a new primary where their histories meet until it holds that history. */
   reconciling = false
   /** Holds the primary term in which this node last kept its unshared changes before a full copy, or null before then. */
@@ -53,7 +55,34 @@ export class TermHistory {
   readonly resumeRequest = new ResumeRequest()
   /** Holds the term-start recording in progress, so that concurrent callers wait for one recording. */
   pendingTermStart: Promise<void> | null = null
+  resumeHolds = new Map<string, { seq: bigint; release: () => void }>()
   private exclusiveQueue: Promise<unknown> = Promise.resolve()
+
+  replicatedPosition(seq: bigint): bigint {
+    return this.termStartSeq > 0n && seq > this.termStartSeq && seq <= this.assignedBeforeTerm ? this.termStartSeq : seq
+  }
+
+  holdForResume(engine: ReplicationEngine, peer: string, seq: bigint): void {
+    const holds = this.resumeHolds
+    const previous = holds.get(peer)
+    const earliest = previous && previous.seq < seq ? previous.seq : seq
+    engine.log.registerActiveSyncSeq(earliest)
+    previous?.release()
+    const release = () => {
+      if (holds.get(peer)?.release !== release) return
+      clearTimeout(timer)
+      holds.delete(peer)
+      engine.log.unregisterActiveSyncSeq(earliest)
+    }
+    const timer = setTimeout(release, engine.maxSyncDurationMs)
+    unrefTimer(timer)
+    holds.set(peer, { seq: earliest, release })
+  }
+
+  cancelResumes(): void {
+    for (const hold of this.resumeHolds.values()) hold.release()
+    this.resumeHolds = new Map()
+  }
 
   /**
    * Runs `fn` after every function that an earlier call queued has settled, so that an inbound batch and a history
@@ -99,6 +128,7 @@ function historyOriginsFor(nodeId: string, voters: readonly string[]): string[] 
  */
 export async function recordFirstPrimaryTermStart(engine: ReplicationEngine, voters: readonly string[]): Promise<void> {
   const conn = engine.writerConn
+  if (engine.host) engine.history.assignedBeforeTerm = engine.lastLocalSeq
   const seq = await selectMaxHistoryChangeSeq(conn, CHANGES_TABLE, historyOriginsFor(engine.nodeId, voters))
   await deletePeerStates(conn)
   engine.peerTracker.restartProgress(seq)
@@ -187,14 +217,18 @@ export function ensurePrimaryTermStart(engine: ReplicationEngine): Promise<void>
   }
   if (history.termStartTerm === state.primaryTerm) return Promise.resolve()
   if (history.pendingTermStart) return history.pendingTermStart
-  const pending = recordPrimaryTermStart(engine, state).finally(() => {
-    history.pendingTermStart = null
-  })
+  const pending = history
+    .exclusive(() => recordPrimaryTermStart(engine, state))
+    .finally(() => {
+      history.pendingTermStart = null
+    })
   history.pendingTermStart = pending
   return pending
 }
 
 async function recordPrimaryTermStart(engine: ReplicationEngine, state: ReplicationGroupState): Promise<void> {
+  if (!engine.running || !engine.coordinatorAuthority || engine.coordinatorState?.primaryTerm !== state.primaryTerm)
+    return
   const conn = engine.writerConn
   const term = state.primaryTerm
   const recorded = await selectPrimaryTermStart(conn)
@@ -202,6 +236,7 @@ async function recordPrimaryTermStart(engine: ReplicationEngine, state: Replicat
   if (recorded !== null && recorded.term === term) {
     seq = recorded.seq
   } else {
+    if (engine.host) engine.history.assignedBeforeTerm = await selectMaxAssignedChangeSeq(conn)
     seq = await selectMaxHistoryChangeSeq(conn, CHANGES_TABLE, historyOrigins(engine))
     await deletePeerStates(conn)
     engine.peerTracker.restartProgress(seq)
@@ -214,8 +249,9 @@ async function recordPrimaryTermStart(engine: ReplicationEngine, state: Replicat
   engine.history.heldPrimaryInAnchoredTerm = true
   engine.history.termStartSeq = seq
   await engine.log.recoverReadBounds()
-  const localSeq = engine.host ? await selectMaxAssignedChangeSeq(conn) : seq
-  if (engine.lastLocalSeq < localSeq) engine.lastLocalSeq = localSeq
+  if (engine.lastLocalSeq < engine.history.assignedBeforeTerm) engine.lastLocalSeq = engine.history.assignedBeforeTerm
+  if (engine.lastLocalSeq < seq) engine.lastLocalSeq = seq
+  engine.lastLocalSeq = engine.history.replicatedPosition(engine.lastLocalSeq)
   engine.inSync.acknowledgedSeq = seq
   engine.inSync.pendingAdmissions.clear()
   restartLagClock(engine)
@@ -315,7 +351,9 @@ export async function answerSyncFromHistory(
   fromPeerId: string,
 ): Promise<boolean> {
   if (request.historyTail && engine.history.termStartTerm !== engine.coordinatorState?.primaryTerm) return true
+  const holds = engine.history.resumeHolds
   const shared = await selectSharedHistoryPoint(engine, request.historyTail)
+  if (!engine.running || holds !== engine.history.resumeHolds) return true
   if (shared === null) {
     await resetJoinerForCopy(engine, fromPeerId, request)
     await removeJoinerFromInSyncSet(engine, fromPeerId)
@@ -328,8 +366,7 @@ export async function answerSyncFromHistory(
   }
   const heldSeq = shared.seq
   const point = shared.point
-  engine.log.registerActiveSyncSeq(heldSeq)
-  unrefTimer(setTimeout(() => engine.log.unregisterActiveSyncSeq(heldSeq), engine.maxSyncDurationMs))
+  engine.history.holdForResume(engine, fromPeerId, heldSeq)
   await engine.config.transport.sendSyncComplete(
     fromPeerId,
     engine.decorate({

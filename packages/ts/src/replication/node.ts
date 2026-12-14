@@ -2,6 +2,8 @@ import { createHash } from 'node:crypto'
 import type { Database } from '../core/database.js'
 import { maxChangeBytes } from '../core/sync/change-bytes.js'
 import type { NodeHealthState } from '../core/types.js'
+import { DEFAULT_MAX_PENDING_WRITES, DEFAULT_RETRY_AFTER_MS } from '../core/worker/config.js'
+import { WriteGate } from '../core/worker/gate.js'
 import type { NodeTransport } from '../transport/grpc/node-transport.js'
 import { toClusterStatusInfo } from './cluster-status.js'
 import { isGroupMember, ROW_EXPIRY_FEATURE_LEVEL } from './coordinator/group-rules.js'
@@ -20,6 +22,8 @@ import { pooledWriter } from './node/pooled-writer.js'
 import { PrimaryReplicaTopology } from './topology/primary-replica.js'
 
 export type { ReplicationGroupConfig, ReplicationNodeOptions } from './node/options.js'
+
+const GROUPS_PER_SHUTDOWN_BATCH = 64
 
 function positive(value: number, label: string): number {
   if (!Number.isSafeInteger(value) || value < 1) throw new RangeError(label + ' must be a positive integer')
@@ -47,6 +51,7 @@ export class ReplicationNode {
   private stopping?: Promise<void>
   private closed = false
   private readonly backups: BackupLimit
+  private readonly maxPendingWrites: number
   /**
    * Holds the settings for this machine's coordinator and transport.
    *
@@ -59,6 +64,10 @@ export class ReplicationNode {
     boundedId(options.clusterId, 'clusterId')
     maxChangeBytes(options.maxChangeBytes)
     positive(options.maxConcurrentSyncs ?? DEFAULT_MAX_CONCURRENT_SYNCS, 'maxConcurrentSyncs')
+    this.maxPendingWrites = positive(
+      options.maxPendingWrites === undefined ? DEFAULT_MAX_PENDING_WRITES : options.maxPendingWrites,
+      'maxPendingWrites',
+    )
     this.backups = new BackupLimit(positive(options.maxConcurrentBackups ?? 2, 'maxConcurrentBackups'))
     const ttl = options.sessionTtlMs ?? DEFAULT_COORDINATOR_SESSION_TTL_MS
     if (!Number.isSafeInteger(ttl) || ttl <= 1000 || ttl > 2147483647)
@@ -113,6 +122,7 @@ export class ReplicationNode {
       controller,
       error => config.onError?.(error instanceof Error ? error : new Error(String(error))),
       records => network.update(records),
+      new WriteGate(this.maxPendingWrites, DEFAULT_RETRY_AFTER_MS),
     )
     this.session = session
     await session.start(positive(controller.tickIntervalMs ?? 1000, 'tickIntervalMs'))
@@ -125,6 +135,44 @@ export class ReplicationNode {
    */
   getPort(): number {
     return this.network?.port ?? 0
+  }
+  /**
+   * Connects requests for dormant groups to the pool on this node.
+   *
+   * @param activate - Opens a registered database for a group member.
+   * @returns The shared session and a function that disconnects the pool.
+   * @internal
+   */
+  acceptGroups(activate: (id: string) => void) {
+    const network = this.network
+    if (!network || !this.session || network.activate || this.closed)
+      throw new TopologyError('A pool needs a started node without another pool')
+    network.activate = (id, peer) => {
+      const state = this.session?.records?.groups.get(id)
+      if (
+        !state ||
+        !this.session?.liveLease ||
+        state.retiredToClusterId !== undefined ||
+        !isGroupMember(state, peer) ||
+        !isGroupMember(state, this.options.nodeId)
+      )
+        return
+      if (state.currentPrimary?.nodeId === peer || state.currentPrimary?.nodeId === this.options.nodeId) activate(id)
+    }
+    const disconnect = () => {
+      network.activate = undefined
+    }
+    return { session: this.session, disconnect }
+  }
+  /**
+   * Invites any disconnected members to open this group.
+   *
+   * @param id - The group identifier.
+   * @internal
+   */
+  connectGroup(id: string): void {
+    const group = this.network?.groups.get(id)
+    if (group) this.network?.refreshGroup(group)
   }
   /**
    * Attaches the database to a group and starts its engine.
@@ -323,7 +371,14 @@ export class ReplicationNode {
     await this.starting?.catch(() => undefined)
     await Promise.allSettled(this.attaching.values())
     try {
-      await Promise.all([...this.groups.keys()].map(id => this.detach(id)))
+      const groups = [...this.groups.keys()]
+      const failures: unknown[] = []
+      for (let start = 0; start < groups.length; start += GROUPS_PER_SHUTDOWN_BATCH) {
+        const batch = groups.slice(start, start + GROUPS_PER_SHUTDOWN_BATCH)
+        const results = await Promise.allSettled(batch.map(id => this.detach(id)))
+        for (const result of results) if (result.status === 'rejected') failures.push(result.reason)
+      }
+      if (failures.length) throw failures[0]
     } finally {
       await this.release()
     }

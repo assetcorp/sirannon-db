@@ -7,7 +7,12 @@ import { handleCoordinatorAckProgress } from './coordinator-membership.js'
 import { creditsAcknowledgement } from './copy-proof.js'
 import { forgetPeerRefusal } from './encryption-refusal.js'
 import type { ReplicationEngine } from './engine.js'
-import { acceptsBatchTerm, handleHistoryRefusal, isAnchoredToCurrentTerm } from './history-anchor.js'
+import {
+  acceptsBatchTerm,
+  ensureAnchoredToCurrentTerm,
+  handleHistoryRefusal,
+  isAnchoredToCurrentTerm,
+} from './history-anchor.js'
 import { servesItsData } from './internal-types.js'
 import { acknowledgement, isPositionReport, positionReport } from './position-report.js'
 import { reportEngineError } from './report-error.js'
@@ -29,14 +34,31 @@ function replicatesFrom(engine: ReplicationEngine, peer: NodeInfo): boolean {
 async function reportAppliedPosition(engine: ReplicationEngine, peer: NodeInfo, appliedSeq: bigint): Promise<void> {
   if ((appliedSeq === 0n && !engine.isCoordinatorMode()) || !replicatesFrom(engine, peer)) return
   if (!servesItsData(engine.syncState.phase) || !isAnchoredToCurrentTerm(engine)) return
+  const term = engine.coordinatorState?.primaryTerm
+  if (engine.isCoordinatorMode()) {
+    if (engine.history.anchoredTerm !== term) return
+    appliedSeq = await engine.log.getLastAppliedSeq(peer.id)
+  }
   if (!servesItsData((await engine.log.getSyncState()).phase)) return
+  if (!engine.running || !servesItsData(engine.syncState.phase) || term !== engine.coordinatorState?.primaryTerm) return
+  if (engine.host && engine.config.transport.peers().get(peer.id) !== peer) return
   await engine.config.transport.sendAck(peer.id, positionReport(engine, appliedSeq))
 }
 
-function persistAckProgress(engine: ReplicationEngine, nodeId: string, ackedSeq: bigint, credited = true): void {
+function persistAckProgress(
+  engine: ReplicationEngine,
+  nodeId: string,
+  ackedSeq: bigint,
+  credited = true,
+  releaseResume?: () => void,
+): void {
   engine.log
     .setLastAppliedSeq(nodeId, ackedSeq)
-    .then(() => (credited ? handleCoordinatorAckProgress(engine, nodeId, ackedSeq) : undefined))
+    .then(() => {
+      if (!credited) return
+      releaseResume?.()
+      return handleCoordinatorAckProgress(engine, nodeId, ackedSeq)
+    })
     .catch((err: unknown) => {
       const wrappedErr = err instanceof Error ? err : new Error(String(err))
       engine.emitError({ error: wrappedErr, operation: 'ack-state-persist', peerId: nodeId, recoverable: true })
@@ -110,13 +132,21 @@ export function wireTransportHandlers(engine: ReplicationEngine): void {
         engine.highestSourceSeqSeen = committed
       }
 
-      await engine.config.transport.sendAck(fromPeerId, acknowledgement(engine, batch.batchId, committed))
+      if (
+        streams.get(fromPeerId) === stream &&
+        (!engine.isCoordinatorMode() || batch.primaryTerm === engine.coordinatorState?.primaryTerm)
+      )
+        await engine.config.transport.sendAck(fromPeerId, acknowledgement(engine, batch.batchId, committed))
     } catch (err: unknown) {
       await abortTransactionStream(engine, fromPeerId)
-      if (err instanceof BatchValidationError && engine.running && engine.config.transport.peers().has(fromPeerId))
-        await engine.config.transport
-          .sendAck(fromPeerId, positionReport(engine, await engine.log.getLastAppliedSeq(fromPeerId)))
-          .catch(() => undefined)
+      if (err instanceof BatchValidationError && engine.running && stream && streams.get(fromPeerId) === stream) {
+        const applied = await engine.log.getLastAppliedSeq(fromPeerId)
+        if (
+          streams.get(fromPeerId) === stream &&
+          (!engine.isCoordinatorMode() || batch.primaryTerm === engine.coordinatorState?.primaryTerm)
+        )
+          await engine.config.transport.sendAck(fromPeerId, positionReport(engine, applied)).catch(() => undefined)
+      }
       const wrappedErr = err instanceof Error ? err : new Error(String(err))
       engine.emitError({ error: wrappedErr, operation: 'batch-received', peerId: fromPeerId, recoverable: true })
     }
@@ -128,36 +158,43 @@ export function wireTransportHandlers(engine: ReplicationEngine): void {
     const received = (batchQueues.get(fromPeerId) ?? Promise.resolve()).then(() =>
       receiveBatch(batch, fromPeerId, stream),
     )
-    batchQueues.set(
-      fromPeerId,
-      received.catch(() => undefined),
-    )
+    const settled = received.catch(() => undefined)
+    batchQueues.set(fromPeerId, settled)
+    void settled.then(() => {
+      if (batchQueues.get(fromPeerId) === settled) batchQueues.delete(fromPeerId)
+    })
     return received
   })
 
   engine.config.transport.onAckReceived((ack, fromPeerId) => {
     if (!engine.running) return
-    if (engine.inSync.restartProof && isPositionReport(ack) && ack.nodeId === fromPeerId) {
+    const stream = streams.get(fromPeerId)
+    if (ack.nodeId !== fromPeerId) {
+      engine.emitError({
+        error: new ReplicationError(
+          `Ack nodeId '${ack.nodeId}' does not match sender '${fromPeerId}'`,
+          'ACK_NODE_ID_MISMATCH',
+        ),
+        operation: 'ack-identity-mismatch',
+        peerId: fromPeerId,
+        recoverable: true,
+      })
+      return
+    }
+    if (ack.ackedSeq < 0n) return
+    if (engine.inSync.restartProof && isPositionReport(ack)) {
+      const proof = engine.inSync.restartProof
       assertInboundCoordinatorMessage(engine, ack, fromPeerId, 'ack')
-        .then(() => noteRestartReport(engine, fromPeerId, ack.ackedSeq))
+        .then(() => {
+          if (engine.running && stream && streams.get(fromPeerId) === stream && engine.inSync.restartProof === proof)
+            return noteRestartReport(engine, fromPeerId, ack.ackedSeq)
+        })
         .catch((err: unknown) => reportEngineError(engine, err, 'restart-proof-report', true))
       return
     }
     if (ack.historyTerm !== undefined) return
     if (engine.syncState.phase !== 'ready' && engine.syncState.phase !== 'catching-up') return
     if (!engine.isCoordinatorMode()) {
-      if (ack.nodeId !== fromPeerId) {
-        engine.emitError({
-          error: new ReplicationError(
-            `Ack nodeId '${ack.nodeId}' does not match sender '${fromPeerId}'`,
-            'ACK_NODE_ID_MISMATCH',
-          ),
-          operation: 'ack-identity-mismatch',
-          peerId: fromPeerId,
-          recoverable: true,
-        })
-        return
-      }
       const pending = engine.peerTracker.getPeerState(fromPeerId)?.pendingBatches ?? 0
       if (isPositionReport(ack)) engine.peerTracker.resumeFrom(ack.nodeId, ack.ackedSeq)
       engine.peerTracker.onAckReceived(ack.nodeId, ack.ackedSeq)
@@ -165,17 +202,25 @@ export function wireTransportHandlers(engine: ReplicationEngine): void {
       persistAckProgress(engine, ack.nodeId, ack.ackedSeq)
       return
     }
-    const stream = streams.get(fromPeerId)
+    const hold = isPositionReport(ack) ? engine.history.resumeHolds.get(fromPeerId) : undefined
     assertInboundCoordinatorMessage(engine, ack, fromPeerId, 'ack')
       .then(() => {
-        if (!engine.running || !stream || stream !== streams.get(fromPeerId)) return
+        if (
+          !engine.running ||
+          !stream ||
+          stream !== streams.get(fromPeerId) ||
+          ack.primaryTerm !== engine.coordinatorState?.primaryTerm ||
+          !engine.coordinatorAuthority
+        )
+          return
         if ((engine.coordinatorState?.featureLevel ?? 0) >= 4) {
           const sent = engine.peerTracker
             .getPeerState(fromPeerId)
             ?.inFlightBatches.find(frame => frame.batchId === ack.batchId)
           if (
-            ack.ackedSeq < 0n ||
-            (isPositionReport(ack) ? ack.ackedSeq > engine.lastLocalSeq : !sent || ack.ackedSeq > sent.toSeq)
+            isPositionReport(ack)
+              ? ack.ackedSeq > engine.lastLocalSeq && ack.ackedSeq > engine.history.assignedBeforeTerm
+              : !sent || ack.ackedSeq > sent.toSeq
           )
             return
         }
@@ -184,7 +229,13 @@ export function wireTransportHandlers(engine: ReplicationEngine): void {
         const credited = creditsAcknowledgement(engine, ack)
         engine.peerTracker.onAckReceived(ack.nodeId, ack.ackedSeq, credited, ack.batchId)
         engine.senderLoop.noteAck(fromPeerId, isPositionReport(ack) ? 0 : pending)
-        persistAckProgress(engine, ack.nodeId, ack.ackedSeq, credited)
+        persistAckProgress(
+          engine,
+          ack.nodeId,
+          ack.ackedSeq,
+          credited,
+          hold && ack.ackedSeq >= hold.seq ? hold.release : undefined,
+        )
       })
       .catch((err: unknown) => {
         const wrappedErr = err instanceof Error ? err : new Error(String(err))
@@ -203,27 +254,44 @@ export function wireTransportHandlers(engine: ReplicationEngine): void {
       if (!knownPeers.has(fromPeerId)) {
         throw new ReplicationError(`Rejected forward from unknown peer: ${fromPeerId}`)
       }
+      if (!engine.running || engine.database.closed) throw new ReplicationError('The replication group has closed')
+      engine.backgroundWrites++
       try {
-        const result = await engine.localExecutor.executeForwardedLocally(request.statements, request.writeConcern)
+        const execute = () => engine.localExecutor.executeForwardedLocally(request.statements, request.writeConcern)
+        const result = await (engine.host ? engine.host.writes.run(execute) : execute())
         return engine.decorate(result)
       } catch (err: unknown) {
         const wrappedErr = err instanceof Error ? err : new Error(String(err))
         engine.emitError({ error: wrappedErr, operation: 'forward-execution', peerId: fromPeerId, recoverable: true })
         throw wrappedErr
+      } finally {
+        engine.backgroundWrites--
       }
     })
   }
 
   engine.config.transport.onPeerConnected(peer => {
-    streams.set(peer.id, {})
+    engine.inSync.restartProof?.reports.delete(peer.id)
+    const stream = {}
+    streams.set(peer.id, stream)
     engine.peerTracker.addPeer(peer.id)
+    if (engine.host) engine.senderLoop.connected(peer.id)
     engine.log
       .getPeerAckedSeq(peer.id)
       .then(async ackedSeq => {
-        if (!engine.running) return
+        if (!engine.running || stream !== streams.get(peer.id)) return
         if (!engine.isCoordinatorMode()) engine.peerTracker.onAckReceived(peer.id, ackedSeq)
-        await engine.log.setLastAppliedSeq(peer.id, ackedSeq)
+        if (!engine.isCoordinatorMode() || (!replicatesFrom(engine, peer) && ackedSeq === 0n))
+          await engine.log.setLastAppliedSeq(peer.id, ackedSeq)
+        if (stream !== streams.get(peer.id)) return
         await reportAppliedPosition(engine, peer, ackedSeq)
+        if (
+          engine.host &&
+          engine.running &&
+          streams.get(peer.id) === stream &&
+          engine.coordinatorState?.currentPrimary?.nodeId === peer.id
+        )
+          ensureAnchoredToCurrentTerm(engine)
       })
       .catch((err: unknown) => {
         const wrappedErr = err instanceof Error ? err : new Error(String(err))
@@ -238,8 +306,9 @@ export function wireTransportHandlers(engine: ReplicationEngine): void {
   })
 
   engine.config.transport.onPeerDisconnected(peerId => {
+    if (engine.host && engine.coordinatorState?.currentPrimary?.nodeId === peerId) engine.history.resumeRequest.clear()
+    engine.inSync.restartProof?.reports.delete(peerId)
     streams.delete(peerId)
-    batchQueues.delete(peerId)
     void abortTransactionStream(engine, peerId)
     forgetPeerRefusal(engine, peerId)
     engine.peerTracker.removePeer(peerId)
@@ -247,6 +316,7 @@ export function wireTransportHandlers(engine: ReplicationEngine): void {
     engine.syncServer.abortSessionsForPeer(peerId)
 
     if (engine.syncState.phase === 'syncing' && engine.syncState.sourcePeerId === peerId) {
+      engine.syncJoiner.sourceDisconnected()
       engine.syncState.phase = 'pending'
       engine.syncState.sourcePeerId = null
       setForeignKeysEnabled(engine.writerConn, true).catch((err: unknown) => {

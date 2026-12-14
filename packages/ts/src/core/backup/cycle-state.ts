@@ -1,4 +1,4 @@
-import { mkdir, readFile, rename, rm, writeFile } from 'node:fs/promises'
+import { mkdir, open, readFile, rename, rm, writeFile } from 'node:fs/promises'
 import { dirname, join } from 'node:path'
 import type { BackupChainPosition } from './chain.js'
 import { isBackupChainPosition } from './chain-records.js'
@@ -148,8 +148,16 @@ export async function writeCycleState(stagingDir: string, state: BackupCycleStat
   const path = cycleStatePath(stagingDir)
   await mkdir(dirname(path), { recursive: true })
   const staged = `${path}.writing`
-  await writeFile(staged, JSON.stringify(state), 'utf8')
+  await writeFile(staged, JSON.stringify(state), { encoding: 'utf8', flush: true })
   await rename(staged, path)
+  if (process.platform !== 'win32') {
+    const directory = await open(stagingDir, 'r')
+    try {
+      await directory.sync()
+    } finally {
+      await directory.close()
+    }
+  }
 }
 
 /**

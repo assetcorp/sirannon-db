@@ -187,7 +187,16 @@ Creation rules:
 
 A writer lock serialises write work on the writer connection, so grouped writes, transactions, migrations, and extension loads never overlap. A backup takes that lock to start its copy and releases it once the copy's first step completes, so writes made after that step run in the gaps between the steps that follow.
 
-Once `connectionIdleTimeout` passes with no read, the pool must wait for the reads under way to settle and then close every reader that a read opened, while the pool of a read-only database leaves its first reader open. Once the timeout passes with no read and no write, the pool closes the writer as well, but it must leave the writer open while the database has `backups` or a writer worker on a dedicated thread, an in-memory or URI path, an active replication engine, or a backup copy, a key change, or a compaction under way. The writer lock must open a closed writer once before the next hold, however many callers ask for the writer at the same time. Subscriptions and device connections remain open while the pool holds no connection, since the pool opens a connection again on the next read, write, or change to the file. A setting that a `PRAGMA` statement changes on a connection lasts until the pool closes that connection.
+- After `connectionIdleTimeout` without a read, the pool must close its readers once all reads finish, except for the first reader of a read-only database.
+- After the same interval without a read or a write, a pool that supports multiple connections must close the writer unless one of the following rules requires it to stay open.
+- The pool must keep the writer open for an in-memory database, a URI path, a dedicated writer worker, or a private replication engine.
+- The pool must keep the writer open during a backup copy, key change, or compaction.
+- With continuous backups, the pool must keep the writer open unless it shares writer workers and confirms under the writer lock that the cycle has finished its checkpoint, the log is empty, and no capture awaits delivery.
+- The pool must request an early capture on idle only if the operator enables scheduled captures.
+- The writer lock must reopen the writer once before the next operation, regardless of how many callers request it.
+- The database must keep subscriptions and device connections open while the pool holds no connections.
+- The pool must reopen a connection on the next read, write, or file change.
+- A connection must retain each connection-specific `PRAGMA` setting until it closes or the caller changes it.
 
 ---
 

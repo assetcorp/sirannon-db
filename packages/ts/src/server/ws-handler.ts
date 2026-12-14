@@ -10,7 +10,7 @@ import { handleAckMessage } from './ws-ack.js'
 import { CdcContextRegistry, toChangeRetentionOptions } from './ws-cdc.js'
 import type { WSConnection } from './ws-connection.js'
 import { WS_CLOSE_GOING_AWAY, WS_CLOSE_MESSAGE_TOO_BIG, WS_CLOSE_OVERLOADED } from './ws-connection.js'
-import type { ConnectionState } from './ws-connection-state.js'
+import { type ConnectionState, stopSubscriptions } from './ws-connection-state.js'
 import { DatabaseSockets } from './ws-database-sockets.js'
 import { DEFAULT_MAX_UNACKNOWLEDGED_CHANGES } from './ws-device-stream.js'
 import { WSFrameWriter } from './ws-frame-writer.js'
@@ -36,15 +36,8 @@ import { handleUnsubscribeMessage } from './ws-unsubscribe.js'
 export type { WSConnection, WSSendOutcome } from './ws-connection.js'
 
 const DEFAULT_MAX_PAYLOAD_LENGTH = 1_048_576
-
 const DEFAULT_MAX_BACKPRESSURE_BYTES = 16 * 1_048_576
-
 const TOO_MANY_OPENING_MESSAGES_REASON = 'Too many messages arrived before the database opened'
-
-function stopSubscriptions(state: ConnectionState): void {
-  for (const sub of state.subscriptions.values()) sub.unsubscribe()
-  state.subscriptions.clear()
-}
 
 /**
  * Serves the WebSocket protocol for one server: queries, writes, change subscriptions, and live queries.
@@ -53,6 +46,7 @@ function stopSubscriptions(state: ConnectionState): void {
  */
 export class WSHandler<Identity = unknown> {
   private readonly sirannon: Sirannon
+  private readonly pool: WSHandlerOptions['databasePool']
   private readonly maxPayloadLength: number
   private readonly resolveExecutionTarget: WSHandlerOptions['resolveExecutionTarget']
   private readonly connections = new Map<WSConnection, ConnectionState>()
@@ -70,6 +64,7 @@ export class WSHandler<Identity = unknown> {
 
   constructor(sirannon: Sirannon, options?: WSHandlerOptions<Identity>) {
     this.sirannon = sirannon
+    this.pool = options?.databasePool
     this.acceptSql = options?.acceptSql === true
     this.acceptDeviceSync = options?.acceptDeviceSync === true
     this.operations = createOperationSource<Identity>(options?.operations, options?.sharedOperations)
@@ -99,8 +94,11 @@ export class WSHandler<Identity = unknown> {
 
   private async openConnection(conn: WSConnection, databaseId: string, identity?: unknown): Promise<void> {
     let database: Database | undefined
+    let lease: { release(): void } | undefined
     let executionTarget: ServerExecutionTarget | null | undefined
     try {
+      if (this.pool) lease = await this.pool.acquire(databaseId)
+      if (!this.opening.opening(conn)) return
       database = await this.sirannon.resolve(databaseId)
       if (!this.opening.opening(conn)) return
       if (database && !database.closed) {
@@ -113,6 +111,8 @@ export class WSHandler<Identity = unknown> {
         conn.close(1011, database ? 'Execution target resolution failed' : 'Database open failed')
         return
       }
+    } finally {
+      if (!this.opening.opening(conn) || !database || database.closed || !executionTarget) lease?.release()
     }
     if (!this.opening.opening(conn)) return
     if (database?.closed) {
@@ -132,7 +132,7 @@ export class WSHandler<Identity = unknown> {
       identity,
       subscriptions: new Map(),
       deviceStreams: new Map(),
-      requests: new InFlightRequests(),
+      requests: new InFlightRequests(lease),
       overloaded: false,
     })
   }
@@ -277,7 +277,7 @@ export class WSHandler<Identity = unknown> {
     stopSubscriptions(state)
     this.cdc.maybeCleanup(state.database)
     this.connections.delete(conn)
-    state.requests.release()
+    state.requests.close()
   }
 
   get connectionCount(): number {

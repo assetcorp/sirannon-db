@@ -33,6 +33,12 @@ export async function reportPositionForAdmission(engine: ReplicationEngine): Pro
   const historyTerm = isAnchoredToCurrentTerm(engine) ? undefined : engine.history.anchoredTerm
   if (historyTerm === null || (historyTerm !== undefined && primary.historyTermReports !== true)) return
   const appliedSeq = await engine.log.getLastAppliedSeq(primaryId)
+  if (
+    !engine.running ||
+    engine.coordinatorState !== state ||
+    (engine.host && engine.config.transport.peers().get(primaryId) !== primary)
+  )
+    return
   const report = positionReport(engine, appliedSeq)
   await engine.config.transport.sendAck(primaryId, historyTerm === undefined ? report : { ...report, historyTerm })
 }

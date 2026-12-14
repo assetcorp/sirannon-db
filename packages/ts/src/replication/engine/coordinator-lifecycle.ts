@@ -1,6 +1,7 @@
 import { ROW_EXPIRY_FEATURE_LEVEL, SHARED_NODE_FEATURE_LEVEL } from '../coordinator/group-rules.js'
 import type { CoordinatorWatchDisposer, ReplicationGroupState } from '../coordinator/types.js'
 import { CoordinatorError } from '../errors.js'
+import { IdleGroup } from '../node/idle-group.js'
 import type { CoordinatorModeConfig } from '../types.js'
 import { reportPositionForAdmission } from './admission-report.js'
 import {
@@ -98,7 +99,8 @@ export async function startCoordinatorMode(engine: ReplicationEngine): Promise<v
     throw new CoordinatorError(`A shared node requires a group at feature level ${SHARED_NODE_FEATURE_LEVEL} or higher`)
   engine.coordinatorState = opened.state
   engine.coordinatorAuthority = hasCurrentPrimaryAuthorityFor(engine, opened.state)
-  const state = opened.created ? opened.state : await applyCoordinatorRestartRules(engine, opened.state)
+  const restart = !opened.created && !(await IdleGroup.continueSession(engine, opened.state))
+  const state = restart ? await applyCoordinatorRestartRules(engine, opened.state) : opened.state
   if (!engine.host) {
     const session = await registerPrivateSession(engine, config, state, sessionTtlMs(config))
     engine.nodeSessionLeaseId = session.lease.id
@@ -106,7 +108,7 @@ export async function startCoordinatorMode(engine: ReplicationEngine): Promise<v
     observeSession(engine, session.lease.id)
     noteCoordinatorContact(engine)
   }
-  if (!opened.created) await beginRestartProof(engine, state)
+  if (restart) await beginRestartProof(engine, state)
   engine.memberAddresses.noteGroupState(engine.coordinatorState ?? state)
   if (opened.created) {
     await ensurePrimaryTermStart(engine)
@@ -139,28 +141,50 @@ function sessionTtlMs(config: CoordinatorModeConfig): number {
 }
 
 function startInSyncReconcileLoop(engine: ReplicationEngine): void {
-  const timer = setInterval(() => {
-    void applyRegistryMigrations(engine).catch(error => reportEngineError(engine, error, 'registry-migrations', true))
+  let reporting = false
+  const reconcile = () => {
+    if (engine.host) {
+      engine.senderLoop.checkProgress()
+      checkLag(engine)
+    }
+    if (engine.database.registryMigrations)
+      void applyRegistryMigrations(engine).catch(error => reportEngineError(engine, error, 'registry-migrations', true))
     keepTermHistoryCurrent(engine)
-    checkRestartProof(engine).catch((err: unknown) => reportEngineError(engine, err, 'restart-proof-check', true))
-    reconcileInSyncSet(engine).catch((err: unknown) =>
-      reportEngineError(engine, err, 'coordinator-in-sync-reconcile', true),
-    )
-    reportPositionForAdmission(engine).catch((err: unknown) =>
-      reportEngineError(engine, err, 'coordinator-admission-report', true),
-    )
+    if (engine.inSync.restartProof)
+      checkRestartProof(engine).catch((err: unknown) => reportEngineError(engine, err, 'restart-proof-check', true))
+    const state = engine.coordinatorState
+    if (state?.currentPrimary?.nodeId === engine.nodeId)
+      reconcileInSyncSet(engine).catch((err: unknown) =>
+        reportEngineError(engine, err, 'coordinator-in-sync-reconcile', true),
+      )
+    else if (state && !state.inSyncNodeIds.includes(engine.nodeId) && !reporting) {
+      reporting = true
+      reportPositionForAdmission(engine)
+        .catch((err: unknown) => reportEngineError(engine, err, 'coordinator-admission-report', true))
+        .finally(() => {
+          reporting = false
+        })
+    }
     keepRejoinCurrent(engine)
     keepMemberSessionsCurrent(engine)
-  }, IN_SYNC_RECONCILE_INTERVAL_MS)
+  }
+  if (engine.host) {
+    engine.inSync.unschedule = engine.host.schedule.add(reconcile)
+    return
+  }
+  const timer = setInterval(reconcile, IN_SYNC_RECONCILE_INTERVAL_MS)
   unrefTimer(timer)
   engine.inSync.reconcileTimer = timer
-  const lagTimer = setInterval(() => {
-    removeLaggingReplicas(engine).catch((err: unknown) =>
-      reportEngineError(engine, err, 'coordinator-lagging-replica-removal', true),
-    )
-  }, REPLICA_LAG_CHECK_INTERVAL_MS)
+  const lagTimer = setInterval(() => checkLag(engine), REPLICA_LAG_CHECK_INTERVAL_MS)
   unrefTimer(lagTimer)
   engine.inSync.lagTimer = lagTimer
+}
+
+function checkLag(engine: ReplicationEngine): void {
+  if (!engine.coordinatorAuthority) return
+  removeLaggingReplicas(engine).catch((err: unknown) =>
+    reportEngineError(engine, err, 'coordinator-lagging-replica-removal', true),
+  )
 }
 
 function keepMemberSessionsCurrent(engine: ReplicationEngine): void {
@@ -323,6 +347,8 @@ async function restoreCoordinatorSession(engine: ReplicationEngine, ttlMs: numbe
 }
 
 export function stopCoordinatorTimers(engine: ReplicationEngine): void {
+  engine.inSync.unschedule?.()
+  engine.inSync.unschedule = undefined
   if (engine.coordinatorLeaseTimer) {
     clearInterval(engine.coordinatorLeaseTimer)
     engine.coordinatorLeaseTimer = null

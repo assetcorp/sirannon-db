@@ -202,6 +202,9 @@ export interface CoordinatorPrimary {
 export type CoordinatorWatchDisposer = () => void | Promise<void>;
 
 // @public
+export function executeOnce(engine: ReplicationEngine, request: RetryableWrite, options?: QueryOptions): Promise<ExecuteResult>;
+
+// @public
 export class FailoverError extends ReplicationError {
     constructor(message: string, code?: string, details?: Record<string, unknown>);
 }
@@ -350,6 +353,13 @@ export class PeerTracker {
 }
 
 // @public
+export interface PooledGroup {
+    options?: DatabaseOptions;
+    path: string;
+    replication: Omit<ReplicationGroupConfig, 'groupId'>;
+}
+
+// @public
 export class PrimaryReplicaTopology implements Topology {
     constructor(role: 'primary' | 'replica');
     canWrite(): boolean;
@@ -482,6 +492,8 @@ export class ReplicationEngine extends ReplicationProgress {
     constructor(database: Database, writerConn: SQLiteConnection, config: ReplicationConfig, host?: NodeSession);
     // @internal (undocumented)
     readonly ackTimeoutMs: number;
+    // @internal (undocumented)
+    backgroundWrites: number;
     // @internal (undocumented)
     readonly batchIntervalMs: number;
     // @internal (undocumented)
@@ -734,7 +746,14 @@ export class ReplicationLog {
 // @public
 export class ReplicationNode {
     constructor(options: ReplicationNodeOptions);
+    // @internal
+    acceptGroups(activate: (id: string) => void): {
+        session: NodeSession;
+        disconnect: () => void;
+    };
     attach(db: Database, config: ReplicationGroupConfig): Promise<ReplicationEngine>;
+    // @internal
+    connectGroup(id: string): void;
     database(id: string): ReplicationEngine | undefined;
     detach(groupId: string): Promise<void>;
     getClusterStatus(id: string): ClusterStatusInfo | null;
@@ -759,9 +778,36 @@ export interface ReplicationNodeOptions extends Pick<CoordinatorModeConfig, 'clu
     maxChangeBytes?: number;
     maxConcurrentBackups?: number;
     maxConcurrentSyncs?: number;
+    maxPendingWrites?: number;
     nodeId: string;
     onError?: (error: Error) => void;
     transport: GrpcReplicationOptions;
+}
+
+// @public
+export class ReplicationPool {
+    constructor(options: ReplicationPoolOptions);
+    acquire(groupId: string): Promise<{
+        engine: ReplicationEngine;
+        database: Database;
+        release(): void;
+    }>;
+    groupState(groupId: string): ReplicationGroupState | undefined;
+    get registry(): Sirannon;
+    get size(): number;
+    start(): Promise<void>;
+    stop(): Promise<void>;
+    withDatabase<T>(groupId: string, work: (engine: ReplicationEngine, database: Database) => Promise<T>): Promise<T>;
+}
+
+// @public
+export interface ReplicationPoolOptions {
+    idleTimeoutMs: number;
+    maxOpen: number;
+    maxRecovering?: number;
+    node: ReplicationNode;
+    registry: Sirannon;
+    resolve: (groupId: string) => PooledGroup | undefined | Promise<PooledGroup | undefined>;
 }
 
 // @public
@@ -800,6 +846,14 @@ export interface ReplicationTransport {
     sendSyncBatch(peerId: string, batch: SyncBatch): Promise<void>;
     sendSyncComplete(peerId: string, complete: SyncComplete): Promise<void>;
     setPeerEndpoints?(endpoints: ReadonlyMap<string, string>): void;
+}
+
+// @public
+export interface RetryableWrite {
+    params?: Params;
+    requestId: string;
+    scope: string;
+    sql: string;
 }
 
 // @public
@@ -998,6 +1052,9 @@ export interface UpdateNodeMaintenanceInput {
 
 // @public
 export function validateNodeId(id: string): void;
+
+// @public
+export const WRITE_RECEIPTS_SCHEMA = "CREATE TABLE write_receipts (\n  request_key TEXT PRIMARY KEY NOT NULL,\n  fingerprint TEXT NOT NULL,\n  affected INTEGER NOT NULL,\n  row_id TEXT NOT NULL,\n  confirmation INTEGER NOT NULL,\n  created_ms INTEGER NOT NULL\n)";
 
 // @public
 export class WriteConcernError extends ReplicationError {

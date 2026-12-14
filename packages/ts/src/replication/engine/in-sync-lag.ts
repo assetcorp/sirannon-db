@@ -1,9 +1,10 @@
 import { majorityOf } from '../coordinator/group-rules.js'
 import type { ReplicationGroupState } from '../coordinator/types.js'
-import { DEFAULT_MAX_REPLICA_LAG_MS } from './constants.js'
+import { DEFAULT_MAX_REPLICA_LAG_MS, REPLICA_LAG_CHECK_INTERVAL_MS } from './constants.js'
 import { hasCurrentPrimaryAuthorityFor } from './coordinator-authority.js'
 import type { ReplicationEngine } from './engine.js'
 import { updateInSyncSetFromCurrent } from './in-sync-updates.js'
+import { reportEngineError } from './report-error.js'
 
 const ASSIGNED_SAMPLE_SPACING_MS = 10
 const LAG_REMOVAL_PURPOSE = 'the removal of lagging replicas from the in-sync set'
@@ -37,9 +38,29 @@ function sampleAssignedSeq(engine: ReplicationEngine, seq: bigint, nowMs: number
  * @internal
  */
 export function noteAssignedSeq(engine: ReplicationEngine, seq: bigint): void {
+  seq = engine.history.replicatedPosition(seq)
   if (seq > engine.lastLocalSeq) {
     engine.lastLocalSeq = seq
     engine.senderLoop.wake()
+    if (engine.host && engine.running && !engine.inSync.lagTimer) {
+      const timer = setInterval(() => {
+        const behind =
+          engine.coordinatorAuthority &&
+          engine.coordinatorState?.inSyncNodeIds.some(
+            id => id !== engine.nodeId && (engine.peerTracker.connectionAckedSeq(id) ?? -1n) < engine.lastLocalSeq,
+          )
+        if (!behind) {
+          clearInterval(timer)
+          engine.inSync.lagTimer = null
+          return
+        }
+        removeLaggingReplicas(engine).catch((err: unknown) =>
+          reportEngineError(engine, err, 'coordinator-lagging-replica-removal', true),
+        )
+      }, REPLICA_LAG_CHECK_INTERVAL_MS)
+      timer.unref()
+      engine.inSync.lagTimer = timer
+    }
   }
   sampleAssignedSeq(engine, seq, Date.now())
 }

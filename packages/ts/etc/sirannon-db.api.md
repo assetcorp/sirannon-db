@@ -670,6 +670,8 @@ export class DatabaseBackups extends DatabaseLifecycle {
     backupLocation(): BackupChainLocation;
     backupPiecesSafeToDelete(options?: BackupSafeToDeleteOptions): Promise<BackupChainRecord[]>;
     backupRestorePlan(moment: number): Promise<BackupRestorePlan>;
+    // @internal
+    backupSettled(): Promise<boolean>;
     backupStatus(): BackupCycleStatus;
     backupTo(options: BackupToDestinationOptions): Promise<BackupRunReport>;
     captureBackupChanges(): Promise<BackupRunReport | undefined>;
@@ -1460,6 +1462,12 @@ export interface ServerOptions<Identity = unknown> {
     authorizeClusterStatus?: ClusterStatusAuthorizer;
     cdcRetentionMs?: number;
     cors?: boolean | CorsOptions;
+    databasePool?: {
+        readonly registry: Sirannon;
+        acquire(databaseId: string): Promise<{
+            release(): void;
+        }>;
+    };
     deviceCursorRetentionMs?: number;
     encryptionKeys?: (databaseId: string, keyRef: string) => EncryptionKey | Promise<EncryptionKey>;
     getClusterStatus?: (databaseId: string) => ClusterStatusInfo | null;
@@ -1686,6 +1694,8 @@ export interface WSHandlerOptions<Identity = unknown> {
     // (undocumented)
     acceptSql?: boolean;
     cdcRetentionMs?: number;
+    // (undocumented)
+    databasePool?: ServerOptions['databasePool'];
     // (undocumented)
     deviceCursorRetentionMs?: number;
     maxBackpressureBytes?: number;

@@ -281,6 +281,9 @@ At most one active `Replicate` stream per peer. When a new stream opens for a pe
 - A node must accept a group's batches and acknowledgements from a peer only after it accepts that peer's `GroupOpen` for the group, and only while the peer's live session holds the lease at the start of `open_id`.
 - A node must refuse a `GroupOpen` with a `GroupClose` that carries its `open_id` and `TOPOLOGY_ERROR` when the node hosts no such group, the peer is not a member, `open_id` starts with a lease other than the peer's live session lease, or `role` is neither `primary` nor `replica`, and with `ENCRYPTION_REQUIRED` when the node's database is encrypted and `encrypted` is false.
 - A receiver must send a `GroupClose` for a peer's group when the peer sends a batch of that group while `maxPendingBatches` of its batches are pending, or a batch over the group's size limits (see [Message Size](#message-size)).
+- After a receive window overflow, the receiver must send a fresh `GroupOpen` once the pending batches settle if both nodes remain connected members of the group.
+- A node must discard queued messages for the opening that a matching `GroupClose` ends.
+- A node must count acknowledgements only towards the opening on which it received them.
 - A node must also send a `GroupClose` through `refusePeer` and when it stops hosting the group.
 - A `GroupClose` ends one group between two nodes and leaves the other groups on the stream open.
 - Each first sync uses a separate `Sync` stream, whose `Hello` carries the group's `group_id`, `role`, `primary_term`, `protocol_version`, `encrypted`, `multiplexing`, and `history_term_reports`.

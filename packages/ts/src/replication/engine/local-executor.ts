@@ -18,6 +18,7 @@ import { PrimarySchemaWrite, PrimaryTriggerGuards } from './primary-schema.js'
 import { ReplicationTransaction, type ReplicationTransactionHooks } from './replication-transaction.js'
 import { replicatedSchemaChangeOf } from './schema-statement.js'
 import { allowsForwardedStatement } from './statement-operation.js'
+import { ensurePrimaryTermStart } from './term-history.js'
 import { activeTransaction, joinTransaction, withTransaction } from './transaction-context.js'
 import { refreshTriggersAfterDdl } from './trigger-refresh.js'
 import { waitForWriteConcern } from './write-concern.js'
@@ -152,6 +153,8 @@ export class LocalExecutor {
   ): Promise<{ results: ExecuteResult[]; newSeq: bigint; write: PrimarySchemaWrite }> {
     const engine = this.engine
     const limit = executionTimeoutOf(options, true)
+    if (engine.host && engine.history.termStartTerm !== engine.coordinatorState?.primaryTerm)
+      await ensurePrimaryTermStart(engine)
     const txId = randomUUID()
     const concern = resolveWriteConcern(engine, options?.writeConcern)
     const write = new PrimarySchemaWrite(engine, this.triggerGuards, txId, !!concern && concern.level !== 'local')
@@ -217,6 +220,8 @@ export class LocalExecutor {
 
   async executeTransactionLocally<T>(fn: (tx: Transaction) => Promise<T>, options?: QueryOptions): Promise<T> {
     const engine = this.engine
+    if (engine.host && engine.history.termStartTerm !== engine.coordinatorState?.primaryTerm)
+      await ensurePrimaryTermStart(engine)
     const txId = randomUUID()
     const concern = resolveWriteConcern(engine, options?.writeConcern)
     const write = new PrimarySchemaWrite(engine, this.triggerGuards, txId, !!concern && concern.level !== 'local')

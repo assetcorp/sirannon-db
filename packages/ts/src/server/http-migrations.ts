@@ -57,6 +57,8 @@ export function handleMigrationList(sirannon: Sirannon): DbRouteHandler {
 
     let database: Awaited<ReturnType<Sirannon['resolve']>>
     try {
+      if (abort.acquire) await abort.acquire(dbId)
+      if (abort.aborted) return
       database = await sirannon.resolve(dbId)
     } catch (err) {
       sendCaughtError(res, abort, err)

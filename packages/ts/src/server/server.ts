@@ -108,6 +108,7 @@ export class SirannonServer<Identity = unknown> {
   private readonly cors: ResolvedCors | null
   private readonly authenticateHook: AuthenticateHook<Identity> | undefined
   private readonly acceptSql: boolean
+  private readonly databasePool: ServerOptions['databasePool']
   private readonly acceptBackupRestore: boolean
   private readonly encryptionChange: EncryptionChangeSettings
   private readonly acceptDeviceSync: boolean
@@ -132,6 +133,9 @@ export class SirannonServer<Identity = unknown> {
     this.cors = resolveCors(options?.cors)
     this.authenticateHook = options?.authenticate
     this.acceptSql = options?.acceptSql === true
+    this.databasePool = options?.databasePool
+    if (this.databasePool && this.databasePool.registry !== sirannon)
+      throw new TypeError('The database pool must use the server registry')
     this.acceptBackupRestore = options?.acceptBackupRestore === true
     assertBackupRestoreAuthenticated(this.acceptBackupRestore, this.authenticateHook !== undefined)
     this.encryptionChange = resolveEncryptionChangeSettings(options)
@@ -148,6 +152,7 @@ export class SirannonServer<Identity = unknown> {
     this.maxBodyBytes = resolveMaxBodyBytes(options?.maxBodyBytes)
     this.maxWsBackpressureBytes = resolveWsBackpressure(options?.maxWebSocketBackpressureBytes, this.maxBodyBytes)
     this.wsHandler = new WSHandler<Identity>(sirannon, {
+      databasePool: this.databasePool,
       resolveExecutionTarget: this.resolveExecutionTarget,
       maxPayloadLength: this.maxBodyBytes,
       maxBackpressureBytes: this.maxWsBackpressureBytes,
@@ -356,6 +361,7 @@ export class SirannonServer<Identity = unknown> {
 
   private routeDeps(): OperationRouteDeps<Identity> {
     return {
+      databasePool: this.databasePool,
       cors: this.cors,
       maxBodyBytes: this.maxBodyBytes,
       authenticateHook: this.authenticateHook,

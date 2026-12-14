@@ -17,6 +17,7 @@ import type { CoordinatorWatchDisposer, ReplicationGroupState } from './types.js
 
 const RECORDS_PER_PAGE = 512
 export const GROUPS_PER_AUTHORITY_READ = 126
+type Promotion = (tx: ReturnType<Namespace['if']>) => ReturnType<Namespace['put']>
 
 export class EtcdClusterStore {
   private readonly ns: Namespace
@@ -132,30 +133,50 @@ export class EtcdClusterStore {
 
   async promote(
     records: ClusterRecords,
-    group: ReplicationGroupState,
-    target: string,
+    groups: { group: ReplicationGroupState; target: string }[],
     controllerLease: string,
     controllerNode: string,
     controllerSession: string,
-  ): Promise<boolean> {
+  ): Promise<void> {
+    const changes: Promotion[] = []
+    for (const { group, target } of groups) {
+      const change = this.preparePromotion(records, group, target)
+      if (change) changes.push(change)
+    }
+    const commit = async (batch: Promotion[]): Promise<void> => {
+      if (!batch.length) return
+      const tx = this.ns
+        .if('controller', 'Lease', '==', controllerLease)
+        .and('nodes/' + encodeURIComponent(controllerNode), 'Lease', '==', controllerSession)
+      try {
+        const result = await tx.then(...batch.map(change => change(tx))).commit()
+        if (result.succeeded || batch.length === 1) return
+      } catch (error) {
+        if (
+          batch.length === 1 ||
+          !(error instanceof Error) ||
+          !/too many operations|request is too large/i.test(error.message)
+        )
+          throw error
+      }
+      const middle = Math.floor(batch.length / 2)
+      await Promise.all([commit(batch.slice(0, middle)), commit(batch.slice(middle))])
+    }
+    await commit(changes)
+  }
+
+  private preparePromotion(
+    records: ClusterRecords,
+    group: ReplicationGroupState,
+    target: string,
+  ): Promotion | undefined {
     const key = 'groups/' + encodeURIComponent(group.groupId)
     const session = records.sessions.get(target)
     if (group.retiredToClusterId !== undefined || !session || group.inSyncSessionLeases?.[target] !== session.lease.id)
-      return false
-    const tx = this.ns
-      .if('controller', 'Lease', '==', controllerLease)
-      .and('nodes/' + encodeURIComponent(controllerNode), 'Lease', '==', controllerSession)
-      .and(key, 'Mod', '==', group.version.toString())
-      .and('nodes/' + encodeURIComponent(target), 'Lease', '==', session.lease.id)
-      .and('maintenance/' + encodeURIComponent(target), 'Version', '==', 0)
+      return
     const previous = group.currentPrimary?.nodeId
-    if (previous) {
-      const id = encodeURIComponent(previous)
-      const lease = records.sessions.get(previous)?.lease.id
-      if (lease) tx.and('nodes/' + id, 'Lease', '==', lease)
-      else tx.and('nodes/' + id, 'Version', '==', 0)
-      tx.and('maintenance/' + id, 'Version', records.drains.has(previous) ? '>' : '==', 0)
-    }
+    const lease = previous && records.sessions.get(previous)?.lease.id
+    const drained = previous && records.drains.has(previous)
     const next = {
       ...group,
       currentPrimary: { nodeId: target, endpoint: session.endpoint },
@@ -166,11 +187,22 @@ export class EtcdClusterStore {
     }
     removeDisplacedPrimaryFromInSyncSet(next, previous, target)
     const recorded = recordInSyncMajority(next)
-    if (recorded.inSyncMajorityTerm > group.inSyncMajorityTerm) {
-      for (const id of next.inSyncNodeIds)
-        tx.and('nodes/' + encodeURIComponent(id), 'Lease', '==', next.inSyncSessionLeases?.[id] ?? '')
+    return tx => {
+      tx.and(key, 'Mod', '==', group.version.toString())
+        .and('nodes/' + encodeURIComponent(target), 'Lease', '==', session.lease.id)
+        .and('maintenance/' + encodeURIComponent(target), 'Version', '==', 0)
+      if (previous) {
+        const id = encodeURIComponent(previous)
+        if (lease) tx.and('nodes/' + id, 'Lease', '==', lease)
+        else tx.and('nodes/' + id, 'Version', '==', 0)
+        tx.and('maintenance/' + id, 'Version', drained ? '>' : '==', 0)
+      }
+      if (recorded.inSyncMajorityTerm > group.inSyncMajorityTerm) {
+        for (const id of next.inSyncNodeIds)
+          tx.and('nodes/' + encodeURIComponent(id), 'Lease', '==', next.inSyncSessionLeases?.[id] ?? '')
+      }
+      return this.ns.put(key).value(serializeGroupState(recorded))
     }
-    return (await tx.then(this.ns.put(key).value(serializeGroupState(recorded))).commit()).succeeded
   }
 
   async moveGroup(groupId: string, destination: string): Promise<boolean> {

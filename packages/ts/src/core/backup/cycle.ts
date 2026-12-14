@@ -1,6 +1,6 @@
-import { mkdir, rm } from 'node:fs/promises'
+import { mkdir, rm, stat } from 'node:fs/promises'
 import { SirannonError } from '../errors.js'
-import { type BackupChain, DEFAULT_CHAIN_NAME, readBackupChains } from './chain.js'
+import { type BackupChain, DEFAULT_CHAIN_NAME, hasLaterChain, readBackupChains } from './chain.js'
 import { captureAndCheckpointTurn, stagedCapturePath } from './cycle-capture.js'
 import { decideBackupTurn, previousRunStillActive, startsAFreshChain, unclaimableChainList } from './cycle-guard.js'
 import {
@@ -101,19 +101,36 @@ export class BackupCycle {
     if (!this.stopped) this.timer.arm(this.intervalMs, () => void this.tick(), this.request.intervalPhase?.())
   }
 
+  /** Returns whether the file holds no log frames.
+   * @internal
+   */
+  async logEmpty(): Promise<boolean> {
+    if (this.state?.cursor?.checkpointed === false || this.state?.pending) return false
+    return stat(this.logPath).then(
+      info => info.size === 0,
+      (error: NodeJS.ErrnoException) => error.code === 'ENOENT',
+    )
+  }
+
+  /** Returns whether the writer can close without discarding changes.
+   * @internal
+   */
+  async canReleaseWriter(): Promise<boolean> {
+    return (await this.logEmpty()) && this.started && !this.stopped && !this.busy && !this.state?.pending
+  }
+
+  /** Captures pending changes before a scheduled backup if the writer is idle.
+   * @internal
+   */
+  async captureOnIdle(): Promise<void> {
+    if (!this.started || this.stopped || this.busy || this.queued || this.intervalMs <= 0) return
+    const { lastError, lastRun } = this.status()
+    if (!lastError || (lastRun?.finishedAt ?? 0) > lastError.at) await this.runOnce()
+  }
+
   /**
-   * Takes one turn now. In a turn, Sirannon sends any staged capture, reads the
-   * frames written since the previous turn, and then checkpoints the log.
-   *
-   * At most one turn waits in the queue. A call during a turn in progress
-   * queues one turn after it, and every later call returns that queued turn,
-   * which reads the log when it begins and so captures the writes of every one
-   * of those callers. Without that limit, repeated calls during a long full
-   * copy would build a queue of turns with nothing left to capture.
-   *
-   * On a node whose replication group takes its backups from another node, a
-   * turn writes nothing and reports a skip.
-   *
+   * Sends any staged capture, captures new frames, and checkpoints the log.
+   * Calls during a turn share one queued turn. Other nodes in the group report a skip.
    * @returns The report of what the turn writes, or undefined where it writes nothing.
    */
   runOnce(): Promise<BackupRunReport | undefined> {
@@ -138,10 +155,12 @@ export class BackupCycle {
     this.stopped = true
     this.timer.disarm()
     await this.runTurn(async () => {
-      const state = this.state
-      if (!state) return
+      if (!this.state) return
       try {
+        if (!(await this.takesTheTurn())) return
         await this.turn()
+        const state = this.state
+        if (!state) return
         state.closedCleanly = state.pending === null
         await writeCycleState(this.stagingDir, state)
       } catch (err) {
@@ -181,15 +200,6 @@ export class BackupCycle {
     return verifyBackupRecord(this.request.destination, await this.chains(), name)
   }
 
-  /**
-   * Runs one turn and reports to the operator any error that stops it. Some
-   * deeper steps report a failure themselves before they throw it, so this
-   * reports an error only where no step has reported it already, and the
-   * operator receives each failure once. When the turn captures nothing and the
-   * log has grown past the limit, Sirannon then empties the log, and the
-   * resulting report of the writes that no backup holds replaces any failure
-   * that the turn recorded.
-   */
   private runTurn<T>(op: () => Promise<T>): Promise<T> {
     return this.turns.run<T>(async () => {
       this.busy = true
@@ -295,14 +305,6 @@ export class BackupCycle {
     this.state = null
   }
 
-  /**
-   * Runs one turn. When the turn fails with `BACKUP_LOG_REWOUND` or
-   * `BACKUP_CHAIN_BROKEN`, no later piece can extend the chain, so this starts a
-   * new chain. The caller still receives the error, because no backup holds the
-   * lost writes. Where the new chain also fails to start, Sirannon records that
-   * second failure against the broken chain, because the cycle holds no chain by
-   * then and the operator needs the status to name the chain that they lost.
-   */
   private async turnOrStartOver(): Promise<BackupRunReport | undefined> {
     try {
       return await this.turn()
@@ -324,7 +326,10 @@ export class BackupCycle {
     if (!state) return this.replaceChain()
 
     let last = await this.sendWaitingCapture()
-    if (Date.now() - state.chainStartedAt >= this.fullCopyIntervalMs) {
+    if (
+      Date.now() - state.chainStartedAt >= this.fullCopyIntervalMs ||
+      (this.request.replicationGroup && (await hasLaterChain(this.request.destination, this.chainName, state)))
+    ) {
       return (await this.replaceChain()) ?? last
     }
 
@@ -333,12 +338,6 @@ export class BackupCycle {
     return last
   }
 
-  /**
-   * Reports a failure to the operator and records it as the outcome of the
-   * turn, against the chain that the cycle holds now.
-   *
-   * @param err - The error that stops the turn.
-   */
   private report(err: unknown): void {
     this.turnLog.failed(err, this.state?.chainId)
   }

@@ -213,10 +213,9 @@ export async function sendStagedCapture(
   }
 
   const report = await transferCapture(request, chainName, state.chainId, pending, state.records, stagedPath)
-  state.records++
-  state.cursor = pending.cursor
-  state.pending = null
-  await writeCycleState(stagingDir, state)
+  const saved = { ...state, records: state.records + 1, cursor: pending.cursor, pending: null }
+  await writeCycleState(stagingDir, saved)
+  Object.assign(state, saved)
   await rm(stagedPath, { force: true })
   request.onRun?.(report)
   return report

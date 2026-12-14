@@ -5,6 +5,7 @@
  * @internal
  */
 export class ResumeRequest {
+  private applying = false
   /** Identifies the pending request, or is null when none is pending. */
   id: string | null = null
   /** Holds the primary term in which this replica sent the pending request. */
@@ -36,6 +37,16 @@ export class ResumeRequest {
     this.keepsBeforeCopy = false
   }
 
+  async consume<T>(apply: () => Promise<T>): Promise<T> {
+    this.applying = true
+    this.clear()
+    try {
+      return await apply()
+    } finally {
+      this.applying = false
+    }
+  }
+
   /**
    * Returns true when a message carries the ID of the pending request.
    *
@@ -47,14 +58,13 @@ export class ResumeRequest {
   }
 
   /**
-   * Returns true when this replica sent a request in the given term less than `timeoutMs` ago, so that it waits for
-   * that answer before it sends another request.
+   * Returns true while the replica waits for an answer in this term or applies an answer.
    *
    * @param term - The current primary term.
    * @param timeoutMs - How long, in milliseconds, the replica waits for an answer.
-   * @returns True while that answer can still arrive.
+   * @returns True when the replica must wait before it asks again.
    */
   awaitsAnswerIn(term: bigint, timeoutMs: number): boolean {
-    return this.id !== null && this.term === term && Date.now() - this.requestedAt < timeoutMs
+    return this.applying || (this.id !== null && this.term === term && Date.now() - this.requestedAt < timeoutMs)
   }
 }

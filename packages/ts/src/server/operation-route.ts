@@ -1,5 +1,5 @@
 import type uWS from 'uWebSockets.js'
-import type { AuthenticateHook, RequestContext } from '../core/types.js'
+import type { AuthenticateHook, RequestContext, ServerOptions } from '../core/types.js'
 import type { ResolvedCors } from './cors.js'
 import { writeCorsOrigin } from './cors.js'
 import {
@@ -14,6 +14,7 @@ import type { OperationRouteHandler } from './http-operations.js'
 import { decodeRemoteAddress, runAuthenticate } from './request-hook.js'
 
 export interface OperationRouteDeps<Identity> {
+  databasePool?: ServerOptions['databasePool']
   cors: ResolvedCors | null
   maxBodyBytes: number
   authenticateHook: AuthenticateHook<Identity> | undefined
@@ -38,7 +39,7 @@ export function wrapOperationRoute<Identity>(
       headers[key] = value
     })
 
-    const abort = initAbortHandler(res)
+    const abort = initAbortHandler(res, deps.databasePool)
     const bodyPromise = readBody(res, deps.maxBodyBytes, abort)
 
     const ctx: RequestContext = {
@@ -72,6 +73,8 @@ export function wrapOperationRoute<Identity>(
         if (!abort.aborted) {
           sendError(res, 500, 'INTERNAL_ERROR', 'An unexpected error occurred')
         }
+      } finally {
+        abort.release()
       }
     }
 

@@ -1,3 +1,4 @@
+import type { WriteGate } from '../../core/worker/gate.js'
 import type { ClusterRecords } from '../coordinator/cluster-records.js'
 import type { EtcdClusterCoordinator } from '../coordinator/etcd.js'
 import { type EtcdClusterStore, GROUPS_PER_AUTHORITY_READ } from '../coordinator/etcd-cluster-store.js'
@@ -9,6 +10,7 @@ import { beginRestartProof } from '../engine/restart-proof.js'
 import type { CoordinatorControllerConfig } from '../types.js'
 import { AuthorityReads } from './authority-reads.js'
 import { ClusterController } from './cluster-controller.js'
+import { GroupSchedule } from './group-schedule.js'
 
 interface AttachedGroup {
   engine: ReplicationEngine
@@ -16,11 +18,14 @@ interface AttachedGroup {
 }
 
 export class NodeSession {
+  readonly schedule = new GroupSchedule(1000, 20)
   readonly authority: AuthorityReads
   readonly controller: ClusterController
   records: ClusterRecords | null = null
   lease: string | null = null
   private readonly groups = new Map<string, AttachedGroup>()
+  private readonly recent = new Set<string>()
+  private peakAttached = 0
   private disposeWatch: CoordinatorWatchDisposer | undefined
   private disposeContact: CoordinatorWatchDisposer | undefined
   private timer: ReturnType<typeof setInterval> | undefined
@@ -39,6 +44,7 @@ export class NodeSession {
     controller: CoordinatorControllerConfig,
     private readonly report: (error: unknown) => void,
     private readonly updatePeers: (sessions: ClusterRecords) => void,
+    readonly writes: WriteGate,
   ) {
     this.authority = new AuthorityReads(store, registration.nodeId, () => this.lease)
     this.controller = new ClusterController(
@@ -50,6 +56,7 @@ export class NodeSession {
       registration.ttlMs,
       controller,
       report,
+      () => [...this.groups.keys(), ...this.recent],
     )
   }
 
@@ -225,9 +232,16 @@ export class NodeSession {
     engine.nodeSessionLeaseId = this.lease
     const attached = { engine, changed }
     this.groups.set(id, attached)
+    this.recent.delete(id)
+    this.peakAttached = Math.max(this.peakAttached, this.groups.size)
     this.refresh(id, attached, true)
     return () => {
       this.groups.delete(id)
+      this.recent.add(id)
+      if (this.recent.size > this.peakAttached) {
+        const oldest = this.recent.values().next()
+        if (!oldest.done) this.recent.delete(oldest.value)
+      }
       this.pendingProofs.delete(id)
       this.retryProofs.delete(id)
     }
@@ -254,6 +268,7 @@ export class NodeSession {
 
   async stop(): Promise<void> {
     this.stopped = true
+    this.schedule.stop()
     clearInterval(this.timer)
     await this.restoring
     await Promise.allSettled(this.proving.values())

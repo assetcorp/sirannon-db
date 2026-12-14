@@ -140,6 +140,22 @@ export class WriterLock {
     return this.hold(operation, swallow)
   }
 
+  /** Checks for work under the lock before reopening an idle writer. */
+  runMaintenance(needed: () => Promise<boolean>, operation: () => Promise<void>): Promise<void> {
+    if (this.context.isActive()) return operation()
+    const start = async () => {
+      if (!(await needed())) return
+      try {
+        await this.context.run(() => this.enter(operation))
+      } finally {
+        this.holdEnded()
+      }
+    }
+    const ticket = this.tail.then(start, start)
+    this.tail = ticket.then(swallow, swallow)
+    return ticket
+  }
+
   /**
    * Registers a function that the lock calls each time a hold through {@link WriterLock.run} ends, so that a change
    * poller can read the change log once the write commits. The lock calls it after the hold settles, so the call adds

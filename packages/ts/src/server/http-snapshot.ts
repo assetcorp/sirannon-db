@@ -31,6 +31,8 @@ async function resolveSnapshotDatabase(
 ): Promise<Database | null> {
   let database: Database | undefined
   try {
+    if (abort.acquire) await abort.acquire(dbId)
+    if (abort.aborted) return null
     database = await sirannon.resolve(dbId)
   } catch (err) {
     if (abort.aborted) return null

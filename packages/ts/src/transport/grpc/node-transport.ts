@@ -1,11 +1,13 @@
 import { type Metadata, Server, type ServerDuplexStream, type ServerUnaryCall, status } from '@grpc/grpc-js'
 import { HealthImplementation } from 'grpc-health-check'
+import { BATCH_ENVELOPE_BYTES, DEFAULT_MAX_CHANGE_BYTES } from '../../core/sync/change-bytes.js'
 import type { ClusterRecords } from '../../replication/coordinator/cluster-records.js'
 import { TransportError } from '../../replication/errors.js'
 import { resolveConnectionTiming } from './connection-timing.js'
 import type {
   ForwardRequest,
   ForwardResponse,
+  GroupOpen,
   Hello,
   ReplicationClient,
   ReplicationMessage,
@@ -39,8 +41,10 @@ interface PeerCall {
 }
 
 export class NodeTransport {
+  activate?: (groupId: string, peer: string) => void
   readonly groups = new Map<string, GroupTransport>()
   readonly copies: NodeCopies
+  readonly queueBudget: { data: number; control: number }
   private readonly rpc = groupService()
   private readonly peers = new Map<string, MachinePeer>()
   private readonly legacy = new LegacyGroupStreams(this)
@@ -60,6 +64,10 @@ export class NodeTransport {
     if (!options.insecure && !options.tlsCaCert)
       throw new TransportError('A shared replication node requires a certificate authority for mutual TLS')
     const timing = resolveConnectionTiming(options)
+    this.queueBudget = {
+      data: Math.max(DEFAULT_MAX_CHANGE_BYTES, maxChangeBytes) + BATCH_ENVELOPE_BYTES,
+      control: DEFAULT_MAX_CHANGE_BYTES + BATCH_ENVELOPE_BYTES,
+    }
     this.helloTimeout = timing.helloTimeoutMs
     this.limits = {
       ...grpcMessageLimits(maxChangeBytes),
@@ -114,6 +122,16 @@ export class NodeTransport {
   }
   peerLease(peer: string): string | undefined {
     return this.peers.get(peer)?.lease
+  }
+  validateOpening(peer: string, frame: GroupOpen): { lease: string; role: 'primary' | 'replica' } | undefined {
+    const lease = this.peerLease(peer)
+    if (
+      lease &&
+      frame.openId.startsWith(lease + '/') &&
+      /^[0-9a-f-]{36}$/.test(frame.openId.slice(lease.length + 1)) &&
+      (frame.role === 'primary' || frame.role === 'replica')
+    )
+      return { lease, role: frame.role }
   }
   update(records: ClusterRecords): void {
     if (this.stopped) return
@@ -224,7 +242,7 @@ export class NodeTransport {
     })
   }
   private link(id: string, p: MachinePeer, stream: Duplex<ReplicationMessage>): void {
-    const link = new GroupScheduler(stream)
+    const link = new GroupScheduler(stream, this.queueBudget)
     p.link = link
     stream.on('data', (msg: ReplicationMessage) => {
       if (p.link !== link || this.peers.get(id) !== p) return
@@ -253,13 +271,18 @@ export class NodeTransport {
     if (!frame) return
     const group = this.groups.get(frame.groupId)
     if (!group) {
-      if (msg.groupOpen)
+      if (msg.groupOpen) {
         this.reject(peer, frame.groupId, msg.groupOpen.openId, 'TOPOLOGY_ERROR', 'The requested group is not attached')
+        if (this.validateOpening(peer, msg.groupOpen)) this.activate?.(frame.groupId, peer)
+      }
       return
     }
     if (msg.groupOpen) group.opened(peer, msg.groupOpen)
     else if (msg.groupClose) {
-      if (group.offers.get(peer) === msg.groupClose.openId) group.forget(peer)
+      if (group.offers.get(peer) === msg.groupClose.openId) {
+        this.peers.get(peer)?.link?.cancel(group.group)
+        group.forget(peer)
+      }
     } else group.receive(peer, msg)
   }
   send(peer: string, id: string, msg: ReplicationMessage): Promise<void> {
@@ -295,7 +318,10 @@ export class NodeTransport {
   async detach(group: GroupTransport): Promise<void> {
     if (this.groups.get(group.group) !== group) return
     this.groups.delete(group.group)
-    for (const id of this.peers.keys()) this.legacy.drop(group.group, id)
+    for (const [id, peer] of this.peers) {
+      this.legacy.drop(group.group, id)
+      peer.link?.cancel(group.group)
+    }
     for (const [id, openId] of group.remoteIds) {
       this.reject(id, group.group, openId, 'TOPOLOGY_ERROR', 'The database group closed')
       group.forget(id)

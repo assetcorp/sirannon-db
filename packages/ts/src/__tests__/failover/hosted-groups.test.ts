@@ -7,15 +7,19 @@ import { setTimeout as delay } from 'node:timers/promises'
 import { InterceptingCall, type Interceptor } from '@grpc/grpc-js'
 import type { ITxnRequest } from 'etcd3'
 import { afterAll, beforeAll, describe, expect, it } from 'vitest'
+import { SirannonClient } from '../../client/index.js'
 import { ChangeTracker } from '../../core/cdc/change-tracker.js'
 import { Sirannon } from '../../core/sirannon.js'
 import { nodeSqlite } from '../../drivers/node/index.js'
 import { createEtcdCoordinator } from '../../replication/coordinator/etcd.js'
 import { ReplicationEngine } from '../../replication/engine.js'
+import { executeOnce, WRITE_RECEIPTS_SCHEMA } from '../../replication/execute-once.js'
 import { ReplicationNode } from '../../replication/node.js'
+import { ReplicationPool } from '../../replication/replication-pool.js'
 import { PrimaryReplicaTopology } from '../../replication/topology/primary-replica.js'
 import { ReplicationChange } from '../../transport/grpc/generated/replication.js'
 import { GrpcReplicationTransport } from '../../transport/grpc/index.js'
+import { listenOnLoopback } from '../e2e/lib/listening-server.js'
 import {
   allocatePorts,
   cleanupRunResources,
@@ -87,6 +91,7 @@ async function open(index: number) {
     transport: { host: '127.0.0.1', insecure: true },
     sessionTtlMs: 3500,
     maxConcurrentSyncs: 2,
+    maxPendingWrites: 2,
     controller: { tickIntervalMs: 100 },
   })
   nodes[index] = node
@@ -142,6 +147,185 @@ describe('databases on a shared replication node', () => {
     await Promise.allSettled(nodes.map((_, index) => stop(index)))
     if (dockerStarted) await cleanupRunResources(dockerPrefix)
     if (directory) await rm(directory, { force: true, recursive: true })
+  })
+  it('reopens every voter for a retry without applying the same invoice twice', async () => {
+    const id = 'invoices-1'
+    const copies = ids.map(() => new Sirannon({ driver: nodeSqlite(), writerPoolSize: 1 }))
+    const pools = nodes.map(
+      (node, index) =>
+        new ReplicationPool({
+          node,
+          registry: copies[index],
+          maxOpen: 1,
+          idleTimeoutMs: 200,
+          resolve: async group =>
+            group === id || group === 'packages'
+              ? {
+                  path: join(directory, ids[index] + '-' + group + '.sqlite'),
+                  replication: { role: index === 0 ? 'primary' : 'replica', votingDataBearingNodeIds: ids },
+                }
+              : undefined,
+        }),
+    )
+    const request = {
+      scope: 'billing',
+      requestId: 'invoice-27',
+      sql: 'UPDATE invoices SET total = total + 12 WHERE id = 27',
+    }
+    const all = { writeConcern: { level: 'all', timeoutMs: 5000 } } as const
+    try {
+      await Promise.all(pools.map(pool => pool.start()))
+      await pools[0].withDatabase(id, async engine => {
+        await until(() => synced(id) && primary(id) === 0, 'Every voter must join')
+        await engine.execute(WRITE_RECEIPTS_SCHEMA, undefined, all)
+        await engine.execute('CREATE TABLE invoices(id INTEGER PRIMARY KEY, total INTEGER)', undefined, all)
+        await engine.execute('INSERT INTO invoices VALUES(27, 43)', undefined, all)
+        await executeOnce(engine, request, all)
+        await expect(pools[0].withDatabase('packages', async () => {})).rejects.toMatchObject({
+          code: 'WRITE_OVERLOADED',
+        })
+      })
+      await until(() => pools.every(pool => pool.size === 0), 'Every voter must close its idle copy')
+      await pools[0].withDatabase(id, async engine => {
+        await until(() => synced(id) && primary(id) === 0, 'Every voter must rejoin')
+        await executeOnce(engine, request, all)
+      })
+      await until(() => pools.every(pool => pool.size === 0), 'Every voter must release its file after the retry')
+      const server = await listenOnLoopback(copies[0], {
+        databasePool: pools[0],
+        acceptSql: true,
+        resolveExecutionTarget: databaseId => copies[0].resolve(databaseId),
+      })
+      const url = `http://127.0.0.1:${server.listeningPort}`
+      const http = new SirannonClient(url, { transport: 'http' })
+      const socket = new SirannonClient(url, { transport: 'websocket', autoReconnect: false })
+      try {
+        await http.database(id).execute('UPDATE invoices SET total = total + 1 WHERE id = 27')
+        await until(() => pools.every(pool => pool.size === 0), 'The HTTP request must release its database')
+        const sql = 'SELECT total FROM invoices WHERE id = 27'
+        expect(await socket.database(id).query(sql)).toEqual([{ total: 56 }])
+        await delay(600)
+        await expect(http.database('packages').query('SELECT 1')).rejects.toMatchObject({ code: 'WRITE_OVERLOADED' })
+        expect(await socket.database(id).query(sql)).toEqual([{ total: 56 }])
+      } finally {
+        socket.close()
+        http.close()
+        await server.close()
+      }
+      await until(() => pools.every(pool => pool.size === 0), 'The closed socket must release its database')
+      await nodes[0].setDraining(true)
+      try {
+        await until(() => pools[1].groupState(id)?.currentPrimary?.nodeId === ids[1], 'A closed replica must take over')
+        await pools[1].withDatabase(id, async (engine, database) => {
+          await until(() => primary(id) === 1, 'The promoted copy must accept writes')
+          await executeOnce(engine, request, write)
+          await database.execute('UPDATE invoices SET total = total + 1 WHERE id = 27', undefined, write)
+        })
+      } finally {
+        await nodes[0].setDraining(false)
+      }
+      await until(() => pools.every(pool => pool.size === 0), 'Every copy must close after promotion')
+      for (const index of ids.keys()) expect(rows(index, id, 'SELECT * FROM invoices')).toEqual([{ id: 27, total: 57 }])
+    } finally {
+      await Promise.allSettled(pools.map(pool => pool.stop()))
+      await Promise.allSettled(copies.map(registry => registry.shutdown()))
+    }
+  })
+  it('recovers a slow replica on a shared connection without another write or a node restart', async () => {
+    const id = 'deliveries-slow'
+    const copies = ids.map(() => new Sirannon({ driver: nodeSqlite({ busyTimeout: 10000 }), writerPoolSize: 1 }))
+    try {
+      for (const [index, registry] of copies.entries()) {
+        const db = await registry.open(id, join(directory, ids[index] + '-' + id + '.sqlite'), { replicated: true })
+        await nodes[index].attach(db, {
+          groupId: id,
+          role: index === 0 ? 'primary' : 'replica',
+          votingDataBearingNodeIds: ids,
+          batchSize: 1,
+          batchIntervalMs: 20,
+          maxPendingBatches: 1,
+          ackTimeoutMs: 150,
+          maxReplicaLagMs: 600,
+        })
+      }
+      await until(() => synced(id) && primary(id) >= 0, 'All three copies must start in sync')
+      const leader = primary(id)
+      const db = copies[leader].get(id)
+      const slow = copies[(leader + 1) % ids.length].get(id)
+      if (!db || !slow) throw new Error('Missing delivery database')
+      const engine = nodes[leader].database(id)
+      if (!engine) throw new Error('Missing delivery group')
+      await db.execute('CREATE TABLE parcels(id INTEGER PRIMARY KEY, weight INTEGER)', undefined, write)
+      await db.execute(WRITE_RECEIPTS_SCHEMA, undefined, write)
+      const request = {
+        scope: 'é'.repeat(512),
+        requestId: 'w'.repeat(1024),
+        sql: 'INSERT INTO parcels(weight) VALUES (?)',
+        params: [35],
+      }
+      const invalid = { code: 'INVALID_REQUEST' }
+      await expect(executeOnce(engine, { ...request, scope: request.scope + 'x' })).rejects.toMatchObject(invalid)
+      await expect(executeOnce(engine, { ...request, requestId: request.requestId + 'x' })).rejects.toMatchObject(
+        invalid,
+      )
+      await expect(executeOnce(engine, request, { writeConcern: { level: 'local' } })).rejects.toMatchObject(invalid)
+      await engine.transaction(async () => {
+        await expect(executeOnce(engine, request)).rejects.toMatchObject(invalid)
+      })
+      const other = tenants.find(group => primary(group) === leader)
+      const busy = other && nodes[leader].database(other)
+      const replica = nodes[(leader + 1) % ids.length].database(id)
+      if (!busy || !replica) throw new Error('Expected two groups on one primary')
+      let release = () => {}
+      const hold = new Promise<void>(resolve => {
+        release = resolve
+      })
+      const slots = [busy.transaction(() => hold), busy.transaction(() => hold)]
+      try {
+        const overloaded = { code: 'WRITE_OVERLOADED' }
+        await expect(engine.execute(request.sql, [73])).rejects.toMatchObject(overloaded)
+        await expect(replica.forwardStatements([{ sql: request.sql, params: [74] }])).rejects.toMatchObject(overloaded)
+        expect(rows(leader, id, 'SELECT id FROM parcels')).toEqual([])
+      } finally {
+        release()
+        await Promise.all(slots)
+      }
+      const lock = new DatabaseSync(slow.path)
+      try {
+        lock.exec('BEGIN IMMEDIATE')
+        for (let call = 0; call < 2; call++) {
+          await expect(
+            executeOnce(engine, request, { writeConcern: { level: 'all', timeoutMs: 100 } }),
+          ).rejects.toMatchObject({ code: 'WRITE_CONCERN_ERROR' })
+          expect(rows(leader, id, 'SELECT weight FROM parcels')).toEqual([{ weight: 35 }])
+        }
+        await db.execute('INSERT INTO parcels(weight) VALUES (19)', undefined, write)
+        expect(synced(id)).toBe(false)
+        expect(lock.prepare('SELECT id FROM parcels').all()).toEqual([])
+      } finally {
+        lock.close()
+      }
+      await until(() => synced(id), 'Every copy must rejoin after the writer becomes available')
+      for (const index of copies.keys())
+        expect(rows(index, id, 'SELECT weight FROM parcels ORDER BY id')).toEqual([{ weight: 35 }, { weight: 19 }])
+      await nodes[leader].detach(id)
+      const restarted = await nodes[leader].attach(db, { groupId: id, role: 'primary', votingDataBearingNodeIds: ids })
+      await until(() => synced(id) && primary(id) === leader, 'The returning primary must prove its history')
+      await expect(executeOnce(restarted, { ...request, params: [36] })).rejects.toMatchObject({
+        code: 'INVALID_REQUEST',
+      })
+      const all = { writeConcern: { level: 'all', timeoutMs: 10000 } } as const
+      const retries = await Promise.all([executeOnce(restarted, request, all), executeOnce(restarted, request, all)])
+      expect(retries).toEqual(Array(2).fill({ changes: 1, lastInsertRowId: 1 }))
+      for (const index of copies.keys())
+        expect(rows(index, id, 'SELECT id, weight FROM parcels ORDER BY id')).toEqual([
+          { id: 1, weight: 35 },
+          { id: 2, weight: 19 },
+        ])
+    } finally {
+      await Promise.all(nodes.map(node => node.detach(id)))
+      await Promise.all(copies.map(copy => copy.shutdown()))
+    }
   })
   it('catches up every copy when the lease watch arrives before the registration reply', async () => {
     const returning = 2

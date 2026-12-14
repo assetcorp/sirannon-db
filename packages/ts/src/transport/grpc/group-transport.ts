@@ -31,7 +31,7 @@ import { GrpcReplicationTransport } from './transport.js'
 export class GroupTransport extends GrpcReplicationTransport {
   readonly remoteIds = new Map<string, string>()
   readonly offers = new Map<string, string>()
-  private readonly pending = new Map<string, number>()
+  private readonly pending = new Map<string, { count: number; draining: boolean }>()
   constructor(
     private readonly host: NodeTransport,
     readonly group: string,
@@ -62,7 +62,8 @@ export class GroupTransport extends GrpcReplicationTransport {
   }
   offer(peer: string): void {
     const lease = this.host.lease()
-    if (!this.connected || !lease || !this.member(peer) || this.offers.has(peer)) return
+    if (!this.connected || !lease || !this.member(peer) || this.offers.has(peer) || this.pending.get(peer)?.draining)
+      return
     const openId = lease + '/' + randomUUID()
     this.offers.set(peer, openId)
     void this.host
@@ -82,15 +83,9 @@ export class GroupTransport extends GrpcReplicationTransport {
       })
   }
   opened(peer: string, frame: GroupOpen, offer = true): void {
-    const lease = this.host.peerLease(peer)
+    const opening = this.host.validateOpening(peer, frame)
     if (this.remoteIds.has(peer) && this.remoteIds.get(peer) !== frame.openId) this.forget(peer, false)
-    if (
-      !this.member(peer) ||
-      !lease ||
-      !frame.openId.startsWith(lease + '/') ||
-      !/^[0-9a-f-]{36}$/.test(frame.openId.slice(lease.length + 1)) ||
-      (frame.role !== 'primary' && frame.role !== 'replica')
-    ) {
+    if (!this.member(peer) || !opening) {
       this.host.reject(
         peer,
         this.group,
@@ -111,13 +106,17 @@ export class GroupTransport extends GrpcReplicationTransport {
       return
     }
     if (this.remoteIds.get(peer) === frame.openId) return
+    if (this.pending.get(peer)?.draining) {
+      this.host.reject(peer, this.group, frame.openId, 'REPLICATION_ERROR', 'The previous batches have not settled')
+      return
+    }
     this.forget(peer, false)
     if (offer) this.offer(peer)
     this.remoteIds.set(peer, frame.openId)
     const now = Date.now()
     const info = {
       id: peer,
-      role: frame.role,
+      role: opening.role,
       groupId: this.group,
       primaryTerm: frame.primaryTerm,
       protocolVersion: frame.protocolVersion,
@@ -126,7 +125,7 @@ export class GroupTransport extends GrpcReplicationTransport {
       joinedAt: now,
       lastSeenAt: now,
       lastAckedSeq: 0n,
-      sessionLeaseId: lease,
+      sessionLeaseId: opening.lease,
     } as const
     this.connectedPeers.set(peer, info)
     this.peerConnectedHandler?.(info)
@@ -134,7 +133,8 @@ export class GroupTransport extends GrpcReplicationTransport {
   forget(peer: string, clearOffer = true): void {
     if (clearOffer) this.offers.delete(peer)
     this.remoteIds.delete(peer)
-    this.pending.delete(peer)
+    const pending = this.pending.get(peer)
+    if (pending) pending.draining = false
     this.host.copies?.closeGroup(this.group, peer)
     if (this.connectedPeers.delete(peer)) this.peerDisconnectedHandler?.(peer)
   }
@@ -164,16 +164,24 @@ export class GroupTransport extends GrpcReplicationTransport {
       )
       return
     }
-    const count = this.pending.get(peer) ?? 0
-    if (count >= this.window) {
+    const pending = this.pending.get(peer) ?? { count: 0, draining: false }
+    if (pending.count >= this.window) {
       void this.refusePeer(peer, new ReplicationError('The peer exceeded the group receive window'))
+      pending.draining = true
+      this.pending.set(peer, pending)
       return
     }
-    const openId = this.remoteIds.get(peer)
-    this.pending.set(peer, count + 1)
-    Promise.resolve(this.batchHandler?.(fromBatchPayload(message.batch), peer))
+    const batch = fromBatchPayload(message.batch)
+    pending.count++
+    this.pending.set(peer, pending)
+    Promise.resolve(this.batchHandler?.(batch, peer))
       .finally(() => {
-        if (this.remoteIds.get(peer) === openId) this.pending.set(peer, Math.max(0, (this.pending.get(peer) ?? 1) - 1))
+        if (--pending.count !== 0 || this.pending.get(peer) !== pending) return
+        this.pending.delete(peer)
+        if (pending.draining && this.connected) {
+          if (this.host.legacyPeer(peer)) this.host.refreshGroup(this)
+          else this.offer(peer)
+        }
       })
       .catch(() => undefined)
   }

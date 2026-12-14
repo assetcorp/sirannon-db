@@ -21,11 +21,12 @@ export class SenderLoop {
   private sending: Promise<void> | null = null
   private timer: ReturnType<typeof setInterval> | null = null
   private dispatch: (() => void) | null = null
+  private readonly awaitingPosition = new Map<string, number>()
 
   constructor(private readonly engine: ReplicationEngine) {}
 
   start(): void {
-    if (this.timer !== null) return
+    if (this.dispatch) return
     this.dispatch = AsyncResource.bind(() => {
       if (this.sending !== null) return
       this.sending = Promise.resolve()
@@ -35,24 +36,62 @@ export class SenderLoop {
           if (this.pending) this.dispatch?.()
         })
     })
+    this.arm()
+  }
+
+  arm(): void {
+    if (this.timer !== null || !this.dispatch) return
     this.timer = setInterval(() => {
       if (!this.engine.host) this.pruneDirty = true
-      this.wake()
+      this.checkProgress()
     }, this.engine.batchIntervalMs)
     this.timer.unref?.()
   }
 
+  connected(peerId: string): void {
+    const engine = this.engine
+    this.awaitingPosition.delete(peerId)
+    if (
+      engine.coordinatorAuthority &&
+      engine.inSync.acknowledgedSeq > 0n &&
+      engine.coordinatorState?.inSyncNodeIds.includes(peerId)
+    )
+      this.awaitingPosition.set(peerId, Date.now() + Math.min(engine.ackTimeoutMs, engine.batchIntervalMs))
+    this.arm()
+  }
+
+  checkProgress(): void {
+    const engine = this.engine
+    if (!engine.host || this.pruneDirty) {
+      this.wake()
+      return
+    }
+    if (engine.coordinatorAuthority) {
+      for (const id of engine.config.transport.peers().keys()) {
+        const peer = engine.peerTracker.getPeerState(id)
+        if (!peer || peer.pendingBatches || peer.lastSentSeq < engine.lastLocalSeq) {
+          this.wake()
+          return
+        }
+      }
+    }
+    if (this.timer !== null) clearInterval(this.timer)
+    this.timer = null
+  }
+
   wake(): void {
     if (!this.dispatch || !this.engine.running) return
+    this.arm()
     this.pending = true
     this.dispatch()
   }
 
   noteAck(peerId: string, previousPending: number): void {
     this.pruneDirty = true
+    this.arm()
     const peer = this.engine.peerTracker.getPeerState(peerId)
     if (
-      previousPending > (peer?.pendingBatches ?? 0) &&
+      (this.awaitingPosition.delete(peerId) || previousPending > (peer?.pendingBatches ?? 0)) &&
       peer?.connected &&
       peer.lastSentSeq < this.engine.lastLocalSeq &&
       peer.pendingBatches < this.engine.maxPendingBatches
@@ -72,6 +111,7 @@ export class SenderLoop {
         await this.updatePruneBoundary()
       }
     } catch (error) {
+      this.pruneDirty = true
       engine.emitError({
         error: error instanceof Error ? error : new Error(String(error)),
         operation: 'sender-loop',
@@ -117,6 +157,9 @@ export class SenderLoop {
       }
 
       const peerState = engine.peerTracker.getPeerState(peerId)
+      const deadline = this.awaitingPosition.get(peerId)
+      if (deadline !== undefined && nowMs < deadline) continue
+      this.awaitingPosition.delete(peerId)
       if (!peerState) {
         await this.sendNextBatch(peerId, undefined, origins, nowMs)
         continue
@@ -124,6 +167,7 @@ export class SenderLoop {
       engine.peerTracker.expireTimedOutBatches(peerId, nowMs, engine.ackTimeoutMs)
       const openSlots = engine.maxPendingBatches - peerState.pendingBatches
       for (let sent = 0; sent < openSlots; sent++) {
+        if (engine.host && peerState.inFlightBatches.some(batch => batch.sentAt === Number.POSITIVE_INFINITY)) break
         if (!(await this.sendNextBatch(peerId, peerState, origins, nowMs))) break
       }
     }
@@ -139,6 +183,7 @@ export class SenderLoop {
     const fromSeq = peerState?.lastSentSeq ?? engine.lastSentSeq
     if (engine.host && fromSeq >= engine.lastLocalSeq) return false
     const term = engine.coordinatorState?.primaryTerm
+    const connection = engine.config.transport.peers().get(peerId)
     const rawBatch = await engine.log.readBatch(
       fromSeq,
       engine.batchSize,
@@ -151,6 +196,7 @@ export class SenderLoop {
       !this.dispatch ||
       !engine.running ||
       !peer ||
+      (engine.host && peer !== connection) ||
       withholdsDataFrom(engine, peer) ||
       term !== engine.coordinatorState?.primaryTerm ||
       (peerState && fromSeq !== peerState.lastSentSeq) ||
@@ -160,28 +206,45 @@ export class SenderLoop {
     const batch = engine.decorate({ ...rawBatch, afterSeq: fromSeq })
 
     const previousSeq = peerState?.lastSentSeq ?? 0n
-    const inFlight = { batchId: batch.batchId, fromSeq: batch.fromSeq, toSeq: batch.toSeq, sentAt: nowMs }
+    const inFlight = {
+      batchId: batch.batchId,
+      fromSeq: batch.fromSeq,
+      toSeq: batch.toSeq,
+      sentAt: engine.host ? Number.POSITIVE_INFINITY : nowMs,
+    }
     if (peerState) {
       peerState.pendingBatches += 1
       peerState.lastSentSeq = batch.toSeq
       engine.peerTracker.recordInFlightBatch(peerId, inFlight)
     }
 
-    engine.config.transport.send(peerId, batch).catch((err: unknown) => {
-      const wrappedErr = err instanceof Error ? err : new Error(String(err))
-      engine.emitError({ error: wrappedErr, operation: 'transport-send', peerId, recoverable: true })
-      if (peerState) {
-        const idx = peerState.inFlightBatches.indexOf(inFlight)
-        if (idx < 0) return
-        peerState.inFlightBatches.splice(idx, 1)
-        if (peerState.pendingBatches > 0) {
-          peerState.pendingBatches -= 1
+    engine.config.transport
+      .send(peerId, batch)
+      .then(() => {
+        if (!engine.host) return
+        inFlight.sentAt = Date.now()
+        if (
+          peerState?.connected &&
+          peerState.lastSentSeq < engine.lastLocalSeq &&
+          peerState.pendingBatches < engine.maxPendingBatches
+        )
+          this.wake()
+      })
+      .catch((err: unknown) => {
+        const wrappedErr = err instanceof Error ? err : new Error(String(err))
+        engine.emitError({ error: wrappedErr, operation: 'transport-send', peerId, recoverable: true })
+        if (peerState) {
+          const idx = peerState.inFlightBatches.indexOf(inFlight)
+          if (idx < 0) return
+          peerState.inFlightBatches.splice(idx, 1)
+          if (peerState.pendingBatches > 0) {
+            peerState.pendingBatches -= 1
+          }
+          if (previousSeq < peerState.lastSentSeq) {
+            peerState.lastSentSeq = previousSeq
+          }
         }
-        if (previousSeq < peerState.lastSentSeq) {
-          peerState.lastSentSeq = previousSeq
-        }
-      }
-    })
+      })
 
     if (engine.config.flowControl?.maxLagSeconds && peerState) {
       const lagMs = Number(batch.toSeq - peerState.lastAckedSeq) * engine.batchIntervalMs

@@ -104,7 +104,7 @@ export class PeerTracker {
     peer.stagedSeq = undefined
     peer.stagedAtMs = undefined
     peer.lastAckedSeq = appliedSeq
-    if (this.connectionAcks.has(nodeId)) this.connectionAcks.set(nodeId, appliedSeq)
+    this.connectionAcks.delete(nodeId)
     peer.lastSentSeq = appliedSeq
     peer.inFlightBatches = []
     peer.pendingBatches = 0

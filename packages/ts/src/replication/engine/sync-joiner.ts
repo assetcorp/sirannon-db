@@ -7,7 +7,7 @@ import {
   upsertSyncMeta,
 } from '../../core/system-catalog/index.js'
 import { ROW_EXPIRY_FEATURE_LEVEL } from '../coordinator/group-rules.js'
-import { SyncError } from '../errors.js'
+import { SyncError, TransportError } from '../errors.js'
 import type { SyncAck, SyncBatch, SyncComplete } from '../types.js'
 import { receiveTablePage } from './copy-table.js'
 import type { ReplicationEngine } from './engine.js'
@@ -78,10 +78,14 @@ export class SyncJoiner {
     engine.syncState.sourcePeerId = sourcePeerId
     engine.syncState.startedAt = Date.now()
     engine.syncState.error = null
+    const requestId = randomUUID()
+    this.recovery.beginRequest(requestId, sourcePeerId)
 
     try {
       await markRepairingBeforeCopy(engine)
+      if (!this.recovery.awaits(requestId)) return
       const savedState = await engine.log.getSyncState()
+      if (!this.recovery.awaits(requestId)) return
       this.migrations = (engine.coordinatorState?.featureLevel ?? 0) >= 4 ? new MigrationCopy() : undefined
       const coordinated = engine.isCoordinatorMode()
       this.expiryRules =
@@ -93,10 +97,9 @@ export class SyncJoiner {
       engine.expectedBatchIndex.clear()
       const completedTables = this.migrations || savedState.phase === 'pending' ? [] : savedState.completedTables
       engine.syncState.completedTables = [...completedTables]
-      const requestId = randomUUID()
       engine.syncTableDigests.clear()
       await engine.log.setSyncMeta('syncing', undefined, sourcePeerId, requestId)
-      this.recovery.beginRequest(requestId, sourcePeerId)
+      if (!this.recovery.awaits(requestId)) return
       await engine.config.transport.requestSync(
         sourcePeerId,
         engine.decorate({
@@ -109,6 +112,8 @@ export class SyncJoiner {
       this.recovery.markRequestSent(requestId)
     } catch (err: unknown) {
       const wrappedErr = err instanceof Error ? err : new Error(String(err))
+      if (!this.recovery.awaits(requestId) && wrappedErr instanceof TransportError) return
+      if (!this.recovery.awaits(requestId)) throw wrappedErr
       this.recovery.markRequestFailed()
       if (engine.syncState.phase === 'syncing' && engine.syncState.sourcePeerId === sourcePeerId) {
         engine.syncState.phase = 'pending'
@@ -127,6 +132,8 @@ export class SyncJoiner {
           })
         }
       }
+      if (engine.host && wrappedErr instanceof TransportError)
+        return reportEngineError(engine, wrappedErr, 'sync-initiation', true)
       throw wrappedErr
     }
   }
@@ -275,7 +282,7 @@ export class SyncJoiner {
       this.heldTriggers = []
 
       const previousApplied = engine.appliedSeqByPeer.get(fromPeerId) ?? 0n
-      if (complete.snapshotSeq > previousApplied) {
+      if (engine.isCoordinatorMode() || complete.snapshotSeq > previousApplied) {
         engine.appliedSeqByPeer.set(fromPeerId, complete.snapshotSeq)
       }
 
@@ -351,6 +358,10 @@ export class SyncJoiner {
   stopTimers(): void {
     this.stopCatchUpCheck()
     this.recovery.stop()
+  }
+
+  sourceDisconnected(): void {
+    if (this.engine.running) this.recovery.markRequestFailed()
   }
 
   isSourceRejection(ack: SyncAck, fromPeerId: string): boolean {

@@ -1,3 +1,28 @@
+## 0.5.0 (2026-12-14)
+
+### 🚀 Features
+
+- **replication:** reopen idle groups on demand within a node limit ([19c74cac](https://github.com/assetcorp/sirannon-db/commit/19c74cac))
+
+### 🩹 Fixes
+
+- **backup:** preserve the source page size in encrypted copies ([bd0e53e4](https://github.com/assetcorp/sirannon-db/commit/bd0e53e4))
+- **backup:** start a fresh chain when a voter returns after another full copy ([23d2a6a4](https://github.com/assetcorp/sirannon-db/commit/23d2a6a4))
+- **replication:** recover stalled groups and preserve backups and write receipts ([286ad5b4](https://github.com/assetcorp/sirannon-db/commit/286ad5b4))
+- **replication:** bound shared queues and discard stale voter reports ([31e87110](https://github.com/assetcorp/sirannon-db/commit/31e87110))
+- **replication:** release history timers after a resume or shutdown ([25c20f80](https://github.com/assetcorp/sirannon-db/commit/25c20f80))
+- **replication:** recover dormant groups and hold pooled copies through server requests ([485d42d1](https://github.com/assetcorp/sirannon-db/commit/485d42d1))
+- **replication:** prevent a second history rollback after a replica confirms writes ([4490e693](https://github.com/assetcorp/sirannon-db/commit/4490e693))
+- **replication:** retry interrupted copies without cancelling a newer request ([de6d4230](https://github.com/assetcorp/sirannon-db/commit/de6d4230))
+
+### 🔥 Performance
+
+- **replication:** prioritise active databases during voter failover ([7973aa03](https://github.com/assetcorp/sirannon-db/commit/7973aa03))
+
+### ❤️ Thank You
+
+- assetcorp @assetcorp
+
 ## 0.4.22 (2026-12-11)
 
 ### 🚀 Features

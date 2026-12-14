@@ -316,8 +316,11 @@ export function wireTransportHandlers(engine: ReplicationEngine): void {
 
     engine.syncServer.abortSessionsForPeer(peerId)
 
-    if (engine.syncState.phase === 'syncing' && engine.syncState.sourcePeerId === peerId) {
+    if (
+      engine.syncState.phase === 'syncing' &&
+      engine.syncState.sourcePeerId === peerId &&
       engine.syncJoiner.sourceDisconnected()
+    ) {
       engine.syncState.phase = 'pending'
       engine.syncState.sourcePeerId = null
       setForeignKeysEnabled(engine.writerConn, true).catch((err: unknown) => {

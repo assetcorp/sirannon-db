@@ -43,11 +43,13 @@ export class SyncRecovery {
       this.armResponseTimer(`The sync source sent no data within ${this.engine.syncAckTimeoutMs}ms`)
   }
 
-  markRequestFailed(): void {
+  markRequestFailed(): boolean {
+    if (this.activeRequestId === null) return false
     this.activeRequestId = null
     this.activeSourcePeerId = null
     this.clearResponseTimer()
     this.scheduleRetry()
+    return true
   }
 
   noteSourceResponded(requestId: string): void {
@@ -62,9 +64,10 @@ export class SyncRecovery {
     )
   }
 
-  noteCopyReceived(requestId: string): void {
-    if (requestId !== this.activeRequestId) return
-    this.clearResponseTimer()
+  takeCompletedRequest(requestId: string): boolean {
+    if (!this.awaits(requestId)) return false
+    this.stop()
+    return true
   }
 
   markSyncReady(): void {

@@ -1,7 +1,7 @@
 import type { SQLiteConnection } from '../driver/types.js'
 import {
   prepareDeleteRowColumnVersions,
-  prepareUpsertColumnVersion,
+  prepareUpsertColumnVersions,
   prepareUpsertNewerColumnVersion,
   selectMaxColumnVersionHlcForRow,
   selectMaxRowChangeHlc,
@@ -148,11 +148,7 @@ export class RowWriter {
 
     if (!data) return
 
-    const upsertStmt = await prepareUpsertColumnVersion(tx)
-
-    for (const col of Object.keys(data)) {
-      if (!validateIdentifier(col)) continue
-      await upsertStmt.run(change.table, change.rowId, col, change.hlc, change.nodeId)
-    }
+    const upsert = prepareUpsertColumnVersions(tx, 'replace')
+    await upsert(change.table, change.rowId, Object.keys(data).filter(validateIdentifier), change.hlc, change.nodeId)
   }
 }

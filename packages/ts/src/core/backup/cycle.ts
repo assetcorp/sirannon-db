@@ -54,10 +54,10 @@ export class BackupCycle {
   private started = false
   private verified = false
   private busy = false
+  private idleRequest = false
   private captured = false
   private sendRefused = false
   private stopped = false
-
   private readonly request: BackupCycleRequest
   private readonly turnLog: BackupTurnLog
 
@@ -119,13 +119,15 @@ export class BackupCycle {
     return (await this.logEmpty()) && this.started && !this.stopped && !this.busy && !this.state?.pending
   }
 
-  /** Captures pending changes before a scheduled backup if the writer is idle.
+  /** Combines repeated idle requests from a replication group between scheduled backups.
    * @internal
    */
   async captureOnIdle(): Promise<void> {
-    if (!this.started || this.stopped || this.busy || this.queued || this.intervalMs <= 0) return
+    if (!this.started || this.stopped || this.busy || this.queued || this.intervalMs <= 0 || this.idleRequest) return
     const { lastError, lastRun } = this.status()
-    if (!lastError || (lastRun?.finishedAt ?? 0) > lastError.at) await this.runOnce()
+    if (lastError && (lastRun?.finishedAt ?? 0) <= lastError.at) return
+    this.idleRequest = !!this.request.replicationGroup && this.request.maxUncapturedLogBytes === undefined
+    await this.runOnce()
   }
 
   /**
@@ -146,10 +148,7 @@ export class BackupCycle {
     return turn
   }
 
-  /**
-   * Stops the cycle after one final turn, so that Sirannon sends the writes
-   * made since the previous turn to the destination before the database closes.
-   */
+  /** Sends the remaining writes to the destination before the database closes. */
   async stop(): Promise<void> {
     if (this.stopped) return
     this.stopped = true
@@ -255,6 +254,7 @@ export class BackupCycle {
   private async takesTheTurn(): Promise<boolean> {
     const decision = await decideBackupTurn(this.request.replicationGroup, this.preferredNode)
     if (decision.runs) return true
+    if (decision.skip?.reason === 'group-unavailable') this.idleRequest = false
     await this.reportSkip(decision.skip)
     if (decision.skip?.reason === 'not-preferred') {
       try {
@@ -273,6 +273,7 @@ export class BackupCycle {
 
   private async tick(): Promise<void> {
     if (this.stopped) return
+    this.idleRequest = false
     if (this.busy) {
       await this.reportSkip(previousRunStillActive())
       return

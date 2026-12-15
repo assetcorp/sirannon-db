@@ -46,7 +46,7 @@ export {
   ensureColumnVersionsTable,
   prepareDeleteRowColumnVersions,
   prepareDeleteRowColumnVersionsUpToHlc,
-  prepareUpsertColumnVersion,
+  prepareUpsertColumnVersions,
   prepareUpsertNewerColumnVersion,
   selectMaxColumnVersionHlc,
   selectMaxColumnVersionHlcForRow,

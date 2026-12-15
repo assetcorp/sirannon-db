@@ -8,6 +8,9 @@ const UPSERT_COLUMN_VERSION = `INSERT INTO ${COLUMN_VERSIONS_TABLE} (table_name,
        VALUES (?, ?, ?, ?, ?)
        ON CONFLICT(table_name, row_id, column_name)
        DO UPDATE SET hlc = excluded.hlc, node_id = excluded.node_id`
+const UPSERT_NEWER_COLUMN_VERSION = `${UPSERT_COLUMN_VERSION}
+       WHERE excluded.hlc > ${COLUMN_VERSIONS_TABLE}.hlc`
+const MAX_REPEATED_KEY_BYTES = 1024 * 1024
 
 /**
  * Creates the table that holds, for each column of each row, the timestamp and the node of its last write, where
@@ -88,14 +91,29 @@ export async function deleteColumnVersions(conn: SQLiteConnection): Promise<void
 }
 
 /**
- * Returns a prepared statement that records a column's last write and replaces the version already there.
+ * Records the versions of the columns that changed in one row, in the caller's transaction.
  *
- * @param conn - The writer connection.
- * @returns The statement, which binds the table name, the row ID, the column name, the timestamp, then the node ID.
+ * @param conn - The writer that holds the transaction.
+ * @param mode - Whether to replace every version or only those with an earlier timestamp.
+ * @returns A function that takes the table, row ID, columns, timestamp, and node ID.
  * @internal
  */
-export function prepareUpsertColumnVersion(conn: SQLiteConnection): Promise<PreparedStatement> {
-  return conn.prepare(UPSERT_COLUMN_VERSION)
+export function prepareUpsertColumnVersions(conn: SQLiteConnection, mode: 'replace' | 'newer') {
+  const sql = mode === 'newer' ? UPSERT_NEWER_COLUMN_VERSION : UPSERT_COLUMN_VERSION
+  let statement: PreparedStatement | undefined
+  return async (table: string, rowId: string, columns: string[], hlc: string, node: string): Promise<void> => {
+    if (!columns.length) return
+    const keyBytes = 2 * (table.length + rowId.length + hlc.length + node.length)
+    if (conn.runBatchSummary && columns.length > 1 && keyBytes * columns.length <= MAX_REPEATED_KEY_BYTES) {
+      await conn.runBatchSummary(
+        sql,
+        columns.map(column => [table, rowId, column, hlc, node]),
+      )
+      return
+    }
+    statement ??= await conn.prepare(sql)
+    for (const column of columns) await statement.run(table, rowId, column, hlc, node)
+  }
 }
 
 /**
@@ -107,8 +125,7 @@ export function prepareUpsertColumnVersion(conn: SQLiteConnection): Promise<Prep
  * @internal
  */
 export function prepareUpsertNewerColumnVersion(conn: SQLiteConnection): Promise<PreparedStatement> {
-  return conn.prepare(`${UPSERT_COLUMN_VERSION}
-       WHERE excluded.hlc > ${COLUMN_VERSIONS_TABLE}.hlc`)
+  return conn.prepare(UPSERT_NEWER_COLUMN_VERSION)
 }
 
 /**

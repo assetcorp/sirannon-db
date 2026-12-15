@@ -1,6 +1,7 @@
 import { AsyncResource } from 'node:async_hooks'
 import { isGroupMember } from '../coordinator/group-rules.js'
 import type { PeerState } from '../peer-types.js'
+import type { ReplicationBatch } from '../types.js'
 import { refusePlaintextPeer, withholdsDataFrom } from './encryption-refusal.js'
 import type { ReplicationEngine } from './engine.js'
 import { ensurePrimaryTermStart, historyOrigins } from './term-history.js'
@@ -144,8 +145,23 @@ export class SenderLoop {
     const engine = this.engine
     const peers = engine.config.transport.peers()
     const nowMs = Date.now()
-    const origins = engine.isCoordinatorMode() ? historyOrigins(engine) : undefined
     if (engine.coordinatorAuthority) await ensurePrimaryTermStart(engine)
+    const state = engine.coordinatorState
+    const origins = engine.isCoordinatorMode() ? historyOrigins(engine) : undefined
+    let latest: ReplicationBatch | undefined
+    const read = async (afterSeq: bigint) => {
+      if (latest?.afterSeq === afterSeq && latest.toSeq === engine.lastLocalSeq && state === engine.coordinatorState)
+        return latest
+      const batch = await engine.log.readBatch(
+        afterSeq,
+        engine.batchSize,
+        origins,
+        (engine.coordinatorState?.featureLevel ?? 0) >= 4,
+      )
+      if (engine.host && batch?.toSeq === engine.lastLocalSeq && state === engine.coordinatorState)
+        latest = { ...batch, afterSeq }
+      return batch
+    }
 
     for (const [peerId, peerInfo] of peers) {
       if (!this.shouldReplicateTo(peerId, peerInfo.role)) {
@@ -161,14 +177,14 @@ export class SenderLoop {
       if (deadline !== undefined && nowMs < deadline) continue
       this.awaitingPosition.delete(peerId)
       if (!peerState) {
-        await this.sendNextBatch(peerId, undefined, origins, nowMs)
+        await this.sendNextBatch(peerId, undefined, read, nowMs)
         continue
       }
       engine.peerTracker.expireTimedOutBatches(peerId, nowMs, engine.ackTimeoutMs)
       const openSlots = engine.maxPendingBatches - peerState.pendingBatches
       for (let sent = 0; sent < openSlots; sent++) {
         if (engine.host && peerState.inFlightBatches.some(batch => batch.sentAt === Number.POSITIVE_INFINITY)) break
-        if (!(await this.sendNextBatch(peerId, peerState, origins, nowMs))) break
+        if (!(await this.sendNextBatch(peerId, peerState, read, nowMs))) break
       }
     }
   }
@@ -176,7 +192,7 @@ export class SenderLoop {
   private async sendNextBatch(
     peerId: string,
     peerState: PeerState | undefined,
-    origins: readonly string[] | undefined,
+    read: (afterSeq: bigint) => Promise<ReplicationBatch | null>,
     nowMs: number,
   ): Promise<boolean> {
     const engine = this.engine
@@ -184,12 +200,7 @@ export class SenderLoop {
     if (engine.host && fromSeq >= engine.lastLocalSeq) return false
     const term = engine.coordinatorState?.primaryTerm
     const connection = engine.config.transport.peers().get(peerId)
-    const rawBatch = await engine.log.readBatch(
-      fromSeq,
-      engine.batchSize,
-      origins,
-      (engine.coordinatorState?.featureLevel ?? 0) >= 4,
-    )
+    const rawBatch = await read(fromSeq)
     const peer = engine.config.transport.peers().get(peerId)
     if (
       !rawBatch ||

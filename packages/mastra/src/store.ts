@@ -4,8 +4,33 @@ import { LibSQLStore } from '@mastra/libsql'
 import { embeddedSqliteClient } from './embedded-client.js'
 
 const STORE_NAME = 'SirannonStore'
-const IN_MEMORY_PATH = /^(?:file:)?:memory:/
-const IN_MEMORY_URI_MODE = /^file:.*[?&]mode=memory(?:&|$)/
+const IN_MEMORY_PATH = ':memory:'
+const URI_PREFIX = 'file:'
+
+function decoded(text: string): string {
+  try {
+    return decodeURIComponent(text)
+  } catch {
+    return text
+  }
+}
+
+function isInMemoryPath(path: string): boolean {
+  if (path === '' || path === IN_MEMORY_PATH) return true
+  if (!path.startsWith(URI_PREFIX)) return false
+  const [uri = ''] = path.slice(URI_PREFIX.length).split('#', 1)
+  const queryStart = uri.indexOf('?')
+  const location = queryStart === -1 ? uri : uri.slice(0, queryStart)
+  if (decoded(location) === IN_MEMORY_PATH) return true
+  if (queryStart === -1) return false
+  return uri
+    .slice(queryStart + 1)
+    .split('&')
+    .some(pair => {
+      const equals = pair.indexOf('=')
+      return equals !== -1 && decoded(pair.slice(0, equals)) === 'mode' && decoded(pair.slice(equals + 1)) === 'memory'
+    })
+}
 
 /**
  * The settings of a {@link SirannonStore}.
@@ -42,7 +67,7 @@ function writableDatabase(database: Database): Database {
   if (database.readOnly) {
     throw new TypeError(`SirannonStore needs a writable database, and '${database.id}' is open read-only`)
   }
-  if (database.path === '' || IN_MEMORY_PATH.test(database.path) || IN_MEMORY_URI_MODE.test(database.path)) {
+  if (isInMemoryPath(database.path)) {
     throw new TypeError(`SirannonStore needs a database file, and '${database.id}' is an in-memory database`)
   }
   return database

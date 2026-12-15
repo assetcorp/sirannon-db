@@ -361,5 +361,11 @@ describe.each(DRIVERS)('SirannonStore on an embedded database with the %s driver
     expect(() => new SirannonStore({ id: 'nothing', database: {} as Database })).toThrow(TypeError)
     const inMemory = await node.registry().open('scratch', ':memory:')
     expect(() => new SirannonStore({ id: 'in-memory', database: inMemory })).toThrow(/in-memory/)
+    if (driver === 'node') {
+      for (const uri of [`file:${node.path}-a?mode=memory#part`, `file:${node.path}-b?mode=%6demory`]) {
+        const database = await node.registry().open(`uri-${uri.length}`, uri)
+        expect(() => new SirannonStore({ id: 'uri', database })).toThrow(/in-memory/)
+      }
+    }
   })
 })

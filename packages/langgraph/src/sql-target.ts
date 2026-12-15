@@ -9,8 +9,33 @@ import type { RemoteDatabase } from '@delali/sirannon-db/client'
  */
 export type SirannonDatabase = Database | RemoteDatabase
 
-const IN_MEMORY_PATH = /^(?:file:)?:memory:/
-const IN_MEMORY_URI_MODE = /^file:.*[?&]mode=memory(?:&|$)/
+const IN_MEMORY_PATH = ':memory:'
+const URI_PREFIX = 'file:'
+
+function decoded(text: string): string {
+  try {
+    return decodeURIComponent(text)
+  } catch {
+    return text
+  }
+}
+
+function isInMemoryPath(path: string): boolean {
+  if (path === '' || path === IN_MEMORY_PATH) return true
+  if (!path.startsWith(URI_PREFIX)) return false
+  const [uri = ''] = path.slice(URI_PREFIX.length).split('#', 1)
+  const queryStart = uri.indexOf('?')
+  const location = queryStart === -1 ? uri : uri.slice(0, queryStart)
+  if (decoded(location) === IN_MEMORY_PATH) return true
+  if (queryStart === -1) return false
+  return uri
+    .slice(queryStart + 1)
+    .split('&')
+    .some(pair => {
+      const equals = pair.indexOf('=')
+      return equals !== -1 && decoded(pair.slice(0, equals)) === 'mode' && decoded(pair.slice(equals + 1)) === 'memory'
+    })
+}
 
 export interface BoundStatement {
   readonly sql: string
@@ -28,7 +53,7 @@ function isEmbedded(database: SirannonDatabase): database is Database {
 
 function embeddedTarget(database: Database): SqlTarget {
   const { path } = database
-  if (path === '' || IN_MEMORY_PATH.test(path) || IN_MEMORY_URI_MODE.test(path)) {
+  if (isInMemoryPath(path)) {
     throw new TypeError(`SirannonSaver needs a database file, and '${database.id}' is an in-memory database`)
   }
   return {

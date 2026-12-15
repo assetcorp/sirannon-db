@@ -49,6 +49,7 @@ export class SirannonSaver extends BaseCheckpointSaver {
    *
    * @param database - The embedded database, or the client's handle to a database on a Sirannon server.
    * @param serde - The serializer for checkpoints, metadata, and writes, which defaults to LangGraph's JSON serializer.
+   * @throws A `TypeError` when `database` is an embedded in-memory database.
    */
   constructor(database: SirannonDatabase, serde?: SerializerProtocol) {
     super(serde)
@@ -194,8 +195,9 @@ export class SirannonSaver extends BaseCheckpointSaver {
   /**
    * Saves the writes that one task made against a checkpoint, all in one transaction.
    *
-   * A write to one of LangGraph's special channels, such as an error or an interrupt, replaces the task's earlier
-   * write to that channel. Every other write keeps the first value that the task saved at its position.
+   * When every write goes to one of LangGraph's special channels, such as an error or an interrupt, the writes replace
+   * the task's earlier writes at their positions. Otherwise every position keeps the first value that the task saved
+   * there, so the rows of one task always come from one call.
    *
    * @param config - The config whose `configurable` holds `thread_id` and the `checkpoint_id` that the writes belong to.
    * @param writes - The channel and value of each write, in the order that the task made them.
@@ -213,6 +215,8 @@ export class SirannonSaver extends BaseCheckpointSaver {
     if (taskPath !== undefined && typeof taskPath !== 'string') {
       throw new TypeError('Failed to save writes: the task path has to be a string')
     }
+    if (!Array.isArray(writes)) throw new TypeError('Failed to save writes: the writes have to be an array')
+    const replacesEarlierWrites = writes.every(write => Object.hasOwn(WRITES_IDX_MAP, write?.[0]))
     const statements = await Promise.all(
       writes.map(async ([channel, value], index) => {
         if (typeof channel !== 'string') {
@@ -232,7 +236,7 @@ export class SirannonSaver extends BaseCheckpointSaver {
             type,
             value: serialized,
           },
-          special,
+          replacesEarlierWrites,
         )
       }),
     )

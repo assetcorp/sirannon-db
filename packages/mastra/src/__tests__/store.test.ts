@@ -171,6 +171,71 @@ describe.each(DRIVERS)('SirannonStore on an embedded database with the %s driver
     expect(snapshot?.status).toBe('success')
   })
 
+  it('stores a workflow run that keeps its state in the second storage version', async () => {
+    const node = embeddedNode(driver)
+    const doubled = createStep({
+      id: 'double',
+      inputSchema: z.object({ amount: z.number() }),
+      outputSchema: z.object({ amount: z.number() }),
+      execute: async ({ inputData }) => ({ amount: inputData.amount * 2 }),
+    })
+    const doubling = createWorkflow({
+      id: 'doubling',
+      inputSchema: z.object({ amount: z.number() }),
+      outputSchema: z.object({ amount: z.number() }),
+      options: { storageVersion: 2 },
+    })
+      .then(doubled)
+      .commit()
+    const mastra = new Mastra({
+      storage: new SirannonStore({ id: 'versioned', database: await node.open() }),
+      workflows: { doubling },
+      logger: false,
+    })
+
+    const run = await mastra.getWorkflow('doubling').createRun()
+    const result = await run.start({ inputData: { amount: 21 } })
+    expect(result.status === 'success' ? result.result : result.status).toEqual({ amount: 42 })
+
+    const stored = node.readRaw<{ run_id: string; stateSeq: number }>(
+      'SELECT run_id, stateSeq FROM mastra_workflow_runs WHERE workflow_name = ?',
+      ['doubling'],
+    )
+    expect(stored.map(row => row.run_id)).toEqual([run.runId])
+    expect(stored[0]?.stateSeq).toBeGreaterThan(0)
+  })
+
+  it('keeps a Knowledge page written in a transaction and drops the one whose nested transaction failed', async () => {
+    const node = embeddedNode(driver)
+    const store = new SirannonStore({ id: 'knowledge', database: await node.open() })
+    await store.init()
+    const knowledge = await store.getStore('knowledge')
+    if (knowledge === undefined) throw new Error('The store has no knowledge domain')
+    const provenance = { author: 'host' }
+
+    await knowledge.transaction(async view => {
+      const { scope } = await view.materializeScope({
+        address: 'team:docs',
+        declaration: 'team:$teamId',
+        name: 'Docs team',
+        provenance,
+      })
+      await view.createPage({ parentId: scope.id, key: 'onboarding', name: 'Onboarding', body: 'Read it.', provenance })
+      await expect(
+        view.transaction(async inner => {
+          await inner.createPage({ parentId: scope.id, key: 'draft', name: 'Draft', provenance })
+          throw new Error('abandon the draft')
+        }),
+      ).rejects.toThrow('abandon the draft')
+      await view.createPage({ parentId: scope.id, key: 'glossary', name: 'Glossary', provenance })
+    })
+
+    expect(node.readRaw('SELECT key, name FROM mastra_knowledge_pages WHERE isScope = 0 ORDER BY key')).toEqual([
+      { key: 'glossary', name: 'Glossary' },
+      { key: 'onboarding', name: 'Onboarding' },
+    ])
+  })
+
   it('keeps every step result when two stores update one workflow run at the same time', async () => {
     const node = embeddedNode(driver)
     const database = await node.open()
@@ -294,5 +359,7 @@ describe.each(DRIVERS)('SirannonStore on an embedded database with the %s driver
     const readOnly = await node.registry().open('reader', node.path, { readOnly: true })
     expect(() => new SirannonStore({ id: 'read-only', database: readOnly })).toThrow(/read-only/)
     expect(() => new SirannonStore({ id: 'nothing', database: {} as Database })).toThrow(TypeError)
+    const inMemory = await node.registry().open('scratch', ':memory:')
+    expect(() => new SirannonStore({ id: 'in-memory', database: inMemory })).toThrow(/in-memory/)
   })
 })

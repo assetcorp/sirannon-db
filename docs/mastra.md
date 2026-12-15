@@ -45,7 +45,7 @@ await assistant.generate('Remember that the release notes go out with version 2.
 
 The store creates Mastra's tables, which all start with `mastra_`, the first time that Mastra uses it, so the database needs no migration. When your deployment creates tables in a separate step, pass `disableInit: true` and call `await store.init()` from that step.
 
-`SirannonStore` takes a writable `Database` that Sirannon opened in the same process. It throws a `TypeError` for a read-only database, and for any other value, including a `RemoteDatabase` from the client. The store runs on Node.js, with the `better-sqlite3` or the `node` driver.
+`SirannonStore` takes a writable `Database` that Sirannon opened in the same process. It throws a `TypeError` for a read-only database, for a database that Sirannon opened at `:memory:` or at a URI with `mode=memory`, and for any other value, including a `RemoteDatabase` from the client. The store runs on Node.js, with the `better-sqlite3` or the `node` driver.
 
 ## Settings
 
@@ -62,6 +62,10 @@ The store creates Mastra's tables, which all start with `mastra_`, the first tim
 ## Transactions and concurrent writers
 
 Mastra updates some records by reading a row, changing it, and writing it back, for example when it merges a workflow step's result into the run's snapshot. The store runs each of those updates as one Sirannon transaction that holds the database's writer from the read to the commit, so a second update to the same run waits and then reads the first update's result. Two stores over one database, or two Mastra instances in one process, therefore keep every step result, and a statement that fails inside one of these updates rolls the whole update back. Reads that run alongside an open update see the database as it was before that update began.
+
+Mastra's Knowledge domain nests its writes inside a transaction with named savepoints. The store opens each savepoint as a nested Sirannon transaction, so `RELEASE` keeps the savepoint's writes in the outer transaction, and `ROLLBACK TO` undoes only the writes made since the savepoint opened.
+
+Mastra numbers some statement parameters, as in `?1` and `?2`. The store binds those parameters in the order that the statement uses them, so the statements behave the same on both drivers.
 
 Sirannon sets the journal mode, the synchronous level, the page cache size, and the busy timeout of each connection from the `walMode`, `synchronous`, and `connectionSettings` options that you pass to `sirannon.open`. The store therefore skips the connection tuning statements that Mastra sends, such as `PRAGMA journal_mode = WAL`, `PRAGMA synchronous = NORMAL`, and `PRAGMA mmap_size`, so that a statement from Mastra can never change the durability that you chose.
 

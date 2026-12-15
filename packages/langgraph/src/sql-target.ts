@@ -9,6 +9,9 @@ import type { RemoteDatabase } from '@delali/sirannon-db/client'
  */
 export type SirannonDatabase = Database | RemoteDatabase
 
+const IN_MEMORY_PATH = /^(?:file:)?:memory:/
+const IN_MEMORY_URI_MODE = /^file:.*[?&]mode=memory(?:&|$)/
+
 export interface BoundStatement {
   readonly sql: string
   readonly params: unknown[]
@@ -24,6 +27,10 @@ function isEmbedded(database: SirannonDatabase): database is Database {
 }
 
 function embeddedTarget(database: Database): SqlTarget {
+  const { path } = database
+  if (path === '' || IN_MEMORY_PATH.test(path) || IN_MEMORY_URI_MODE.test(path)) {
+    throw new TypeError(`SirannonSaver needs a database file, and '${database.id}' is an in-memory database`)
+  }
   return {
     read: (sql, params) => database.query(sql, params),
     write: async statements => {

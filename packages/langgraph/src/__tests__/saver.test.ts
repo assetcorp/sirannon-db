@@ -1,3 +1,5 @@
+import { Sirannon } from '@delali/sirannon-db'
+import { betterSqlite3 } from '@delali/sirannon-db/driver/better-sqlite3'
 import type { RunnableConfig } from '@langchain/core/runnables'
 import { Annotation, Command, END, interrupt, START, StateGraph } from '@langchain/langgraph'
 import {
@@ -286,6 +288,18 @@ describe.each(KINDS)('SirannonSaver on a %s database', kind => {
 
     expect(readRaw(node.path, 'SELECT DISTINCT thread_id FROM langgraph_checkpoints')).toEqual([{ thread_id: 'keep' }])
     expect(readRaw(node.path, 'SELECT DISTINCT thread_id FROM langgraph_writes')).toEqual([{ thread_id: 'keep' }])
+  })
+})
+
+describe('SirannonSaver on an embedded in-memory database', () => {
+  it('refuses the database with a TypeError before LangGraph calls it', async () => {
+    const sirannon = new Sirannon({ driver: betterSqlite3() })
+    try {
+      const database = await sirannon.open('scratch', ':memory:')
+      expect(() => new SirannonSaver(database)).toThrow(/in-memory/)
+    } finally {
+      await sirannon.shutdown()
+    }
   })
 })
 

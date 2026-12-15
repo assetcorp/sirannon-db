@@ -22,6 +22,8 @@ await graph.invoke(input, { configurable: { thread_id: 'ticket-4121' } })
 
 The saver creates the `langgraph_checkpoints` and `langgraph_writes` tables the first time that LangGraph calls it, so the database needs no migration. Call `await saver.setup()` when you want the tables to exist before the first run, for example in a deployment step. When each agent or customer has a separate database, which the [multi-tenant lifecycle](core.md) can open on demand, give each database a separate saver.
 
+The saver needs a database file, so it throws a `TypeError` for an embedded database that Sirannon opened at `:memory:` or at a URI with `mode=memory`.
+
 ## Use a database on a Sirannon server
 
 ```ts
@@ -46,7 +48,7 @@ Each checkpoint is a row in `langgraph_checkpoints`, keyed by `thread_id`, `chec
 | `list` | Yields checkpoints newest first, reading 100 rows at a time, so a caller that stops early reads no further pages |
 | `deleteThread` | Deletes the thread's checkpoints and writes in one transaction |
 
-A write to one of LangGraph's special channels, such as an error or an interrupt, replaces the task's earlier write to that channel. Every other write keeps the first value that the task saved at its position, so when two calls race to save one task's writes, the stored rows all come from one of the calls.
+When every write of a call goes to one of LangGraph's special channels, such as an error or an interrupt, the call replaces the task's earlier writes at those positions. Otherwise each position keeps the first value that the task saved there, so when two calls race to save one task's writes, the stored rows all come from one of the calls.
 
 `list` takes `limit`, `before`, and `filter`. A filter yields only the checkpoints whose metadata holds each key that you list with a value whose JSON matches, and the saver compares the values in your process, so a filter works with any serializer. Leave `thread_id` or `checkpoint_ns` out of the config to list across every thread or every namespace. A `limit` that is not a non-negative whole number fails with a `RangeError`.
 

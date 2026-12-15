@@ -7,6 +7,7 @@ import type {
   SqliteTransactionMode,
 } from '@mastra/libsql'
 import { statementShape } from './statement-shape.js'
+import { savepointCommand, TransactionSession } from './transaction-session.js'
 import {
   changesResult,
   emptyResult,
@@ -18,19 +19,8 @@ import {
 
 const EMBEDDED_PROTOCOL = 'file'
 
-class RequestedRollback extends Error {
-  constructor() {
-    super('The caller rolled the transaction back')
-    this.name = 'RequestedRollback'
-  }
-}
-
 function closedClientError(): Error {
   return new Error('This Sirannon storage client is closed, so it executes no further statements')
-}
-
-function closedTransactionError(): Error {
-  return new Error('This transaction has already committed or rolled back, so it executes no further statements')
 }
 
 async function runInTransaction(tx: Transaction, statement: PlainStatement): Promise<SqliteResultSet> {
@@ -45,66 +35,31 @@ async function runInTransaction(tx: Transaction, statement: PlainStatement): Pro
 }
 
 class EmbeddedTransaction implements SqliteTransaction {
-  private finished = false
-
-  constructor(
-    private readonly tx: Transaction,
-    private readonly finish: (commit: boolean) => Promise<void>,
-  ) {}
+  constructor(private readonly session: TransactionSession) {}
 
   get closed(): boolean {
-    return this.finished
+    return this.session.closed
   }
 
   async execute(statement: string | SqliteStatement): Promise<SqliteResultSet> {
-    if (this.finished) throw closedTransactionError()
-    return runInTransaction(this.tx, plainStatement(statement))
+    const plain = plainStatement(statement)
+    const savepoint = savepointCommand(plain.sql)
+    if (savepoint === undefined) return this.session.run(tx => runInTransaction(tx, plain))
+    await this.session.savepoint(savepoint)
+    return emptyResult()
   }
 
-  async commit(): Promise<void> {
-    if (this.finished) throw closedTransactionError()
-    this.finished = true
-    await this.finish(true)
+  commit(): Promise<void> {
+    return this.session.end(true)
   }
 
-  async rollback(): Promise<void> {
-    if (this.finished) return
-    this.finished = true
-    await this.finish(false)
+  rollback(): Promise<void> {
+    return this.session.end(false)
   }
 
   close(): void {
-    if (this.finished) return
-    this.finished = true
-    this.finish(false).catch(() => {})
+    this.session.end(false).catch(() => {})
   }
-}
-
-function openTransaction(database: Database): Promise<SqliteTransaction> {
-  return new Promise<SqliteTransaction>((resolveOpen, rejectOpen) => {
-    const rollback = new RequestedRollback()
-    let opened = false
-    let decide: (commit: boolean) => void = () => {}
-    const decision = new Promise<boolean>(resolve => {
-      decide = resolve
-    })
-    const settled = database
-      .transaction(async tx => {
-        opened = true
-        resolveOpen(new EmbeddedTransaction(tx, finish))
-        if (!(await decision)) throw rollback
-      })
-      .catch((err: unknown) => {
-        if (err !== rollback) throw err
-      })
-    settled.catch((err: unknown) => {
-      if (!opened) rejectOpen(err)
-    })
-    function finish(commit: boolean): Promise<void> {
-      decide(commit)
-      return settled
-    }
-  })
 }
 
 class EmbeddedSqliteClient implements SqliteClient {
@@ -145,7 +100,7 @@ class EmbeddedSqliteClient implements SqliteClient {
 
   async transaction(_mode?: SqliteTransactionMode): Promise<SqliteTransaction> {
     this.assertOpen()
-    return openTransaction(this.database)
+    return new EmbeddedTransaction(await TransactionSession.open(this.database))
   }
 
   close(): void {

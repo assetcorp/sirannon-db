@@ -5,6 +5,7 @@ import { embeddedSqliteClient } from './embedded-client.js'
 
 const STORE_NAME = 'SirannonStore'
 const IN_MEMORY_PATH = /^(?:file:)?:memory:/
+const IN_MEMORY_URI_MODE = /^file:.*[?&]mode=memory(?:&|$)/
 
 /**
  * The settings of a {@link SirannonStore}.
@@ -34,26 +35,15 @@ export interface SirannonStoreConfig {
   storageIsolationKey?: string
 }
 
-const instanceKeys = new WeakMap<Database, string>()
-let instanceCount = 0
-
-function isolationKeyOf(database: Database): string {
-  if (database.path !== '' && !IN_MEMORY_PATH.test(database.path)) return `sirannon:${database.path}`
-  let key = instanceKeys.get(database)
-  if (key === undefined) {
-    instanceCount += 1
-    key = `sirannon:memory:${instanceCount}`
-    instanceKeys.set(database, key)
-  }
-  return key
-}
-
 function writableDatabase(database: Database): Database {
   if (database === null || typeof database !== 'object' || typeof database.executeTransaction !== 'function') {
     throw new TypeError('SirannonStore needs a Database that Sirannon opened in this process')
   }
   if (database.readOnly) {
     throw new TypeError(`SirannonStore needs a writable database, and '${database.id}' is open read-only`)
+  }
+  if (database.path === '' || IN_MEMORY_PATH.test(database.path) || IN_MEMORY_URI_MODE.test(database.path)) {
+    throw new TypeError(`SirannonStore needs a database file, and '${database.id}' is an in-memory database`)
   }
   return database
 }
@@ -73,7 +63,8 @@ export class SirannonStore extends LibSQLStore {
    * Returns a store that keeps Mastra's records in `config.database`.
    *
    * @param config - The store identifier, the database, and the optional storage settings.
-   * @throws A `TypeError` when the database is read-only or is not a database that Sirannon opened in this process.
+   * @throws A `TypeError` when the database is read-only, is in memory, or is not a database that Sirannon opened in
+   * this process.
    */
   constructor(config: SirannonStoreConfig) {
     const database = writableDatabase(config?.database)
@@ -84,7 +75,7 @@ export class SirannonStore extends LibSQLStore {
       retention: config.retention,
       maxRetries: config.maxRetries,
       initialBackoffMs: config.initialBackoffMs,
-      storageIsolationKey: config.storageIsolationKey ?? isolationKeyOf(database),
+      storageIsolationKey: config.storageIsolationKey ?? `sirannon:${database.path}`,
     })
     this.name = STORE_NAME
   }

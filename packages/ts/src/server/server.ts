@@ -161,6 +161,7 @@ export class SirannonServer<Identity = unknown> {
       maxChangesHeldForDevice: options?.maxChangesHeldForDevice,
       maxUnacknowledgedChanges: options?.maxUnacknowledgedChanges,
       acceptSql: this.acceptSql,
+      interactiveTransactions: options?.interactiveTransactions,
       acceptDeviceSync: this.acceptDeviceSync,
       operations: this.operations.registry,
       sharedOperations: this.operations.shared,

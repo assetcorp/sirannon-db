@@ -1003,6 +1003,12 @@ export class HookRegistry {
     register<E extends HookEvent>(event: E, hook: HookHandler<E>): HookDispose;
 }
 
+// @public
+export interface InteractiveTransactionLimits {
+    idleTimeoutMs?: number;
+    timeoutMs?: number;
+}
+
 // @internal
 export function isBulkLoadDurability(value: unknown): value is BulkLoadDurability;
 
@@ -1473,6 +1479,7 @@ export interface ServerOptions<Identity = unknown> {
     getClusterStatus?: (databaseId: string) => ClusterStatusInfo | null;
     getReplicationStatus?: () => ReplicationStatusInfo | null;
     host?: string;
+    interactiveTransactions?: InteractiveTransactionLimits;
     maxBodyBytes?: number;
     maxChangesHeldForDevice?: number;
     maxUnacknowledgedChanges?: number;
@@ -1698,6 +1705,8 @@ export interface WSHandlerOptions<Identity = unknown> {
     databasePool?: ServerOptions['databasePool'];
     // (undocumented)
     deviceCursorRetentionMs?: number;
+    // (undocumented)
+    interactiveTransactions?: InteractiveTransactionLimits;
     maxBackpressureBytes?: number;
     // (undocumented)
     maxChangesHeldForDevice?: number;

@@ -7,6 +7,7 @@ import type {
   LoadResponse,
   QueryColumnsResponse,
   QueryResponse,
+  StatementResponse,
   TransactionResponse,
 } from '../server/protocol.js'
 import type { ColumnQueryRequest } from './column-answers.js'
@@ -136,8 +137,27 @@ export interface Transport {
     callback: (event: ChangeEvent) => void,
     options?: SubscribeOptions,
   ): Promise<RemoteSubscription>
+  /**
+   * Opens an interactive transaction on the server, once any transaction that this transport holds open has ended. A
+   * transport without this method fails `RemoteDatabase.transaction` with a callback with `TRANSPORT_ERROR`.
+   */
+  beginTransaction?(writeConcern?: WriteConcern): Promise<TransactionChannel>
   /** Closes the transport and ends every subscription on it. */
   close(): void
+}
+
+/**
+ * One interactive transaction that a transport holds open on the server.
+ *
+ * @public
+ */
+export interface TransactionChannel {
+  /** Executes one statement inside the transaction and returns its result, with its rows in their wire encoding. */
+  statement(sql: string, params?: Params): Promise<StatementResponse>
+  /** Commits the transaction once the statements sent before it finish. */
+  commit(): Promise<void>
+  /** Rolls the transaction back, and resolves when the connection that held it has closed, because the server rolled it back then. */
+  rollback(): Promise<void>
 }
 
 /** Handle for an active remote subscription.

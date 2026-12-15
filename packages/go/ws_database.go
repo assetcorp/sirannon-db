@@ -71,7 +71,7 @@ func (t *wsTransport) execute(ctx context.Context, call statementCall) ([]Execut
 		if err := decodeData(data, &answer); err != nil {
 			return nil, err
 		}
-		return executeResultsOf(answer.Results)
+		return statementResultsOf(answer.Results)
 	}
 	named, positional, err := paramsTree(call.params)
 	if err != nil {
@@ -114,7 +114,7 @@ func (t *wsTransport) transaction(ctx context.Context, statements []Statement, c
 	if err := decodeData(data, &answer); err != nil {
 		return nil, err
 	}
-	return executeResultsOf(answer.Results)
+	return statementResultsOf(answer.Results)
 }
 
 func (t *wsTransport) batch(ctx context.Context, sql string, paramsBatch []any, concern *WriteConcern) ([]ExecuteResult, error) {
@@ -135,7 +135,7 @@ func (t *wsTransport) batch(ctx context.Context, sql string, paramsBatch []any, 
 	if err := decodeData(data, &answer); err != nil {
 		return nil, err
 	}
-	return executeResultsOf(answer.Results)
+	return statementResultsOf(answer.Results)
 }
 
 func (t *wsTransport) load(ctx context.Context, sql string, paramsBatch []any, options LoadOptions) (LoadResult, error) {

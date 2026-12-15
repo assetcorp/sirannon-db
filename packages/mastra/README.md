@@ -1,6 +1,6 @@
 # @delali/sirannon-mastra
 
-A Mastra storage adapter that keeps every record Mastra stores, including threads, messages, resources, and workflow snapshots, in a [Sirannon](https://github.com/assetcorp/sirannon-db) database embedded in your Node.js process.
+A Mastra storage adapter that keeps every record Mastra stores, including threads, messages, resources, and workflow snapshots, in a [Sirannon](https://github.com/assetcorp/sirannon-db) database, embedded in your Node.js process or on a Sirannon server.
 
 ```bash
 pnpm add -E @delali/sirannon-mastra @delali/sirannon-db @mastra/core better-sqlite3

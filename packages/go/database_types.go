@@ -136,6 +136,17 @@ func executeResultOf(response ExecuteResponse) (ExecuteResult, error) {
 	return result, err
 }
 
+func statementResultsOf(responses []StatementResponse) ([]ExecuteResult, error) {
+	converted := make([]ExecuteResponse, 0, len(responses))
+	for _, response := range responses {
+		converted = append(converted, ExecuteResponse{
+			Changes:         response.Changes,
+			LastInsertRowID: ExecuteResponseLastInsertRowID(response.LastInsertRowID),
+		})
+	}
+	return executeResultsOf(converted)
+}
+
 func executeResultsOf(responses []ExecuteResponse) ([]ExecuteResult, error) {
 	results := make([]ExecuteResult, 0, len(responses))
 	for _, response := range responses {

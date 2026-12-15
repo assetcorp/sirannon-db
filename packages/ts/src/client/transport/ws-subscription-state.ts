@@ -8,6 +8,7 @@ import type {
   WSSubscribedMessage,
   WSWireChangeEvent,
 } from '../../server/protocol.js'
+import type { SubscribeOptions } from '../types.js'
 import { RemoteError } from '../types.js'
 
 export interface ActiveSubscription {
@@ -32,6 +33,40 @@ export interface ActiveSubscription {
   epoch: string | undefined
   stagedStream: boolean | undefined
   established: boolean
+}
+
+/**
+ * Returns the state that the transport keeps for a change subscription that it is about to open.
+ *
+ * @param table - The watched table.
+ * @param filter - The column values that each change has to match.
+ * @param callback - The function that receives each change.
+ * @param options - The subscription's handlers, device, and resume position.
+ * @returns The subscription, not yet established on the server.
+ * @internal
+ */
+export function activeSubscriptionOf(
+  table: string,
+  filter: Record<string, unknown> | undefined,
+  callback: (event: ChangeEvent) => void,
+  options: SubscribeOptions | undefined,
+): ActiveSubscription {
+  return {
+    table,
+    filter,
+    callback,
+    onError: options?.onError,
+    onReset: options?.onReset,
+    onSubscribed: options?.onSubscribed,
+    deviceId: options?.deviceId,
+    tables: options?.tables,
+    schemaVersion: options?.schemaVersion,
+    lastSeq: options?.sinceSeq,
+    resumeSeq: options?.getResumeSeq,
+    epoch: options?.epoch,
+    stagedStream: options?.stagedStream,
+    established: false,
+  }
 }
 
 const UNREACHABLE_SERVER_CODES: ReadonlySet<string> = new Set(['CONNECTION_ERROR', 'TIMEOUT'])

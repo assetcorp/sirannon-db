@@ -30,7 +30,7 @@ await sirannon.shutdown()
 
 ## What the server accepts
 
-A server refuses SQL from the network by default. Register the statements that callers may invoke by name, following the [registered operations guide](operations.md). Set `acceptSql: true` to open the five statement routes and their WebSocket messages, and when you do, authenticate every request.
+A server refuses SQL from the network by default. Register the statements that callers may invoke by name, following the [registered operations guide](operations.md). Set `acceptSql: true` to open the five statement routes, their WebSocket messages, and the interactive transaction messages, and when you do, authenticate every request.
 
 `GET /capabilities` returns the capability tokens of this server, along with the registry digest once you configure operations. The list holds `query.named` once you configure operations, `query.sql` once you turn SQL on, and the device-sync tokens once you turn device sync on. Before a client sends a statement, it reads that list and fails the call with `SQL_NOT_ACCEPTED` when `query.sql` is missing from it. When the server answers `404`, because it was released before the list existed, the client sends the statement and lets that server decide.
 
@@ -67,7 +67,9 @@ A WebSocket client has no access to the status of a refused handshake. So when y
 
 The server accepts writes in three shapes on both transports: `transaction` for several different statements that must succeed or fail together, `batch` for one statement over many parameter sets, and `load` for a large import that Sirannon writes at relaxed durability so that it finishes faster. A registered write is a fourth shape, whose statements the server also executes in one transaction.
 
-The server executes each transaction, batch, and load in one transaction and replies once. The server holds the write lock only within one message, so every transaction must begin and commit inside a single message.
+The server executes each transaction, batch, and load in one transaction and replies once. Each result of a transaction or a batch carries `rows` when its statement returns rows.
+
+Over WebSocket, a client can also hold one interactive transaction open per socket, with a `begin` message, then a `statement` message for each statement, and then `commit` or `rollback`. The server runs the statements in the order that they arrive and holds the database's writer until the transaction ends, so other writers wait. It rolls the transaction back when the socket closes, when no statement arrives within `interactiveTransactions.idleTimeoutMs`, 5,000 by default, or once `interactiveTransactions.timeoutMs` has passed since the `begin`, 15,000 by default. A writer therefore waits at most `timeoutMs` behind one interactive transaction. A replica refuses `begin` with `TOPOLOGY_ERROR`, because only the primary can hold the writer, while the topology-aware client sends it to the primary. A `SAVEPOINT`, `RELEASE`, or `ROLLBACK TO` statement inside the transaction opens, releases, or rolls back a nested savepoint.
 
 ## Writer worker
 
@@ -209,13 +211,17 @@ Connect to `ws://host:port/db/{id}`. Every message has a `type` and an `id` that
 | `query` | `name`, `args?`, `readConcern?` | `{ type: 'result', data: { rows } }` |
 | `execute` | `sql`, `params?` | `{ type: 'result', data: { changes, lastInsertRowId } }` |
 | `execute` | `name`, `args?`, `writeConcern?` | `{ type: 'result', data: { results } }` |
-| `transaction` | `statements`, `writeConcern?` | `{ type: 'result', data: { results } }` |
-| `batch` | `sql`, `paramsBatch`, `writeConcern?` | `{ type: 'result', data: { results } }` |
+| `transaction` | `statements`, `writeConcern?` | `{ type: 'result', data: { results } }`, each result with `rows` when its statement returns rows |
+| `batch` | `sql`, `paramsBatch`, `writeConcern?` | `{ type: 'result', data: { results } }`, each result with `rows` when the statement returns rows |
 | `load` | `sql`, `paramsBatch`, `durability?`, `checkpoint?` | `{ type: 'result', data: { rowsLoaded, changes } }` |
 | `subscribe` | `table`, `tables?`, `filter?`, `sinceSeq?`, `epoch?`, `deviceId?`, `schemaVersion?`, `stagedStream?` | `{ type: 'subscribed', seq?, epoch?, resync?, maxUnacknowledgedChanges? }`, then change events |
 | `subscribe` | `name`, `args?`, `registryDigest?` | `{ type: 'subscribed', rows }`, then `live` messages |
 | `unsubscribe` | - | `{ type: 'unsubscribed' }` |
 | `ack` | `deviceId`, `seq` | `{ type: 'result', data: { acked, seq } }` |
+| `begin` | `writeConcern?` | `{ type: 'result', data: { begun: true } }` once the server holds the writer for the socket |
+| `statement` | `sql`, `params?` | `{ type: 'result', data: { changes, lastInsertRowId, rows? } }` |
+| `commit` | - | `{ type: 'result', data: { committed: true } }` |
+| `rollback` | - | `{ type: 'result', data: { committed: false } }`, also when the socket holds no transaction |
 
 A `query` or `execute` message with `name` invokes the registered operation of that name and holds no SQL, so the server accepts it whether or not you set `acceptSql`. Through a `subscribe` with `table` or `tables`, a caller reads every change to those tables, the same rows that a `SELECT *` returns. The server therefore refuses it with `SQL_NOT_ACCEPTED` unless you set `acceptSql: true` or register an `onBeforeSubscribe` hook, which then admits or refuses each table. A `subscribe` with `deviceId` and an `ack` need `acceptDeviceSync: true`, and the server refuses both with `DEVICE_SYNC_NOT_ACCEPTED` until you set it.
 

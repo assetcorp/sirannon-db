@@ -1,4 +1,4 @@
-import { decodeWireRowsInPlace, encodeTaggedValues } from '../../core/cdc/encoding.js'
+import { decodeWireRowsInPlace } from '../../core/cdc/encoding.js'
 import type { BulkLoadDurability, ChangeEvent, Params, ReadConcern, WriteConcern } from '../../core/types.js'
 import { withSirannonSubprotocol } from '../../core/ws-handshake.js'
 import type { CheckpointResponse } from '../../server/checkpoint-protocol.js'
@@ -14,7 +14,14 @@ import type {
 } from '../../server/protocol.js'
 import { type ColumnQueryRequest, columnQueryBody, columnsAnswerFrom } from '../column-answers.js'
 import { toHttpUrl } from '../endpoint-urls.js'
-import type { LiveHandlers, RegistryDigestSource, RemoteSubscription, SubscribeOptions, Transport } from '../types.js'
+import type {
+  LiveHandlers,
+  RegistryDigestSource,
+  RemoteSubscription,
+  SubscribeOptions,
+  TransactionChannel,
+  Transport,
+} from '../types.js'
 import { RemoteError } from '../types.js'
 import { checkpointOverHttp } from './http-checkpoint.js'
 import type { ClientWebSocket } from './ws-connect.js'
@@ -29,10 +36,12 @@ import {
   namedExecuteFrame,
   namedQueryFrame,
   queryFrame,
+  subscribeFrame,
   transactionFrame,
 } from './ws-request-frames.js'
 import type { ActiveSubscription } from './ws-subscription-state.js'
-import { markSubscriptionsDisconnected, restoreSubscriptions } from './ws-subscription-state.js'
+import { activeSubscriptionOf, markSubscriptionsDisconnected, restoreSubscriptions } from './ws-subscription-state.js'
+import { WebSocketTransactions } from './ws-transaction-channel.js'
 
 const DEFAULT_REQUEST_TIMEOUT = 30_000
 
@@ -66,6 +75,12 @@ export class WebSocketTransport implements Transport {
     request: message => this.request<void>(message),
     sendUnsubscribe: id => this.sendUnsubscribe(id),
     isClosed: () => this.closed,
+  })
+  private readonly transactions = new WebSocketTransactions({
+    connect: () => this.ensureConnected(),
+    socket: () => this.ws,
+    request: message => this.request(message),
+    nextId: () => this.nextId(),
   })
   private idCounter = 0
   private closed = false
@@ -155,6 +170,11 @@ export class WebSocketTransport implements Transport {
     return this.request<TransactionResponse>(namedExecuteFrame(this.nextId(), name, args, writeConcern))
   }
 
+  /** Opens an interactive transaction on the open connection, once any transaction that this transport holds has ended. */
+  beginTransaction(writeConcern?: WriteConcern): Promise<TransactionChannel> {
+    return this.transactions.begin(writeConcern)
+  }
+
   /** Opens a live query on a registered read and passes its updates to the handlers. */
   async liveSubscribe(
     name: string,
@@ -176,37 +196,10 @@ export class WebSocketTransport implements Transport {
     await this.ensureConnected()
     const id = this.nextId()
 
-    this.activeSubscriptions.set(id, {
-      table,
-      filter,
-      callback,
-      onError: options?.onError,
-      onReset: options?.onReset,
-      onSubscribed: options?.onSubscribed,
-      deviceId: options?.deviceId,
-      tables: options?.tables,
-      schemaVersion: options?.schemaVersion,
-      lastSeq: options?.sinceSeq,
-      resumeSeq: options?.getResumeSeq,
-      epoch: options?.epoch,
-      stagedStream: options?.stagedStream,
-      established: false,
-    })
+    this.activeSubscriptions.set(id, activeSubscriptionOf(table, filter, callback, options))
 
     try {
-      const msg: WSClientMessage = {
-        type: 'subscribe',
-        id,
-        table,
-        ...(filter ? { filter: encodeTaggedValues(filter) as Record<string, unknown> } : {}),
-        ...(options?.tables !== undefined ? { tables: [...options.tables] } : {}),
-        ...(options?.sinceSeq !== undefined ? { sinceSeq: options.sinceSeq.toString() } : {}),
-        ...(options?.epoch !== undefined ? { epoch: options.epoch } : {}),
-        ...(options?.deviceId !== undefined ? { deviceId: options.deviceId } : {}),
-        ...(options?.schemaVersion !== undefined ? { schemaVersion: options.schemaVersion } : {}),
-        ...(options?.stagedStream === true ? { stagedStream: true } : {}),
-      }
-      await this.request<void>(msg)
+      await this.request<void>(subscribeFrame(id, table, filter, options))
     } catch (err) {
       this.activeSubscriptions.delete(id)
       throw err

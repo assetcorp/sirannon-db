@@ -11,8 +11,16 @@ import type {
 import type { TopologyRouting } from './cluster-routing.js'
 import { shouldRefreshRouting } from './cluster-routing.js'
 import { COLUMN_READS_UNSUPPORTED_MESSAGE, type ColumnQueryRequest } from './column-answers.js'
+import { INTERACTIVE_TRANSACTIONS_UNSUPPORTED } from './remote-transaction.js'
 import { TopologySubscriptionSet } from './topology-subscriptions.js'
-import type { LiveHandlers, RegistryDigestSource, RemoteSubscription, SubscribeOptions, Transport } from './types.js'
+import type {
+  LiveHandlers,
+  RegistryDigestSource,
+  RemoteSubscription,
+  SubscribeOptions,
+  TransactionChannel,
+  Transport,
+} from './types.js'
 import { RemoteError } from './types.js'
 
 function isEndpointUnreachable(err: unknown): boolean {
@@ -88,6 +96,13 @@ export class TopologyAwareTransport implements Transport {
 
   async batch(sql: string, paramsBatch: Params[], writeConcern?: WriteConcern): Promise<BatchResponse> {
     return this.onWriteTransport(transport => transport.batch(sql, paramsBatch, writeConcern))
+  }
+
+  async beginTransaction(writeConcern?: WriteConcern): Promise<TransactionChannel> {
+    return this.onWriteTransport(transport => {
+      if (!transport.beginTransaction) throw new RemoteError('TRANSPORT_ERROR', INTERACTIVE_TRANSACTIONS_UNSUPPORTED)
+      return transport.beginTransaction(writeConcern)
+    })
   }
 
   async load(

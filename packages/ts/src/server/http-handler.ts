@@ -34,6 +34,7 @@ import {
   toExecuteResponse,
   transactionStatementsValidationError,
 } from './protocol.js'
+import { runBatch, runStatementList } from './statement-rows.js'
 import { queryWireRows } from './wire-rows.js'
 
 function decodeBatchParams(
@@ -182,19 +183,9 @@ export function handleTransaction(sirannon: Sirannon, resolveTarget?: ServerExec
 
     const txOptions = writeConcern.value ? { writeConcern: writeConcern.value } : undefined
     try {
-      const results = target.executeTransaction
-        ? await target.executeTransaction(statements, txOptions)
-        : await target.transaction(async tx => {
-            const txResults = []
-            for (const stmt of statements) {
-              txResults.push(await tx.execute(stmt.sql, stmt.params))
-            }
-            return txResults
-          }, txOptions)
+      const results = await runStatementList(target, statements, txOptions)
       if (abort.aborted) return
-      sendJson(res, {
-        results: results.map(toExecuteResponse),
-      })
+      sendJson(res, { results })
     } catch (err) {
       sendCaughtError(res, abort, err)
     }
@@ -227,14 +218,10 @@ export function handleBatch(sirannon: Sirannon, resolveTarget?: ServerExecutionT
     if (!target) return
 
     try {
-      const results = await target.transaction(
-        async tx => tx.executeBatch(body.sql, paramsBatch),
-        writeConcern.value ? { writeConcern: writeConcern.value } : undefined,
-      )
+      const options = writeConcern.value ? { writeConcern: writeConcern.value } : undefined
+      const results = await runBatch(target, body.sql, paramsBatch, options)
       if (abort.aborted) return
-      sendJson(res, {
-        results: results.map(toExecuteResponse),
-      })
+      sendJson(res, { results })
     } catch (err) {
       sendCaughtError(res, abort, err)
     }

@@ -1883,7 +1883,7 @@
           "results": {
             "type": "array",
             "items": {
-              "$ref": "#/components/schemas/ExecuteResponse"
+              "$ref": "#/components/schemas/StatementResponse"
             },
             "description": "One result per parameter set, in order."
           }
@@ -3153,6 +3153,39 @@
         ],
         "description": "The server's answer when it has started work that finishes after it replies, such as a restore or a key change."
       },
+      "StatementResponse": {
+        "type": "object",
+        "properties": {
+          "rows": {
+            "type": "array",
+            "items": {
+              "type": "object",
+              "additionalProperties": true
+            },
+            "description": "The rows of a statement that produces rows, such as a `SELECT` or a write with `RETURNING`, encoded as in a read."
+          },
+          "changes": {
+            "type": "number",
+            "description": "The number of rows that the statement inserted, updated, or deleted."
+          },
+          "lastInsertRowId": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "number"
+              }
+            ],
+            "description": "The row id that SQLite assigned to the last inserted row, as a decimal string when it exceeds the safe integer range."
+          }
+        },
+        "required": [
+          "changes",
+          "lastInsertRowId"
+        ],
+        "description": "The result of one statement of a transaction or a batch."
+      },
       "SyncBatch": {
         "type": "object",
         "properties": {
@@ -3317,7 +3350,7 @@
           "results": {
             "type": "array",
             "items": {
-              "$ref": "#/components/schemas/ExecuteResponse"
+              "$ref": "#/components/schemas/StatementResponse"
             },
             "description": "One result per statement, in the order that the transaction executed them."
           }

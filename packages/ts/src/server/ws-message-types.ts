@@ -11,6 +11,10 @@ const ACCEPTED_CLIENT_MESSAGE_TYPES: Readonly<Record<ClientMessageType, true>> =
   transaction: true,
   batch: true,
   load: true,
+  begin: true,
+  statement: true,
+  commit: true,
+  rollback: true,
 }
 
 /**
@@ -29,7 +33,17 @@ export const WS_CLIENT_MESSAGE_TYPES: readonly ClientMessageType[] = Object.free
  *
  * @internal
  */
-export const SQL_MESSAGE_TYPES: ReadonlySet<string> = new Set(['query', 'execute', 'transaction', 'batch', 'load'])
+export const SQL_MESSAGE_TYPES: ReadonlySet<string> = new Set([
+  'query',
+  'execute',
+  'transaction',
+  'batch',
+  'load',
+  'begin',
+  'statement',
+  'commit',
+  'rollback',
+])
 
 /**
  * The message types that can give the name of a registered operation in place of a statement or a table.

@@ -62,6 +62,21 @@ await db.loadAll('INSERT INTO events (id, payload) VALUES (?, ?)', rowStream, { 
 
 `loadAll` splits an iterable into batches, sends each as one request, and checkpoints the WAL once at the end. Each batch must fit under the server's `maxBodyBytes`.
 
+Each result of `transaction` and `batch` holds `changes` and `lastInsertRowId`, and it also holds `rows` when its statement returns rows, such as a `SELECT` or an `INSERT ... RETURNING`. A replica that forwards the list to the primary returns the results without `rows`.
+
+When a write depends on what an earlier statement in the same transaction reads, pass a function, as you would to `Database.transaction` on an embedded database:
+
+```ts
+const balance = await db.transaction(async tx => {
+  const [account] = await tx.query<{ balance: number }>('SELECT balance FROM accounts WHERE id = ?', [1])
+  if (account === undefined || account.balance < 50) throw new Error('Insufficient funds')
+  await tx.execute('UPDATE accounts SET balance = balance - 50 WHERE id = ?', [1])
+  return account.balance - 50
+})
+```
+
+The client commits when the function resolves and rolls back when it rejects. This form needs the WebSocket transport, which fails it with `TRANSPORT_ERROR` over HTTP, because the server holds the transaction open on the socket that began it. Every statement through `tx` takes one round trip, and the server holds the database's writer from the first statement to the commit, so other writers wait. The server also rolls the transaction back when the socket closes, when no statement arrives for 5 seconds, or once 15 seconds have passed since it began, and the next call through `tx` then fails with `CONNECTION_ERROR`, `TRANSACTION_IDLE_TIMEOUT`, or `TRANSACTION_TIMEOUT`. The server owner can change both limits with `interactiveTransactions`. A call through `tx` after the function ends fails with `TRANSACTION_CLOSED`. Two calls from one client take turns, since the server holds one transaction per socket. Inside the function, `SAVEPOINT`, `RELEASE`, and `ROLLBACK TO` statements work as they do in SQLite. A topology-aware client sends the transaction to the primary.
+
 `db.checkpoint()` asks the server to checkpoint the write-ahead log and returns whether a reader stopped it. The client sends it over HTTP whichever transport you choose, and the topology transport sends it to the primary. On a database with backups, the server answers after a turn of the backup cycle, so raise `requestTimeout` when a full copy of that database takes longer than the timeout.
 
 ## Subscriptions and live queries

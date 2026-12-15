@@ -12,6 +12,7 @@ import {
   validateReadConcern,
   validateWriteConcern,
 } from './protocol.js'
+import { runBatch, runStatementList } from './statement-rows.js'
 import { queryWireRows } from './wire-rows.js'
 
 export interface WSOperationContext {
@@ -152,16 +153,7 @@ export async function handleTransactionMessage(
 
   const txOptions = writeConcern.value ? { writeConcern: writeConcern.value } : undefined
   try {
-    const results = ctx.target.executeTransaction
-      ? await ctx.target.executeTransaction(statements, txOptions)
-      : await ctx.target.transaction(async tx => {
-          const txResults = []
-          for (const stmt of statements) {
-            txResults.push(await tx.execute(stmt.sql, stmt.params))
-          }
-          return txResults
-        }, txOptions)
-    ctx.sendResult(id, { results: results.map(toExecuteResponse) })
+    ctx.sendResult(id, { results: await runStatementList(ctx.target, statements, txOptions) })
   } catch (err) {
     ctx.sendCaughtError(id, err)
   }
@@ -194,11 +186,8 @@ export async function handleBatchMessage(
   if (paramsBatch === null) return
 
   try {
-    const results = await ctx.target.transaction(
-      async tx => tx.executeBatch(sql, paramsBatch),
-      writeConcern.value ? { writeConcern: writeConcern.value } : undefined,
-    )
-    ctx.sendResult(id, { results: results.map(toExecuteResponse) })
+    const options = writeConcern.value ? { writeConcern: writeConcern.value } : undefined
+    ctx.sendResult(id, { results: await runBatch(ctx.target, sql, paramsBatch, options) })
   } catch (err) {
     ctx.sendCaughtError(id, err)
   }

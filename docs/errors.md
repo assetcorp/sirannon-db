@@ -147,6 +147,11 @@ Sirannon raises each of these codes as an `EncryptionError`. The key and the key
 | `DUPLICATE_SUBSCRIPTION` | A subscription with the same ID already exists on the connection |
 | `SUBSCRIPTION_NOT_FOUND` | An unsubscribe refers to a subscription that does not exist |
 | `CDC_UNSUPPORTED` | Subscriptions need a file-based database, and this one is in memory |
+| `NO_TRANSACTION` | A `statement` or `commit` message arrives on a socket that holds no open interactive transaction |
+| `TRANSACTION_ALREADY_OPEN` | A `begin` message arrives on a socket whose interactive transaction is open or opening |
+| `TRANSACTION_IDLE_TIMEOUT` | The server rolled the socket's interactive transaction back because no statement arrived within `interactiveTransactions.idleTimeoutMs` |
+| `TRANSACTION_TIMEOUT` | The server rolled the socket's interactive transaction back because it stayed open past `interactiveTransactions.timeoutMs` |
+| `INVALID_INTERACTIVE_TRANSACTIONS` | A limit in `interactiveTransactions` is not a whole number of milliseconds from 1 to 2,147,483,647 |
 
 ## Registered operations
 

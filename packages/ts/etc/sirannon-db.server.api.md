@@ -73,7 +73,7 @@ export interface BatchRequest {
 
 // @public
 export interface BatchResponse {
-    results: ExecuteResponse[];
+    results: StatementResponse[];
 }
 
 // @public
@@ -159,7 +159,22 @@ export class SirannonServer<Identity = unknown> {
 }
 
 // @public
+export interface StatementResponse extends ExecuteResponse {
+    rows?: Record<string, unknown>[];
+}
+
+// @public
 export function toExecuteResponse(result: ExecuteResult): ExecuteResponse;
+
+// @public
+export interface TransactionBeginResponse {
+    begun: true;
+}
+
+// @public
+export interface TransactionEndResponse {
+    committed: boolean;
+}
 
 // @public
 export interface TransactionRequest {
@@ -169,7 +184,7 @@ export interface TransactionRequest {
 
 // @public
 export interface TransactionResponse {
-    results: ExecuteResponse[];
+    results: StatementResponse[];
 }
 
 // @public
@@ -188,6 +203,13 @@ export interface WSBatchMessage {
 }
 
 // @public
+export interface WSBeginMessage {
+    id: string;
+    type: 'begin';
+    writeConcern?: WriteConcern;
+}
+
+// @public
 export interface WSChangeMessage {
     event: WSWireChangeEvent;
     id: string;
@@ -195,7 +217,13 @@ export interface WSChangeMessage {
 }
 
 // @public
-export type WSClientMessage = WSSubscribeMessage | WSUnsubscribeMessage | WSAckMessage | WSQueryMessage | WSExecuteMessage | WSTransactionMessage | WSBatchMessage | WSLoadMessage;
+export type WSClientMessage = WSSubscribeMessage | WSUnsubscribeMessage | WSAckMessage | WSQueryMessage | WSExecuteMessage | WSTransactionMessage | WSBatchMessage | WSLoadMessage | WSBeginMessage | WSStatementMessage | WSCommitMessage | WSRollbackMessage;
+
+// @public
+export interface WSCommitMessage {
+    id: string;
+    type: 'commit';
+}
 
 // @internal
 export interface WSConnection {
@@ -269,13 +297,27 @@ export interface WSQueryMessage {
 
 // @public
 export interface WSResultMessage {
-    data: QueryResponse | QueryColumnsResponse | ExecuteResponse | TransactionResponse | BatchResponse | LoadResponse | AckResponse;
+    data: QueryResponse | QueryColumnsResponse | ExecuteResponse | TransactionResponse | BatchResponse | LoadResponse | AckResponse | StatementResponse | TransactionBeginResponse | TransactionEndResponse;
     id: string;
     type: 'result';
 }
 
 // @public
+export interface WSRollbackMessage {
+    id: string;
+    type: 'rollback';
+}
+
+// @public
 export type WSServerMessage = WSSubscribedMessage | WSUnsubscribedMessage | WSChangeMessage | WSChangesMessage | WSLiveMessage | WSResultMessage | WSErrorMessage;
+
+// @public
+export interface WSStatementMessage {
+    id: string;
+    params?: Record<string, unknown> | unknown[];
+    sql: string;
+    type: 'statement';
+}
 
 // @public
 export interface WSSubscribedMessage {

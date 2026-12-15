@@ -94,7 +94,7 @@ func (d *httpDatabase) transaction(ctx context.Context, statements []Statement, 
 	if err := d.transport.postJSON(ctx, d.prefix+"/transaction", body, &answer); err != nil {
 		return nil, err
 	}
-	return executeResultsOf(answer.Results)
+	return statementResultsOf(answer.Results)
 }
 
 func transactionStatement(statement Statement) (TransactionStatement, error) {
@@ -122,7 +122,7 @@ func (d *httpDatabase) batch(ctx context.Context, sql string, paramsBatch []any,
 	if err := d.transport.postJSON(ctx, d.prefix+"/batch", body, &answer); err != nil {
 		return nil, err
 	}
-	return executeResultsOf(answer.Results)
+	return statementResultsOf(answer.Results)
 }
 
 func (d *httpDatabase) load(ctx context.Context, sql string, paramsBatch []any, options LoadOptions) (LoadResult, error) {

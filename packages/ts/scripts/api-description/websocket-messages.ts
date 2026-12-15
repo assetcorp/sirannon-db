@@ -58,6 +58,28 @@ export const CLIENT_MESSAGES: Readonly<Record<ClientMessageType, ClientMessageDe
     summary: 'Loads rows while the writer runs at relaxed durability, on a server that accepts SQL.',
     replies: ['result', 'error'],
   },
+  begin: {
+    schema: 'WSBeginMessage',
+    summary:
+      'Opens an interactive transaction that holds the writer for this socket, on a server that accepts SQL. A socket holds at most one.',
+    replies: ['result', 'error'],
+  },
+  statement: {
+    schema: 'WSStatementMessage',
+    summary:
+      "Runs one statement inside the socket's open interactive transaction, and returns its rows when it produces any.",
+    replies: ['result', 'error'],
+  },
+  commit: {
+    schema: 'WSCommitMessage',
+    summary: "Commits the socket's open interactive transaction after every statement sent before it.",
+    replies: ['result', 'error'],
+  },
+  rollback: {
+    schema: 'WSRollbackMessage',
+    summary: "Rolls back the socket's open interactive transaction, and succeeds when the socket holds none.",
+    replies: ['result', 'error'],
+  },
 }
 
 export const SERVER_MESSAGES: Readonly<Record<ServerMessageType, ServerMessageDescription>> = {

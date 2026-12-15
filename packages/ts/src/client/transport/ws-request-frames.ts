@@ -1,6 +1,7 @@
 import { encodeTaggedValues } from '../../core/cdc/encoding.js'
 import type { BulkLoadDurability, Params, ReadConcern, WriteConcern } from '../../core/types.js'
 import type { WSClientMessage } from '../../server/protocol.js'
+import type { SubscribeOptions } from '../types.js'
 
 function encodedParams(params?: Params): Params | undefined {
   return encodeTaggedValues(params) as Params | undefined
@@ -55,6 +56,26 @@ export function loadFrame(
     paramsBatch: paramsBatch.map(entry => encodeTaggedValues(entry) as Params),
     ...(durability ? { durability } : {}),
     ...(checkpoint !== undefined ? { checkpoint } : {}),
+  }
+}
+
+export function subscribeFrame(
+  id: string,
+  table: string,
+  filter: Record<string, unknown> | undefined,
+  options: SubscribeOptions | undefined,
+): WSClientMessage {
+  return {
+    type: 'subscribe',
+    id,
+    table,
+    ...(filter ? { filter: encodeTaggedValues(filter) as Record<string, unknown> } : {}),
+    ...(options?.tables !== undefined ? { tables: [...options.tables] } : {}),
+    ...(options?.sinceSeq !== undefined ? { sinceSeq: options.sinceSeq.toString() } : {}),
+    ...(options?.epoch !== undefined ? { epoch: options.epoch } : {}),
+    ...(options?.deviceId !== undefined ? { deviceId: options.deviceId } : {}),
+    ...(options?.schemaVersion !== undefined ? { schemaVersion: options.schemaVersion } : {}),
+    ...(options?.stagedStream === true ? { stagedStream: true } : {}),
   }
 }
 

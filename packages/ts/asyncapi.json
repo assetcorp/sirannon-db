@@ -45,6 +45,18 @@
         "load": {
           "$ref": "#/components/messages/load"
         },
+        "begin": {
+          "$ref": "#/components/messages/begin"
+        },
+        "statement": {
+          "$ref": "#/components/messages/statement"
+        },
+        "commit": {
+          "$ref": "#/components/messages/commit"
+        },
+        "rollback": {
+          "$ref": "#/components/messages/rollback"
+        },
         "subscribed": {
           "$ref": "#/components/messages/subscribed"
         },
@@ -275,6 +287,106 @@
         ]
       }
     },
+    "sendBegin": {
+      "action": "send",
+      "channel": {
+        "$ref": "#/channels/database"
+      },
+      "summary": "Opens an interactive transaction that holds the writer for this socket, on a server that accepts SQL. A socket holds at most one.",
+      "messages": [
+        {
+          "$ref": "#/channels/database/messages/begin"
+        }
+      ],
+      "reply": {
+        "channel": {
+          "$ref": "#/channels/database"
+        },
+        "messages": [
+          {
+            "$ref": "#/channels/database/messages/result"
+          },
+          {
+            "$ref": "#/channels/database/messages/error"
+          }
+        ]
+      }
+    },
+    "sendStatement": {
+      "action": "send",
+      "channel": {
+        "$ref": "#/channels/database"
+      },
+      "summary": "Runs one statement inside the socket's open interactive transaction, and returns its rows when it produces any.",
+      "messages": [
+        {
+          "$ref": "#/channels/database/messages/statement"
+        }
+      ],
+      "reply": {
+        "channel": {
+          "$ref": "#/channels/database"
+        },
+        "messages": [
+          {
+            "$ref": "#/channels/database/messages/result"
+          },
+          {
+            "$ref": "#/channels/database/messages/error"
+          }
+        ]
+      }
+    },
+    "sendCommit": {
+      "action": "send",
+      "channel": {
+        "$ref": "#/channels/database"
+      },
+      "summary": "Commits the socket's open interactive transaction after every statement sent before it.",
+      "messages": [
+        {
+          "$ref": "#/channels/database/messages/commit"
+        }
+      ],
+      "reply": {
+        "channel": {
+          "$ref": "#/channels/database"
+        },
+        "messages": [
+          {
+            "$ref": "#/channels/database/messages/result"
+          },
+          {
+            "$ref": "#/channels/database/messages/error"
+          }
+        ]
+      }
+    },
+    "sendRollback": {
+      "action": "send",
+      "channel": {
+        "$ref": "#/channels/database"
+      },
+      "summary": "Rolls back the socket's open interactive transaction, and succeeds when the socket holds none.",
+      "messages": [
+        {
+          "$ref": "#/channels/database/messages/rollback"
+        }
+      ],
+      "reply": {
+        "channel": {
+          "$ref": "#/channels/database"
+        },
+        "messages": [
+          {
+            "$ref": "#/channels/database/messages/result"
+          },
+          {
+            "$ref": "#/channels/database/messages/error"
+          }
+        ]
+      }
+    },
     "receiveSubscribed": {
       "action": "receive",
       "channel": {
@@ -386,7 +498,7 @@
           "results": {
             "type": "array",
             "items": {
-              "$ref": "#/components/schemas/ExecuteResponse"
+              "$ref": "#/components/schemas/StatementResponse"
             },
             "description": "One result per parameter set, in order."
           }
@@ -606,13 +718,73 @@
         ],
         "description": "How current the data must be before a node serves a read."
       },
+      "StatementResponse": {
+        "type": "object",
+        "properties": {
+          "rows": {
+            "type": "array",
+            "items": {
+              "type": "object",
+              "additionalProperties": true
+            },
+            "description": "The rows of a statement that produces rows, such as a `SELECT` or a write with `RETURNING`, encoded as in a read."
+          },
+          "changes": {
+            "type": "number",
+            "description": "The number of rows that the statement inserted, updated, or deleted."
+          },
+          "lastInsertRowId": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "number"
+              }
+            ],
+            "description": "The row id that SQLite assigned to the last inserted row, as a decimal string when it exceeds the safe integer range."
+          }
+        },
+        "required": [
+          "changes",
+          "lastInsertRowId"
+        ],
+        "description": "The result of one statement of a transaction or a batch."
+      },
+      "TransactionBeginResponse": {
+        "type": "object",
+        "properties": {
+          "begun": {
+            "type": "boolean",
+            "const": true,
+            "description": "This is always true, because the server replies only once the transaction is open."
+          }
+        },
+        "required": [
+          "begun"
+        ],
+        "description": "The reply to a `begin` message once the server holds the transaction open for the socket."
+      },
+      "TransactionEndResponse": {
+        "type": "object",
+        "properties": {
+          "committed": {
+            "type": "boolean",
+            "description": "`true` once the transaction committed, and `false` once it rolled back or when the socket held no transaction."
+          }
+        },
+        "required": [
+          "committed"
+        ],
+        "description": "The reply to a `commit` or a `rollback` message."
+      },
       "TransactionResponse": {
         "type": "object",
         "properties": {
           "results": {
             "type": "array",
             "items": {
-              "$ref": "#/components/schemas/ExecuteResponse"
+              "$ref": "#/components/schemas/StatementResponse"
             },
             "description": "One result per statement, in the order that the transaction executed them."
           }
@@ -748,6 +920,29 @@
         ],
         "description": "A request to execute one statement with many parameter sets in a single server-side transaction."
       },
+      "WSBeginMessage": {
+        "type": "object",
+        "properties": {
+          "type": {
+            "type": "string",
+            "const": "begin",
+            "description": "The message type that opens an interactive transaction."
+          },
+          "id": {
+            "type": "string",
+            "description": "The identifier that the client chooses, which the server repeats in its reply."
+          },
+          "writeConcern": {
+            "$ref": "#/components/schemas/WriteConcern",
+            "description": "The acknowledgements that the server waits for before it confirms the commit."
+          }
+        },
+        "required": [
+          "type",
+          "id"
+        ],
+        "description": "A request to open an interactive transaction on this socket, which holds the database's writer until the client commits it or rolls it back, or the server rolls it back at one of its deadlines. A socket holds at most one transaction. The server rolls it back when the socket closes, when no statement arrives for the server's idle limit, and when the transaction reaches the server's total limit."
+      },
       "WSChangeMessage": {
         "type": "object",
         "properties": {
@@ -798,6 +993,25 @@
           "events"
         ],
         "description": "Several change events in one frame, in ascending seq order. The server sends this frame only on a device subscription that asks for `stagedStream`, and each event has the same fields as the event in a `change` frame."
+      },
+      "WSCommitMessage": {
+        "type": "object",
+        "properties": {
+          "type": {
+            "type": "string",
+            "const": "commit",
+            "description": "The message type that commits an interactive transaction."
+          },
+          "id": {
+            "type": "string",
+            "description": "The identifier that the client chooses, which the server repeats in its reply."
+          }
+        },
+        "required": [
+          "type",
+          "id"
+        ],
+        "description": "A request to commit the socket's open interactive transaction, after every statement that the client sent before it."
       },
       "WSErrorMessage": {
         "type": "object",
@@ -1111,7 +1325,7 @@
           "type": {
             "type": "string",
             "const": "result",
-            "description": "The message type for a reply to a read, write, transaction, batch, load, or acknowledgement."
+            "description": "The message type for a reply to a read, write, transaction, batch, load, acknowledgement, or interactive transaction message."
           },
           "id": {
             "type": "string",
@@ -1139,6 +1353,15 @@
               },
               {
                 "$ref": "#/components/schemas/AckResponse"
+              },
+              {
+                "$ref": "#/components/schemas/StatementResponse"
+              },
+              {
+                "$ref": "#/components/schemas/TransactionBeginResponse"
+              },
+              {
+                "$ref": "#/components/schemas/TransactionEndResponse"
               }
             ],
             "description": "The reply body, whose shape depends on the request."
@@ -1150,6 +1373,62 @@
           "data"
         ],
         "description": "The server's reply to a read, write, transaction, batch, load, or acknowledgement."
+      },
+      "WSRollbackMessage": {
+        "type": "object",
+        "properties": {
+          "type": {
+            "type": "string",
+            "const": "rollback",
+            "description": "The message type that rolls back an interactive transaction."
+          },
+          "id": {
+            "type": "string",
+            "description": "The identifier that the client chooses, which the server repeats in its reply."
+          }
+        },
+        "required": [
+          "type",
+          "id"
+        ],
+        "description": "A request to roll back the socket's open interactive transaction, which succeeds when the socket holds none."
+      },
+      "WSStatementMessage": {
+        "type": "object",
+        "properties": {
+          "type": {
+            "type": "string",
+            "const": "statement",
+            "description": "The message type for a statement of an interactive transaction."
+          },
+          "id": {
+            "type": "string",
+            "description": "The identifier that the client chooses, which the server repeats in its reply."
+          },
+          "sql": {
+            "type": "string",
+            "description": "The statement to execute."
+          },
+          "params": {
+            "anyOf": [
+              {
+                "type": "object",
+                "additionalProperties": true
+              },
+              {
+                "type": "array",
+                "items": {}
+              }
+            ],
+            "description": "The values to bind to that statement, by name or by position."
+          }
+        },
+        "required": [
+          "type",
+          "id",
+          "sql"
+        ],
+        "description": "A request to execute one statement inside the socket's open interactive transaction."
       },
       "WSSubscribedMessage": {
         "type": "object",
@@ -1464,6 +1743,42 @@
         "contentType": "application/json",
         "payload": {
           "$ref": "#/components/schemas/WSLoadMessage"
+        }
+      },
+      "begin": {
+        "name": "begin",
+        "title": "WSBeginMessage",
+        "summary": "Opens an interactive transaction that holds the writer for this socket, on a server that accepts SQL. A socket holds at most one.",
+        "contentType": "application/json",
+        "payload": {
+          "$ref": "#/components/schemas/WSBeginMessage"
+        }
+      },
+      "statement": {
+        "name": "statement",
+        "title": "WSStatementMessage",
+        "summary": "Runs one statement inside the socket's open interactive transaction, and returns its rows when it produces any.",
+        "contentType": "application/json",
+        "payload": {
+          "$ref": "#/components/schemas/WSStatementMessage"
+        }
+      },
+      "commit": {
+        "name": "commit",
+        "title": "WSCommitMessage",
+        "summary": "Commits the socket's open interactive transaction after every statement sent before it.",
+        "contentType": "application/json",
+        "payload": {
+          "$ref": "#/components/schemas/WSCommitMessage"
+        }
+      },
+      "rollback": {
+        "name": "rollback",
+        "title": "WSRollbackMessage",
+        "summary": "Rolls back the socket's open interactive transaction, and succeeds when the socket holds none.",
+        "contentType": "application/json",
+        "payload": {
+          "$ref": "#/components/schemas/WSRollbackMessage"
         }
       },
       "subscribed": {

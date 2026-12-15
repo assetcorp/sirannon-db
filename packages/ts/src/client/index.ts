@@ -10,6 +10,7 @@ export { SirannonClient } from './client.js'
 export type { ColumnQueryRequest } from './column-answers.js'
 export { type LoadAllOptions, RemoteDatabase } from './database-proxy.js'
 export { RemoteLiveQuery } from './remote-live-query.js'
+export { RemoteTransaction } from './remote-transaction.js'
 export {
   ServerCapabilities,
   type ServerCapabilityCheck,
@@ -40,5 +41,6 @@ export {
   type RemoteSubscription,
   type RemoteSubscriptionBuilder,
   type SubscribeOptions,
+  type TransactionChannel,
   type Transport,
 } from './types.js'

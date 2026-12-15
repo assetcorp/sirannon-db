@@ -1,4 +1,3 @@
-import type { Database } from '@delali/sirannon-db'
 import { Agent } from '@mastra/core/agent'
 import { Mastra } from '@mastra/core/mastra'
 import type { MastraDBMessage } from '@mastra/core/memory'
@@ -8,9 +7,10 @@ import { Memory } from '@mastra/memory'
 import { afterEach, describe, expect, it } from 'vitest'
 import { z } from 'zod'
 import { SirannonStore } from '../index.js'
-import { type DriverName, embeddedNode, releaseNodes } from './harness.js'
+import { type DeploymentKind, type DriverName, deployment, releaseNodes, type StoreDatabase } from './harness.js'
 
 const DRIVERS: DriverName[] = ['better-sqlite3', 'node']
+const KINDS: DeploymentKind[] = [...DRIVERS, 'websocket']
 
 interface RawMessage {
   id: string
@@ -43,7 +43,7 @@ function textOf(content: unknown): string {
     .join('')
 }
 
-function assistant(database: Database, prompts: string[]): Agent {
+function assistant(database: StoreDatabase, prompts: string[]): Agent {
   const recordPrompt = (props: unknown) => {
     prompts.push(JSON.stringify(props))
   }
@@ -78,7 +78,7 @@ const approvalFlow = createWorkflow({
   .then(approve)
   .commit()
 
-function approvalMastra(database: Database): Mastra {
+function approvalMastra(database: StoreDatabase): Mastra {
   return new Mastra({
     storage: new SirannonStore({ id: 'approvals', database }),
     workflows: { approvalFlow },
@@ -119,9 +119,9 @@ async function saveThreads(store: SirannonStore, ids: string[]): Promise<void> {
   }
 }
 
-describe.each(DRIVERS)('SirannonStore on an embedded database with the %s driver', driver => {
+describe.each(KINDS)('SirannonStore on a database reached as %s', kind => {
   it('gives an agent its memory back after a restart, and every message matches the file', async () => {
-    const node = embeddedNode(driver)
+    const node = deployment(kind)
     const memory = { thread: 'chat-1', resource: 'reader-1' }
     await assistant(await node.open(), []).generate('My favourite colour is teal.', { memory })
 
@@ -150,7 +150,7 @@ describe.each(DRIVERS)('SirannonStore on an embedded database with the %s driver
   })
 
   it('resumes a workflow that was suspended before a restart from its stored snapshot', async () => {
-    const node = embeddedNode(driver)
+    const node = deployment(kind)
     const run = await approvalMastra(await node.open())
       .getWorkflow('approvalFlow')
       .createRun()
@@ -172,7 +172,7 @@ describe.each(DRIVERS)('SirannonStore on an embedded database with the %s driver
   })
 
   it('stores a workflow run that keeps its state in the second storage version', async () => {
-    const node = embeddedNode(driver)
+    const node = deployment(kind)
     const doubled = createStep({
       id: 'double',
       inputSchema: z.object({ amount: z.number() }),
@@ -206,7 +206,7 @@ describe.each(DRIVERS)('SirannonStore on an embedded database with the %s driver
   })
 
   it('keeps a Knowledge page written in a transaction and drops the one whose nested transaction failed', async () => {
-    const node = embeddedNode(driver)
+    const node = deployment(kind)
     const store = new SirannonStore({ id: 'knowledge', database: await node.open() })
     await store.init()
     const knowledge = await store.getStore('knowledge')
@@ -237,7 +237,7 @@ describe.each(DRIVERS)('SirannonStore on an embedded database with the %s driver
   })
 
   it('keeps every step result when two stores update one workflow run at the same time', async () => {
-    const node = embeddedNode(driver)
+    const node = deployment(kind)
     const database = await node.open()
     const first = new SirannonStore({ id: 'first', database })
     const second = new SirannonStore({ id: 'second', database })
@@ -273,7 +273,7 @@ describe.each(DRIVERS)('SirannonStore on an embedded database with the %s driver
   })
 
   it('stores every message exactly once when many callers save to one thread at the same time', async () => {
-    const node = embeddedNode(driver)
+    const node = deployment(kind)
     const store = new SirannonStore({ id: 'busy', database: await node.open() })
     await saveThreads(store, ['busy'])
     const memory = await memoryOf(store)
@@ -297,7 +297,7 @@ describe.each(DRIVERS)('SirannonStore on an embedded database with the %s driver
   })
 
   it('writes none of a batch of messages when the database refuses one of them', async () => {
-    const node = embeddedNode(driver)
+    const node = deployment(kind)
     const store = new SirannonStore({ id: 'refusals', database: await node.open() })
     const memory = await memoryOf(store)
     node.writeRaw(
@@ -318,7 +318,7 @@ describe.each(DRIVERS)('SirannonStore on an embedded database with the %s driver
   })
 
   it('rolls back a thread clone that fails partway, and copies nothing', async () => {
-    const node = embeddedNode(driver)
+    const node = deployment(kind)
     const store = new SirannonStore({ id: 'clones', database: await node.open() })
     await saveThreads(store, ['source', 'taken'])
     const memory = await memoryOf(store)
@@ -337,15 +337,15 @@ describe.each(DRIVERS)('SirannonStore on an embedded database with the %s driver
   })
 
   it('reads a missing thread as empty', async () => {
-    const node = embeddedNode(driver)
+    const node = deployment(kind)
     const memory = await memoryOf(new SirannonStore({ id: 'missing', database: await node.open() }))
     expect(await memory.getThreadById({ threadId: 'nobody' })).toBeNull()
     expect((await memory.listMessages({ threadId: 'nobody' })).messages).toEqual([])
     await memory.deleteThread({ threadId: 'nobody' })
   })
 
-  it('refuses a read-only database and leaves the database open when the store closes', async () => {
-    const node = embeddedNode(driver)
+  it('leaves the database open when the store closes', async () => {
+    const node = deployment(kind)
     const database = await node.open()
     const store = new SirannonStore({ id: 'closing', database })
     await store.init()
@@ -355,10 +355,16 @@ describe.each(DRIVERS)('SirannonStore on an embedded database with the %s driver
     ])
     const memory = await store.getStore('memory')
     await expect(memory?.getThreadById({ threadId: 'any' })).rejects.toThrow(/closed/)
+  })
+})
 
+describe.each(DRIVERS)('SirannonStore settings on an embedded database with the %s driver', driver => {
+  it('refuses a read-only database, an in-memory database, and a value that is no database', async () => {
+    const node = deployment(driver)
+    await node.open()
     const readOnly = await node.registry().open('reader', node.path, { readOnly: true })
     expect(() => new SirannonStore({ id: 'read-only', database: readOnly })).toThrow(/read-only/)
-    expect(() => new SirannonStore({ id: 'nothing', database: {} as Database })).toThrow(TypeError)
+    expect(() => new SirannonStore({ id: 'nothing', database: {} as StoreDatabase })).toThrow(TypeError)
     const inMemory = await node.registry().open('scratch', ':memory:')
     expect(() => new SirannonStore({ id: 'in-memory', database: inMemory })).toThrow(/in-memory/)
     if (driver === 'node') {

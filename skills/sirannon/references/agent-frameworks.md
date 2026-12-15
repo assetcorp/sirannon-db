@@ -11,9 +11,9 @@ Install the adapter at an exact version, together with `@delali/sirannon-db` and
 
 ## Mastra
 
-1. Open the database with `await sirannon.open(id, path)` on the `better-sqlite3` or `node` driver, and give one `SirannonStore` per database to Mastra. The store creates its `mastra_` tables on first use.
-2. `SirannonStore` takes only a writable database that Sirannon opened in the same process. It throws a `TypeError` for a read-only database and for a `RemoteDatabase`, so an app that keeps its other data on a Sirannon server keeps Mastra's records in an embedded database.
-3. `store.close()` leaves the database open. Close it through the registry.
+1. Open the database with `await sirannon.open(id, path)` on the `better-sqlite3` or `node` driver, or pass `client.database(id)` from a `SirannonClient` on the WebSocket transport, and give one `SirannonStore` per database to Mastra. The store creates its `mastra_` tables on first use.
+2. An embedded database has to be a writable file, because the store throws a `TypeError` for a read-only or in-memory database. A server has to set `acceptSql: true`, so its `authenticate` hook has to refuse every caller that may not read and write that whole database. Over the HTTP transport, Mastra's transactional updates fail with `TRANSPORT_ERROR`, so keep the client's default WebSocket transport.
+3. `store.close()` leaves the database open. Close it through the registry or the client.
 
 ## LangGraph.js
 

@@ -1,9 +1,11 @@
 import type { ReplicationNodeStatus } from './replication-node-status.js'
 import type { Sirannon } from './sirannon.js'
 
+export type { InteractiveTransactionLimits } from './interactive-transaction-limits.js'
 export type { ReplicationNodeStatus } from './replication-node-status.js'
 
 import type { EncryptionKey } from './encryption/types.js'
+import type { InteractiveTransactionLimits } from './interactive-transaction-limits.js'
 import type { DatabaseOperations, OperationRegistry } from './operation-registry.js'
 import type { ApplyResult, ConflictResolver, ReplicationBatch } from './sync/types.js'
 import type { AppliedMigrationRow } from './system-catalog/index.js'
@@ -236,6 +238,14 @@ export interface ServerOptions<Identity = unknown> {
   /** Enables the five statement routes and their WebSocket messages, and WebSocket subscriptions to a table's changes on a registry without an `onBeforeSubscribe` hook; the default is false. */
   acceptSql?: boolean
   /**
+   * How long an interactive transaction that a WebSocket opens with a `begin` message can stay open. The server rolls
+   * the transaction back after `idleTimeoutMs` with no statement, 5_000 by default, or `timeoutMs` after the `begin`,
+   * 15_000 by default, whichever comes first, because the transaction holds the database's writer while it is open.
+   * The server constructor throws `INVALID_INTERACTIVE_TRANSACTIONS` for a limit that is not a whole number of
+   * milliseconds from 1 to 2_147_483_647.
+   */
+  interactiveTransactions?: InteractiveTransactionLimits
+  /**
    * Enables the route that rebuilds a database from its backups; the default is
    * false. A restore replaces a database that is serving traffic, so the server
    * keeps the route closed until you enable it here, and the server constructor
@@ -344,6 +354,7 @@ export interface WSHandlerOptions<Identity = unknown> {
   maxChangesHeldForDevice?: number
   maxUnacknowledgedChanges?: number
   acceptSql?: boolean
+  interactiveTransactions?: InteractiveTransactionLimits
   acceptDeviceSync?: boolean
   operations?: OperationRegistry<Identity>
   sharedOperations?: DatabaseOperations<Identity>

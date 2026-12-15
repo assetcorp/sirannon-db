@@ -145,13 +145,23 @@ export interface ExecuteResponse {
 }
 
 /**
+ * The result of one statement of a transaction or a batch.
+ *
+ * @public
+ */
+export interface StatementResponse extends ExecuteResponse {
+  /** The rows of a statement that produces rows, such as a `SELECT` or a write with `RETURNING`, encoded as in a read. */
+  rows?: Record<string, unknown>[]
+}
+
+/**
  * The body that a transaction route returns.
  *
  * @public
  */
 export interface TransactionResponse {
   /** One result per statement, in the order that the transaction executed them. */
-  results: ExecuteResponse[]
+  results: StatementResponse[]
 }
 
 /**
@@ -161,7 +171,7 @@ export interface TransactionResponse {
  */
 export interface BatchResponse {
   /** One result per parameter set, in order. */
-  results: ExecuteResponse[]
+  results: StatementResponse[]
 }
 
 /**

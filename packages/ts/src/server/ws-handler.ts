@@ -2,14 +2,14 @@ import type { Database } from '../core/database.js'
 import type { Sirannon } from '../core/sirannon.js'
 import type { ServerExecutionTarget, Subscription, WSHandlerOptions } from '../core/types.js'
 import { SQL_NOT_ACCEPTED_MESSAGE } from './http-common.js'
-import { exceedsUtf8Bytes } from './limits.js'
 import type { OperationSource } from './operation-lookup.js'
 import { createOperationSource } from './operation-lookup.js'
 import type { WSLiveMessage } from './protocol.js'
 import { handleAckMessage } from './ws-ack.js'
 import { CdcContextRegistry, toChangeRetentionOptions } from './ws-cdc.js'
+import { parseClientMessage } from './ws-client-message.js'
 import type { WSConnection } from './ws-connection.js'
-import { WS_CLOSE_GOING_AWAY, WS_CLOSE_MESSAGE_TOO_BIG, WS_CLOSE_OVERLOADED } from './ws-connection.js'
+import { WS_CLOSE_GOING_AWAY, WS_CLOSE_OVERLOADED } from './ws-connection.js'
 import { type ConnectionState, stopSubscriptions } from './ws-connection-state.js'
 import { DatabaseSockets } from './ws-database-sockets.js'
 import { DEFAULT_MAX_UNACKNOWLEDGED_CHANGES } from './ws-device-stream.js'
@@ -31,6 +31,8 @@ import {
 import { closeGoingAway, InFlightRequests, SHUTTING_DOWN_MESSAGE, SHUTTING_DOWN_REASON } from './ws-shutdown.js'
 import type { SubscriptionAttachment, WSSubscribeDeps } from './ws-subscribe.js'
 import { handleSubscribeMessage } from './ws-subscribe.js'
+import { handleTransactionControlMessage } from './ws-transaction-messages.js'
+import { type ResolvedTransactionLimits, resolveTransactionLimits, SocketTransactions } from './ws-transactions.js'
 import { handleUnsubscribeMessage } from './ws-unsubscribe.js'
 
 export type { WSConnection, WSSendOutcome } from './ws-connection.js'
@@ -48,6 +50,7 @@ export class WSHandler<Identity = unknown> {
   private readonly sirannon: Sirannon
   private readonly pool: WSHandlerOptions['databasePool']
   private readonly maxPayloadLength: number
+  private readonly transactionLimits: ResolvedTransactionLimits
   private readonly resolveExecutionTarget: WSHandlerOptions['resolveExecutionTarget']
   private readonly connections = new Map<WSConnection, ConnectionState>()
   private readonly databaseSockets = new DatabaseSockets()
@@ -69,6 +72,7 @@ export class WSHandler<Identity = unknown> {
     this.acceptDeviceSync = options?.acceptDeviceSync === true
     this.operations = createOperationSource<Identity>(options?.operations, options?.sharedOperations)
     this.maxPayloadLength = options?.maxPayloadLength ?? DEFAULT_MAX_PAYLOAD_LENGTH
+    this.transactionLimits = resolveTransactionLimits(options?.interactiveTransactions)
     this.maxUnacknowledgedChanges = options?.maxUnacknowledgedChanges ?? DEFAULT_MAX_UNACKNOWLEDGED_CHANGES
     this.socketResumeBytes = Math.ceil((options?.maxBackpressureBytes ?? DEFAULT_MAX_BACKPRESSURE_BYTES) / 2)
     this.resolveExecutionTarget = options?.resolveExecutionTarget
@@ -133,6 +137,7 @@ export class WSHandler<Identity = unknown> {
       subscriptions: new Map(),
       deviceStreams: new Map(),
       requests: new InFlightRequests(lease),
+      transactions: new SocketTransactions(this.transactionLimits),
       overloaded: false,
     })
   }
@@ -168,44 +173,17 @@ export class WSHandler<Identity = unknown> {
       return
     }
 
-    if (exceedsUtf8Bytes(data, this.maxPayloadLength)) {
-      conn.close(WS_CLOSE_MESSAGE_TOO_BIG, 'PAYLOAD_TOO_LARGE')
-      return
-    }
-
-    let msg: Record<string, unknown>
-    try {
-      msg = JSON.parse(data) as Record<string, unknown>
-    } catch {
-      this.frames.sendError(conn, '', 'INVALID_JSON', 'Failed to parse message as JSON')
-      return
-    }
-
-    if (typeof msg !== 'object' || msg === null || Array.isArray(msg)) {
-      this.frames.sendError(conn, '', 'INVALID_MESSAGE', 'Message must be a JSON object')
-      return
-    }
-
-    if (typeof msg.type !== 'string') {
-      this.frames.sendError(conn, '', 'INVALID_MESSAGE', 'Message must have a string "type" field')
-      return
-    }
-
-    if (typeof msg.id !== 'string') {
-      const echoId = typeof msg.id === 'number' || typeof msg.id === 'bigint' ? String(msg.id) : ''
-      this.frames.sendError(conn, echoId, 'INVALID_MESSAGE', 'Message must have a string "id" field')
-      return
-    }
-
-    const id = msg.id
+    const parsed = parseClientMessage(conn, data, this.frames, this.maxPayloadLength)
+    if (parsed === undefined) return
+    const { msg, type, id } = parsed
     const name = typeof msg.name === 'string' ? msg.name : null
 
-    if (name !== null && !NAMED_MESSAGE_TYPES.has(msg.type)) {
-      this.frames.sendError(conn, id, 'INVALID_MESSAGE', `A "${msg.type}" message names no registered operation`)
+    if (name !== null && !NAMED_MESSAGE_TYPES.has(type)) {
+      this.frames.sendError(conn, id, 'INVALID_MESSAGE', `A "${type}" message names no registered operation`)
       return
     }
 
-    if (!this.acceptSql && SQL_MESSAGE_TYPES.has(msg.type) && name === null) {
+    if (!this.acceptSql && SQL_MESSAGE_TYPES.has(type) && name === null) {
       this.frames.sendError(conn, id, 'SQL_NOT_ACCEPTED', SQL_NOT_ACCEPTED_MESSAGE)
       return
     }
@@ -215,7 +193,7 @@ export class WSHandler<Identity = unknown> {
       return
     }
 
-    const request = this.dispatch(conn, state, msg, msg.type, id, name)
+    const request = this.dispatch(conn, state, msg, type, id, name)
     if (request !== undefined) state.requests.track(request)
   }
 
@@ -252,6 +230,11 @@ export class WSHandler<Identity = unknown> {
         return undefined
       case 'ack':
         return handleAckMessage(this.subscribeDeps(), conn, state, msg, id)
+      case 'begin':
+      case 'statement':
+      case 'commit':
+      case 'rollback':
+        return handleTransactionControlMessage(this.operationContext(conn, state), state.transactions, msg, type, id)
       default: {
         const unhandled: never = type
         this.frames.sendError(conn, id, 'UNKNOWN_TYPE', `Unknown message type: '${String(unhandled)}'`)
@@ -275,6 +258,7 @@ export class WSHandler<Identity = unknown> {
     if (!state) return
 
     stopSubscriptions(state)
+    state.transactions.close()
     this.cdc.maybeCleanup(state.database)
     this.connections.delete(conn)
     state.requests.close()
@@ -304,6 +288,7 @@ export class WSHandler<Identity = unknown> {
     const closing: Promise<void>[] = []
     for (const [conn, state] of this.connections) {
       stopSubscriptions(state)
+      state.transactions.close()
       closing.push(closeGoingAway(conn, state.requests, deadline))
     }
     await Promise.all(closing)

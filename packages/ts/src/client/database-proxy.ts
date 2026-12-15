@@ -11,12 +11,14 @@ import type {
   WriteConcern,
 } from '../core/types.js'
 import type { CheckpointResponse } from '../server/checkpoint-protocol.js'
-import type { ExecuteResponse } from '../server/protocol.js'
+import type { ExecuteResponse, StatementResponse } from '../server/protocol.js'
 import { checkpointResponseFrom } from './checkpoint-answer.js'
 import { COLUMN_READS_UNSUPPORTED_MESSAGE, columnQueryRequest } from './column-answers.js'
 import type { LoadAllOptions } from './load-all-options.js'
 import { RemoteLiveQuery } from './remote-live-query.js'
+import { decodeStatementResults, type RemoteTransaction, runRemoteTransaction } from './remote-transaction.js'
 import type { ServerCapabilityCheck } from './server-capabilities.js'
+import { closedDatabaseError, sqlAccepted } from './sql-acceptance.js'
 import { RemoteSubscriptionBuilderImpl } from './subscription.js'
 import type { RemoteSubscriptionBuilder, Transport } from './types.js'
 import { RemoteError } from './types.js'
@@ -27,12 +29,6 @@ export const READ_CONCERN_UNSUPPORTED_MESSAGE =
   'This transport does not carry a per-read concern to the server. Use the HTTP transport for a per-call readConcern, or set the client-wide readConcern that topology routing applies when choosing a node.'
 
 export type { LoadAllOptions } from './load-all-options.js'
-
-const SQL_ACCEPTED: Promise<void> = Promise.resolve()
-
-function closedDatabaseError(): RemoteError {
-  return new RemoteError('TRANSPORT_ERROR', 'Transport is closed')
-}
 
 function isAsyncIterable<T>(value: Iterable<T> | AsyncIterable<T>): value is AsyncIterable<T> {
   return typeof (value as AsyncIterable<T>)[Symbol.asyncIterator] === 'function'
@@ -124,23 +120,7 @@ export class RemoteDatabase {
   }
 
   private assertSqlAccepted(): Promise<void> {
-    const closed = this.lifetime.signal
-    if (closed.aborted) return Promise.reject(closedDatabaseError())
-    if (this.capabilities.knownToAcceptSql?.() === true) return SQL_ACCEPTED
-    return new Promise((resolve, reject) => {
-      const refuse = (): void => reject(closedDatabaseError())
-      closed.addEventListener('abort', refuse, { once: true })
-      this.capabilities.assertSqlAccepted().then(
-        () => {
-          closed.removeEventListener('abort', refuse)
-          resolve()
-        },
-        (err: unknown) => {
-          closed.removeEventListener('abort', refuse)
-          reject(err)
-        },
-      )
-    })
+    return sqlAccepted(this.lifetime.signal, this.capabilities)
   }
 
   private assertReadConcernReaches(readConcern: ReadConcern | undefined): void {
@@ -226,28 +206,53 @@ export class RemoteDatabase {
   }
 
   /**
-   * Executes several statements as one atomic transaction and returns one result
-   * per statement.
+   * Executes several statements as one atomic transaction and returns one result per statement, with the rows of
+   * each statement that returns rows.
    *
-   * The client sends the whole list in one request, and the server commits or
-   * rolls it back as a unit, with no round trip between statements.
+   * The client sends the whole list in one request, and the server commits or rolls it back as a unit, with no round
+   * trip between statements.
+   *
+   * @param statements - The statements, in order, each with its parameters.
+   * @returns One result per statement, in order.
    */
-  async transaction(statements: Array<{ sql: string; params?: Params }>): Promise<ExecuteResponse[]> {
+  async transaction(statements: Array<{ sql: string; params?: Params }>): Promise<StatementResponse[]>
+  /**
+   * Calls a function inside one interactive transaction on the server, and commits when the function resolves or
+   * rolls back when it rejects, as `Database.transaction` does for an embedded database.
+   *
+   * Each statement through `tx` takes one round trip, and the server holds the database's writer until the commit.
+   * The server rolls the transaction back when the socket closes, after its idle limit, or past its total limit, and
+   * the next call through `tx` fails with `CONNECTION_ERROR`, `TRANSACTION_IDLE_TIMEOUT`, or `TRANSACTION_TIMEOUT`.
+   * Calls from one client wait for each other, because the server holds one transaction per socket.
+   *
+   * @param fn - The function to call with the transaction, which executes its statements through it.
+   * @param options - The write concern that the commit waits for.
+   * @returns What the function returns.
+   * @throws A `RemoteError` with `TRANSPORT_ERROR` on the HTTP transport, which holds no socket open.
+   */
+  async transaction<T>(
+    fn: (tx: RemoteTransaction) => Promise<T>,
+    options?: Pick<QueryOptions, 'writeConcern'>,
+  ): Promise<T>
+  async transaction<T>(
+    work: Array<{ sql: string; params?: Params }> | ((tx: RemoteTransaction) => Promise<T>),
+    options?: Pick<QueryOptions, 'writeConcern'>,
+  ): Promise<StatementResponse[] | T> {
     await this.assertSqlAccepted()
-    const response = await this.transport.transaction(statements)
-    return response.results
+    if (typeof work === 'function') return runRemoteTransaction(this.transport, work, options?.writeConcern)
+    const response = await this.transport.transaction(work)
+    return decodeStatementResults(response.results)
   }
 
   /**
-   * Executes the same statement once for each parameter set, in one atomic
-   * transaction that commits with one fsync, and returns one result per
-   * parameter set, in order. Use it for a burst of writes with the same shape,
-   * such as an import or a bulk insert, that must all commit or all roll back.
+   * Executes the same statement once for each parameter set, in one atomic transaction that commits with one fsync,
+   * and returns one result per parameter set, in order, with the rows of each execution when the statement returns
+   * rows. Use it for a burst of writes with the same shape, such as an import, that must all commit or all roll back.
    */
-  async batch(sql: string, paramsBatch: Params[], writeConcern?: WriteConcern): Promise<ExecuteResponse[]> {
+  async batch(sql: string, paramsBatch: Params[], writeConcern?: WriteConcern): Promise<StatementResponse[]> {
     await this.assertSqlAccepted()
     const response = await this.transport.batch(sql, paramsBatch, writeConcern)
-    return response.results
+    return decodeStatementResults(response.results)
   }
 
   /**

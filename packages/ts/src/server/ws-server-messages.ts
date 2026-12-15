@@ -1,3 +1,4 @@
+import type { TransactionBeginResponse, TransactionEndResponse } from './interactive-transaction-protocol.js'
 import type {
   AckResponse,
   BatchResponse,
@@ -5,6 +6,7 @@ import type {
   LoadResponse,
   QueryColumnsResponse,
   QueryResponse,
+  StatementResponse,
   TransactionResponse,
 } from './protocol.js'
 
@@ -187,7 +189,7 @@ export interface WSChangesMessage {
  * @public
  */
 export interface WSResultMessage {
-  /** The message type for a reply to a read, write, transaction, batch, load, or acknowledgement. */
+  /** The message type for a reply to a read, write, transaction, batch, load, acknowledgement, or interactive transaction message. */
   type: 'result'
   /** The identifier from the request. */
   id: string
@@ -200,6 +202,9 @@ export interface WSResultMessage {
     | BatchResponse
     | LoadResponse
     | AckResponse
+    | StatementResponse
+    | TransactionBeginResponse
+    | TransactionEndResponse
 }
 
 /**

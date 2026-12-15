@@ -507,9 +507,13 @@ class BatchRequest(ApiModel):
     """The acknowledgements that the server waits for before it confirms the batch."""
 
 
-class ExecuteResponse(ApiModel):
-    """The body that a write route returns."""
+class StatementResponse(ApiModel):
+    """The result of one statement of a transaction or a batch."""
 
+    rows: list[dict[str, Any]] | None = None
+    """The rows of a statement that produces rows, such as a `SELECT` or a write with `RETURNING`,
+    encoded as in a read.
+    """
     changes: int | float
     """The number of rows that the statement inserted, updated, or deleted."""
     last_insert_row_id: str | int | float = Field(alias="lastInsertRowId")
@@ -521,7 +525,7 @@ class ExecuteResponse(ApiModel):
 class BatchResponse(ApiModel):
     """The body that a batch route returns."""
 
-    results: list[ExecuteResponse]
+    results: list[StatementResponse]
     """One result per parameter set, in order."""
 
 
@@ -880,6 +884,17 @@ class ExecuteRequest(ApiModel):
     """The values to bind to the statement, by name or by position."""
     write_concern: WriteConcern | None = Field(default=None, alias="writeConcern")
     """The acknowledgements that the server waits for before it confirms this write."""
+
+
+class ExecuteResponse(ApiModel):
+    """The body that a write route returns."""
+
+    changes: int | float
+    """The number of rows that the statement inserted, updated, or deleted."""
+    last_insert_row_id: str | int | float = Field(alias="lastInsertRowId")
+    """The row id that SQLite assigned to the last inserted row, as a decimal string when it
+    exceeds the safe integer range.
+    """
 
 
 class IntegerEnvelope(ApiModel):
@@ -1262,7 +1277,7 @@ class TransactionRequest(ApiModel):
 class TransactionResponse(ApiModel):
     """The body that a transaction route returns."""
 
-    results: list[ExecuteResponse]
+    results: list[StatementResponse]
     """One result per statement, in the order that the transaction executed them."""
 
 
@@ -1286,6 +1301,22 @@ class BulkLoadResult(ApiModel):
     """The number of parameter sets that the load applied."""
     changes: int | float
     """The number of rows that the load inserted, updated, or deleted."""
+
+
+class TransactionBeginResponse(ApiModel):
+    """The reply to a `begin` message once the server holds the transaction open for the socket."""
+
+    begun: Literal[True]
+    """This is always true, because the server replies only once the transaction is open."""
+
+
+class TransactionEndResponse(ApiModel):
+    """The reply to a `commit` or a `rollback` message."""
+
+    committed: bool
+    """`true` once the transaction committed, and `false` once it rolled back or when the socket
+    held no transaction.
+    """
 
 
 class WSAckMessage(ApiModel):
@@ -1316,6 +1347,22 @@ class WSBatchMessage(ApiModel):
     """One parameter set for each execution of the statement."""
     write_concern: WriteConcern | None = Field(default=None, alias="writeConcern")
     """The acknowledgements that the server waits for before it confirms the batch."""
+
+
+class WSBeginMessage(ApiModel):
+    """A request to open an interactive transaction on this socket, which holds the database's
+    writer until the client commits it or rolls it back, or the server rolls it back at one of
+    its deadlines. A socket holds at most one transaction. The server rolls it back when the
+    socket closes, when no statement arrives for the server's idle limit, and when the
+    transaction reaches the server's total limit.
+    """
+
+    type: Literal["begin"]
+    """The message type that opens an interactive transaction."""
+    id: str
+    """The identifier that the client chooses, which the server repeats in its reply."""
+    write_concern: WriteConcern | None = Field(default=None, alias="writeConcern")
+    """The acknowledgements that the server waits for before it confirms the commit."""
 
 
 class WSWireChangeEvent(ApiModel):
@@ -1370,6 +1417,17 @@ class WSChangesMessage(ApiModel):
     """The identifier of the subscription that these changes are for."""
     events: list[WSWireChangeEvent]
     """The changes, in ascending sequence order."""
+
+
+class WSCommitMessage(ApiModel):
+    """A request to commit the socket's open interactive transaction, after every statement that
+    the client sent before it.
+    """
+
+    type: Literal["commit"]
+    """The message type that commits an interactive transaction."""
+    id: str
+    """The identifier that the client chooses, which the server repeats in its reply."""
 
 
 class WSErrorMessageError(ApiModel):
@@ -1515,7 +1573,8 @@ class WSResultMessage(ApiModel):
     """The server's reply to a read, write, transaction, batch, load, or acknowledgement."""
 
     type: Literal["result"]
-    """The message type for a reply to a read, write, transaction, batch, load, or acknowledgement.
+    """The message type for a reply to a read, write, transaction, batch, load, acknowledgement, or
+    interactive transaction message.
     """
     id: str
     """The identifier from the request."""
@@ -1527,8 +1586,35 @@ class WSResultMessage(ApiModel):
         | BatchResponse
         | BulkLoadResult
         | AckResponse
+        | StatementResponse
+        | TransactionBeginResponse
+        | TransactionEndResponse
     )
     """The reply body, whose shape depends on the request."""
+
+
+class WSRollbackMessage(ApiModel):
+    """A request to roll back the socket's open interactive transaction, which succeeds when the
+    socket holds none.
+    """
+
+    type: Literal["rollback"]
+    """The message type that rolls back an interactive transaction."""
+    id: str
+    """The identifier that the client chooses, which the server repeats in its reply."""
+
+
+class WSStatementMessage(ApiModel):
+    """A request to execute one statement inside the socket's open interactive transaction."""
+
+    type: Literal["statement"]
+    """The message type for a statement of an interactive transaction."""
+    id: str
+    """The identifier that the client chooses, which the server repeats in its reply."""
+    sql: str
+    """The statement to execute."""
+    params: dict[str, Any] | list[Any] | None = None
+    """The values to bind to that statement, by name or by position."""
 
 
 class WSSubscribedMessage(ApiModel):
@@ -1726,16 +1812,21 @@ __all__ = [
     "SnapshotPageRequest",
     "SnapshotPageResponse",
     "StartedResponse",
+    "StatementResponse",
     "SyncBatch",
     "SyncBatchHlcRange",
     "SyncChange",
+    "TransactionBeginResponse",
+    "TransactionEndResponse",
     "TransactionRequest",
     "TransactionResponse",
     "TransactionStatement",
     "WSAckMessage",
     "WSBatchMessage",
+    "WSBeginMessage",
     "WSChangeMessage",
     "WSChangesMessage",
+    "WSCommitMessage",
     "WSErrorMessage",
     "WSErrorMessageError",
     "WSExecuteMessage",
@@ -1747,6 +1838,8 @@ __all__ = [
     "WSLoadMessage",
     "WSQueryMessage",
     "WSResultMessage",
+    "WSRollbackMessage",
+    "WSStatementMessage",
     "WSSubscribeMessage",
     "WSSubscribedMessage",
     "WSTransactionMessage",

@@ -16,6 +16,10 @@ export type WSClientMessage =
   | WSTransactionMessage
   | WSBatchMessage
   | WSLoadMessage
+  | WSBeginMessage
+  | WSStatementMessage
+  | WSCommitMessage
+  | WSRollbackMessage
 
 /**
  * A request to open a change subscription on one or more tables, or a live query on a registered read.
@@ -200,4 +204,62 @@ export interface WSLoadMessage {
   durability?: BulkLoadDurability
   /** Whether the server checkpoints the WAL after this load. Defaults to true. */
   checkpoint?: boolean
+}
+
+/**
+ * A request to open an interactive transaction on this socket, which holds the database's writer until the client
+ * commits it or rolls it back, or the server rolls it back at one of its deadlines.
+ *
+ * A socket holds at most one transaction. The server rolls it back when the socket closes, when no statement arrives
+ * for the server's idle limit, and when the transaction reaches the server's total limit.
+ *
+ * @public
+ */
+export interface WSBeginMessage {
+  /** The message type that opens an interactive transaction. */
+  type: 'begin'
+  /** The identifier that the client chooses, which the server repeats in its reply. */
+  id: string
+  /** The acknowledgements that the server waits for before it confirms the commit. */
+  writeConcern?: WriteConcern
+}
+
+/**
+ * A request to execute one statement inside the socket's open interactive transaction.
+ *
+ * @public
+ */
+export interface WSStatementMessage {
+  /** The message type for a statement of an interactive transaction. */
+  type: 'statement'
+  /** The identifier that the client chooses, which the server repeats in its reply. */
+  id: string
+  /** The statement to execute. */
+  sql: string
+  /** The values to bind to that statement, by name or by position. */
+  params?: Record<string, unknown> | unknown[]
+}
+
+/**
+ * A request to commit the socket's open interactive transaction, after every statement that the client sent before it.
+ *
+ * @public
+ */
+export interface WSCommitMessage {
+  /** The message type that commits an interactive transaction. */
+  type: 'commit'
+  /** The identifier that the client chooses, which the server repeats in its reply. */
+  id: string
+}
+
+/**
+ * A request to roll back the socket's open interactive transaction, which succeeds when the socket holds none.
+ *
+ * @public
+ */
+export interface WSRollbackMessage {
+  /** The message type that rolls back an interactive transaction. */
+  type: 'rollback'
+  /** The identifier that the client chooses, which the server repeats in its reply. */
+  id: string
 }

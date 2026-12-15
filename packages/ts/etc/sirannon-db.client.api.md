@@ -101,7 +101,7 @@ export type RegistryDigestSource = (refresh: boolean) => Promise<string | undefi
 export class RemoteDatabase {
     constructor(
     id: string, transport: Transport, capabilities: ServerCapabilityCheck, onDispose?: (() => void) | undefined);
-    batch(sql: string, paramsBatch: Params[], writeConcern?: WriteConcern): Promise<ExecuteResponse[]>;
+    batch(sql: string, paramsBatch: Params[], writeConcern?: WriteConcern): Promise<StatementResponse[]>;
     checkpoint(): Promise<CheckpointResponse>;
     close(): void;
     execute(sql: string, params?: Params): Promise<ExecuteResponse>;
@@ -118,7 +118,8 @@ export class RemoteDatabase {
     transaction(statements: Array<{
         sql: string;
         params?: Params;
-    }>): Promise<ExecuteResponse[]>;
+    }>): Promise<StatementResponse[]>;
+    transaction<T>(fn: (tx: RemoteTransaction) => Promise<T>, options?: Pick<QueryOptions, 'writeConcern'>): Promise<T>;
 }
 
 // @public
@@ -154,6 +155,16 @@ export class RemoteSubscriptionBuilderImpl implements RemoteSubscriptionBuilder 
     filter(conditions: Record<string, unknown>): RemoteSubscriptionBuilder;
     // (undocumented)
     subscribe<T = Record<string, unknown>>(callback: (event: ChangeEvent<T>) => void, options?: SubscribeOptions): Promise<RemoteSubscription>;
+}
+
+// @public
+export class RemoteTransaction {
+    // @internal
+    constructor(channel: TransactionChannel);
+    // @internal (undocumented)
+    end(): void;
+    execute(sql: string, params?: Params): Promise<ExecuteResponse>;
+    query<T = Record<string, unknown>>(sql: string, params?: Params): Promise<T[]>;
 }
 
 // @internal
@@ -311,8 +322,16 @@ export interface SyncStatus {
 }
 
 // @public
+export interface TransactionChannel {
+    commit(): Promise<void>;
+    rollback(): Promise<void>;
+    statement(sql: string, params?: Params): Promise<StatementResponse>;
+}
+
+// @public
 export interface Transport {
     batch(sql: string, paramsBatch: Params[], writeConcern?: WriteConcern): Promise<BatchResponse>;
+    beginTransaction?(writeConcern?: WriteConcern): Promise<TransactionChannel>;
     readonly carriesReadConcern?: boolean;
     checkpoint(): Promise<CheckpointResponse>;
     close(): void;
@@ -342,6 +361,7 @@ export class WebSocketTransport implements Transport {
     // @internal (undocumented)
     ack(deviceId: string, seq: bigint): Promise<AckResponse>;
     batch(sql: string, paramsBatch: Params[], writeConcern?: WriteConcern): Promise<BatchResponse>;
+    beginTransaction(writeConcern?: WriteConcern): Promise<TransactionChannel>;
     // @internal (undocumented)
     readonly carriesReadConcern = true;
     checkpoint(): Promise<CheckpointResponse>;

@@ -424,7 +424,7 @@ type BatchRequest struct {
 // BatchResponse: The body that a batch route returns.
 type BatchResponse struct {
 	// One result per parameter set, in order.
-	Results []ExecuteResponse `json:"results"`
+	Results []StatementResponse `json:"results"`
 }
 
 // BlobEnvelope: A BLOB, which JSON has no type for. The server and the client put every BLOB in this
@@ -991,6 +991,18 @@ type StartedResponse struct {
 	Started bool `json:"started"`
 }
 
+// StatementResponse: The result of one statement of a transaction or a batch.
+type StatementResponse struct {
+	// The rows of a statement that produces rows, such as a `SELECT` or a write with `RETURNING`, encoded
+	// as in a read.
+	Rows []map[string]any `json:"rows,omitzero"`
+	// The number of rows that the statement inserted, updated, or deleted.
+	Changes float64 `json:"changes"`
+	// The row id that SQLite assigned to the last inserted row, as a decimal string when it exceeds the
+	// safe integer range.
+	LastInsertRowID StatementResponseLastInsertRowID `json:"lastInsertRowId"`
+}
+
 // SyncBatch: The batch of row changes that a device pushes, with the range of the device's change log
 // that it covers.
 type SyncBatch struct {
@@ -1056,7 +1068,7 @@ type TransactionRequest struct {
 // TransactionResponse: The body that a transaction route returns.
 type TransactionResponse struct {
 	// One result per statement, in the order that the transaction executed them.
-	Results []ExecuteResponse `json:"results"`
+	Results []StatementResponse `json:"results"`
 }
 
 // TransactionStatement: One statement inside a transaction or a registered write.
@@ -1102,6 +1114,20 @@ type BulkLoadResult struct {
 	Changes float64 `json:"changes"`
 }
 
+// TransactionBeginResponse: The reply to a `begin` message once the server holds the transaction open
+// for the socket.
+type TransactionBeginResponse struct {
+	// This is always true, because the server replies only once the transaction is open.
+	Begun bool `json:"begun"`
+}
+
+// TransactionEndResponse: The reply to a `commit` or a `rollback` message.
+type TransactionEndResponse struct {
+	// `true` once the transaction committed, and `false` once it rolled back or when the socket held no
+	// transaction.
+	Committed bool `json:"committed"`
+}
+
 // WSAckMessage: A device's acknowledgement of every change that it has stored up to a sequence.
 type WSAckMessage struct {
 	// The message type for an acknowledgement.
@@ -1129,6 +1155,20 @@ type WSBatchMessage struct {
 	WriteConcern *WriteConcern `json:"writeConcern,omitempty"`
 }
 
+// WSBeginMessage: A request to open an interactive transaction on this socket, which holds the
+// database's writer until the client commits it or rolls it back, or the server rolls it back at one
+// of its deadlines. A socket holds at most one transaction. The server rolls it back when the socket
+// closes, when no statement arrives for the server's idle limit, and when the transaction reaches the
+// server's total limit.
+type WSBeginMessage struct {
+	// The message type that opens an interactive transaction.
+	Type string `json:"type"`
+	// The identifier that the client chooses, which the server repeats in its reply.
+	ID string `json:"id"`
+	// The acknowledgements that the server waits for before it confirms the commit.
+	WriteConcern *WriteConcern `json:"writeConcern,omitempty"`
+}
+
 // WSChangeMessage: One change event for a subscriber.
 type WSChangeMessage struct {
 	// The message type for a single change event.
@@ -1149,6 +1189,15 @@ type WSChangesMessage struct {
 	ID string `json:"id"`
 	// The changes, in ascending sequence order.
 	Events []WSWireChangeEvent `json:"events"`
+}
+
+// WSCommitMessage: A request to commit the socket's open interactive transaction, after every
+// statement that the client sent before it.
+type WSCommitMessage struct {
+	// The message type that commits an interactive transaction.
+	Type string `json:"type"`
+	// The identifier that the client chooses, which the server repeats in its reply.
+	ID string `json:"id"`
 }
 
 // WSErrorMessage: The server's report that a request failed.
@@ -1275,12 +1324,35 @@ type WSQueryMessage struct {
 
 // WSResultMessage: The server's reply to a read, write, transaction, batch, load, or acknowledgement.
 type WSResultMessage struct {
-	// The message type for a reply to a read, write, transaction, batch, load, or acknowledgement.
+	// The message type for a reply to a read, write, transaction, batch, load, acknowledgement, or
+	// interactive transaction message.
 	Type string `json:"type"`
 	// The identifier from the request.
 	ID string `json:"id"`
 	// The reply body, whose shape depends on the request.
 	Data WSResultMessageData `json:"data"`
+}
+
+// WSRollbackMessage: A request to roll back the socket's open interactive transaction, which succeeds
+// when the socket holds none.
+type WSRollbackMessage struct {
+	// The message type that rolls back an interactive transaction.
+	Type string `json:"type"`
+	// The identifier that the client chooses, which the server repeats in its reply.
+	ID string `json:"id"`
+}
+
+// WSStatementMessage: A request to execute one statement inside the socket's open interactive
+// transaction.
+type WSStatementMessage struct {
+	// The message type for a statement of an interactive transaction.
+	Type string `json:"type"`
+	// The identifier that the client chooses, which the server repeats in its reply.
+	ID string `json:"id"`
+	// The statement to execute.
+	SQL string `json:"sql"`
+	// The values to bind to that statement, by name or by position.
+	Params *WSStatementMessageParams `json:"params,omitempty"`
 }
 
 // WSSubscribedMessage: The server's confirmation that a subscription is open, with the cursor and the
@@ -1585,6 +1657,34 @@ func (u *QueryRequestParams) UnmarshalJSON(data []byte) error {
 	return unionMismatch("QueryRequestParams", data)
 }
 
+// StatementResponseLastInsertRowID holds one of several forms.
+// Set exactly one field. A value with no field set, or with two, fails to encode.
+type StatementResponseLastInsertRowID struct {
+	String *string
+	Number *float64
+}
+
+// MarshalJSON writes the one field that is set in the tagged value encoding, and fails when none or
+// several are set.
+func (u StatementResponseLastInsertRowID) MarshalJSON() ([]byte, error) {
+	return marshalUnion("StatementResponseLastInsertRowID", u.String, u.Number)
+}
+
+// UnmarshalJSON sets the field whose form matches the JSON, decoding the tagged value encoding, and
+// fails when no form matches.
+func (u *StatementResponseLastInsertRowID) UnmarshalJSON(data []byte) error {
+	*u = StatementResponseLastInsertRowID{}
+	switch jsonKindOf(data) {
+	case "string":
+		return decodeWire(data, &u.String)
+	case "number":
+		return decodeWire(data, &u.Number)
+	case "null":
+		return nil
+	}
+	return unionMismatch("StatementResponseLastInsertRowID", data)
+}
+
 // TransactionStatementParams holds one of several forms.
 // Set exactly one field. A value with no field set, or with two, fails to encode.
 type TransactionStatementParams struct {
@@ -1769,19 +1869,22 @@ func (u *WSQueryMessageParams) UnmarshalJSON(data []byte) error {
 // WSResultMessageData holds one of several forms.
 // Set exactly one field. A value with no field set, or with two, fails to encode.
 type WSResultMessageData struct {
-	QueryResponse        *QueryResponse
-	QueryColumnsResponse *QueryColumnsResponse
-	ExecuteResponse      *ExecuteResponse
-	TransactionResponse  *TransactionResponse
-	BatchResponse        *BatchResponse
-	BulkLoadResult       *BulkLoadResult
-	AckResponse          *AckResponse
+	QueryResponse            *QueryResponse
+	QueryColumnsResponse     *QueryColumnsResponse
+	ExecuteResponse          *ExecuteResponse
+	TransactionResponse      *TransactionResponse
+	BatchResponse            *BatchResponse
+	BulkLoadResult           *BulkLoadResult
+	AckResponse              *AckResponse
+	StatementResponse        *StatementResponse
+	TransactionBeginResponse *TransactionBeginResponse
+	TransactionEndResponse   *TransactionEndResponse
 }
 
 // MarshalJSON writes the one field that is set in the tagged value encoding, and fails when none or
 // several are set.
 func (u WSResultMessageData) MarshalJSON() ([]byte, error) {
-	return marshalUnion("WSResultMessageData", u.QueryResponse, u.QueryColumnsResponse, u.ExecuteResponse, u.TransactionResponse, u.BatchResponse, u.BulkLoadResult, u.AckResponse)
+	return marshalUnion("WSResultMessageData", u.QueryResponse, u.QueryColumnsResponse, u.ExecuteResponse, u.TransactionResponse, u.BatchResponse, u.BulkLoadResult, u.AckResponse, u.StatementResponse, u.TransactionBeginResponse, u.TransactionEndResponse)
 }
 
 // UnmarshalJSON sets the field whose form matches the JSON, decoding the tagged value encoding, and
@@ -1805,6 +1908,12 @@ func (u *WSResultMessageData) UnmarshalJSON(data []byte) error {
 			return decodeWire(data, &u.BulkLoadResult)
 		case 6:
 			return decodeWire(data, &u.AckResponse)
+		case 7:
+			return decodeWire(data, &u.StatementResponse)
+		case 8:
+			return decodeWire(data, &u.TransactionBeginResponse)
+		case 9:
+			return decodeWire(data, &u.TransactionEndResponse)
 		}
 	case "null":
 		return nil
@@ -1820,4 +1929,35 @@ var wsResultMessageDataShapes = []variantShape{
 	{required: []string{"results"}, known: []string{"results"}, consts: []string{}},
 	{required: []string{"rowsLoaded", "changes"}, known: []string{"rowsLoaded", "changes"}, consts: []string{}},
 	{required: []string{"acked", "seq"}, known: []string{"acked", "seq"}, consts: []string{}},
+	{required: []string{"changes", "lastInsertRowId"}, known: []string{"rows", "changes", "lastInsertRowId"}, consts: []string{}},
+	{required: []string{"begun"}, known: []string{"begun"}, consts: []string{}},
+	{required: []string{"committed"}, known: []string{"committed"}, consts: []string{}},
+}
+
+// WSStatementMessageParams holds one of several forms.
+// Set exactly one field. A value with no field set, or with two, fails to encode.
+type WSStatementMessageParams struct {
+	Map  map[string]any
+	List []any
+}
+
+// MarshalJSON writes the one field that is set in the tagged value encoding, and fails when none or
+// several are set.
+func (u WSStatementMessageParams) MarshalJSON() ([]byte, error) {
+	return marshalUnion("WSStatementMessageParams", u.Map, u.List)
+}
+
+// UnmarshalJSON sets the field whose form matches the JSON, decoding the tagged value encoding, and
+// fails when no form matches.
+func (u *WSStatementMessageParams) UnmarshalJSON(data []byte) error {
+	*u = WSStatementMessageParams{}
+	switch jsonKindOf(data) {
+	case "array":
+		return decodeWire(data, &u.List)
+	case "object":
+		return decodeWire(data, &u.Map)
+	case "null":
+		return nil
+	}
+	return unionMismatch("WSStatementMessageParams", data)
 }

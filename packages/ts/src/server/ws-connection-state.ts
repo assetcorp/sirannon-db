@@ -3,6 +3,7 @@ import type { ServerExecutionTarget, Subscription } from '../core/types.js'
 import type { DeviceChangeStream } from './ws-device-stream.js'
 import type { WSOperationContext } from './ws-operations.js'
 import type { InFlightRequests } from './ws-shutdown.js'
+import type { SocketTransactions } from './ws-transactions.js'
 
 /**
  * Holds what the WebSocket handler keeps for one open connection: its database, its subscriptions and device streams,
@@ -18,6 +19,7 @@ export interface ConnectionState {
   subscriptions: Map<string, Subscription>
   deviceStreams: Map<string, DeviceChangeStream>
   requests: InFlightRequests
+  transactions: SocketTransactions
   overloaded: boolean
   operationContext?: WSOperationContext
 }

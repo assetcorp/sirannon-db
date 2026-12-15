@@ -35,9 +35,13 @@ import type { ChangesRequest, ChangesResponse } from './sync-protocol.js'
 import type {
   WSAckMessage,
   WSBatchMessage,
+  WSBeginMessage,
+  WSCommitMessage,
   WSExecuteMessage,
   WSLoadMessage,
   WSQueryMessage,
+  WSRollbackMessage,
+  WSStatementMessage,
   WSSubscribeMessage,
   WSTransactionMessage,
   WSUnsubscribeMessage,
@@ -211,6 +215,10 @@ export interface WebSocketWireTypes {
   WSTransactionMessage: WSTransactionMessage
   WSBatchMessage: WSBatchMessage
   WSLoadMessage: WSLoadMessage
+  WSBeginMessage: WSBeginMessage
+  WSStatementMessage: WSStatementMessage
+  WSCommitMessage: WSCommitMessage
+  WSRollbackMessage: WSRollbackMessage
   WSSubscribedMessage: WSSubscribedMessage
   WSUnsubscribedMessage: WSUnsubscribedMessage
   WSChangeMessage: WSChangeMessage

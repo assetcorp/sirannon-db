@@ -13,10 +13,12 @@ import { shouldRefreshRouting } from './cluster-routing.js'
 import { COLUMN_READS_UNSUPPORTED_MESSAGE, type ColumnQueryRequest } from './column-answers.js'
 import { type EndpointCapabilities, RoutedTransport, TransportLifetime } from './server-capabilities.js'
 import { TopologySubscriptionSet } from './topology-subscriptions.js'
+import { ConnectionClosedByEndpoint } from './transport/ws-connect.js'
 import type { LiveHandlers, RegistryDigestSource, RemoteSubscription, SubscribeOptions, Transport } from './types.js'
 import { RemoteError } from './types.js'
 
 function isEndpointUnreachable(err: unknown): boolean {
+  if (err instanceof ConnectionClosedByEndpoint) return false
   return err instanceof Error && (err.name !== 'RemoteError' || (err as { code?: string }).code === 'CONNECTION_ERROR')
 }
 
@@ -100,9 +102,14 @@ export class TopologyAwareTransport extends RoutedTransport implements Transport
         const refreshed = await this.getReadTransport(readConcern)
         return this.use(refreshed, current => send(current, readConcern))
       }
-      if (!unreachable) throw err
+      const closedByEndpoint = err instanceof ConnectionClosedByEndpoint
+      if (!unreachable && !closedByEndpoint) throw err
       const writeEndpoint = await this.lifetime.wait(() => this.routing._getWriteEndpoint(this.databaseId))
-      if (endpointUsed && endpointUsed !== writeEndpoint) {
+      if (closedByEndpoint && endpointUsed && endpointUsed !== writeEndpoint) {
+        const primary = await this.getWriteTransport()
+        return this.use(primary, current => send(current, undefined))
+      }
+      if (unreachable && endpointUsed && endpointUsed !== writeEndpoint) {
         this.routing._setEndpointAside(endpointUsed)
         if (this.currentReadUrl === endpointUsed) {
           this.clearReadTransport()

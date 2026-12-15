@@ -10,7 +10,13 @@ from websockets.asyncio.client import ClientConnection, connect
 from websockets.exceptions import ConnectionClosed, InvalidHandshake, InvalidStatus, WebSocketException
 from websockets.typing import Subprotocol
 
-from sirannon_client._errors import ErrorCodes, SirannonError, closed_error, error_from_body
+from sirannon_client._errors import (
+    ConnectionClosedByEndpoint,
+    ErrorCodes,
+    SirannonError,
+    closed_error,
+    error_from_body,
+)
 from sirannon_client._events import ChangeEvent, ErrorHandler, remote_error, report_failure
 from sirannon_client._options import ClientSettings
 from sirannon_client._pacing import callbacks_paced
@@ -28,6 +34,20 @@ CLOSE_UNAUTHENTICATED: Final = 4401
 CLOSE_FORBIDDEN: Final = 4403
 REFUSAL_CODES: Final = range(4000, 4100)
 NORMAL_CLOSE: Final = 1000
+CLOSE_DATABASE_UNAVAILABLE: Final = 1008
+CLOSE_MESSAGE_TOO_BIG: Final = 1009
+CLOSE_INTERNAL_ERROR: Final = 1011
+CLOSE_OVERLOADED: Final = 4290
+CLOSE_DEVICE_CURSOR_DROPPED: Final = 4410
+SINGLE_CONNECTION_CLOSE_CODES: Final = frozenset(
+    {
+        CLOSE_DATABASE_UNAVAILABLE,
+        CLOSE_MESSAGE_TOO_BIG,
+        CLOSE_INTERNAL_ERROR,
+        CLOSE_OVERLOADED,
+        CLOSE_DEVICE_CURSOR_DROPPED,
+    }
+)
 
 
 def refusal_for(code: int | None, reason: str) -> SirannonError | None:
@@ -35,6 +55,12 @@ def refusal_for(code: int | None, reason: str) -> SirannonError | None:
         return None
     kind = ErrorCodes.FORBIDDEN if code == CLOSE_FORBIDDEN else ErrorCodes.UNAUTHORIZED
     return SirannonError(kind, f"The server refused the WebSocket connection: {reason or 'no reason given'}")
+
+
+def disconnect_error(code: int | None, message: str) -> SirannonError:
+    if code in SINGLE_CONNECTION_CLOSE_CODES:
+        return ConnectionClosedByEndpoint(ErrorCodes.CONNECTION_ERROR, message)
+    return SirannonError(ErrorCodes.CONNECTION_ERROR, message)
 
 
 class AsyncWebSocketTransport:
@@ -51,6 +77,7 @@ class AsyncWebSocketTransport:
         self._subscriptions: dict[str, ActiveSubscription] = {}
         self._lives: dict[str, ActiveLive] = {}
         self._refusal: SirannonError | None = None
+        self._close_code: int | None = None
         self._restored = True
         self._closed = False
         self._counter = 0
@@ -191,7 +218,7 @@ class AsyncWebSocketTransport:
             raise self._refusal
         socket = self._socket
         if socket is None:
-            raise SirannonError(ErrorCodes.CONNECTION_ERROR, "The WebSocket is not connected")
+            raise disconnect_error(self._close_code, "The WebSocket is not connected")
         request_id = message["id"]
         future: asyncio.Future[Any] = asyncio.get_running_loop().create_future()
         self._pending[request_id] = future
@@ -202,8 +229,9 @@ class AsyncWebSocketTransport:
                 return await future
         except TimeoutError:
             raise SirannonError(ErrorCodes.TIMEOUT, f"The server sent no answer within {timeout_ms}ms") from None
-        except ConnectionClosed:
-            raise self._refusal or SirannonError(ErrorCodes.CONNECTION_ERROR, "The WebSocket disconnected") from None
+        except ConnectionClosed as closed:
+            received = None if closed.rcvd is None else closed.rcvd.code
+            raise self._refusal or disconnect_error(received, "The WebSocket disconnected") from None
         finally:
             if self._pending.get(request_id) is future:
                 del self._pending[request_id]
@@ -285,7 +313,8 @@ class AsyncWebSocketTransport:
         refusal = refusal_for(code, reason)
         if refusal is not None:
             self._refusal = refusal
-        self._fail_pending(self._refusal or SirannonError(ErrorCodes.CONNECTION_ERROR, "The WebSocket disconnected"))
+        self._close_code = code
+        self._fail_pending(self._refusal or disconnect_error(code, "The WebSocket disconnected"))
         for live in self._lives.values():
             live.established = False
             live.handlers.on_revalidating()

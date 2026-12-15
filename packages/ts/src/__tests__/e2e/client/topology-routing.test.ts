@@ -1,8 +1,18 @@
+import { join } from 'node:path'
 import { afterEach, describe, expect, it } from 'vitest'
 import { TopologyAwareClient } from '../../../client/topology.js'
 import { operationRef } from '../../../core/operation-registry.js'
 import type { OperationRegistry } from '../../../core/types.js'
-import { DATABASE_ID, droppingListener, INSERT_ORDER, pause, releaseClientServers, storedCustomers } from './harness.js'
+import { scratchDirectory } from '../lib/served-registry.js'
+import {
+  DATABASE_ID,
+  droppingListener,
+  INSERT_ORDER,
+  middlebox,
+  pause,
+  releaseClientServers,
+  storedCustomers,
+} from './harness.js'
 import {
   clusterNode,
   coordinatedNode,
@@ -121,6 +131,47 @@ describe('a topology client routing between nodes it is given', () => {
     expect(primaryDown).toBe('CONNECTION_ERROR')
     expect(silent.attempts).toBe(3)
   }, 20_000)
+
+  it('keeps reading from a replica that unloads another database, and sets it aside once its connection drops', async () => {
+    const primary = await clusterNode('primary-row')
+    const replica = await clusterNode('replica-row')
+    const box = await middlebox(replica.shop.served.port)
+    const ledger = await replica.shop.sirannon.open('ledger', join(scratchDirectory('ledger'), 'ledger.db'))
+    await ledger.execute('CREATE TABLE entries (node TEXT NOT NULL)')
+    await ledger.execute("INSERT INTO entries (node) VALUES ('replica-ledger')")
+    const client = new TopologyAwareClient({ primary: primary.base, replicas: [box.base], readPreference: 'replica' })
+    const readLedger = () => client.database('ledger').query<{ node: string }>('SELECT node FROM entries')
+
+    const ledgerBeforeUnload = await readLedger()
+    const shopBeforeUnload = await answeringNode(client)
+    await replica.shop.sirannon.close('ledger')
+    const ledgerAfterUnload = await codeOf(readLedger())
+    const shopAfterUnload = await answeringNode(client)
+    box.dropConnectionWhenClientSends(message => message.type === 'query')
+    const shopWhenDropped = await answeringNode(client)
+    box.dropConnectionWhenClientSends(null)
+    const upgradesWhenDropped = box.upgrades
+    const shopWhileSetAside = await answeringNode(client)
+    client.close()
+
+    expect({
+      ledgerBeforeUnload,
+      shopBeforeUnload,
+      ledgerAfterUnload,
+      shopAfterUnload,
+      shopWhenDropped,
+      shopWhileSetAside,
+    }).toEqual({
+      ledgerBeforeUnload: [{ node: 'replica-ledger' }],
+      shopBeforeUnload: 'replica-row',
+      ledgerAfterUnload: 'CONNECTION_ERROR',
+      shopAfterUnload: 'replica-row',
+      shopWhenDropped: 'primary-row',
+      shopWhileSetAside: 'primary-row',
+    })
+    expect(box.upgrades).toBe(upgradesWhenDropped)
+    expect(replica.tally.upgrades.filter(ctx => ctx.path === `/db/${DATABASE_ID}`)).toHaveLength(1)
+  })
 
   it('refuses a configured address that is not a plain http or https endpoint before it sends anything', async () => {
     const node = await clusterNode('primary-row')

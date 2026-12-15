@@ -5,7 +5,7 @@ from contextlib import suppress
 from typing import Any, Final, TypeVar
 
 from sirannon_client._channels import Channel, HttpChannel, Params, WebSocketChannel
-from sirannon_client._errors import ErrorCodes, SirannonError
+from sirannon_client._errors import ConnectionClosedByEndpoint, ErrorCodes, SirannonError
 from sirannon_client._exchange import path_segment
 from sirannon_client._router import TopologyRouter
 from sirannon_client._routing import refreshes_routing
@@ -98,17 +98,21 @@ class TopologyChannel:
         try:
             return await send(url, level)
         except SirannonError as error:
-            unreachable = error.code in UNREACHABLE_FOR_READS
+            unreachable = error.code in UNREACHABLE_FOR_READS and not isinstance(error, ConnectionClosedByEndpoint)
             if self._router.coordinator and refreshes_routing(error):
                 if unreachable:
                     self._router.set_aside(url)
                 await self._router.refresh(self._database_id)
                 retry = await self._router.read_endpoint(self._database_id, self._router.read_concern)
                 return await send(retry, level)
-            if not unreachable or url == await self._router.write_endpoint(self._database_id):
+            if error.code not in UNREACHABLE_FOR_READS:
                 raise
-            self._router.set_aside(url)
-            fallback = await self._router.read_endpoint(self._database_id, None)
+            fallback = await self._router.write_endpoint(self._database_id)
+            if url == fallback:
+                raise
+            if unreachable:
+                self._router.set_aside(url)
+                fallback = await self._router.read_endpoint(self._database_id, None)
             return await send(fallback, None)
 
     async def check_load_endpoint(self) -> None:
@@ -123,7 +127,7 @@ class TopologyChannel:
             return await self._pool.get(url).run(work)
         except SirannonError as error:
             if self._router.coordinator and refreshes_routing(error):
-                if error.code in UNREACHABLE_FOR_READS:
+                if error.code in UNREACHABLE_FOR_READS and not isinstance(error, ConnectionClosedByEndpoint):
                     self._router.set_aside(url)
                 with suppress(SirannonError):
                     await self._router.refresh(self._database_id)

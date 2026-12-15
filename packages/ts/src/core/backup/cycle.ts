@@ -55,6 +55,7 @@ export class BackupCycle {
   private verified = false
   private busy = false
   private tookEveryTurn = false
+  private turnTerm: number | undefined
   private captured = false
   private sendRefused = false
   private stopped = false
@@ -242,6 +243,7 @@ export class BackupCycle {
    */
   private async takesTheTurn(): Promise<boolean> {
     const decision = await decideBackupTurn(this.request.replicationGroup, this.preferredNode)
+    this.turnTerm = decision.term
     if (decision.runs) return true
     this.tookEveryTurn = false
     await this.reportSkip(decision.skip)
@@ -269,7 +271,8 @@ export class BackupCycle {
     await this.runOnce().catch(() => {})
   }
 
-  private async anotherVoterCopied(state: BackupCycleState): Promise<boolean> {
+  private async chainPredatesTerm(state: BackupCycleState): Promise<boolean> {
+    if (this.turnTerm !== undefined) return (state.term ?? 0) < this.turnTerm
     if (!this.request.replicationGroup || this.tookEveryTurn) return false
     const later = await hasLaterChain(this.request.destination, this.chainName, state)
     this.tookEveryTurn = !later
@@ -322,7 +325,7 @@ export class BackupCycle {
     if (!state) return this.replaceChain()
 
     let last = await this.sendWaitingCapture()
-    if (Date.now() - state.chainStartedAt >= this.fullCopyIntervalMs || (await this.anotherVoterCopied(state))) {
+    if (Date.now() - state.chainStartedAt >= this.fullCopyIntervalMs || (await this.chainPredatesTerm(state))) {
       return (await this.replaceChain()) ?? last
     }
 
@@ -350,6 +353,7 @@ export class BackupCycle {
       this.namePrefix,
       this.stagingDir,
       previousChainId,
+      this.turnTerm,
     )
 
     this.verified = false

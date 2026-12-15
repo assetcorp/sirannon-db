@@ -59,6 +59,7 @@ export interface BackupChainBase {
     pieceBytes: number;
     pieceCount: number;
     runId: string;
+    term?: number;
 }
 
 // @public
@@ -175,6 +176,7 @@ export interface BackupFileReport {
 export interface BackupGroupMembership {
     nodeIds: string[];
     primaryNodeId: string | null;
+    primaryTerm?: number;
 }
 
 // @public

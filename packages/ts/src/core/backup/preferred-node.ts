@@ -22,6 +22,12 @@ export interface BackupGroupMembership {
   primaryNodeId: string | null
   /** The identifiers of the nodes that are eligible to take the backup. */
   nodeIds: string[]
+  /**
+   * The term of the current primary, which the group raises each time it promotes a node. Sirannon records it on
+   * every full copy and restores from the chain of the highest term, even where a full copy from an earlier term
+   * finishes later.
+   */
+  primaryTerm?: number
 }
 
 /**

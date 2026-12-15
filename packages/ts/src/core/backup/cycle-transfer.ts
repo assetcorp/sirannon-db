@@ -46,6 +46,7 @@ export interface StartedChain {
  * @param chainName - The name that Sirannon stores the list of chains under.
  * @param namePrefix - The prefix of the name of the copy.
  * @param previousChainId - The chain that the new chain replaces, where the cycle holds one.
+ * @param term - The term of the primary that the copy starts under, where the replication group reports one.
  * @returns The new chain, and the report of its full copy.
  */
 export async function startChain(
@@ -53,6 +54,7 @@ export async function startChain(
   chainName: string,
   namePrefix: string,
   previousChainId?: string,
+  term?: number,
 ): Promise<StartedChain> {
   const chainId = randomHex(8)
   const startedAt = Date.now()
@@ -83,6 +85,7 @@ export async function startChain(
     bytesWritten: report.bytesWritten,
     ...(report.fingerprint ? { fingerprint: report.fingerprint } : {}),
     ...keyIdField(request),
+    ...(term === undefined ? {} : { term }),
   }
   await appendChainRecord(request.destination, chainName, base, 0)
 
@@ -234,6 +237,7 @@ export async function sendStagedCapture(
  * @param namePrefix - The prefix of the name of the copy.
  * @param stagingDir - The directory that the cycle stages its captures in.
  * @param previousChainId - The chain that this one replaces, where the cycle holds one.
+ * @param term - The term of the primary that the copy starts under, where the replication group reports one.
  * @returns The state to record for the new chain, and the report of its full copy.
  *
  * @internal
@@ -244,12 +248,14 @@ export async function beginReplacementChain(
   namePrefix: string,
   stagingDir: string,
   previousChainId?: string,
+  term?: number,
 ): Promise<{ state: BackupCycleState; report: BackupRunReport }> {
-  const started = await startChain(request, chainName, namePrefix, previousChainId)
+  const started = await startChain(request, chainName, namePrefix, previousChainId, term)
   const state: BackupCycleState = {
     chainName,
     chainId: started.chainId,
     chainStartedAt: started.startedAt,
+    ...(term === undefined ? {} : { term }),
     headIndex: started.headIndex,
     records: 1,
     cursor: null,

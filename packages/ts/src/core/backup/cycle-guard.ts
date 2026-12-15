@@ -19,6 +19,8 @@ export interface BackupTurnDecision {
   runs: boolean
   /** The reason for the skip, where the node takes no backup. */
   skip?: BackupSkip
+  /** The term of the primary that the group reported for this turn, where the group reports one. */
+  term?: number
 }
 
 const TAKES_THE_TURN: BackupTurnDecision = { runs: true }
@@ -95,8 +97,11 @@ export async function decideBackupTurn(
 
   const nodeId = group.nodeId
   let preferredNodeId: string | null
+  let term: number | undefined
   try {
-    preferredNodeId = preferredBackupNode(await group.readMembership(), preference)
+    const membership = await group.readMembership()
+    preferredNodeId = preferredBackupNode(membership, preference)
+    term = membership.primaryTerm
   } catch (err) {
     return {
       runs: false,
@@ -108,7 +113,8 @@ export async function decideBackupTurn(
     }
   }
 
-  return decide(nodeId, preferredNodeId)
+  const decision = decide(nodeId, preferredNodeId)
+  return decision.runs && term !== undefined ? { runs: true, term } : decision
 }
 
 function decide(nodeId: string, preferredNodeId: string | null): BackupTurnDecision {

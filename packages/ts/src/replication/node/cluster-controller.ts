@@ -251,7 +251,9 @@ export class ClusterController {
     const session = primary ? records.sessions.get(primary) : undefined
     if (primary && !session && !this.seen.has(primary) && performance.now() - this.heldSince < this.sessionTtlMs) return
     const eligible = (id: string) =>
-      !records.drains.has(id) && isEligiblePromotionSession(group, id, records.sessions.get(id) ?? null)
+      !records.drains.has(id) &&
+      !records.stopping.has(id) &&
+      isEligiblePromotionSession(group, id, records.sessions.get(id) ?? null)
     const voters = group.votingDataBearingNodeIds
     let hash = 0
     for (const ch of group.groupId) hash = (Math.imul(hash, 31) + ch.charCodeAt(0)) >>> 0
@@ -260,6 +262,7 @@ export class ClusterController {
       primary &&
       session &&
       !records.drains.has(primary) &&
+      !records.stopping.has(primary) &&
       !group.drainingNodeIds.includes(primary) &&
       !group.repairingNodeIds.includes(primary) &&
       !group.faultedNodeIds.includes(primary) &&

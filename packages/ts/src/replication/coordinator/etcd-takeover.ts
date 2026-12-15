@@ -18,7 +18,7 @@ interface StoredGroup {
 }
 
 function maintenanceKey(clusterId: string, nodeId: string): string {
-  return 'clusters/' + encodeURIComponent(clusterId) + '/maintenance/' + encodeURIComponent(nodeId)
+  return `clusters/${encodeURIComponent(clusterId)}/maintenance/${encodeURIComponent(nodeId)}`
 }
 
 function assertTakeoverInput(input: { clusterId: string; groupId: string; nodeId: string; sessionLeaseId: string }) {

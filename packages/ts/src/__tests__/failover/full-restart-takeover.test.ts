@@ -19,7 +19,7 @@ const east = 0
 const north = 1
 const west = 2
 const majority = { writeConcern: { level: 'majority', timeoutMs: 10000 } } as const
-const namespace = 'full-restart-takeover-' + randomUUID()
+const namespace = `full-restart-takeover-${randomUUID()}`
 const dockerPrefix = failoverRunPrefix()
 let directory = ''
 let endpoints: string[] = []
@@ -32,7 +32,7 @@ interface Copy {
 }
 
 function path(cluster: string, index: number): string {
-  return join(directory, cluster + '-' + ids[index] + '.sqlite')
+  return join(directory, `${cluster}-${ids[index]}.sqlite`)
 }
 
 function invoices(cluster: string, index: number) {
@@ -72,7 +72,7 @@ async function openCopy(cluster: string, index: number): Promise<Copy> {
     coordinator,
     transport: { host: '127.0.0.1', insecure: true },
     sessionTtlMs: 3000,
-    onError: error => reported.push(ids[index] + ': ' + error.message),
+    onError: error => reported.push(`${ids[index]}: ${error.message}`),
     controller: { tickIntervalMs: 100 },
   })
   await node.start()
@@ -112,7 +112,7 @@ function inSyncCount(copy: Copy): number {
 async function promoteWithoutRecording(cluster: string, displaced: string, removed: string[]): Promise<bigint> {
   const client = new Etcd3({ hosts: endpoints })
   try {
-    const key = namespace + '/clusters/' + encodeURIComponent(cluster) + '/groups/invoices'
+    const key = `${namespace}/clusters/${encodeURIComponent(cluster)}/groups/invoices`
     const stored = await client.get(key).string()
     if (!stored) throw new Error('The group has no coordinator record')
     const record = JSON.parse(stored)

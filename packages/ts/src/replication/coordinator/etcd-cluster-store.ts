@@ -137,6 +137,14 @@ export class EtcdClusterStore {
     )
   }
 
+  async setStopping(nodeId: string, leaseId: string | null): Promise<bigint> {
+    const key = 'stopping/' + encodeURIComponent(nodeId)
+    const result = leaseId
+      ? await this.ns.put(key).value('stopping').lease(leaseId).exec()
+      : await this.ns.delete().key(key).exec()
+    return BigInt(result.header.revision)
+  }
+
   async setDraining(nodeId: string, draining: boolean): Promise<void> {
     const key = 'maintenance/' + encodeURIComponent(nodeId)
     if (draining) await this.ns.put(key).value('draining')
@@ -203,6 +211,7 @@ export class EtcdClusterStore {
       tx.and(key, 'Mod', '==', group.version.toString())
         .and('nodes/' + encodeURIComponent(target), 'Lease', '==', session.lease.id)
         .and('maintenance/' + encodeURIComponent(target), 'Version', '==', 0)
+        .and('stopping/' + encodeURIComponent(target), 'Version', '==', 0)
       if (previous) {
         const id = encodeURIComponent(previous)
         if (lease) tx.and('nodes/' + id, 'Lease', '==', lease)

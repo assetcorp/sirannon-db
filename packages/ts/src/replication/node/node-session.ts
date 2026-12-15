@@ -1,3 +1,4 @@
+import { setTimeout as delay } from 'node:timers/promises'
 import type { WriteGate } from '../../core/worker/gate.js'
 import type { ClusterRecords } from '../coordinator/cluster-records.js'
 import type { EtcdClusterCoordinator } from '../coordinator/etcd.js'
@@ -12,6 +13,8 @@ import { AuthorityReads } from './authority-reads.js'
 import type { BackupLimit } from './backup-limit.js'
 import { ClusterController } from './cluster-controller.js'
 import { GroupSchedule } from './group-schedule.js'
+
+const STOPPING_VIEW_POLL_MS = 10
 
 interface AttachedGroup {
   engine: ReplicationEngine
@@ -36,6 +39,8 @@ export class NodeSession {
   private needsMembershipRead = false
   private stopped = false
   private checkingSession = false
+  private stoppingMarked = false
+  private stoppingWrite: Promise<unknown> = Promise.resolve()
   private readonly pendingProofs = new Set<string>()
   private readonly retryProofs = new Set<string>()
   private readonly proving = new Map<string, Promise<void>>()
@@ -240,6 +245,7 @@ export class NodeSession {
     const attached = { engine, changed }
     this.groups.set(id, attached)
     this.recent.delete(id)
+    this.clearStopping().catch(this.report)
     this.peakAttached = Math.max(this.peakAttached, this.groups.size)
     this.refresh(id, attached, true)
     return () => {
@@ -271,6 +277,30 @@ export class NodeSession {
     else if (engine.coordinatorState && view.revision >= engine.coordinatorState.version)
       applyCoordinatorState(engine, null)
     if (!this.liveLease) engine.coordinatorAuthority = false
+  }
+
+  async markStopping(unlessServing = false): Promise<void> {
+    const lease = this.liveLease
+    if (!lease || this.stopped || this.stoppingMarked || (unlessServing && this.groups.size)) return
+    this.stoppingMarked = true
+    const revision = await this.writeStopping(lease)
+    const deadline = performance.now() + this.registration.ttlMs
+    while (!this.stopped && (this.records?.revision ?? 0n) < revision && performance.now() < deadline)
+      await delay(STOPPING_VIEW_POLL_MS)
+  }
+
+  async clearStopping(): Promise<void> {
+    if (!this.stoppingMarked || this.stopped) return
+    this.stoppingMarked = false
+    await this.writeStopping(null)
+  }
+
+  private writeStopping(lease: string | null): Promise<bigint> {
+    const write = this.stoppingWrite
+      .catch(() => undefined)
+      .then(() => this.store.setStopping(this.registration.nodeId, lease))
+    this.stoppingWrite = write
+    return write
   }
 
   async stop(): Promise<void> {

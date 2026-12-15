@@ -95,6 +95,7 @@ export class ReplicationPool {
       .then(() => {
         const { session, disconnect } = this.node.acceptGroups(id => this.activate(id))
         this.session = session
+        void session.clearStopping().catch(error => this.report(error))
         this.promotions = new IdlePromotions(
           this.options,
           session,
@@ -388,6 +389,7 @@ export class ReplicationPool {
         if (this.entries.has(id)) await this.context.run(id, () => this.close(id, engine))
       }),
     )
+    await this.session?.markStopping(true).catch(error => this.report(error))
     await this.promotions?.stop()
     this.session = undefined
     this.idle.clear()

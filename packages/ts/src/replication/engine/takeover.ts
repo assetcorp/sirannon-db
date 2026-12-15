@@ -17,7 +17,7 @@ import { servesItsData } from './internal-types.js'
 const attemptedVersions = new WeakMap<ReplicationEngine, string>()
 
 function versionKey(state: ReplicationGroupState): string {
-  return state.storeId + '/' + state.version.toString()
+  return `${state.storeId}/${state.version.toString()}`
 }
 
 async function holdsHistoryTail(engine: ReplicationEngine, tail: RecordedHistoryTail): Promise<boolean> {

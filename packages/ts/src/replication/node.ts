@@ -370,6 +370,7 @@ export class ReplicationNode {
   private async shutdown(): Promise<void> {
     await this.starting?.catch(() => undefined)
     await Promise.allSettled(this.attaching.values())
+    await this.session?.markStopping().catch(error => this.options.onError?.(error))
     try {
       const groups = [...this.groups.keys()]
       const failures: unknown[] = []

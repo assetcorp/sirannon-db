@@ -25,4 +25,3 @@ Sirannon grows a restore path, which it has never had, with the correctness burd
 - WAL-G composing the chain during a fetch: <https://github.com/wal-g/wal-g/blob/master/docs/PostgreSQL.md>
 - Elasticsearch snapshot and restore API: <https://www.elastic.co/docs/api/doc/elasticsearch/group/endpoint-snapshot>
 - Litestream's read-only VFS over object storage: <https://litestream.io/reference/vfs/>
-- Industry evidence on restore mechanics and disk floors: `docs/research/backup-shapes-and-restore.md`

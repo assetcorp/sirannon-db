@@ -2,7 +2,7 @@
 
 After the first full copy, each backup must capture only the write-ahead log frames written since the previous backup, so that the work and the storage of a backup scale with how much changed rather than with how large the database is. A 1 TB database that changed by 200 MB in a day pays for 200 MB.
 
-A backup therefore stops being one file and becomes a chain: one full copy plus an ordered series of change pieces, where each piece records the chain position it starts from. This is the shape every established system converged on, and the industry evidence in `docs/research/backup-shapes-and-restore.md` shows the split is only over how visible the chain is to the operator.
+A backup therefore stops being one file and becomes a chain: one full copy plus an ordered series of change pieces, where each piece records the chain position it starts from. Every established system uses this shape, and those systems differ only in how visible they make the chain to the operator.
 
 ## Why this over the alternatives
 
@@ -30,5 +30,3 @@ Capture and checkpointing are now one cycle, so a fault in either half stops bot
 
 - SQLite write-ahead log file format: <https://sqlite.org/walformat.html>
 - Litestream's capture and compaction design: <https://litestream.io/how-it-works/>
-- Industry evidence on chain shapes and who folds them back: `docs/research/backup-shapes-and-restore.md`
-- Why a logical change log cannot supply increments: `docs/research/backup-interoperability.md`

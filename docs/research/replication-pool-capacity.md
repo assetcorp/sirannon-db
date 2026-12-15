@@ -25,13 +25,15 @@ I adapted the [hosted load test](../../loadtest/hosted.mjs) locally to fill ever
 | Measurement | Before | With deadlines and a shared cache budget |
 | --- | ---: | ---: |
 | Groups open per voter at the first refusal | 192 | 192 |
-| CPU per database per second across three voters at 192 groups | 0.147 ms | 0.080 ms |
-| Mean resident memory per voter at 192 groups | 434.16 MiB | 414.74 MiB |
-| Extra resident memory per open copy between 48 and 192 groups | 1.11 MiB | 1.01 MiB |
-| Extra main-thread JavaScript heap per copy | 75.72 KiB | 76.56 KiB |
+| CPU per database per second across three voters at 192 groups | 0.147 ms | 0.097 ms |
+| Mean resident memory per voter at 192 groups | 434.16 MiB | 424.45 MiB |
+| Extra resident memory per open copy between 48 and 192 groups | 1.11 MiB | 1.08 MiB |
+| Extra main-thread JavaScript heap per copy | 75.72 KiB | 76.44 KiB |
 
 The CPU figure includes shared node work. The memory figure divides the change in mean resident memory by 144. It includes SQLite, worker heaps, and allocator overhead, so it cannot isolate each component or predict a host application's total memory.
 
-The [node transport](../../packages/ts/src/transport/grpc/node-transport.ts) shares a stream per peer for peers that support multiplexing. The [sender](../../packages/ts/src/replication/engine/sender-loop.ts) reuses the latest batch within a send pass. The [replication writer](../../packages/ts/src/replication/node/pooled-writer.ts) borrows the database writer, and the [connection pool](../../packages/ts/src/core/connection-pool.ts) opens readers on demand. The [writer worker](../../packages/ts/src/core/worker/session.ts) can retain 128 prepared statements across its connections. At 192 connections on four workers, that bounds this cache at 512 entries per voter, down from a maximum of 24,576. Each statement stays with the connection that prepared it.
+The [node transport](../../packages/ts/src/transport/grpc/node-transport.ts) shares a stream per peer for peers that support multiplexing. The [sender](../../packages/ts/src/replication/engine/sender-loop.ts) reuses the latest batch within a send pass. The [replication writer](../../packages/ts/src/replication/node/pooled-writer.ts) borrows the database writer, and the [connection pool](../../packages/ts/src/core/connection-pool.ts) opens readers on demand.
 
-In a separate comparison I held the new scheduler fixed and changed only the writer cache. Each of 11 rounds made one idempotent write per database with all three acknowledgements. The median for 192 writes was 1,256 ms with the previous cache and 209 ms with the shared budget. Times on this shared host varied between 591 and 2,228 ms with the previous cache and between 190 and 275 ms with the new one. These samples do not isolate the effect of contention.
+Each [writer worker](../../packages/ts/src/core/worker/session.ts) keeps up to 128 statements that its connections have used only once. At 192 connections on four workers, that cuts the maximum for those statements from 24,576 to 512 per voter. Once a connection reuses a statement, only its separate limit of 128 entries applies. This keeps one database's setup queries from displacing another database's repeated queries. Each statement stays with the connection that prepared it.
+
+With the new scheduler, I measured 11 rounds of one idempotent write per database with all three acknowledgements. The median for 192 writes was 1,256 ms with the previous cache and 283 ms with the new one. Times on this shared host varied between 591 and 2,228 ms with the previous cache and between 171 and 329 ms with the new one. Contention and the pause to measure idle memory before the second series can affect these times, so the samples cannot establish a speedup.

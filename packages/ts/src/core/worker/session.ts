@@ -30,7 +30,7 @@ interface CachedStatement {
   owner: Map<string, CachedStatement>
 }
 
-const recentStatements = new Set<CachedStatement>()
+const singleUse = new Set<CachedStatement>()
 
 interface RunningCopy {
   aborted: boolean
@@ -60,17 +60,27 @@ export function serveWriter(port: MessagePort): void {
   async function statementFor(sql: string): Promise<SQLiteStatement> {
     const conn = requireConnection()
     let cached = statements.get(sql)
-    if (cached) recentStatements.delete(cached)
-    else {
-      cached = { sql, statement: await conn.prepare(sql), owner: statements }
+    if (cached) {
+      singleUse.delete(cached)
+      statements.delete(sql)
       statements.set(sql, cached)
+      return cached.statement
     }
-    recentStatements.add(cached)
-    if (recentStatements.size > STATEMENT_CACHE_CAPACITY) {
-      const oldest = recentStatements.values().next().value
+    cached = { sql, statement: await conn.prepare(sql), owner: statements }
+    statements.set(sql, cached)
+    if (statements.size > STATEMENT_CACHE_CAPACITY) {
+      const oldest = statements.values().next().value
+      if (oldest) {
+        statements.delete(oldest.sql)
+        singleUse.delete(oldest)
+      }
+    }
+    singleUse.add(cached)
+    if (singleUse.size > STATEMENT_CACHE_CAPACITY) {
+      const oldest = singleUse.values().next().value
       if (oldest) {
         oldest.owner.delete(oldest.sql)
-        recentStatements.delete(oldest)
+        singleUse.delete(oldest)
       }
     }
     return cached.statement
@@ -157,7 +167,7 @@ export function serveWriter(port: MessagePort): void {
       return copy.finished
     })
     await Promise.allSettled(copies)
-    for (const statement of statements.values()) recentStatements.delete(statement)
+    for (const statement of statements.values()) singleUse.delete(statement)
     statements.clear()
     if (connection) await connection.close()
     connection = null

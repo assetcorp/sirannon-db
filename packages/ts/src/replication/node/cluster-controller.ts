@@ -56,10 +56,10 @@ export class ClusterController {
 
   changed(records: ClusterRecords, groupId?: string): void {
     this.view = records
+    for (const id of records.sessions.keys()) this.seen.add(id)
     if (!this.lease || this.stopped) return
     if (records.controller?.id !== this.lease) return
     this.awaitingWatch = false
-    for (const id of records.sessions.keys()) this.seen.add(id)
     if (groupId !== undefined) this.queued.add(groupId)
     else {
       for (const id of this.activeGroups()) this.queued.add(id)
@@ -116,7 +116,6 @@ export class ClusterController {
     )
     this.lease = acquired.lease.id
     this.refreshSession(acquired.lease.id)
-    this.seen.clear()
     this.heldSince = performance.now()
     this.scheduleGraceCheck()
     this.lastPass = this.heldSince

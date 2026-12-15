@@ -20,6 +20,7 @@ import {
 import { directoryDestination } from '../packages/ts/src/__tests__/failover/directory-destination.ts'
 
 import { failover, leases, startVoters, status } from './hosted-failover.mjs'
+import { assertEmptyFolder, folderOption, restoreRun, saveRun, stopVoters } from './hosted-saved.mjs'
 import { drain, launch, mixed, recovery, seed, serve, verifyTraffic, voters } from './hosted-traffic.mjs'
 
 const endpoint = process.env.SIRANNON_ETCD_ENDPOINT
@@ -36,11 +37,21 @@ const rounds = 2
 const capacity = 2 * 1024 ** 3
 
 async function measure() {
+  const from = folderOption('--from')
+  const save = folderOption('--save')
+  if (from && save) throw new Error('Choose either --from or --save')
+  if (save) await assertEmptyFolder(save)
   const root = await mkdtemp(join(tmpdir(), 'sirannon-hosted-'))
-  const prefix = `hosted-${randomUUID()}`
+  const saved = from
+    ? await restoreRun(from, root, endpoint, { databases, smallPages }).catch(error => {
+        rmSync(root, { recursive: true, force: true })
+        throw error
+      })
+    : undefined
+  const prefix = saved?.prefix ?? `hosted-${randomUUID()}`
   const children = []
   let probes
-  const master = randomBytes(32).toString('hex')
+  const master = saved?.master ?? randomBytes(32).toString('hex')
   function voterProcess(id) {
     return launch([id, root, prefix, ...process.argv.slice(2)])
   }
@@ -73,12 +84,19 @@ async function measure() {
   }
   try {
     for (const id of voters) {
-      await mkdir(join(root, id))
+      if (!from) await mkdir(join(root, id))
       children.push(voterProcess(id))
     }
     console.log(JSON.stringify({ action: 'start', readings: await startVoters(children, master) }))
-    await phase('create')
+    if (!from) await phase('create')
     if (databases === batch) await send('idle')
+    if (save) {
+      await send('close')
+      await stopVoters(children)
+      await saveRun(save, root, endpoint, { prefix, master, databases, smallPages })
+      children.splice(0, children.length, ...voters.map(id => voterProcess(id)))
+      console.log(JSON.stringify({ action: 'start', readings: await startVoters(children, master) }))
+    }
     for (let i = 1; i <= rounds; i++) {
       await phase('write', i)
       if (databases === batch || (recovery && i === 1)) await send('idle')
@@ -94,19 +112,7 @@ async function measure() {
     console.error(error)
     throw error
   } finally {
-    await Promise.all(
-      children.map(
-        child =>
-          new Promise(resolve => {
-            if (child.exitCode !== null || child.signalCode !== null) {
-              resolve()
-              return
-            }
-            child.once('exit', resolve)
-            child.kill()
-          }),
-      ),
-    )
+    await stopVoters(children)
     rmSync(root, { recursive: true, force: true })
   }
 }

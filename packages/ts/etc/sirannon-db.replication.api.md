@@ -41,6 +41,16 @@ export interface AdmitNodeToInSyncSetInput {
 }
 
 // @public
+export interface AdmitTakeoverCandidateInput {
+    clusterId: string;
+    confirmedNodeIds: string[];
+    expectedVersion: bigint;
+    groupId: string;
+    nodeId: string;
+    sessionLeaseId: string;
+}
+
+// @public
 export interface ApplyResult {
     applied: number;
     conflicts: number;
@@ -65,6 +75,7 @@ export function clearRolledBackChanges(engine: ReplicationEngine): Promise<void>
 export interface ClusterCoordinator {
     addVoter(input: AddVoterInput): Promise<VoterChangeResult>;
     admitNodeToInSyncSet(input: AdmitNodeToInSyncSetInput): Promise<ReplicationGroupState | null>;
+    admitTakeoverCandidate?(input: AdmitTakeoverCandidateInput): Promise<ReplicationGroupState | null>;
     close?(): Promise<void>;
     compareAndAdvancePrimaryTerm(input: CompareAndAdvancePrimaryTermInput): Promise<CompareAndAdvancePrimaryTermResult>;
     createReplicationGroupState(input: SetReplicationGroupStateInput): Promise<CreateReplicationGroupStateResult>;
@@ -75,6 +86,7 @@ export interface ClusterCoordinator {
     observeLease?(id: string, contact: () => void, lost: () => void): CoordinatorWatchDisposer;
     promoteEligibleReplica(input: PromoteEligibleReplicaInput): Promise<ReplicationGroupState>;
     raiseFeatureLevel(input: RaiseFeatureLevelInput): Promise<ReplicationGroupState | null>;
+    recordHistoryTail?(input: RecordHistoryTailInput): Promise<ReplicationGroupState | null>;
     registerNodeSession(input: RegisterNodeSessionInput): Promise<CoordinatorNodeSession>;
     releaseLease(leaseId: string): Promise<boolean>;
     removeVoter(input: RemoveVoterInput): Promise<VoterChangeResult>;
@@ -393,6 +405,26 @@ export class ReadConcernError extends ReplicationError {
 }
 
 // @public
+export interface RecordedHistoryTail {
+    hlc?: string;
+    primaryTerm: bigint;
+    sessionLeaseId: string;
+    txId?: string;
+}
+
+// @public
+export interface RecordHistoryTailInput {
+    clusterId: string;
+    groupId: string;
+    historyTail?: {
+        hlc: string;
+        txId: string;
+    };
+    nodeId: string;
+    sessionLeaseId: string;
+}
+
+// @public
 export interface RegisterNodeSessionInput {
     clusterId: string;
     compatibility?: CoordinatorCompatibilityMetadata;
@@ -658,6 +690,7 @@ export interface ReplicationGroupState {
     faultedNodeIds: string[];
     featureLevel: number;
     groupId: string;
+    historyTails?: Record<string, RecordedHistoryTail>;
     inSyncMajorityTerm: bigint;
     inSyncNodeIds: string[];
     inSyncSessionLeases?: Record<string, string>;

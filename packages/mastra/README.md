@@ -20,6 +20,6 @@ export const mastra = new Mastra({
 })
 ```
 
-The store creates its tables on first use. Read the [Mastra storage guide](https://github.com/assetcorp/sirannon-db/blob/main/docs/mastra.md) for agent memory, the settings, and how concurrent writers behave.
+The store supports only an embedded database, so it throws a `TypeError` for a `RemoteDatabase` from the Sirannon client. It creates its tables on first use. Read the [Mastra storage guide](https://github.com/assetcorp/sirannon-db/blob/main/docs/mastra.md) for agent memory, the settings, and how concurrent writers behave.
 
 Licensed under the Apache License, Version 2.0.

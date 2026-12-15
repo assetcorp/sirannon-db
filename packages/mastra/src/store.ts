@@ -6,6 +6,7 @@ import { embeddedSqliteClient } from './embedded-client.js'
 const STORE_NAME = 'SirannonStore'
 const IN_MEMORY_PATH = ':memory:'
 const URI_PREFIX = 'file:'
+const REMOTE_DATABASE_METHODS = ['query', 'execute', 'transaction', 'batch'] as const
 
 function decoded(text: string): string {
   try {
@@ -40,7 +41,10 @@ function isInMemoryPath(path: string): boolean {
 export interface SirannonStoreConfig {
   /** The identifier of this store, which Mastra reports in its logs and uses to tell stores apart. */
   id: string
-  /** The writable Sirannon database, embedded in this process, that keeps every record that Mastra stores. */
+  /**
+   * The writable Sirannon database, embedded in this process, that keeps every record that Mastra stores. The store
+   * refuses a `RemoteDatabase` from the Sirannon client.
+   */
   database: Database
   /**
    * When true, the store creates no tables on first use, so you have to call `init()` yourself before Mastra reads
@@ -60,7 +64,21 @@ export interface SirannonStoreConfig {
   storageIsolationKey?: string
 }
 
+function isRemoteDatabase(value: object): boolean {
+  const candidate = value as Record<string, unknown>
+  return (
+    typeof candidate.id === 'string' &&
+    REMOTE_DATABASE_METHODS.every(method => typeof candidate[method] === 'function') &&
+    typeof candidate.executeTransaction !== 'function'
+  )
+}
+
 function writableDatabase(database: Database): Database {
+  if (database !== null && typeof database === 'object' && isRemoteDatabase(database)) {
+    throw new TypeError(
+      'SirannonStore supports only a Database that Sirannon opened in this process, and this value is a RemoteDatabase from the Sirannon client; open the database with sirannon.open() in the process that runs Mastra',
+    )
+  }
   if (database === null || typeof database !== 'object' || typeof database.executeTransaction !== 'function') {
     throw new TypeError('SirannonStore needs a Database that Sirannon opened in this process')
   }
@@ -88,8 +106,8 @@ export class SirannonStore extends LibSQLStore {
    * Returns a store that keeps Mastra's records in `config.database`.
    *
    * @param config - The store identifier, the database, and the optional storage settings.
-   * @throws A `TypeError` when the database is read-only, is in memory, or is not a database that Sirannon opened in
-   * this process.
+   * @throws A `TypeError` when the database is read-only, is in memory, is a `RemoteDatabase` from the Sirannon client,
+   * or is not a database that Sirannon opened in this process.
    */
   constructor(config: SirannonStoreConfig) {
     const database = writableDatabase(config?.database)

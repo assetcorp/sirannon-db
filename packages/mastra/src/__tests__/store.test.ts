@@ -1,4 +1,5 @@
 import type { Database } from '@delali/sirannon-db'
+import { SirannonClient } from '@delali/sirannon-db/client'
 import { Agent } from '@mastra/core/agent'
 import { Mastra } from '@mastra/core/mastra'
 import type { MastraDBMessage } from '@mastra/core/memory'
@@ -359,6 +360,10 @@ describe.each(DRIVERS)('SirannonStore on an embedded database with the %s driver
     const readOnly = await node.registry().open('reader', node.path, { readOnly: true })
     expect(() => new SirannonStore({ id: 'read-only', database: readOnly })).toThrow(/read-only/)
     expect(() => new SirannonStore({ id: 'nothing', database: {} as Database })).toThrow(TypeError)
+    const client = new SirannonClient('http://127.0.0.1:9')
+    const remote = client.database('agents') as unknown as Database
+    expect(() => new SirannonStore({ id: 'remote', database: remote })).toThrow(/RemoteDatabase/)
+    client.close()
     const inMemory = await node.registry().open('scratch', ':memory:')
     expect(() => new SirannonStore({ id: 'in-memory', database: inMemory })).toThrow(/in-memory/)
     if (driver === 'node') {

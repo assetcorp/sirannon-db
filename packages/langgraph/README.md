@@ -18,6 +18,6 @@ const graph = workflow.compile({ checkpointer: new SirannonSaver(database) })
 await graph.invoke(input, { configurable: { thread_id: 'ticket-4121' } })
 ```
 
-Pass `client.database(id)` from `@delali/sirannon-db/client` in place of the embedded database to keep the checkpoints on a Sirannon server that sets `acceptSql: true`. Read the [LangGraph.js checkpoints guide](https://github.com/assetcorp/sirannon-db/blob/main/docs/langgraph.md) for what the saver stores and how it fails.
+Pass `client.database(id)` from `@delali/sirannon-db/client` in place of the embedded database to keep the checkpoints on a Sirannon server that sets `acceptSql: true`, over either the WebSocket or the HTTP transport. The saver needs no change to the server, because it sends each write as one statement or one statement list. Read the [LangGraph.js checkpoints guide](https://github.com/assetcorp/sirannon-db/blob/main/docs/langgraph.md) for what the saver stores and how it fails.
 
 Licensed under the Apache License, Version 2.0.

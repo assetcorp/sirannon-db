@@ -2,6 +2,8 @@
 
 `@delali/sirannon-mastra` keeps every record that Mastra stores in a Sirannon database, so that an agent's threads, messages, working memory, and workflow snapshots outlast the process that wrote them. `SirannonStore` covers every storage domain that Mastra defines, which includes memory, workflows, scores, traces, datasets, and the editor's agents, prompt blocks, and skills.
 
+The store supports only a database that Sirannon opens in the same Node.js process as Mastra. It refuses a database on a Sirannon server, because Mastra holds a transaction open from a read to a later write, and the Sirannon server runs each transaction within a single request.
+
 ```bash
 pnpm add -E @delali/sirannon-mastra @delali/sirannon-db @mastra/core better-sqlite3
 ```
@@ -45,7 +47,7 @@ await assistant.generate('Remember that the release notes go out with version 2.
 
 The store creates Mastra's tables, which all start with `mastra_`, the first time that Mastra uses it, so the database needs no migration. When your deployment creates tables in a separate step, pass `disableInit: true` and call `await store.init()` from that step.
 
-`SirannonStore` takes a writable `Database` that Sirannon opened in the same process. It throws a `TypeError` for a read-only database, for a database that Sirannon opened at `:memory:` or at a URI with `mode=memory`, and for any other value, including a `RemoteDatabase` from the client. The store runs on Node.js, with the `better-sqlite3` or the `node` driver.
+`SirannonStore` takes a writable `Database` that Sirannon opened in the same process. It throws a `TypeError` when you construct it with a `RemoteDatabase` from the client, with a read-only database, with a database that Sirannon opened at `:memory:` or at a URI with `mode=memory`, or with any other value. The store runs on Node.js, with the `better-sqlite3` or the `node` driver.
 
 ## Settings
 

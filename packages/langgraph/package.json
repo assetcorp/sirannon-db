@@ -1,0 +1,67 @@
+{
+  "name": "@delali/sirannon-langgraph",
+  "type": "module",
+  "version": "0.0.0",
+  "description": "A LangGraph.js checkpoint saver that keeps each thread's checkpoints and pending writes in a Sirannon database, embedded in the process or on a Sirannon server.",
+  "author": "Delali (https://sondelali.com)",
+  "license": "Apache-2.0",
+  "homepage": "https://github.com/assetcorp/sirannon-db",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/assetcorp/sirannon-db.git",
+    "directory": "packages/langgraph"
+  },
+  "bugs": {
+    "url": "https://github.com/assetcorp/sirannon-db/issues"
+  },
+  "sideEffects": false,
+  "keywords": [
+    "sqlite",
+    "langgraph",
+    "langchain",
+    "checkpoint",
+    "checkpointer",
+    "agent",
+    "memory",
+    "sirannon"
+  ],
+  "scripts": {
+    "build": "rm -rf dist && tsup",
+    "test": "vitest run",
+    "typecheck": "tsc --noEmit && tsc --noEmit -p tsconfig.test.json",
+    "lint": "biome check --error-on-warnings .",
+    "lint:fix": "biome check --write ."
+  },
+  "exports": {
+    ".": {
+      "types": "./dist/index.d.ts",
+      "import": "./dist/index.mjs"
+    }
+  },
+  "files": [
+    "dist",
+    "LICENSE",
+    "NOTICE"
+  ],
+  "engines": {
+    "node": ">=22.20.0"
+  },
+  "devDependencies": {
+    "@delali/sirannon-db": "workspace:*",
+    "@langchain/core": "1.5.4",
+    "@langchain/langgraph": "1.7.9",
+    "@langchain/langgraph-checkpoint": "1.2.3",
+    "@types/better-sqlite3": "7.6.13",
+    "@types/node": "26.1.2",
+    "better-sqlite3": "13.0.2",
+    "tsup": "8.5.1",
+    "typescript": "5.9.3",
+    "uWebSockets.js": "github:uNetworking/uWebSockets.js#dddd8ffd1b2c28a66022160923ca92f064cdacb4",
+    "vitest": "4.1.12"
+  },
+  "peerDependencies": {
+    "@delali/sirannon-db": "workspace:*",
+    "@langchain/core": "^1.1.48",
+    "@langchain/langgraph-checkpoint": "^1.2.0"
+  }
+}

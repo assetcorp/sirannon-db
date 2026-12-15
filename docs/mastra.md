@@ -1,0 +1,70 @@
+# Mastra storage
+
+`@delali/sirannon-mastra` keeps every record that Mastra stores in a Sirannon database, so that an agent's threads, messages, working memory, and workflow snapshots outlast the process that wrote them. `SirannonStore` covers every storage domain that Mastra defines, which includes memory, workflows, scores, traces, datasets, and the editor's agents, prompt blocks, and skills.
+
+```bash
+pnpm add -E @delali/sirannon-mastra @delali/sirannon-db @mastra/core better-sqlite3
+```
+
+## Give Mastra a Sirannon database
+
+```ts
+import { Sirannon } from '@delali/sirannon-db'
+import { betterSqlite3 } from '@delali/sirannon-db/driver/better-sqlite3'
+import { SirannonStore } from '@delali/sirannon-mastra'
+import { Mastra } from '@mastra/core/mastra'
+
+const sirannon = new Sirannon({ driver: betterSqlite3() })
+const database = await sirannon.open('assistant', './data/assistant.db')
+
+export const mastra = new Mastra({
+  storage: new SirannonStore({ id: 'assistant-storage', database }),
+  agents: { assistant },
+  workflows: { approvalFlow },
+})
+```
+
+An agent's memory takes the same store:
+
+```ts
+import { Agent } from '@mastra/core/agent'
+import { Memory } from '@mastra/memory'
+
+const assistant = new Agent({
+  id: 'assistant',
+  name: 'assistant',
+  instructions: 'Answer in one short sentence.',
+  model,
+  memory: new Memory({ storage: new SirannonStore({ id: 'assistant-memory', database }) }),
+})
+
+await assistant.generate('Remember that the release notes go out with version 2.4.', {
+  memory: { thread: 'release-planning', resource: 'user-42' },
+})
+```
+
+The store creates Mastra's tables, which all start with `mastra_`, the first time that Mastra uses it, so the database needs no migration. When your deployment creates tables in a separate step, pass `disableInit: true` and call `await store.init()` from that step.
+
+`SirannonStore` takes a writable `Database` that Sirannon opened in the same process. It throws a `TypeError` for a read-only database, and for any other value, including a `RemoteDatabase` from the client. The store runs on Node.js, with the `better-sqlite3` or the `node` driver.
+
+## Settings
+
+| Setting | Default | Meaning |
+| --- | --- | --- |
+| `id` | Required | The store's identifier, which Mastra prints in its logs |
+| `database` | Required | The writable embedded database that keeps the records |
+| `disableInit` | `false` | Skip creating tables on first use, so that `init()` creates them when you call it |
+| `retention` | Keep every row | The age, per domain and table, after which `prune()` deletes rows |
+| `maxRetries` | `5` | How many times the store retries a write that fails because the database is busy |
+| `initialBackoffMs` | `100` | The wait before the first retry, in milliseconds, which doubles with each retry |
+| `storageIsolationKey` | The database's file path | The key that tells Mastra which database holds the Knowledge tables, which matters only when two stores open one file through different paths |
+
+## Transactions and concurrent writers
+
+Mastra updates some records by reading a row, changing it, and writing it back, for example when it merges a workflow step's result into the run's snapshot. The store runs each of those updates as one Sirannon transaction that holds the database's writer from the read to the commit, so a second update to the same run waits and then reads the first update's result. Two stores over one database, or two Mastra instances in one process, therefore keep every step result, and a statement that fails inside one of these updates rolls the whole update back. Reads that run alongside an open update see the database as it was before that update began.
+
+Sirannon sets the journal mode, the synchronous level, the page cache size, and the busy timeout of each connection from the `walMode`, `synchronous`, and `connectionSettings` options that you pass to `sirannon.open`. The store therefore skips the connection tuning statements that Mastra sends, such as `PRAGMA journal_mode = WAL`, `PRAGMA synchronous = NORMAL`, and `PRAGMA mmap_size`, so that a statement from Mastra can never change the durability that you chose.
+
+## Closing
+
+`store.close()` stops the store, and every later call through it fails with an error that says that the store is closed. The database stays open, because the Sirannon registry that opened it owns it, so close it with `await sirannon.close(id)` or `await sirannon.shutdown()`.

@@ -7,7 +7,8 @@ import { clusterRoutingChanged, parseClusterRouting } from './cluster-routing.js
 export { parseClusterStatus } from './cluster-status.js'
 
 import { toBaseUrl, toServerBaseUrl } from './endpoint-urls.js'
-import { unrefTimer } from './http-json.js'
+import { DEFAULT_HTTP_REQUEST_TIMEOUT_MS, unrefTimer } from './http-json.js'
+import { EndpointCapabilities, ServerCapabilities } from './server-capabilities.js'
 import { TopologyAwareTransport } from './topology-transport.js'
 import { RemoteError, type Transport } from './types.js'
 
@@ -68,6 +69,17 @@ export class TopologyAwareClient extends DatabaseClient implements TopologyRouti
   private readonly readConcern: ReadConcernLevel | undefined
   private readonly starterEndpoints: string[]
   private readonly clusterRouting = new Map<string, ClusterRoutingState>()
+  private readonly capabilities = new EndpointCapabilities(url => {
+    const timeout = this.settings.requestTimeout
+    return new ServerCapabilities(
+      () => url,
+      this.settings.headers,
+      timeout !== undefined && timeout > 0 ? timeout : DEFAULT_HTTP_REQUEST_TIMEOUT_MS,
+    )
+  })
+  private readonly stale = new WeakSet<ClusterRoutingState>()
+  private readonly refreshes = new Map<string, Promise<void>>()
+  private readonly migrating = new Set<string>()
   private readonly topologyTransports = new Map<string, TopologyAwareTransport>()
   private latencies: EndpointLatency[] = []
   private latencyMeasuredAt = 0
@@ -92,8 +104,16 @@ export class TopologyAwareClient extends DatabaseClient implements TopologyRouti
    * @returns A transport that picks a node for each request.
    */
   protected createTransport(databaseId: string): Transport {
-    const transport = new TopologyAwareTransport(databaseId, this, closing =>
-      this.unregisterTopologyTransport(databaseId, closing),
+    const transport = new TopologyAwareTransport(
+      databaseId,
+      this,
+      closing => this.unregisterTopologyTransport(databaseId, closing),
+      this.capabilities,
+      (url, unreachable) => {
+        if (unreachable) this._setEndpointAside(url)
+        const current = this.clusterRouting.get(databaseId)
+        if (current && (!current.currentPrimary || current.currentPrimary === url)) this.stale.add(current)
+      },
     )
     this.topologyTransports.set(databaseId, transport)
     return transport
@@ -114,14 +134,17 @@ export class TopologyAwareClient extends DatabaseClient implements TopologyRouti
    */
   protected async resolveServerUrl(databaseId: string): Promise<string> {
     if (this.discovery !== 'coordinator') return this._getWriteEndpoint(databaseId)
-    const routing = await this.ensureClusterRouting(databaseId)
-    return routing.currentPrimary ?? this.routedReadEndpoint(databaseId)
+    const concern = this.readConcern ?? 'majority'
+    const routing = await this.ensureClusterRouting(databaseId, concern === 'linearizable')
+    return routing.currentPrimary ?? this.readEndpoint(routing, concern)
   }
 
   /** @internal */
   async _getReadEndpoint(databaseId?: string, readConcern?: ReadConcernLevel): Promise<string> {
     if (this.discovery === 'coordinator' && databaseId) {
-      return this.routedReadEndpoint(databaseId, readConcern)
+      const concern = readConcern ?? this.readConcern ?? 'majority'
+      const routing = await this.ensureClusterRouting(databaseId, concern === 'linearizable')
+      return this.readEndpoint(routing, concern)
     }
 
     if (this.readPreference === 'primary') {
@@ -146,9 +169,7 @@ export class TopologyAwareClient extends DatabaseClient implements TopologyRouti
     return reachable[0].url
   }
 
-  private async routedReadEndpoint(databaseId: string, readConcern?: ReadConcernLevel): Promise<string> {
-    const routing = await this.ensureClusterRouting(databaseId)
-    const concern = readConcern ?? this.readConcern ?? 'majority'
+  private readEndpoint(routing: ClusterRoutingState, concern: ReadConcernLevel): string {
     if (concern === 'linearizable') {
       if (routing.currentPrimary) return routing.currentPrimary
       throw new RemoteError('NO_SAFE_PRIMARY', 'No current primary is available for linearizable reads')
@@ -177,7 +198,7 @@ export class TopologyAwareClient extends DatabaseClient implements TopologyRouti
   /** @internal */
   async _getWriteEndpoint(databaseId?: string): Promise<string> {
     if (this.discovery === 'coordinator' && databaseId) {
-      const routing = await this.ensureClusterRouting(databaseId)
+      const routing = await this.ensureClusterRouting(databaseId, true)
       if (!routing.currentPrimary) {
         throw new RemoteError('NO_SAFE_PRIMARY', 'No current primary is available')
       }
@@ -211,6 +232,14 @@ export class TopologyAwareClient extends DatabaseClient implements TopologyRouti
 
   /** @internal */
   async _refreshClusterRouting(databaseId: string): Promise<void> {
+    const pending = this.refreshes.get(databaseId)
+    if (pending) return pending
+    const refresh = this.discoverClusterRouting(databaseId).finally(() => this.refreshes.delete(databaseId))
+    this.refreshes.set(databaseId, refresh)
+    return refresh
+  }
+
+  private async discoverClusterRouting(databaseId: string): Promise<void> {
     const encodedId = encodeURIComponent(databaseId)
     for (const endpoint of this.clusterDiscoveryCandidates(databaseId)) {
       const next = await this.fetchClusterRouting(toServerBaseUrl(endpoint, databaseId), encodedId, databaseId)
@@ -219,6 +248,7 @@ export class TopologyAwareClient extends DatabaseClient implements TopologyRouti
       const previous = this.clusterRouting.get(databaseId)
       this.clusterRouting.set(databaseId, next)
       if (clusterRoutingChanged(previous, next)) {
+        this.migrating.add(databaseId)
         try {
           await this.notifyClusterRoutingChanged(databaseId)
         } catch (err) {
@@ -228,6 +258,8 @@ export class TopologyAwareClient extends DatabaseClient implements TopologyRouti
             this.clusterRouting.delete(databaseId)
           }
           throw err
+        } finally {
+          this.migrating.delete(databaseId)
         }
       }
       return
@@ -260,9 +292,12 @@ export class TopologyAwareClient extends DatabaseClient implements TopologyRouti
     }
   }
 
-  private async ensureClusterRouting(databaseId: string): Promise<ClusterRoutingState> {
+  private async ensureClusterRouting(databaseId: string, needsPrimary = false): Promise<ClusterRoutingState> {
     const existing = this.clusterRouting.get(databaseId)
-    if (existing) return existing
+    if (existing && this.migrating.has(databaseId)) return existing
+    if (existing && !this.stale.has(existing) && !this.refreshes.has(databaseId)) {
+      if (existing.currentPrimary || (!needsPrimary && existing.readEndpoints.length)) return existing
+    }
     await this._refreshClusterRouting(databaseId)
     const refreshed = this.clusterRouting.get(databaseId)
     if (!refreshed) {
@@ -280,7 +315,7 @@ export class TopologyAwareClient extends DatabaseClient implements TopologyRouti
     if (existing?.currentPrimary) candidates.add(existing.currentPrimary)
     for (const endpoint of existing?.readEndpoints ?? []) candidates.add(endpoint.url)
     if (this.baseUrl) candidates.add(this.baseUrl)
-    return [...candidates]
+    return [...candidates].sort((a, b) => Number(this.isReachable(b)) - Number(this.isReachable(a)))
   }
 
   private async ensureLatencyMeasured(): Promise<void> {

@@ -210,7 +210,7 @@ func (c *TopologyClient) writeEndpoint(ctx context.Context, databaseID string) (
 	if !c.coordinated() {
 		return c.staticPrimary(), nil
 	}
-	routing, err := c.ensureRouting(ctx, databaseID)
+	routing, err := c.ensureRouting(ctx, databaseID, true)
 	if err != nil {
 		return "", err
 	}
@@ -222,7 +222,14 @@ func (c *TopologyClient) writeEndpoint(ctx context.Context, databaseID string) (
 
 func (c *TopologyClient) readEndpoint(ctx context.Context, databaseID string, level ReadConcernLevel) (string, error) {
 	if c.coordinated() {
-		return c.routedReadEndpoint(ctx, databaseID, level)
+		if level == "" {
+			level = c.readConcern
+		}
+		routing, err := c.ensureRouting(ctx, databaseID, level == ReadConcernLevelLinearizable)
+		if err != nil {
+			return "", err
+		}
+		return c.routedReadEndpoint(routing, databaseID, level)
 	}
 	switch c.preference {
 	case ReadFromReplica:
@@ -255,14 +262,7 @@ func (c *TopologyClient) readEndpoint(ctx context.Context, databaseID string, le
 	return c.staticPrimary(), nil
 }
 
-func (c *TopologyClient) routedReadEndpoint(ctx context.Context, databaseID string, level ReadConcernLevel) (string, error) {
-	routing, err := c.ensureRouting(ctx, databaseID)
-	if err != nil {
-		return "", err
-	}
-	if level == "" {
-		level = c.readConcern
-	}
+func (c *TopologyClient) routedReadEndpoint(routing *clusterRouting, databaseID string, level ReadConcernLevel) (string, error) {
 	if level == "" {
 		level = ReadConcernLevelMajority
 	}
@@ -296,23 +296,6 @@ func (c *TopologyClient) routedReadEndpoint(ctx context.Context, databaseID stri
 		}
 	}
 	return "", newError(CodeRoutingError, "No usable read endpoint is available for database "+databaseID)
-}
-
-func (c *TopologyClient) capabilitiesFor(ctx context.Context, databaseID string) (*capabilityCache, error) {
-	if !c.coordinated() {
-		return c.server(c.staticPrimary()).capabilities, nil
-	}
-	routing, err := c.ensureRouting(ctx, databaseID)
-	if err != nil {
-		return nil, err
-	}
-	target := routing.primary
-	if target == "" {
-		if target, err = c.routedReadEndpoint(ctx, databaseID, ""); err != nil {
-			return nil, err
-		}
-	}
-	return c.server(target).capabilities, nil
 }
 
 func (c *TopologyClient) measuredLatencies(ctx context.Context) ([]endpointLatency, error) {

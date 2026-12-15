@@ -69,7 +69,8 @@ export function isBackupChainBase(value: unknown): value is BackupChainBase {
     isAtLeastOne(base.pieceBytes) &&
     isWholeNumber(base.bytesWritten) &&
     isTextOrAbsent(base.fingerprint) &&
-    isTextOrAbsent(base.keyId)
+    isTextOrAbsent(base.keyId) &&
+    (base.term === undefined || isWholeNumber(base.term))
   )
 }
 

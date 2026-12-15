@@ -1,6 +1,8 @@
+import type { SQLiteConnection } from '../../core/driver/types.js'
 import type { StagedGroupEntry, StagedGroupSource } from '../../core/sync/batch-applier.js'
 import { attributeChangeSeqs } from '../../core/sync/change-seqs.js'
 import { computeChecksum } from '../../core/sync/checksum.js'
+import { upsertPeerAckedSeq } from '../../core/system-catalog/index.js'
 import { BatchValidationError } from '../errors.js'
 import type { ApplyResult, ReplicationBatch } from '../types.js'
 import { resolverFor } from './coordinator-authority.js'
@@ -126,13 +128,23 @@ export async function applyReceivedBatch(engine: ReplicationEngine, batch: Repli
     throw new BatchValidationError('The replica does not hold the preceding batch')
   const resolver = (table: string) => resolverFor(engine, table)
   if (!pending && !batch.txContinues) {
-    const result = await applyInAnchoredTerm(engine, batch, () => engine.log.applyBatch(batch, resolver))
+    const committed = batch.toSeq > applied ? batch.toSeq : applied
+    const ddl = batch.changes.some(c => c.operation === 'ddl')
+    let recorded = false
+    const record = async (tx: SQLiteConnection) => {
+      await upsertPeerAckedSeq(tx, peer, committed, Date.now() / 1000)
+      recorded = true
+    }
+    const result = await applyInAnchoredTerm(engine, batch, () =>
+      engine.log.applyBatch(batch, resolver, engine.host && !ddl ? record : undefined),
+    )
     return (
       result && {
-        committed: batch.toSeq > applied ? batch.toSeq : applied,
+        committed,
+        recorded,
         staged: false,
         droppedTables: result.droppedTables,
-        ddl: batch.changes.some(c => c.operation === 'ddl'),
+        ddl,
       }
     )
   }

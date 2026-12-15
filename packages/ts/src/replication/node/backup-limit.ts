@@ -1,11 +1,18 @@
 import { AsyncLocalStorage } from 'node:async_hooks'
+import { createHash } from 'node:crypto'
+import type { Database } from '../../core/database.js'
 import { BackupError } from '../../core/errors.js'
 
 export class BackupLimit {
   private active = 0
   private readonly waiting = new Set<() => void>()
   private readonly held = new AsyncLocalStorage<{ active: boolean }>()
-  constructor(private readonly capacity: number) {}
+  constructor(readonly capacity: number) {}
+
+  share(db: Database, groupId: string): void {
+    const phase = createHash('sha256').update(groupId).digest().readUInt32BE() / 2 ** 32
+    db.shareBackupLimit(work => this.run(work), phase)
+  }
 
   async run<T>(copy: () => Promise<T>): Promise<T> {
     if (this.active < this.capacity) this.active++

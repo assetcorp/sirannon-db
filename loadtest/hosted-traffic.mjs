@@ -4,17 +4,23 @@ import { once } from 'node:events'
 import { setTimeout as delay } from 'node:timers/promises'
 import { fileURLToPath } from 'node:url'
 import { executeOnce } from '../packages/ts/dist/replication/index.mjs'
+import { active, failover, leases } from './hosted-failover.mjs'
 
 export const voters = ['east', 'north', 'west']
-export const recovery = process.argv.includes('--recovery')
+export const recovery = failover || process.argv.includes('--recovery')
 const smoke = process.argv.includes('--smoke')
-const active = smoke ? 24 : 333
+const planned = process.argv.includes('--drain')
+const REQUEST_INTERVAL_MS = 10
+const DRAIN_DEADLINE_MS = 120_000
 const healthy = smoke ? 600 : 12_000
-const requests = recovery ? healthy + (smoke ? 3600 : 12_000) : 0
+const outagePositions = smoke ? 2400 : 8000
+const drainPositions = planned ? DRAIN_DEADLINE_MS / REQUEST_INTERVAL_MS : 0
+const requests = recovery ? healthy + drainPositions + (smoke ? 3600 : 12_000) : 0
 const retryable = new Set([
   'STALE_PRIMARY',
   'AUTHORITY_LOST',
   'NODE_NOT_IN_SYNC',
+  'NODE_DRAINING',
   'WRITE_CONCERN_ERROR',
   'WRITE_OVERLOADED',
   'NO_SAFE_PRIMARY',
@@ -23,6 +29,7 @@ const retryable = new Set([
 ])
 
 function indexFor(position) {
+  if (position >= requests) return (position - requests) / 3
   return (position * 137 + Math.floor(position / active)) % active
 }
 
@@ -45,10 +52,11 @@ export function seed(index) {
   ]
 }
 
-export function verifyTraffic(reader, index, path) {
+export function verifyTraffic(reader, index, path, probes) {
   if (!recovery || index >= active) return []
   const rows = reader.prepare('SELECT id, quantity FROM entries ORDER BY id').all()
-  const writes = expected.get(index) ?? []
+  const writes = [...(expected.get(index) ?? [])]
+  if (probes?.includes(index)) writes.push(requests + index * 3)
   if (rows.length !== 500 + writes.length) {
     const found = new Set(rows.map(row => row.id))
     throw new Error(
@@ -63,10 +71,30 @@ export function verifyTraffic(reader, index, path) {
   return writes.map(id => `entry-${id}`)
 }
 
-export async function serve(pool, nodeId, position) {
+const waiting = new Map()
+
+async function waitForReplacement(pool, id, unavailable) {
+  const deadline = performance.now() + 1000
+  for (;;) {
+    const target = pool.groupState(id)?.currentPrimary?.nodeId
+    if ((target && target !== unavailable) || performance.now() >= deadline) return target
+    await delay(50)
+  }
+}
+
+export async function serve(pool, nodeId, position, unavailable) {
   const index = indexFor(position)
   const id = `orders-${index}`
-  const target = pool.groupState(id)?.currentPrimary?.nodeId
+  let target = pool.groupState(id)?.currentPrimary?.nodeId
+  if (unavailable && (!target || target === unavailable)) {
+    if (!waiting.has(id)) {
+      waiting.set(
+        id,
+        waitForReplacement(pool, id, unavailable).finally(() => waiting.delete(id)),
+      )
+    }
+    target = await waiting.get(id)
+  }
   if (target !== nodeId) return { target, retry: 'route' }
   let serving
   try {
@@ -153,6 +181,23 @@ export function launch(args) {
   return child
 }
 
+export async function drain(node, pool, nodeId, catalogue) {
+  const pending = new Set(catalogue)
+  const deadline = performance.now() + DRAIN_DEADLINE_MS
+  await node.setDraining(true)
+  while (pending.size) {
+    let checked = 0
+    for (const id of pending) {
+      const state = pool.groupState(id)
+      const primary = state?.currentPrimary?.nodeId
+      if (state?.drainingNodeIds.includes(nodeId) && primary && primary !== nodeId) pending.delete(id)
+      if (++checked % 512 === 0) await delay(0)
+    }
+    if (performance.now() > deadline) throw new Error(`Waiting for ${pending.size} groups to drain`)
+    if (pending.size) await delay(50)
+  }
+}
+
 export async function mixed(children, restart) {
   let stopped
   let failure
@@ -164,35 +209,48 @@ export async function mixed(children, restart) {
   let peak = 0
   let confirmed = 0
   let duringOutage = 0
-  let promoted = 0
+  const affected = new Set()
+  const promoted = new Set()
+  const recoveryTimes = new Map()
+  let probes = 0
+  let controller
+  let drainMs
   let outageStarted
+  let firstAffectedWriteMs
+  let firstReplacementReplyMs
   let firstPromotionWriteMs
   const start = performance.now()
   async function issue(position) {
     const index = indexFor(position)
-    const scheduled = start + position * 10
+    const scheduled = position >= requests ? outageStarted : start + position * REQUEST_INTERVAL_MS
+    const displaced = position >= healthy && affected.has(index)
+    if (displaced && position % 3 === 0) firstAffectedWriteMs ??= Math.ceil(performance.now() - outageStarted)
     let pause = 50
     let target = routes.get(index) ?? 1
-    const previous = routes.get(index)
     for (;;) {
       if (performance.now() - scheduled > 180_000)
         throw new Error(`Request ${position} to orders-${index} did not finish on ${voters[target]}`)
       if (children[target] === stopped) target = 1
       const child = children[target]
-      const reply = await child.request({ action: 'request', position }).catch(error => {
+      const unavailable = stopped && children[0] === stopped ? voters[0] : undefined
+      const reply = await child.request({ action: 'request', position, unavailable }).catch(error => {
         if (child === stopped) return { retry: 'lost reply' }
         throw error
       })
       if (!reply.retry) {
         routes.set(index, target)
         latency.push(performance.now() - scheduled)
+        if (displaced && target !== 0 && !restarting)
+          firstReplacementReplyMs ??= Math.ceil(performance.now() - outageStarted)
         if (position % 3 === 0) {
           confirmed++
-          if (position >= healthy && children[0] === stopped && child !== stopped) {
-            duringOutage++
-            if (previous === 0) {
-              promoted++
-              firstPromotionWriteMs ??= Math.ceil(performance.now() - outageStarted)
+          if (position >= healthy && target !== 0 && !restarting) {
+            if (children[0] === stopped) duringOutage++
+            if (displaced) {
+              promoted.add(index)
+              const elapsed = Math.ceil(performance.now() - outageStarted)
+              firstPromotionWriteMs ??= elapsed
+              if (!recoveryTimes.has(index)) recoveryTimes.set(index, elapsed)
             }
           }
         }
@@ -205,6 +263,7 @@ export async function mixed(children, restart) {
         continue
       }
       retries[reply.retry] = (retries[reply.retry] ?? 0) + 1
+      if (reply.retry === 'route' && unavailable) continue
       if (reply.retry === 'WRITE_CONCERN_ERROR') timedOutWrites.add(position)
       await delay(randomInt(1, pause + 1))
       pause = Math.min(2000, pause * 2)
@@ -212,16 +271,28 @@ export async function mixed(children, restart) {
   }
   function report(action, count) {
     latency.sort((a, b) => a - b)
+    const times = [...recoveryTimes.values()].sort((a, b) => a - b)
     console.log(
       JSON.stringify({
         action,
-        count,
+        count: count + probes,
+        probes,
         elapsedMs: Math.round(performance.now() - start),
         completed: latency.length,
         confirmed,
         duringOutage,
-        promoted,
+        planned,
+        leases,
+        controller,
+        drainMs,
+        affected: affected.size,
+        promoted: promoted.size,
+        firstAffectedWriteMs,
+        firstReplacementReplyMs,
         firstPromotionWriteMs,
+        p99PromotionWriteMs: times[Math.ceil(affected.size * 0.99) - 1],
+        lastPromotionWriteMs: times.at(-1),
+        withinFiveSeconds: times.filter(ms => ms <= 5000).length,
         timedOutWrites: timedOutWrites.size,
         retries,
         outstanding,
@@ -231,23 +302,13 @@ export async function mixed(children, restart) {
     )
   }
   let restarting
-  for (let position = 0; position < requests; position++) {
-    await delay(Math.max(0, start + position * 10 - performance.now()))
-    if (failure) throw failure
-    if (position === healthy) {
-      report('healthy', position)
-      stopped = children[0]
-      const exited = once(stopped, 'exit')
-      outageStarted = performance.now()
-      stopped.kill('SIGKILL')
-      await exited
-    }
-    if (position === healthy + (smoke ? 2400 : 8000)) {
-      report('outage', position)
-      restarting = restart().catch(error => {
-        failure = error
-      })
-    }
+  let issued = 0
+  let restartAt = Number.POSITIVE_INFINITY
+  function restartAfterOutage() {
+    restartAt = issued + outagePositions
+    if (restartAt >= requests) throw new Error('The selected voter stopped too late to leave traffic after its restart')
+  }
+  function schedule(position) {
     outstanding++
     peak = Math.max(peak, outstanding)
     void issue(position)
@@ -258,10 +319,72 @@ export async function mixed(children, restart) {
         outstanding--
       })
   }
+  async function stop() {
+    const east = children[0]
+    const status = await east.request({ action: 'status' })
+    controller = status.controller
+    if (failover) {
+      if (controller !== (process.argv.includes('--lose-controller') ? 'active' : 'standby'))
+        throw new Error('The selected voter changed controller roles before the crash')
+      if (routes.size !== active || status.primaries.length !== active / voters.length)
+        throw new Error('The selected voter must serve a third of the active databases')
+      for (const id of status.primaries) affected.add(id)
+      outageStarted = performance.now()
+    }
+    if (planned) {
+      await east.request({ action: 'drain' })
+      drainMs = Math.ceil(performance.now() - outageStarted)
+    }
+    stopped = east
+    const exited = once(east, 'exit')
+    if (!east.kill('SIGKILL')) throw new Error('The selected voter did not receive the kill signal')
+    await exited
+    if (failover) {
+      for (const index of affected) {
+        probes++
+        schedule(requests + index * 3)
+      }
+    }
+  }
+  for (let position = 0; position < requests; position++) {
+    await delay(Math.max(0, start + position * REQUEST_INTERVAL_MS - performance.now()))
+    if (failure) throw failure
+    issued = position
+    if (position === healthy) {
+      report('healthy', position)
+      if (failover) {
+        await stop()
+        restartAfterOutage()
+      } else {
+        for (const [index, target] of routes) if (target === 0) affected.add(index)
+        outageStarted = performance.now()
+        void stop()
+          .then(restartAfterOutage)
+          .catch(error => {
+            failure = error
+          })
+      }
+    }
+    if (position === restartAt) {
+      report('outage', position)
+      restarting = restart().catch(error => {
+        failure = error
+      })
+    }
+    schedule(position)
+  }
   await restarting
   while (outstanding && !failure) await delay(50)
   if (failure) throw failure
   report('mixed', requests)
-  if (!duringOutage || !promoted || latency.length !== requests)
+  if (!duringOutage || !promoted.size || promoted.size !== affected.size || latency.length !== requests + probes)
     throw new Error('The remaining voters did not take over')
+  if (failover) {
+    console.log(JSON.stringify({ action: 'recovery', milliseconds: Object.fromEntries(recoveryTimes) }))
+    if ([...recoveryTimes.values()].filter(ms => ms <= 5000).length < Math.ceil(affected.size * 0.99)) {
+      console.error('Fewer than 99% of affected databases confirmed a majority write within five seconds')
+      process.exitCode = 1
+    }
+    return [...affected]
+  }
 }

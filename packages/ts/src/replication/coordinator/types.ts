@@ -12,7 +12,9 @@ import type {
   UpdateNodeMaintenanceInput,
   VoterChangeResult,
 } from './group-inputs.js'
+import type { AdmitTakeoverCandidateInput, RecordedHistoryTail, RecordHistoryTailInput } from './takeover-inputs.js'
 
+export type { AdmitTakeoverCandidateInput, RecordedHistoryTail, RecordHistoryTailInput }
 export type {
   AddVoterInput,
   AdmitNodeToInSyncSetInput,
@@ -242,6 +244,13 @@ export interface ReplicationGroupState {
   featureLevel: number
   /** Holds the last term in which the in-sync set held a majority of the voters, which is the only kind of term in which the primary can acknowledge a `majority` write. A group state written before this field existed reads as 0. */
   inSyncMajorityTerm: bigint
+  /**
+   * Maps each voter that recorded its newest history transaction, while the group had no in-sync voter and no primary
+   * that could serve, to that record. A group state written before this field existed reads as having none.
+   *
+   * @public
+   */
+  historyTails?: Record<string, RecordedHistoryTail>
   /** Holds the time, in milliseconds since the Unix epoch, of the last change to this state. */
   updatedAtMs: number
   /** Holds the version that the coordinator gave this state when it stored it, which is higher for every later write to the group in the same store. A node keeps the state with the highest version that it has read from one store, so that a reply which the coordinator sent before a later write cannot replace the state that the write produced. The etcd coordinator uses the revision at which etcd stored the group's record. */
@@ -356,6 +365,10 @@ export interface ClusterCoordinator {
   raiseFeatureLevel(input: RaiseFeatureLevelInput): Promise<ReplicationGroupState | null>
   /** Promotes an eligible in-sync replica while the group has no primary or while its primary is one of `excludeNodeIds`. When another node already holds primary duty, the method returns the group unchanged. When no replica qualifies, it throws a `NoSafePrimaryError`. */
   promoteEligibleReplica(input: PromoteEligibleReplicaInput): Promise<ReplicationGroupState>
+  /** Records one voter's newest history transaction while the group has no in-sync voter and no primary that can serve, and returns the group as it stands. A coordinator without this method leaves such a group out of service until an operator repairs it. */
+  recordHistoryTail?(input: RecordHistoryTailInput): Promise<ReplicationGroupState | null>
+  /** Admits a voter to the in-sync set of a group that has no in-sync voter and no primary that can serve, once enough other voters still hold the session leases under which they recorded history transactions that the voter's change log holds, and returns the group as it stands. */
+  admitTakeoverCandidate?(input: AdmitTakeoverCandidateInput): Promise<ReplicationGroupState | null>
   /** Releases every connection, watch, and lease that the coordinator keeps open. */
   close?(): Promise<void>
 }

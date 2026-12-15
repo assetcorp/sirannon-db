@@ -157,10 +157,6 @@ export class DatabaseBackupController {
     return !!cycle && this.lastCycleCheckpoint?.emptied === true && (await cycle.canReleaseWriter())
   }
 
-  async captureOnIdle(): Promise<void> {
-    await this.cycle?.captureOnIdle()
-  }
-
   async backup(destPath: string): Promise<BackupFileReport> {
     const engine = this.require()
     const copy = await this.admit(() =>

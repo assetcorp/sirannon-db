@@ -889,6 +889,7 @@ BackupGroupSource {
 BackupGroupMembership {
   primaryNodeId: string or null
   nodeIds:       List<string>
+  primaryTerm?:  number
 }
 
 BackupSkip {
@@ -904,7 +905,9 @@ An implementation runs every turn where the options carry no `replicationGroup`.
 
 `'replica'` resolves to the lowest eligible node identifier other than the primary, and to the primary where the group offers no other eligible node. `'primary'` resolves to the node the group names primary where that node is eligible, and to no node otherwise. An object resolves to the identifier it carries where `readMembership` reports that node eligible, and to no node otherwise.
 
-`readMembership` reports the node the group names primary and the nodes eligible to take the backup. A source backed by a cluster coordinator reports as eligible only the nodes in the group's in-sync set that the group records as neither draining, repairing, nor faulted (see [09-failover.md](09-failover.md#replication-group-and-node-identity)).
+`readMembership` reports the node the group names primary and the nodes eligible to take the backup. A source backed by a cluster coordinator reports as eligible only the nodes in the group's in-sync set that the group records as neither draining, repairing, nor faulted (see [09-failover.md](09-failover.md#replication-group-and-node-identity)). A source backed by a cluster coordinator must report the group's `primaryTerm`.
+
+An implementation must give each full copy the `term` that `readMembership` reported as `primaryTerm` at the start of the turn in which the implementation took that copy. Where `readMembership` reports a `primaryTerm` above the `term` of the chain that the node holds, the implementation must start a fresh chain with a full copy. An implementation must treat a chain without a `term` as term zero.
 
 On a node other than the preferred one, an implementation sends any staged capture, deletes its cycle state, checkpoints the log, and reports a skip of `'not-preferred'`. Where the destination refuses that capture, the implementation keeps the chain, the staged capture, and the log, and stands down on a later turn. A chain continues on the node that started it and on no other, so the next turn on a node holding no cycle state starts a fresh chain with a full copy.
 
@@ -938,6 +941,7 @@ BackupChainBase {
   bytesWritten: number
   fingerprint?: string
   keyId?:       string
+  term?:        number
 }
 
 BackupChainChange {
@@ -989,9 +993,9 @@ BackupSafeToDeleteOptions {
 }
 ```
 
-`backupRestorePlan(moment)` selects the newest full copy finished at or before `moment`, then every change piece of that chain captured at or before it, in `sequence` order. `restoresTo` is the last selected piece's `capturedAt`, or the full copy's `finishedAt` where the plan selects none. A moment no full copy reaches, and a gap in the selected sequence, both fail with `BACKUP_CHAIN_BROKEN` naming the missing piece.
+`backupRestorePlan(moment)` must select the full copy with the highest `term` among those finished at or before `moment`, the newest where several share that `term`, then every change piece of that chain captured at or before `moment`, in `sequence` order. `backupRestorePlan` must rank a full copy without a `term` below every full copy with one. `restoresTo` is the last selected piece's `capturedAt`, or the full copy's `finishedAt` where the plan selects none. A moment no full copy reaches, and a gap in the selected sequence, both fail with `BACKUP_CHAIN_BROKEN` naming the missing piece.
 
-`backupPiecesSafeToDelete(options?)` reports every record of a chain whose full copy is absent, and every change piece after a gap. Given `restorableFrom`, it also reports every record of a chain older than the newest full copy finished at or before that moment. It deletes nothing.
+`backupPiecesSafeToDelete(options?)` reports every record of a chain whose full copy is absent, and every change piece after a gap. Given `restorableFrom`, it also reports every record of a chain whose full copy ranks below the one that `backupRestorePlan(restorableFrom)` selects. It deletes nothing.
 
 ### Restore as a new database
 

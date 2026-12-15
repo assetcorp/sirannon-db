@@ -44,6 +44,8 @@ export interface BackupCycleState {
   chainId: string
   /** The moment, in epoch milliseconds, that the chain started. */
   chainStartedAt: number
+  /** The term of the primary that the full copy of the chain started under, where the group reports one. */
+  term?: number
   /** The index of the chain in the list, so that a check can read that one record. */
   headIndex?: number
   /** The number of records in the chain, including its full copy. */
@@ -101,6 +103,7 @@ function isCycleState(value: unknown): value is BackupCycleState {
     typeof state?.chainName === 'string' &&
     typeof state.chainId === 'string' &&
     isWholeNumber(state.chainStartedAt) &&
+    (state.term === undefined || isWholeNumber(state.term)) &&
     (state.headIndex === undefined || isWholeNumber(state.headIndex)) &&
     isWholeNumber(state.records) &&
     (state.cursor === null || isCursor(state.cursor)) &&

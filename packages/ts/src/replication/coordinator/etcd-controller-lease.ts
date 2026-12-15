@@ -2,6 +2,7 @@ import type { Namespace } from 'etcd3'
 import { parseLease, serializeLease } from './etcd-codec.js'
 import { controllerLeaseKey, ttlMsToSeconds } from './etcd-connection.js'
 import { type EtcdLeaseRegistry, readLeaseAt, revokeLeaseQuietly } from './etcd-lease-registry.js'
+import { loadEtcd3Module } from './etcd-loader.js'
 import {
   assertReadFromWatchedCluster,
   connectEtcdWatch,
@@ -23,43 +24,41 @@ export async function acquireEtcdControllerLease(
   leases: EtcdLeaseRegistry,
   input: AcquireControllerLeaseInput,
 ): Promise<AcquireControllerLeaseResult> {
-  const key = controllerLeaseKey(input.clusterId)
-  const lease = namespace.lease(ttlMsToSeconds(input.ttlMs))
+  const { clusterId, holderId, ttlMs } = input
+  const metadata = cloneMetadata(input.metadata)
+  const key = controllerLeaseKey(clusterId)
+  const ttlSeconds = ttlMsToSeconds(ttlMs)
+  const lease = namespace.lease(ttlSeconds)
   const leaseId = await lease.grant()
-  const grantedAtMs = Date.now()
-  const value = serializeLease({
-    id: leaseId,
-    kind: 'controller',
-    clusterId: input.clusterId,
-    holderId: input.holderId,
-    ttlMs: input.ttlMs,
-    grantedAtMs,
-    expiresAtMs: grantedAtMs + input.ttlMs,
-    metadata: cloneMetadata(input.metadata),
-  })
-
-  const result = await namespace
-    .if(key, 'Create', '==', 0)
-    .then(namespace.put(key).value(value).lease(leaseId))
-    .commit()
-
-  if (!result.succeeded) {
-    await revokeLeaseQuietly(lease)
-    return { acquired: false, lease: await readLeaseAt(namespace, key) }
+  let tracked = false
+  try {
+    const grantedAtMs = Date.now()
+    const value = serializeLease({
+      id: leaseId,
+      kind: 'controller',
+      clusterId,
+      holderId,
+      ttlMs,
+      grantedAtMs,
+      expiresAtMs: grantedAtMs + ttlMs,
+      metadata,
+    })
+    const result = await namespace
+      .if(key, 'Create', '==', 0)
+      .then(namespace.put(key).value(value).lease(leaseId))
+      .commit()
+    if (result.succeeded && !lease.revoked()) {
+      leases.track(lease, { leaseId, key, ttlMs, ttlSeconds, kind: 'controller', clusterId, holderId, metadata })
+      tracked = true
+      return { acquired: true, lease: parseLease(value) }
+    }
+  } catch (error) {
+    const { EtcdLeaseInvalidError } = await loadEtcd3Module()
+    if (!(error instanceof EtcdLeaseInvalidError)) throw error
+  } finally {
+    if (!tracked) await revokeLeaseQuietly(lease)
   }
-
-  leases.track(lease, {
-    leaseId,
-    key,
-    ttlMs: input.ttlMs,
-    ttlSeconds: ttlMsToSeconds(input.ttlMs),
-    kind: 'controller',
-    clusterId: input.clusterId,
-    holderId: input.holderId,
-    metadata: cloneMetadata(input.metadata),
-  })
-
-  return { acquired: true, lease: parseLease(value) }
+  return { acquired: false, lease: await readLeaseAt(namespace, key) }
 }
 
 export async function watchEtcdControllerLease(

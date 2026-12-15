@@ -3,7 +3,6 @@ import type { CoordinatorWatchDisposer, ReplicationGroupState } from '../coordin
 import { CoordinatorError } from '../errors.js'
 import { IdleGroup } from '../node/idle-group.js'
 import type { CoordinatorModeConfig } from '../types.js'
-import { reportPositionForAdmission } from './admission-report.js'
 import {
   COORDINATOR_SESSION_RENEWAL_FLOOR_MS,
   DEFAULT_COORDINATOR_SESSION_TTL_MS,
@@ -34,6 +33,7 @@ import { registerPrivateSession } from './private-authority.js'
 import { applyRegistryMigrations } from './replicated-migrations.js'
 import { reportEngineError } from './report-error.js'
 import { beginRestartProof, checkRestartProof, observeRestartVoters } from './restart-proof.js'
+import { reportFromOutsideInSyncSet } from './takeover.js'
 import {
   ensurePrimaryTermStart,
   forgetUnheldFirstPrimaryTermStart,
@@ -159,7 +159,7 @@ function startInSyncReconcileLoop(engine: ReplicationEngine): void {
       )
     else if (state && !state.inSyncNodeIds.includes(engine.nodeId) && !reporting) {
       reporting = true
-      reportPositionForAdmission(engine)
+      reportFromOutsideInSyncSet(engine)
         .catch((err: unknown) => reportEngineError(engine, err, 'coordinator-admission-report', true))
         .finally(() => {
           reporting = false

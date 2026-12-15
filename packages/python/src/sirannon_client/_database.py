@@ -17,6 +17,7 @@ from sirannon_client._http import refuse_sql
 from sirannon_client._live import LiveRows, LiveUpdate
 from sirannon_client._load_planner import LoadPlanner
 from sirannon_client._refs import BoundRead, BoundWrite, ReadRef, RowT, WriteRef, read_call, write_call
+from sirannon_client._topology_channel import TopologyChannel
 from sirannon_client.models import AckResponse, ExecuteResponse, LoadResponse, QueryColumnsResponse
 
 DEFAULT_LOAD_BATCH_SIZE: Final = 1000
@@ -168,7 +169,10 @@ class AsyncRemoteDatabase:
         return self._closed and (current is None or current.cancelling() == 0)
 
     async def _assert_sql(self) -> None:
-        refuse_sql(await self._guarded(self._capabilities.capabilities()))
+        if self._closed:
+            raise closed_error()
+        if not isinstance(self._channel, TopologyChannel):
+            refuse_sql(await self._guarded(self._capabilities.capabilities()))
 
     def _read_concern(self, read_concern: ConcernArg) -> dict[str, Any] | None:
         level = concern(read_concern, "read_concern")
@@ -306,7 +310,10 @@ class AsyncRemoteDatabase:
     ) -> LoadResponse:
         """Loads any number of rows in batches of `batch_size`. The server checkpoints only after the last batch."""
         planner = LoadPlanner(batch_size)
-        await self._assert_sql()
+        if isinstance(self._channel, TopologyChannel):
+            await self._guarded(self._channel.check_load_endpoint())
+        else:
+            await self._assert_sql()
 
         async def send(chunk: list[Params], checkpoint: bool) -> None:
             planner.count(await self.load(sql, chunk, durability=durability, checkpoint=checkpoint))

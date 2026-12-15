@@ -1,4 +1,4 @@
-import { HLC } from '../../core/sync/hlc.js'
+import { HLC, HlcOverflowError } from '../../core/sync/hlc.js'
 import { setForeignKeysEnabled } from '../../core/system-catalog/index.js'
 import { BatchValidationError, ReplicationError } from '../errors.js'
 import type { NodeInfo, ReplicationBatch } from '../types.js'
@@ -120,7 +120,7 @@ export function wireTransportHandlers(engine: ReplicationEngine): void {
         await refreshTriggersAfterDdl(engine)
       }
 
-      if (!applyResult.staged) await engine.log.setLastAppliedSeq(fromPeerId, committed)
+      if (!applyResult.staged && !applyResult.recorded) await engine.log.setLastAppliedSeq(fromPeerId, committed)
       engine.peerTracker.onBatchApplied(fromPeerId, batch.hlcRange.max)
 
       const previousApplied = engine.appliedSeqByPeer.get(fromPeerId) ?? 0n
@@ -139,16 +139,22 @@ export function wireTransportHandlers(engine: ReplicationEngine): void {
         await engine.config.transport.sendAck(fromPeerId, acknowledgement(engine, batch.batchId, committed))
     } catch (err: unknown) {
       await abortTransactionStream(engine, fromPeerId)
-      if (err instanceof BatchValidationError && engine.running && stream && streams.get(fromPeerId) === stream) {
-        const applied = await engine.log.getLastAppliedSeq(fromPeerId)
+      const wrappedErr = err instanceof Error ? err : new Error(String(err))
+      engine.emitError({ error: wrappedErr, operation: 'batch-received', peerId: fromPeerId, recoverable: true })
+      const reportPosition = err instanceof BatchValidationError || err instanceof HlcOverflowError
+      if (reportPosition && engine.running && stream && streams.get(fromPeerId) === stream) {
+        const applied = await engine.log.getLastAppliedSeq(fromPeerId).catch((cause: unknown) => {
+          const error = cause instanceof Error ? cause : new Error(String(cause))
+          engine.emitError({ error, operation: 'position-read', peerId: fromPeerId, recoverable: true })
+        })
         if (
+          applied !== undefined &&
+          engine.running &&
           streams.get(fromPeerId) === stream &&
           (!engine.isCoordinatorMode() || batch.primaryTerm === engine.coordinatorState?.primaryTerm)
         )
           await engine.config.transport.sendAck(fromPeerId, positionReport(engine, applied)).catch(() => undefined)
       }
-      const wrappedErr = err instanceof Error ? err : new Error(String(err))
-      engine.emitError({ error: wrappedErr, operation: 'batch-received', peerId: fromPeerId, recoverable: true })
     }
   }
 
@@ -229,6 +235,7 @@ export function wireTransportHandlers(engine: ReplicationEngine): void {
         const credited = creditsAcknowledgement(engine, ack)
         engine.peerTracker.onAckReceived(ack.nodeId, ack.ackedSeq, credited, ack.batchId)
         engine.senderLoop.noteAck(fromPeerId, isPositionReport(ack) ? 0 : pending)
+        if (hold && credited && ack.ackedSeq >= hold.seq && ack.ackedSeq < engine.lastLocalSeq) engine.senderLoop.wake()
         persistAckProgress(
           engine,
           ack.nodeId,
@@ -315,8 +322,11 @@ export function wireTransportHandlers(engine: ReplicationEngine): void {
 
     engine.syncServer.abortSessionsForPeer(peerId)
 
-    if (engine.syncState.phase === 'syncing' && engine.syncState.sourcePeerId === peerId) {
+    if (
+      engine.syncState.phase === 'syncing' &&
+      engine.syncState.sourcePeerId === peerId &&
       engine.syncJoiner.sourceDisconnected()
+    ) {
       engine.syncState.phase = 'pending'
       engine.syncState.sourcePeerId = null
       setForeignKeysEnabled(engine.writerConn, true).catch((err: unknown) => {

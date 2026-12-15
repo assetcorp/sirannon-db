@@ -14,16 +14,16 @@ const defaultLoadBatchSize = 1000
 type RemoteDatabase struct {
 	id        string
 	transport databaseTransport
-	sqlGate   func(ctx context.Context) (*capabilityCache, error)
+	server    *capabilityCache
 	lifetime  context.Context
 	cancel    context.CancelFunc
 	closeOnce sync.Once
 	onClose   func()
 }
 
-func newRemoteDatabase(parent context.Context, id string, transport databaseTransport, sqlGate func(context.Context) (*capabilityCache, error), onClose func()) *RemoteDatabase {
+func newRemoteDatabase(parent context.Context, id string, transport databaseTransport, server *capabilityCache, onClose func()) *RemoteDatabase {
 	lifetime, cancel := context.WithCancel(parent)
-	return &RemoteDatabase{id: id, transport: transport, sqlGate: sqlGate, lifetime: lifetime, cancel: cancel, onClose: onClose}
+	return &RemoteDatabase{id: id, transport: transport, server: server, lifetime: lifetime, cancel: cancel, onClose: onClose}
 }
 
 // ID returns the identifier of the database.
@@ -47,19 +47,14 @@ func (d *RemoteDatabase) run(ctx context.Context, work func(ctx context.Context)
 }
 
 func (d *RemoteDatabase) requireSQL(ctx context.Context) error {
-	cache, err := d.sqlGate(ctx)
-	if err != nil {
-		return err
+	if d.server == nil {
+		return nil
 	}
-	return cache.requireSQL(ctx, d.lifetime.Done())
+	return d.server.requireSQL(ctx, d.lifetime.Done())
 }
 
 func (d *RemoteDatabase) digest(ctx context.Context, refresh bool) (string, error) {
-	cache, err := d.sqlGate(ctx)
-	if err != nil {
-		return "", err
-	}
-	return cache.registryDigest(ctx, refresh, d.lifetime.Done())
+	return d.server.registryDigest(ctx, refresh, d.lifetime.Done())
 }
 
 // Query sends one read statement and returns its rows. The params argument takes a []any of
@@ -167,7 +162,15 @@ func (d *RemoteDatabase) LoadAll(ctx context.Context, sql string, rows iter.Seq[
 	}
 	var total LoadResult
 	err := d.run(ctx, func(ctx context.Context) error {
-		if err := d.requireSQL(ctx); err != nil {
+		if routed, ok := d.transport.(*topologyTransport); ok {
+			url, err := routed.client.writeEndpoint(ctx, d.id)
+			if err != nil {
+				return err
+			}
+			if err := routed.requireSQL(ctx, url); err != nil {
+				return err
+			}
+		} else if err := d.requireSQL(ctx); err != nil {
 			return err
 		}
 		send := func(batch []any, checkpoint bool) error {
@@ -229,7 +232,11 @@ func (d *RemoteDatabase) openLive(ctx context.Context, name string, args map[str
 	var handle closer
 	err := d.run(ctx, func(ctx context.Context) error {
 		var err error
-		handle, err = d.transport.live(ctx, liveSpec{name: name, args: args, handlers: handlers, digest: d.digest})
+		spec := liveSpec{name: name, args: args, handlers: handlers}
+		if d.server != nil {
+			spec.digest = d.digest
+		}
+		handle, err = d.transport.live(ctx, spec)
 		return err
 	})
 	return handle, err

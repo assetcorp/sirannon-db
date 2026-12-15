@@ -236,8 +236,7 @@ export class SyncJoiner {
     if (!engine.tracker) {
       throw new SyncError('Initial sync requires a ChangeTracker in ReplicationConfig')
     }
-    if (!this.recovery.awaits(complete.requestId)) return
-    this.recovery.noteCopyReceived(complete.requestId)
+    if (!this.recovery.takeCompletedRequest(complete.requestId)) return
 
     try {
       await setForeignKeysEnabled(engine.writerConn, true)
@@ -288,8 +287,10 @@ export class SyncJoiner {
 
       engine.syncState.phase = 'catching-up'
       engine.syncState.snapshotSeq = complete.snapshotSeq
-      await reportSnapshotPosition(engine, fromPeerId, complete.snapshotSeq)
-
+      if (!engine.running) return
+      if (!engine.isCoordinatorMode() || engine.coordinatorState?.primaryTerm === complete.primaryTerm)
+        await reportSnapshotPosition(engine, fromPeerId, complete.snapshotSeq)
+      if (!engine.running) return
       engine.senderLoop.start()
       this.startCatchUpCheck()
     } catch (error) {
@@ -360,8 +361,8 @@ export class SyncJoiner {
     this.recovery.stop()
   }
 
-  sourceDisconnected(): void {
-    if (this.engine.running) this.recovery.markRequestFailed()
+  sourceDisconnected(): boolean {
+    return this.engine.running && this.recovery.markRequestFailed()
   }
 
   isSourceRejection(ack: SyncAck, fromPeerId: string): boolean {

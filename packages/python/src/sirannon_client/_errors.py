@@ -72,6 +72,10 @@ class SirannonError(Exception):
         return f"SirannonError(code={self.code!r}, message={self.message!r}, status={self.status!r})"
 
 
+class ConnectionClosedByEndpoint(SirannonError):
+    pass
+
+
 def invalid_response(message: str) -> SirannonError:
     return SirannonError(ErrorCodes.INVALID_RESPONSE, message)
 

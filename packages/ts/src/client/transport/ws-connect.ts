@@ -12,8 +12,37 @@ export interface WSCloseInfo {
 export interface WSConnectCallbacks {
   onConnected: (ws: ClientWebSocket) => void
   onRefused: (error: RemoteError) => void
-  onDisconnected: () => void
+  onDisconnected: (error: RemoteError) => void
   onMessage: (raw: string) => void
+}
+
+const WS_CLOSE_DATABASE_UNAVAILABLE = 1008
+const WS_CLOSE_MESSAGE_TOO_BIG = 1009
+const WS_CLOSE_INTERNAL_ERROR = 1011
+const WS_CLOSE_OVERLOADED = 4290
+const WS_CLOSE_DEVICE_CURSOR_DROPPED = 4410
+const SINGLE_CONNECTION_CLOSE_CODES: ReadonlySet<number> = new Set([
+  WS_CLOSE_DATABASE_UNAVAILABLE,
+  WS_CLOSE_MESSAGE_TOO_BIG,
+  WS_CLOSE_INTERNAL_ERROR,
+  WS_CLOSE_OVERLOADED,
+  WS_CLOSE_DEVICE_CURSOR_DROPPED,
+])
+
+/**
+ * The `CONNECTION_ERROR` that a client raises when the server closes one connection with a close frame and keeps
+ * serving its other connections, such as when it unloads that connection's database. When a read fails with this
+ * error, a topology client retries the read and keeps sending the reads of other databases to that server.
+ *
+ * @internal
+ */
+export class ConnectionClosedByEndpoint extends RemoteError {}
+
+function disconnectError(close: WSCloseInfo): RemoteError {
+  const message = 'WebSocket disconnected'
+  return SINGLE_CONNECTION_CLOSE_CODES.has(close.code)
+    ? new ConnectionClosedByEndpoint('CONNECTION_ERROR', message)
+    : new RemoteError('CONNECTION_ERROR', message)
 }
 
 export interface WSHandshakeOptions {
@@ -94,7 +123,7 @@ export function openWebSocket(url: string, options: WSHandshakeOptions, callback
         return
       }
 
-      callbacks.onDisconnected()
+      callbacks.onDisconnected(disconnectError(close))
     }
 
     const onMessage = (event: MessageEvent) => {

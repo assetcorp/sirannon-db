@@ -135,6 +135,10 @@ export function isLeaseLiveAt(lease: CoordinatorLease, nowMs: number): boolean {
   return lease.expiresAtMs > nowMs
 }
 
+export function liveLeaseAt(lease: CoordinatorLease | undefined, nowMs: number): CoordinatorLease | null {
+  return lease && isLeaseLiveAt(lease, nowMs) ? lease : null
+}
+
 export function liveNodeIdsIn(sessions: Iterable<CoordinatorNodeSession>, clusterId: string, nowMs: number): string[] {
   const live: string[] = []
   for (const session of sessions) {

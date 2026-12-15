@@ -50,6 +50,8 @@ export interface BackupChainBase {
   fingerprint?: string
   /** The identifier that came with the key that this copy holds ciphertext under, where the key came with one. */
   keyId?: string
+  /** The term of the primary when the copy started, where the replication group reports one. Sirannon restores from the chain of the highest term. */
+  term?: number
 }
 
 /**

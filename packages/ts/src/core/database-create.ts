@@ -127,14 +127,11 @@ export async function createDatabaseRuntime(
     isPlainFilePath(path)
   const closeIdleWriterExclusively = (close: () => Promise<void>): void => {
     void writerLock
-      .detached(async () => {
-        const needsCapture = await writerLock.runWithoutChangeSignal(async () => {
-          if (pooledBackup && !(await backups.canReleaseWriter())) return true
-          await close()
-          return false
-        })
-        if (needsCapture) await backups.captureOnIdle()
-      })
+      .detached(() =>
+        writerLock.runWithoutChangeSignal(async () => {
+          if (!pooledBackup || (await backups.canReleaseWriter())) await close()
+        }),
+      )
       .catch(() => undefined)
   }
   let opening = true

@@ -5,6 +5,7 @@ export class ClusterRecords {
   readonly groups = new Map<string, ReplicationGroupState>()
   readonly sessions = new Map<string, CoordinatorNodeSession>()
   readonly drains = new Set<string>()
+  readonly stopping = new Set<string>()
   controller: CoordinatorLease | null = null
   private listedSessionsAt = 0n
 
@@ -43,6 +44,10 @@ export class ClusterRecords {
       case 'maintenance':
         if (raw === null) this.drains.delete(id)
         else this.drains.add(id)
+        break
+      case 'stopping':
+        if (raw === null) this.stopping.delete(id)
+        else this.stopping.add(id)
     }
   }
 

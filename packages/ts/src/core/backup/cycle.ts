@@ -54,10 +54,11 @@ export class BackupCycle {
   private started = false
   private verified = false
   private busy = false
+  private tookEveryTurn = false
+  private turnTerm: number | undefined
   private captured = false
   private sendRefused = false
   private stopped = false
-
   private readonly request: BackupCycleRequest
   private readonly turnLog: BackupTurnLog
 
@@ -119,15 +120,6 @@ export class BackupCycle {
     return (await this.logEmpty()) && this.started && !this.stopped && !this.busy && !this.state?.pending
   }
 
-  /** Captures pending changes before a scheduled backup if the writer is idle.
-   * @internal
-   */
-  async captureOnIdle(): Promise<void> {
-    if (!this.started || this.stopped || this.busy || this.queued || this.intervalMs <= 0) return
-    const { lastError, lastRun } = this.status()
-    if (!lastError || (lastRun?.finishedAt ?? 0) > lastError.at) await this.runOnce()
-  }
-
   /**
    * Sends any staged capture, captures new frames, and checkpoints the log.
    * Calls during a turn share one queued turn. Other nodes in the group report a skip.
@@ -146,10 +138,7 @@ export class BackupCycle {
     return turn
   }
 
-  /**
-   * Stops the cycle after one final turn, so that Sirannon sends the writes
-   * made since the previous turn to the destination before the database closes.
-   */
+  /** Sends the remaining writes to the destination before the database closes. */
   async stop(): Promise<void> {
     if (this.stopped) return
     this.stopped = true
@@ -254,7 +243,9 @@ export class BackupCycle {
    */
   private async takesTheTurn(): Promise<boolean> {
     const decision = await decideBackupTurn(this.request.replicationGroup, this.preferredNode)
+    this.turnTerm = decision.term
     if (decision.runs) return true
+    this.tookEveryTurn = false
     await this.reportSkip(decision.skip)
     if (decision.skip?.reason === 'not-preferred') {
       try {
@@ -278,6 +269,14 @@ export class BackupCycle {
       return
     }
     await this.runOnce().catch(() => {})
+  }
+
+  private async chainPredatesTerm(state: BackupCycleState): Promise<boolean> {
+    if (this.turnTerm !== undefined) return (state.term ?? 0) < this.turnTerm
+    if (!this.request.replicationGroup || this.tookEveryTurn) return false
+    const later = await hasLaterChain(this.request.destination, this.chainName, state)
+    this.tookEveryTurn = !later
+    return later
   }
 
   private async verifyChain(): Promise<void> {
@@ -326,10 +325,7 @@ export class BackupCycle {
     if (!state) return this.replaceChain()
 
     let last = await this.sendWaitingCapture()
-    if (
-      Date.now() - state.chainStartedAt >= this.fullCopyIntervalMs ||
-      (this.request.replicationGroup && (await hasLaterChain(this.request.destination, this.chainName, state)))
-    ) {
+    if (Date.now() - state.chainStartedAt >= this.fullCopyIntervalMs || (await this.chainPredatesTerm(state))) {
       return (await this.replaceChain()) ?? last
     }
 
@@ -357,6 +353,7 @@ export class BackupCycle {
       this.namePrefix,
       this.stagingDir,
       previousChainId,
+      this.turnTerm,
     )
 
     this.verified = false

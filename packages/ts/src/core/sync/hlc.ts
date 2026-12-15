@@ -64,23 +64,27 @@ export class HLC {
     const r = HLC.decode(remote)
     const physicalMs = Date.now()
 
+    let wallMs = this.wallMs
+    let logical: number
     if (physicalMs > this.wallMs && physicalMs > r.wallMs) {
-      this.wallMs = physicalMs
-      this.logical = 0
+      wallMs = physicalMs
+      logical = 0
     } else if (r.wallMs > this.wallMs) {
-      this.wallMs = r.wallMs
-      this.logical = r.logical + 1
+      wallMs = r.wallMs
+      logical = r.logical + 1
     } else if (this.wallMs > r.wallMs) {
-      this.logical += 1
+      logical = this.logical + 1
     } else {
-      this.logical = Math.max(this.logical, r.logical) + 1
+      logical = Math.max(this.logical, r.logical) + 1
     }
 
-    if (this.logical > MAX_LOGICAL) {
+    if (logical > MAX_LOGICAL) {
       throw new HlcOverflowError()
     }
 
-    return HLC.encode(this.wallMs, this.logical, this.nodeId)
+    this.wallMs = wallMs
+    this.logical = logical
+    return HLC.encode(wallMs, logical, this.nodeId)
   }
 
   /** Compares two encoded timestamps as strings and returns -1, 0, or 1. */

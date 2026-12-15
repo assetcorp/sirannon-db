@@ -87,7 +87,7 @@ export class BatchApplier {
     const plan = await planBatch(this.conn, batch, seqs, lastApplied)
     if (recordProgress && !plan.skipped && plan.groups.length === 1 && plan.groups[0].kind === 'apply') {
       const finish = async (tx: SQLiteConnection) => {
-        await persistHlcClock(tx, this.hlc.receive(batch.hlcRange.max))
+        await this.mergeHlc(batch.hlcRange.max, tx)
         await recordProgress(tx)
       }
       return this.applyGroup(this.groupOptions(batch.sourceNodeId, plan.groups[0], resolver, finish))
@@ -356,10 +356,10 @@ export class BatchApplier {
     }
   }
 
-  async mergeHlc(remoteHlc: string): Promise<void> {
+  async mergeHlc(remoteHlc: string, conn: SQLiteConnection = this.conn): Promise<void> {
     try {
       const merged = this.hlc.receive(remoteHlc)
-      await persistHlcClock(this.conn, merged)
+      await persistHlcClock(conn, merged)
     } catch {
       return
     }

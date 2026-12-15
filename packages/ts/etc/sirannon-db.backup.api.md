@@ -90,8 +90,6 @@ export class BackupCycle {
     constructor(request: BackupCycleRequest);
     // @internal
     canReleaseWriter(): Promise<boolean>;
-    // @internal
-    captureOnIdle(): Promise<void>;
     chains(): Promise<BackupChain[]>;
     forgetChain(): Promise<void>;
     // @internal

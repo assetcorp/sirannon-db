@@ -1,12 +1,6 @@
 import { AuthorityError, CoordinatorError } from '../errors.js'
 import { EtcdClusterStore } from './etcd-cluster-store.js'
-import {
-  parseGroupState,
-  parseLeaseIdForEntry,
-  parseNodeSession,
-  type SerializedLease,
-  serializeLease,
-} from './etcd-codec.js'
+import { parseGroupState, parseLeaseIdForEntry, parseNodeSession } from './etcd-codec.js'
 import {
   assertEtcdOptions,
   type EtcdClusterCoordinatorOptions,
@@ -19,16 +13,19 @@ import {
 import { acquireEtcdControllerLease, watchEtcdControllerLease } from './etcd-controller-lease.js'
 import { EtcdGroupStore } from './etcd-group-store.js'
 import { EtcdLeaseRegistry, revokeLeaseQuietly } from './etcd-lease-registry.js'
+import { renewEtcdLease } from './etcd-lease-renewal.js'
 import { loadEtcd3Module } from './etcd-loader.js'
 import { registerEtcdNodeSession } from './etcd-session-registration.js'
 import { watchEtcdNodeSessions } from './etcd-session-watch.js'
+import { admitEtcdTakeoverCandidate, recordEtcdHistoryTail } from './etcd-takeover.js'
 import { EtcdWatchers } from './etcd-watches.js'
-import { assertNonEmpty, assertPositiveTtl, cloneMetadata } from './group-rules.js'
+import { assertNonEmpty, assertPositiveTtl } from './group-rules.js'
 import type {
   AcquireControllerLeaseInput,
   AcquireControllerLeaseResult,
   AddVoterInput,
   AdmitNodeToInSyncSetInput,
+  AdmitTakeoverCandidateInput,
   ClusterCoordinator,
   CompareAndAdvancePrimaryTermInput,
   CompareAndAdvancePrimaryTermResult,
@@ -39,6 +36,7 @@ import type {
   NodeSessionWatcher,
   PromoteEligibleReplicaInput,
   RaiseFeatureLevelInput,
+  RecordHistoryTailInput,
   RegisterNodeSessionInput,
   RemoveVoterInput,
   ReplicationGroupState,
@@ -97,60 +95,7 @@ export class EtcdClusterCoordinator implements ClusterCoordinator {
   async renewLease(leaseId: string, ttlMs: number): Promise<boolean> {
     assertNonEmpty(leaseId, 'leaseId')
     assertPositiveTtl(ttlMs)
-    const entry = this.leases.get(leaseId)
-    if (!entry) {
-      return false
-    }
-
-    try {
-      await entry.lease.keepaliveOnce()
-    } catch (err: unknown) {
-      const { EtcdLeaseInvalidError } = await loadEtcd3Module()
-      if (err instanceof EtcdLeaseInvalidError) {
-        this.leases.forget(leaseId)
-        return false
-      }
-      throw new CoordinatorError('etcd did not answer the lease renewal', {
-        leaseId,
-        cause: err instanceof Error ? err.message : String(err),
-      })
-    }
-
-    const renewedAtMs = Date.now()
-    const leaseValue: SerializedLease = {
-      id: leaseId,
-      kind: entry.kind,
-      clusterId: entry.clusterId,
-      holderId: entry.holderId,
-      ttlMs,
-      grantedAtMs: renewedAtMs,
-      expiresAtMs: renewedAtMs + ttlMs,
-      metadata: cloneMetadata(entry.metadata),
-    }
-    const value =
-      entry.kind === 'node-session' && entry.nodeSession
-        ? JSON.stringify({ ...entry.nodeSession, lease: leaseValue })
-        : serializeLease(leaseValue)
-
-    const { namespace } = await this.connect()
-    let refreshed: boolean
-    try {
-      const result = await namespace
-        .if(entry.key, 'Lease', '==', leaseId)
-        .then(namespace.put(entry.key).value(value).ignoreLease())
-        .commit()
-      refreshed = result.succeeded === true
-    } catch {
-      return true
-    }
-
-    if (!refreshed) {
-      this.leases.forget(leaseId)
-      return false
-    }
-
-    entry.ttlMs = ttlMs
-    return true
+    return renewEtcdLease(this.leases, async () => (await this.connect()).namespace, leaseId, ttlMs)
   }
 
   /** Deletes a lease's key if the key still refers to that lease, then revokes the lease, and returns whether the delete succeeded. */
@@ -324,6 +269,18 @@ export class EtcdClusterCoordinator implements ClusterCoordinator {
   async promoteEligibleReplica(input: PromoteEligibleReplicaInput): Promise<ReplicationGroupState> {
     const { groups } = await this.connect()
     return groups.promoteEligibleReplica(input)
+  }
+
+  /** Records one voter's newest history transaction while the group has no in-sync voter and no primary that can serve. */
+  async recordHistoryTail(input: RecordHistoryTailInput): Promise<ReplicationGroupState | null> {
+    const { namespace } = await this.connect()
+    return recordEtcdHistoryTail(namespace, input)
+  }
+
+  /** Admits a takeover candidate to the in-sync set of a group that has no in-sync voter and no primary that can serve. */
+  async admitTakeoverCandidate(input: AdmitTakeoverCandidateInput): Promise<ReplicationGroupState | null> {
+    const { namespace } = await this.connect()
+    return admitEtcdTakeoverCandidate(namespace, input)
   }
 
   /**

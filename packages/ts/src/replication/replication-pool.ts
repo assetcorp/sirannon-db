@@ -8,7 +8,7 @@ import type { ReplicationGroupState } from './coordinator/types.js'
 import type { ReplicationEngine } from './engine/engine.js'
 import { TopologyError } from './errors.js'
 import { GroupRecovery } from './node/group-recovery.js'
-import { IdleGroup } from './node/idle-group.js'
+import type { IdleGroup } from './node/idle-group.js'
 import { IdlePromotions, type OpenGroup } from './node/idle-promotions.js'
 import type { NodeSession } from './node/node-session.js'
 import { type PoolEntry as Entry, PoolSchedule } from './node/pool-schedule.js'
@@ -36,7 +36,7 @@ export interface ReplicationPoolOptions {
   registry: Sirannon
   /** The most groups that may open, serve requests, or close at once. */
   maxOpen: number
-  /** The minimum number of milliseconds that a group stays open after its last request. */
+  /** The idle time in milliseconds before the pool closes a group. A full pool can close an idle group earlier. */
   idleTimeoutMs: number
   /** Returns a registered group's settings or undefined for an unknown identifier. Accept only identifiers in your catalogue. */
   resolve: (groupId: string) => PooledGroup | undefined | Promise<PooledGroup | undefined>
@@ -52,6 +52,7 @@ export interface ReplicationPoolOptions {
  */
 export class ReplicationPool {
   private readonly entries = new Map<string, Entry>()
+  private readonly waiting = new Map<string, Entry>()
   private readonly idle = new Map<string, IdleGroup>()
   private promotions?: IdlePromotions
   private session?: NodeSession
@@ -72,8 +73,12 @@ export class ReplicationPool {
       throw new RangeError('maxRecovering must be a whole number between zero and maxOpen')
     this.options = { ...options }
     this.node = options.node
-    this.schedule = new PoolSchedule(this.options, this.entries, (id, entry, engine) =>
-      this.maintain(id, entry, engine),
+    this.schedule = new PoolSchedule(
+      this.options,
+      this.entries,
+      this.context,
+      (id, engine, idle, claim) => this.close(id, engine, idle, claim),
+      error => this.report(error),
     )
   }
 
@@ -96,6 +101,7 @@ export class ReplicationPool {
           this.idle,
           this.context,
           this.entries,
+          this.waiting,
           (id, opened) => this.activate(id, false, opened),
           error => this.report(error),
         )
@@ -153,7 +159,7 @@ export class ReplicationPool {
    * @param groupId - The registered group to open.
    * @param work - The operations to perform with the engine and its database.
    * @returns The result of the callback.
-   * @throws A SirannonError with code WRITE_OVERLOADED when every place in the pool is in use.
+   * @throws A SirannonError with code WRITE_OVERLOADED when the pool is full and cannot safely close a group.
    */
   async withDatabase<T>(
     groupId: string,
@@ -178,7 +184,7 @@ export class ReplicationPool {
     await this.start()
     for (;;) {
       if (this.stopping) throw new TopologyError('The replication pool has closed')
-      const current = this.entries.get(groupId)
+      const current = this.entries.get(groupId) ?? this.waiting.get(groupId)
       if ((!current?.engine || current.closing) && this.context.getStore() !== undefined)
         throw new TopologyError('A pool callback cannot wait for another group to open or close')
       const recording = this.promotions?.recording(groupId)
@@ -216,13 +222,17 @@ export class ReplicationPool {
   }
 
   private activate(id: string, recovery = false, opened?: OpenGroup): boolean {
-    if (this.stopping || this.entries.has(id)) return false
-    if (!opened && (this.promotions?.recording(id) || this.size >= this.options.maxOpen)) return false
+    if (this.stopping || this.entries.has(id) || this.waiting.has(id)) return false
+    if (!opened && this.promotions?.recording(id)) return false
+    if (this.size >= this.options.maxOpen && (recovery || (!opened && this.waiting.size >= this.options.maxOpen)))
+      return false
     try {
       const entry = this.admit(id, opened)
       if (recovery) this.recovery.active.add(id)
       void entry.opening.catch(error => {
-        if (!(error instanceof DatabaseNotFoundError)) this.report(error)
+        if (error instanceof DatabaseNotFoundError) return
+        if (error instanceof SirannonError && error.code === 'WRITE_OVERLOADED') return
+        this.report(error)
       })
       return true
     } catch (error) {
@@ -232,13 +242,13 @@ export class ReplicationPool {
   }
 
   private admit(id: string, opened?: OpenGroup): Entry {
-    if (!opened && this.size >= this.options.maxOpen)
-      throw new SirannonError(this.schedule.capacityMessage(), 'WRITE_OVERLOADED')
+    const full = !opened && this.size >= this.options.maxOpen
     if (typeof id !== 'string' || !id.trim() || Buffer.byteLength(id) > 1024)
       throw new TopologyError('The group ID must contain between 1 and 1024 bytes')
     const entry: Entry = {
       users: 0,
       idleAt: Infinity,
+      lastUse: 0,
       closing: false,
       backups: false,
       opening: Promise.resolve()
@@ -254,7 +264,8 @@ export class ReplicationPool {
           throw error
         }),
     }
-    this.entries.set(id, entry)
+    if (full) this.waiting.set(id, entry)
+    else this.entries.set(id, entry)
     return entry
   }
 
@@ -263,6 +274,15 @@ export class ReplicationPool {
     if (!group) throw new DatabaseNotFoundError(id)
     if (typeof group.path !== 'string' || group.path === ':memory:' || !group.path || group.path.startsWith('file:'))
       throw new TopologyError('A pooled group requires a persistent file')
+    if (this.waiting.has(id)) {
+      await this.schedule.makeRoom(() => {
+        if (this.entries.get(id) === entry) return true
+        if (this.stopping || this.size >= this.options.maxOpen) return false
+        this.waiting.delete(id)
+        this.entries.set(id, entry)
+        return true
+      })
+    }
     entry.backups = group.options?.backups !== undefined
     const idle = this.idle.get(id)
     const resume = opened || (await idle?.unchanged(group.path))
@@ -288,6 +308,7 @@ export class ReplicationPool {
 
   private remove(id: string, entry: Entry): void {
     this.schedule.cancel(entry)
+    this.waiting.delete(id)
     this.entries.delete(id)
     this.recovery.active.delete(id)
     if (!this.stopping) setImmediate(() => this.fill())
@@ -304,47 +325,13 @@ export class ReplicationPool {
     )
   }
 
-  private maintain(id: string, entry: Entry, engine: ReplicationEngine): void {
-    entry.maintenance = this.context
-      .run(id, () => this.release(id, entry, engine))
-      .catch(error => this.report(error))
-      .finally(() => {
-        entry.maintenance = undefined
-        this.schedule.arm(id, entry)
-      })
-  }
-
-  private async release(id: string, entry: Entry, engine: ReplicationEngine): Promise<void> {
-    const idleAt = entry.idleAt
-    if (entry.backups && !(await engine.database.backupSettled())) {
-      if (entry.users || idleAt !== entry.idleAt) return
-      try {
-        await engine.database.captureBackupChanges()
-        if (!(await engine.database.backupSettled())) {
-          entry.idleAt = performance.now() + this.options.idleTimeoutMs
-          return
-        }
-      } catch (error) {
-        entry.idleAt = performance.now() + this.options.idleTimeoutMs
-        throw error
-      }
-    }
-    if (entry.users || idleAt !== entry.idleAt || !IdleGroup.settled(engine)) return
-    const state = engine.coordinatorState
-    if (!state) return
-    entry.closing = true
-    await this.close(id, engine, new IdleGroup(engine, state))
-  }
-
-  private async close(id: string, engine: ReplicationEngine, idle?: IdleGroup): Promise<void> {
-    try {
-      await engine.database.close()
-      if (idle && (await idle.remember())) this.idle.set(id, idle)
-    } finally {
-      const entry = this.entries.get(id)
-      if (entry) this.remove(id, entry)
-      if (idle) this.promotions?.changed(id)
-    }
+  private async close(id: string, engine: ReplicationEngine, idle?: IdleGroup, claim?: () => boolean): Promise<void> {
+    await engine.database.close()
+    if (idle && (await idle.remember())) this.idle.set(id, idle)
+    const entry = this.entries.get(id)
+    if (entry) this.remove(id, entry)
+    claim?.()
+    if (idle) this.promotions?.changed(id)
   }
 
   private report(error: unknown): void {
@@ -362,7 +349,7 @@ export class ReplicationPool {
     if (this.context.getStore() !== undefined)
       return Promise.reject(new TopologyError('Stop the pool outside its callbacks'))
     if (this.stopping) return this.stopping
-    for (const entry of this.entries.values())
+    for (const entry of [...this.entries.values(), ...this.waiting.values()])
       if (entry.users) return Promise.reject(new TopologyError('Stop the pool after its callers finish'))
     this.stopping = this.shutdown()
     return this.stopping
@@ -377,6 +364,7 @@ export class ReplicationPool {
     this.disconnect?.()
     this.schedule.stop()
     this.recovery.clear()
+    await Promise.allSettled(Array.from(this.waiting.values(), entry => entry.opening))
     const results = await Promise.allSettled(
       Array.from(this.entries, async ([id, entry]) => {
         await entry.maintenance

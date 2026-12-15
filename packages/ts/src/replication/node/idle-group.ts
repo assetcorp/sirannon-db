@@ -66,6 +66,7 @@ export class IdleGroup {
       !engine.running ||
       engine.syncState.phase !== 'ready' ||
       !engine.host?.liveLease ||
+      state.inSyncSessionLeases?.[engine.nodeId] !== engine.host.liveLease ||
       !state.inSyncNodeIds.includes(engine.nodeId) ||
       engine.database.rowExpiryEnabled ||
       engine.backgroundWrites ||

@@ -30,6 +30,7 @@ export class IdlePromotions {
     private readonly idle: Map<string, IdleGroup>,
     private readonly context: AsyncLocalStorage<string>,
     private readonly entries: ReadonlyMap<string, unknown>,
+    private readonly waiting: ReadonlyMap<string, unknown>,
     private readonly attach: (id: string, opened: OpenGroup) => boolean,
     private readonly report: (error: unknown) => void,
   ) {
@@ -70,7 +71,7 @@ export class IdlePromotions {
     for (const id of this.pending) {
       if (this.active.size > this.session.backups.capacity || this.entries.size + this.size >= this.options.maxOpen)
         return
-      if (this.active.has(id)) continue
+      if (this.active.has(id) || this.waiting.has(id)) continue
       this.pending.delete(id)
       const idle = this.idle.get(id)
       if (!idle || this.entries.has(id)) continue

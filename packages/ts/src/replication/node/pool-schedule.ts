@@ -1,3 +1,5 @@
+import type { AsyncLocalStorage } from 'node:async_hooks'
+import { SirannonError } from '../../core/errors.js'
 import type { ReplicationEngine } from '../engine/engine.js'
 import type { ReplicationPoolOptions } from '../replication-pool.js'
 import { IdleGroup } from './idle-group.js'
@@ -10,6 +12,7 @@ export interface PoolEntry {
   engine?: ReplicationEngine
   users: number
   idleAt: number
+  lastUse: number
   maintenance?: Promise<void>
   closing: boolean
   backups: boolean
@@ -20,33 +23,70 @@ export interface PoolEntry {
 
 export class PoolSchedule {
   private stopped = false
+  private uses = 0
 
   constructor(
     private readonly options: ReplicationPoolOptions,
-    private readonly entries: ReadonlyMap<string, PoolEntry>,
-    private readonly release: (id: string, entry: PoolEntry, engine: ReplicationEngine) => void,
+    private readonly entries: Map<string, PoolEntry>,
+    private readonly context: AsyncLocalStorage<string>,
+    private readonly close: (
+      id: string,
+      engine: ReplicationEngine,
+      idle: IdleGroup,
+      claim?: () => boolean,
+    ) => Promise<void>,
+    private readonly report: (error: unknown) => void,
   ) {}
 
   used(id: string, entry: PoolEntry): void {
+    if (this.entries.get(id) !== entry) return
+    this.entries.delete(id)
+    this.entries.set(id, entry)
     entry.stopRecheck?.()
     entry.stopRecheck = undefined
+    entry.lastUse = ++this.uses
     entry.idleAt = performance.now() + this.options.idleTimeoutMs
     this.arm(id, entry)
   }
 
-  capacityMessage(): string {
-    const counts = { busy: 0, waiting: 0, settling: 0, changing: this.options.maxOpen - this.entries.size }
-    const now = performance.now()
-    for (const entry of this.entries.values()) {
-      if (entry.users) counts.busy++
-      else if (!entry.engine || entry.closing) counts.changing++
-      else if (entry.idleAt > now) counts.waiting++
-      else counts.settling++
+  async makeRoom(claim: () => boolean): Promise<void> {
+    if (claim()) return
+    const started = this.uses
+    for (const [id, entry] of this.entries) {
+      if (this.stopped || entry.lastUse > started) break
+      const engine = entry.engine
+      if (!this.available(entry) || !engine || !IdleGroup.settled(engine)) continue
+      await this.maintain(id, entry, engine, claim)
+      if (claim()) return
     }
-    return (
+    throw this.overloaded()
+  }
+
+  private available(entry: PoolEntry): boolean {
+    return !!entry.engine && !entry.engine.database.closed && !entry.users && !entry.closing && !entry.maintenance
+  }
+
+  private overloaded(): SirannonError {
+    let busy = 0
+    let changing = this.options.maxOpen - this.entries.size
+    let expiry = 0
+    let connected = 0
+    let settling = 0
+    for (const entry of this.entries.values()) {
+      const engine = entry.engine
+      const primary = engine?.coordinatorState?.currentPrimary?.nodeId
+      if (entry.users) busy++
+      else if (!engine || !this.available(entry)) changing++
+      else if (engine.database.rowExpiryEnabled) expiry++
+      else if (primary && primary !== engine.nodeId && engine.config.transport.peers().has(primary)) connected++
+      else settling++
+    }
+    return new SirannonError(
       `The replication pool has reached its open group limit of ${this.options.maxOpen} ` +
-      `(${counts.busy} with callers, ${counts.waiting} waiting for an idle deadline, ` +
-      `${counts.settling} awaiting safe release, ${counts.changing} opening, closing, or recording a promotion)`
+        `(${busy} with callers, ${expiry} with row expiry, ${connected} replicas connected to their primary, ` +
+        `${settling} waiting for a lease, replication, or backup, ` +
+        `${changing} opening, closing, capturing a backup, or recording a promotion)`,
+      'WRITE_OVERLOADED',
     )
   }
 
@@ -88,7 +128,7 @@ export class PoolSchedule {
   }
 
   private check(id: string, entry: PoolEntry, engine: ReplicationEngine): void {
-    const idle = !entry.users && !entry.maintenance && !entry.closing && !engine.database.rowExpiryEnabled
+    const idle = this.available(entry) && !engine.database.rowExpiryEnabled
     const due = idle && performance.now() >= entry.idleAt
     const settled = due && IdleGroup.settled(engine)
     if (due && !settled && engine.running && engine.host?.liveLease) {
@@ -105,8 +145,61 @@ export class PoolSchedule {
     }
     entry.stopRecheck?.()
     entry.stopRecheck = undefined
-    if (settled) this.release(id, entry, engine)
+    if (settled) void this.maintain(id, entry, engine)
     else if (idle && !due) this.arm(id, entry)
+  }
+
+  private maintain(id: string, entry: PoolEntry, engine: ReplicationEngine, claim?: () => boolean): Promise<void> {
+    entry.maintenance = this.context
+      .run(id, () => this.release(id, entry, engine, claim))
+      .catch(this.report)
+      .finally(() => {
+        entry.maintenance = undefined
+        this.arm(id, entry)
+      })
+    return entry.maintenance
+  }
+
+  private async release(id: string, entry: PoolEntry, engine: ReplicationEngine, claim?: () => boolean): Promise<void> {
+    const state = engine.coordinatorState
+    if (!state) return
+    const lease = engine.host?.liveLease
+    const lastUse = entry.lastUse
+    const seq = engine.lastLocalSeq
+    const unchanged = () =>
+      !this.stopped &&
+      this.entries.get(id) === entry &&
+      !entry.users &&
+      lastUse === entry.lastUse &&
+      lease === engine.host?.liveLease &&
+      seq === engine.lastLocalSeq &&
+      state.storeId === engine.coordinatorState?.storeId &&
+      state.primaryTerm === engine.coordinatorState.primaryTerm &&
+      state.currentPrimary?.nodeId === engine.coordinatorState.currentPrimary?.nodeId &&
+      IdleGroup.settled(engine)
+    if (entry.backups) {
+      try {
+        if (!(await engine.database.backupSettled())) {
+          if (!unchanged()) return
+          const capture = await engine.database.captureBackupChanges()
+          if (capture?.kind === 'full' && unchanged()) await engine.database.captureBackupChanges()
+          if (!(await engine.database.backupSettled())) {
+            entry.idleAt = performance.now() + this.options.idleTimeoutMs
+            return
+          }
+        }
+      } catch (error) {
+        entry.idleAt = performance.now() + this.options.idleTimeoutMs
+        throw error
+      }
+    }
+    if (!unchanged() || claim?.()) return
+    entry.closing = true
+    try {
+      await this.close(id, engine, new IdleGroup(engine, state), claim)
+    } finally {
+      entry.closing = false
+    }
   }
 
   cancel(entry: PoolEntry): void {

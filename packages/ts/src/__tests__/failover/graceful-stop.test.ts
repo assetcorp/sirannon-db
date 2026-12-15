@@ -1,15 +1,18 @@
 import { randomUUID } from 'node:crypto'
-import { mkdtemp, rm } from 'node:fs/promises'
+import { mkdtemp, rm, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { DatabaseSync } from 'node:sqlite'
 import { setTimeout as delay } from 'node:timers/promises'
 import { afterAll, beforeAll, describe, expect, it } from 'vitest'
+import { restoreBackup } from '../../core/backup/restore.js'
 import { Sirannon } from '../../core/sirannon.js'
 import { nodeSqlite } from '../../drivers/node/index.js'
+import { coordinatorBackupGroup } from '../../replication/backup-group.js'
 import { createEtcdCoordinator } from '../../replication/coordinator/etcd.js'
 import { ReplicationNode } from '../../replication/node.js'
 import { ReplicationPool } from '../../replication/replication-pool.js'
+import { directoryDestination } from './directory-destination.js'
 import { cleanupRunResources, failoverRunPrefix, startEtcdCluster, waitForEtcdHealthy } from './docker.js'
 import { EtcdOracle } from './etcd-oracle.js'
 
@@ -61,7 +64,8 @@ async function until(check: () => boolean | Promise<boolean>, description: strin
 
 async function openVoter(
   index: number,
-  { catalogue = ledgers, maxOpen = ledgers.length + 2, controller = true } = {},
+  { catalogue = ledgers, maxOpen = ledgers.length + 2, controller = true, idleTimeoutMs = 200, backup = '' } = {},
+  onBackup?: () => void,
 ): Promise<Voter> {
   const coordinator = createEtcdCoordinator({ hosts: endpoints, keyPrefix: namespace, allowInsecure: true })
   const registry = new Sirannon({ driver: nodeSqlite() })
@@ -78,11 +82,28 @@ async function openVoter(
     node,
     registry,
     maxOpen,
-    idleTimeoutMs: 200,
+    idleTimeoutMs,
     resolve: ledger =>
       catalogue.includes(ledger)
         ? {
             path: path(index, ledger),
+            options: {
+              backups:
+                ledger === backup
+                  ? {
+                      destination: directoryDestination(join(directory, backup)),
+                      intervalMs: 0,
+                      onRun: onBackup,
+                      replicationGroup: coordinatorBackupGroup({
+                        coordinator,
+                        clusterId: cluster,
+                        groupId: ledger,
+                        nodeId: ids[index],
+                      }),
+                      preferredNode: 'primary',
+                    }
+                  : undefined,
+            },
             replication: { role: index === east ? 'primary' : 'replica', votingDataBearingNodeIds: ids },
           }
         : undefined,
@@ -117,6 +138,18 @@ async function record(voters: Voter[], ledger: string, sql: string, params: unkn
   }
 }
 
+async function deposit(pool: ReplicationPool, ledger: string, amount: number) {
+  await pool.withDatabase(ledger, async engine => {
+    await until(
+      () => engine.status().coordinator?.inSyncNodeIds.length === ids.length,
+      `Every voter must join ${ledger}`,
+      15000,
+    )
+    await engine.execute('CREATE TABLE IF NOT EXISTS entries(id INTEGER PRIMARY KEY, amount INTEGER)', undefined, all)
+    await engine.execute('INSERT INTO entries(amount) VALUES (?)', [amount], all)
+  })
+}
+
 async function primaries(): Promise<(string | undefined)[]> {
   return Promise.all(ledgers.map(async ledger => (await oracle(ledger).group())?.currentPrimary?.nodeId))
 }
@@ -136,6 +169,116 @@ describe('voters that stop their pools while the rest of the cluster keeps servi
   afterAll(async () => {
     if (dockerStarted) await cleanupRunResources(dockerPrefix)
     if (directory) await rm(directory, { force: true, recursive: true })
+  })
+
+  it('keeps busy and recently used ledgers open as requests exceed the limit on every voter', async () => {
+    const catalogue = ['salary', 'rent', 'insurance', 'utilities', 'maintenance', 'supplies']
+    const options = { catalogue, maxOpen: 3, idleTimeoutMs: 300000, controller: false }
+    const voters = await Promise.all(ids.map((_, index) => openVoter(index, options)))
+    const { pool, node } = voters[east]
+    try {
+      await deposit(pool, 'salary', 240)
+      const held = await pool.acquire('salary')
+      try {
+        await deposit(pool, 'rent', 120)
+        await deposit(pool, 'insurance', 23)
+        await deposit(pool, 'rent', 80)
+        await expect(pool.acquire('unregistered')).rejects.toMatchObject({ code: 'DATABASE_NOT_FOUND' })
+        expect(node.database('insurance')).toBeDefined()
+        await Promise.all([deposit(pool, 'utilities', 32), pool.withDatabase('utilities', async () => {})])
+        for (const voter of voters) {
+          expect(voter.pool.size).toBe(3)
+          expect(voter.node.database('insurance')).toBeUndefined()
+          expect(voter.node.database('rent')).toBeDefined()
+        }
+        await Promise.all([deposit(pool, 'maintenance', 16), deposit(pool, 'supplies', 73)])
+        await held.engine.execute('INSERT INTO entries(amount) VALUES (540)', undefined, all)
+        await deposit(pool, 'insurance', 75)
+        for (const [position, ledger] of catalogue.entries()) {
+          const amounts = [[240, 540], [120, 80], [23, 75], [32], [16], [73]][position]
+          for (const index of ids.keys()) {
+            expect(voters[index].pool.size).toBe(3)
+            expect(entries(index, ledger)).toEqual(amounts.map((amount, row) => ({ id: row + 1, amount })))
+          }
+        }
+      } finally {
+        held.release()
+      }
+    } finally {
+      await Promise.allSettled(voters.map(voter => voter.close()))
+    }
+  })
+
+  it('keeps a majority write available for the voter that has yet to join', async () => {
+    const catalogue = ['arrears', 'arrears-payments']
+    const options = { catalogue, maxOpen: 1, idleTimeoutMs: 300000, controller: false }
+    const voters = [await openVoter(east, options), await openVoter(north, options)]
+    const { pool, node } = voters[east]
+    try {
+      await pool.withDatabase('arrears', async engine => {
+        await until(() => engine.status().coordinator?.inSyncNodeIds.length === 2, 'The first two voters must join')
+        await engine.execute('CREATE TABLE entries(id INTEGER PRIMARY KEY, amount INTEGER)')
+        await engine.execute('INSERT INTO entries VALUES (1, 420)')
+      })
+      await expect(pool.acquire('arrears-payments')).rejects.toMatchObject({
+        code: 'WRITE_OVERLOADED',
+        message: expect.stringContaining('1 waiting for a lease, replication, or backup'),
+      })
+      voters.push(await openVoter(west, options))
+      await until(
+        () => node.database('arrears')?.status().coordinator?.inSyncNodeIds.length === 3,
+        'The last voter must catch up',
+      )
+      await deposit(pool, 'arrears-payments', 55)
+      for (const index of ids.keys()) expect(entries(index, 'arrears')).toEqual([{ id: 1, amount: 420 }])
+    } finally {
+      await Promise.allSettled(voters.map(voter => voter.close()))
+    }
+  })
+
+  it('keeps a ledger open through a backup outage and a new request during capture', async () => {
+    const backup = 'expenses'
+    const catalogue = [backup, 'purchases', 'returns']
+    const options = { catalogue, maxOpen: 2, idleTimeoutMs: 300000, controller: false, backup }
+    let duringCapture: Promise<void> | undefined
+    const onBackup = () => {
+      duringCapture ??= deposit(pool, backup, 42)
+    }
+    const voters = await Promise.all(ids.map((_, index) => openVoter(index, options, onBackup)))
+    const { pool, node } = voters[east]
+    const destination = join(directory, backup)
+    try {
+      await writeFile(destination, 'unavailable')
+      await deposit(pool, backup, 98)
+      await deposit(pool, 'purchases', 112)
+      await deposit(pool, 'returns', 19)
+      expect(node.database(backup)).toBeDefined()
+      expect(node.database('purchases')).toBeUndefined()
+      const held = await pool.acquire('returns')
+      try {
+        await expect(pool.acquire('purchases')).rejects.toMatchObject({ code: 'WRITE_OVERLOADED' })
+        await rm(destination)
+        await expect(pool.acquire('purchases')).rejects.toMatchObject({ code: 'WRITE_OVERLOADED' })
+        await duringCapture
+        await deposit(pool, 'purchases', 22)
+        expect(node.database(backup)).toBeUndefined()
+        await restoreBackup({
+          driver: nodeSqlite(),
+          destination: directoryDestination(destination),
+          destPath: path(east, 'restored'),
+        })
+        const expected = [
+          { id: 1, amount: 98 },
+          { id: 2, amount: 42 },
+        ]
+        expect(entries(east, 'restored')).toEqual(expected)
+        for (const index of ids.keys()) expect(entries(index, backup)).toEqual(expected)
+      } finally {
+        held.release()
+      }
+    } finally {
+      await Promise.allSettled(voters.map(voter => voter.close()))
+    }
   })
 
   it('retries a replica that had no space when the primary first asked it to join', async () => {

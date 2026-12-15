@@ -24,6 +24,14 @@ import {
 
 const STATEMENT_CACHE_CAPACITY = 128
 
+interface CachedStatement {
+  sql: string
+  statement: SQLiteStatement
+  owner: Map<string, CachedStatement>
+}
+
+const recentStatements = new Set<CachedStatement>()
+
 interface RunningCopy {
   aborted: boolean
   finished?: Promise<unknown>
@@ -37,7 +45,7 @@ interface RunningCopy {
  */
 export function serveWriter(port: MessagePort): void {
   let connection: SQLiteConnection | null = null
-  const statements = new Map<string, SQLiteStatement>()
+  const statements = new Map<string, CachedStatement>()
 
   function requireConnection(): SQLiteConnection {
     if (!connection) {
@@ -51,19 +59,21 @@ export function serveWriter(port: MessagePort): void {
 
   async function statementFor(sql: string): Promise<SQLiteStatement> {
     const conn = requireConnection()
-    const cached = statements.get(sql)
-    if (cached) {
-      statements.delete(sql)
+    let cached = statements.get(sql)
+    if (cached) recentStatements.delete(cached)
+    else {
+      cached = { sql, statement: await conn.prepare(sql), owner: statements }
       statements.set(sql, cached)
-      return cached
     }
-    const stmt = await conn.prepare(sql)
-    statements.set(sql, stmt)
-    if (statements.size > STATEMENT_CACHE_CAPACITY) {
-      const oldest = statements.keys().next().value
-      if (oldest !== undefined) statements.delete(oldest)
+    recentStatements.add(cached)
+    if (recentStatements.size > STATEMENT_CACHE_CAPACITY) {
+      const oldest = recentStatements.values().next().value
+      if (oldest) {
+        oldest.owner.delete(oldest.sql)
+        recentStatements.delete(oldest)
+      }
     }
-    return stmt
+    return cached.statement
   }
 
   function missingCountedCall(call: string): SirannonError {
@@ -147,9 +157,10 @@ export function serveWriter(port: MessagePort): void {
       return copy.finished
     })
     await Promise.allSettled(copies)
+    for (const statement of statements.values()) recentStatements.delete(statement)
+    statements.clear()
     if (connection) await connection.close()
     connection = null
-    statements.clear()
   }
 
   async function dispatch(req: WorkerRequest): Promise<WorkerResult> {

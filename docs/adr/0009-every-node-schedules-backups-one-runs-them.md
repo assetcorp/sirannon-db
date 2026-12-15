@@ -25,4 +25,3 @@ The guard question adds a coordinator read to every scheduled tick in coordinato
 
 - SQL Server backup preference and the per-replica guard function: <https://learn.microsoft.com/en-us/sql/database-engine/availability-groups/windows/configure-backup-on-availability-replicas-sql-server>
 - Elasticsearch snapshot API surface: <https://www.elastic.co/docs/api/doc/elasticsearch/group/endpoint-snapshot>
-- Industry evidence on backup placement in replicated deployments: `docs/research/backup-shapes-and-restore.md`

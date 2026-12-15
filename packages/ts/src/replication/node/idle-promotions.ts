@@ -11,6 +11,7 @@ export interface OpenGroup {
 }
 
 const PROMOTION_RETRY_MS = 1000
+const MAX_TIMER_DELAY_MS = 2147483647
 
 /** Records promotions without starting the replication streams for every idle database.
  * @internal
@@ -20,6 +21,7 @@ export class IdlePromotions {
   private readonly active = new Map<string, { done: Promise<void>; wake: AbortController }>()
   private readonly retries = new Set<string>()
   private retryTimer?: ReturnType<typeof setTimeout>
+  private capturesPausedUntil = 0
   private stopped = false
 
   constructor(
@@ -110,7 +112,7 @@ export class IdlePromotions {
       await idle.recordPromotion(db, () => this.session.records?.groups.get(id))
       if (group.options?.backups) {
         this.session.backups.share(db, id)
-        if (signal && !signal.aborted) {
+        if (signal && !signal.aborted && Date.now() >= this.capturesPausedUntil) {
           const wake = new Promise<void>(resolve => signal.addEventListener('abort', () => resolve(), { once: true }))
           await Promise.race([this.capture(db, signal), wake])
         }
@@ -126,16 +128,22 @@ export class IdlePromotions {
     }
   }
 
+  private get captureRetryMs(): number {
+    return Math.min(this.options.idleTimeoutMs, MAX_TIMER_DELAY_MS)
+  }
+
   private async capture(db: Database, signal: AbortSignal): Promise<void> {
     while (!signal.aborted) {
       try {
         await db.captureBackupChanges()
         if (signal.aborted || (await db.backupSettled())) return
       } catch (error) {
+        this.capturesPausedUntil = Date.now() + this.captureRetryMs
         this.report(error)
+        return
       }
       if (signal.aborted) return
-      await delay(Math.min(this.options.idleTimeoutMs, 2147483647), undefined, { signal }).catch(error => {
+      await delay(this.captureRetryMs, undefined, { signal }).catch(error => {
         if (!signal.aborted) throw error
       })
     }

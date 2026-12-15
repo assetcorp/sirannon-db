@@ -54,7 +54,7 @@ export class BackupCycle {
   private started = false
   private verified = false
   private busy = false
-  private idleRequest = false
+  private tookEveryTurn = false
   private captured = false
   private sendRefused = false
   private stopped = false
@@ -117,17 +117,6 @@ export class BackupCycle {
    */
   async canReleaseWriter(): Promise<boolean> {
     return (await this.logEmpty()) && this.started && !this.stopped && !this.busy && !this.state?.pending
-  }
-
-  /** Combines repeated idle requests from a replication group between scheduled backups.
-   * @internal
-   */
-  async captureOnIdle(): Promise<void> {
-    if (!this.started || this.stopped || this.busy || this.queued || this.intervalMs <= 0 || this.idleRequest) return
-    const { lastError, lastRun } = this.status()
-    if (lastError && (lastRun?.finishedAt ?? 0) <= lastError.at) return
-    this.idleRequest = !!this.request.replicationGroup && this.request.maxUncapturedLogBytes === undefined
-    await this.runOnce()
   }
 
   /**
@@ -254,7 +243,7 @@ export class BackupCycle {
   private async takesTheTurn(): Promise<boolean> {
     const decision = await decideBackupTurn(this.request.replicationGroup, this.preferredNode)
     if (decision.runs) return true
-    if (decision.skip?.reason === 'group-unavailable') this.idleRequest = false
+    this.tookEveryTurn = false
     await this.reportSkip(decision.skip)
     if (decision.skip?.reason === 'not-preferred') {
       try {
@@ -273,12 +262,18 @@ export class BackupCycle {
 
   private async tick(): Promise<void> {
     if (this.stopped) return
-    this.idleRequest = false
     if (this.busy) {
       await this.reportSkip(previousRunStillActive())
       return
     }
     await this.runOnce().catch(() => {})
+  }
+
+  private async anotherVoterCopied(state: BackupCycleState): Promise<boolean> {
+    if (!this.request.replicationGroup || this.tookEveryTurn) return false
+    const later = await hasLaterChain(this.request.destination, this.chainName, state)
+    this.tookEveryTurn = !later
+    return later
   }
 
   private async verifyChain(): Promise<void> {
@@ -327,10 +322,7 @@ export class BackupCycle {
     if (!state) return this.replaceChain()
 
     let last = await this.sendWaitingCapture()
-    if (
-      Date.now() - state.chainStartedAt >= this.fullCopyIntervalMs ||
-      (this.request.replicationGroup && (await hasLaterChain(this.request.destination, this.chainName, state)))
-    ) {
+    if (Date.now() - state.chainStartedAt >= this.fullCopyIntervalMs || (await this.anotherVoterCopied(state))) {
       return (await this.replaceChain()) ?? last
     }
 

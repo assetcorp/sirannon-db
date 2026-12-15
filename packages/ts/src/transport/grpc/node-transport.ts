@@ -43,6 +43,7 @@ interface PeerCall {
 export class NodeTransport {
   activate?: (groupId: string, peer: string) => void
   peerLost?: (groupId: string, peer: string) => void
+  groupChanged?: (groupId: string) => void
   readonly groups = new Map<string, GroupTransport>()
   readonly copies: NodeCopies
   readonly queueBudget: { data: number; control: number }

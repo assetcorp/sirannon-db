@@ -59,7 +59,10 @@ async function until(check: () => boolean | Promise<boolean>, description: strin
   throw new Error(`${description} ${JSON.stringify(reported.slice(-20))}`)
 }
 
-async function openVoter(index: number): Promise<Voter> {
+async function openVoter(
+  index: number,
+  { catalogue = ledgers, maxOpen = ledgers.length + 2, controller = true } = {},
+): Promise<Voter> {
   const coordinator = createEtcdCoordinator({ hosts: endpoints, keyPrefix: namespace, allowInsecure: true })
   const registry = new Sirannon({ driver: nodeSqlite() })
   const node = new ReplicationNode({
@@ -69,15 +72,15 @@ async function openVoter(index: number): Promise<Voter> {
     transport: { host: '127.0.0.1', insecure: true },
     sessionTtlMs: 3000,
     onError: error => reported.push(`${ids[index]}: ${error.message}`),
-    controller: { tickIntervalMs: 100 },
+    controller: { enabled: controller, tickIntervalMs: 100 },
   })
   const pool = new ReplicationPool({
     node,
     registry,
-    maxOpen: ledgers.length + 2,
+    maxOpen,
     idleTimeoutMs: 200,
     resolve: ledger =>
-      ledgers.includes(ledger)
+      catalogue.includes(ledger)
         ? {
             path: path(index, ledger),
             replication: { role: index === east ? 'primary' : 'replica', votingDataBearingNodeIds: ids },
@@ -133,6 +136,46 @@ describe('voters that stop their pools while the rest of the cluster keeps servi
   afterAll(async () => {
     if (dockerStarted) await cleanupRunResources(dockerPrefix)
     if (directory) await rm(directory, { force: true, recursive: true })
+  })
+
+  it('retries a replica that had no space when the primary first asked it to join', async () => {
+    const accounts = ['deposits', 'withdrawals']
+    const voters = await Promise.all(
+      ids.map((_, index) =>
+        openVoter(index, { catalogue: accounts, maxOpen: index === north ? 1 : 2, controller: false }),
+      ),
+    )
+    try {
+      const first = await voters[east].pool.acquire(accounts[0])
+      try {
+        await until(
+          () => first.engine.status().coordinator?.inSyncNodeIds.length === 3,
+          'Every voter must hold the first ledger',
+        )
+        await voters[east].pool.withDatabase(accounts[1], async engine => {
+          await until(
+            () => engine.status().coordinator?.inSyncNodeIds.includes(ids[west]) === true,
+            'The voter with space must join the second ledger',
+          )
+          await expect(voters[north].pool.withDatabase(accounts[1], async () => {})).rejects.toMatchObject({
+            code: 'WRITE_OVERLOADED',
+          })
+          first.release()
+          await until(
+            () => engine.status().coordinator?.inSyncNodeIds.length === 3,
+            'The last voter must join without another request',
+          )
+          expect(voters[north].pool.size).toBe(1)
+          await engine.execute('CREATE TABLE entries(id INTEGER PRIMARY KEY, amount INTEGER)', undefined, all)
+          await engine.execute('INSERT INTO entries VALUES (1, 320)', undefined, all)
+        })
+      } finally {
+        first.release()
+      }
+      for (const index of ids.keys()) expect(entries(index, accounts[1])).toEqual([{ id: 1, amount: 320 }])
+    } finally {
+      await Promise.allSettled(voters.map(voter => voter.close()))
+    }
   })
 
   it('hands every ledger to the voter that keeps serving and returns all of them after a full restart', async () => {

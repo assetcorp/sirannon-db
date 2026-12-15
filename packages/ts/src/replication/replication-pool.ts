@@ -11,6 +11,7 @@ import { GroupRecovery } from './node/group-recovery.js'
 import { IdleGroup } from './node/idle-group.js'
 import { IdlePromotions, type OpenGroup } from './node/idle-promotions.js'
 import type { NodeSession } from './node/node-session.js'
+import { type PoolEntry as Entry, PoolSchedule } from './node/pool-schedule.js'
 import type { ReplicationGroupConfig, ReplicationNode } from './node.js'
 
 /** Describes the local file and replication settings for one registered group.
@@ -43,16 +44,6 @@ export interface ReplicationPoolOptions {
   maxRecovering?: number
 }
 
-interface Entry {
-  opening: Promise<ReplicationEngine>
-  engine?: ReplicationEngine
-  users: number
-  idleAt: number
-  maintenance?: Promise<void>
-  closing: boolean
-  backups: boolean
-}
-
 /**
  * Keeps a bounded set of replicated files open on a node. Start a pool on each voter with the same group IDs.
  * Give the pool exclusive use of those files and access them through {@link ReplicationPool.withDatabase}.
@@ -67,7 +58,7 @@ export class ReplicationPool {
   private readonly recovery = new GroupRecovery()
   private readonly context = new AsyncLocalStorage<string>()
   private readonly node: ReplicationNode
-  private timer?: ReturnType<typeof setInterval>
+  private readonly schedule: PoolSchedule
   private disconnect?: () => void
   private starting?: Promise<void>
   private stopping?: Promise<void>
@@ -81,6 +72,9 @@ export class ReplicationPool {
       throw new RangeError('maxRecovering must be a whole number between zero and maxOpen')
     this.options = { ...options }
     this.node = options.node
+    this.schedule = new PoolSchedule(this.options, this.entries, (id, entry, engine) =>
+      this.maintain(id, entry, engine),
+    )
   }
 
   /**
@@ -107,12 +101,11 @@ export class ReplicationPool {
         )
         session.peerLost = (id, peer) => {
           const entry = this.entries.get(id)
-          if (entry?.engine?.coordinatorState?.currentPrimary?.nodeId === peer)
-            entry.idleAt = performance.now() + this.options.idleTimeoutMs
+          if (entry?.engine?.coordinatorState?.currentPrimary?.nodeId === peer) this.schedule.used(id, entry)
         }
         this.disconnect = disconnect
-        this.timer = setInterval(() => this.sweep(), Math.min(250, this.options.idleTimeoutMs))
-        this.timer.unref()
+        session.poolChanged = id => (id === undefined ? this.fill() : this.schedule.changed(id))
+        this.fill()
       })
       .catch(error => {
         this.starting = undefined
@@ -204,7 +197,7 @@ export class ReplicationPool {
         if (!held) return
         held = false
         entry.users--
-        entry.idleAt = performance.now() + this.options.idleTimeoutMs
+        if (!entry.users) this.schedule.used(groupId, entry)
       }
       try {
         const engine = await entry.opening
@@ -240,7 +233,7 @@ export class ReplicationPool {
 
   private admit(id: string, opened?: OpenGroup): Entry {
     if (!opened && this.size >= this.options.maxOpen)
-      throw new SirannonError('The replication pool has reached its open group limit', 'WRITE_OVERLOADED')
+      throw new SirannonError(this.schedule.capacityMessage(), 'WRITE_OVERLOADED')
     if (typeof id !== 'string' || !id.trim() || Buffer.byteLength(id) > 1024)
       throw new TopologyError('The group ID must contain between 1 and 1024 bytes')
     const entry: Entry = {
@@ -252,12 +245,12 @@ export class ReplicationPool {
         .then(() => this.context.run(id, () => this.open(id, entry, opened)))
         .then(engine => {
           entry.engine = engine
-          entry.idleAt = performance.now() + this.options.idleTimeoutMs
+          this.schedule.used(id, entry)
+          this.schedule.changed(id)
           return engine
         })
         .catch(error => {
-          this.entries.delete(id)
-          this.recovery.active.delete(id)
+          this.remove(id, entry)
           throw error
         }),
     }
@@ -283,8 +276,7 @@ export class ReplicationPool {
       const engine = await this.node.attach(db, { ...group.replication, groupId: id })
       db.addCloseListener(() => {
         if (!entry.closing && this.entries.get(id) === entry) {
-          this.entries.delete(id)
-          this.recovery.active.delete(id)
+          this.remove(id, entry)
         }
       })
       return engine
@@ -294,7 +286,15 @@ export class ReplicationPool {
     }
   }
 
-  private sweep(): void {
+  private remove(id: string, entry: Entry): void {
+    this.schedule.cancel(entry)
+    this.entries.delete(id)
+    this.recovery.active.delete(id)
+    if (!this.stopping) setImmediate(() => this.fill())
+  }
+
+  private fill(): void {
+    if (this.stopping) return
     this.promotions?.pump()
     this.recovery.fill(
       this.session,
@@ -302,25 +302,16 @@ export class ReplicationPool {
       () => this.size,
       id => this.activate(id, true),
     )
-    const now = performance.now()
-    for (const [id, entry] of this.entries) {
-      const engine = entry.engine
-      if (!engine || entry.maintenance) continue
-      const state = engine.coordinatorState
-      if (
-        entry.users ||
-        state?.currentPrimary?.nodeId === engine.nodeId ||
-        !state?.inSyncNodeIds.includes(engine.nodeId)
-      )
-        this.node.connectGroup(id)
-      if (entry.users || now < entry.idleAt || !IdleGroup.settled(engine)) continue
-      entry.maintenance = this.context
-        .run(id, () => this.release(id, entry, engine))
-        .catch(error => this.report(error))
-        .finally(() => {
-          entry.maintenance = undefined
-        })
-    }
+  }
+
+  private maintain(id: string, entry: Entry, engine: ReplicationEngine): void {
+    entry.maintenance = this.context
+      .run(id, () => this.release(id, entry, engine))
+      .catch(error => this.report(error))
+      .finally(() => {
+        entry.maintenance = undefined
+        this.schedule.arm(id, entry)
+      })
   }
 
   private async release(id: string, entry: Entry, engine: ReplicationEngine): Promise<void> {
@@ -350,8 +341,8 @@ export class ReplicationPool {
       await engine.database.close()
       if (idle && (await idle.remember())) this.idle.set(id, idle)
     } finally {
-      this.entries.delete(id)
-      this.recovery.active.delete(id)
+      const entry = this.entries.get(id)
+      if (entry) this.remove(id, entry)
       if (idle) this.promotions?.changed(id)
     }
   }
@@ -379,9 +370,13 @@ export class ReplicationPool {
 
   private async shutdown(): Promise<void> {
     await this.starting
-    if (this.session) this.session.peerLost = undefined
+    if (this.session) {
+      this.session.peerLost = undefined
+      this.session.poolChanged = undefined
+    }
     this.disconnect?.()
-    clearInterval(this.timer)
+    this.schedule.stop()
+    this.recovery.clear()
     const results = await Promise.allSettled(
       Array.from(this.entries, async ([id, entry]) => {
         await entry.maintenance
@@ -393,7 +388,6 @@ export class ReplicationPool {
     await this.promotions?.stop()
     this.session = undefined
     this.idle.clear()
-    this.recovery.clear()
     for (const result of results) if (result.status === 'rejected') throw result.reason
   }
 }

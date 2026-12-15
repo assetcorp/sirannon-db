@@ -83,7 +83,7 @@ export class IdlePromotions {
         })
         .finally(() => {
           this.active.delete(id)
-          if (!this.stopped) setImmediate(() => this.pump())
+          if (!this.stopped) setImmediate(() => this.session.poolChanged?.())
         })
       this.active.set(id, { done, wake })
     }

@@ -9,8 +9,13 @@ import { active, failover, leases } from './hosted-failover.mjs'
 export const voters = ['east', 'north', 'west']
 export const recovery = failover || process.argv.includes('--recovery')
 const smoke = process.argv.includes('--smoke')
+const planned = process.argv.includes('--drain')
+const REQUEST_INTERVAL_MS = 10
+const DRAIN_DEADLINE_MS = 120_000
 const healthy = smoke ? 600 : 12_000
-const requests = recovery ? healthy + (smoke ? 3600 : 12_000) : 0
+const outagePositions = smoke ? 2400 : 8000
+const drainPositions = planned ? DRAIN_DEADLINE_MS / REQUEST_INTERVAL_MS : 0
+const requests = recovery ? healthy + drainPositions + (smoke ? 3600 : 12_000) : 0
 const retryable = new Set([
   'STALE_PRIMARY',
   'AUTHORITY_LOST',
@@ -178,7 +183,7 @@ export function launch(args) {
 
 export async function drain(node, pool, nodeId, catalogue) {
   const pending = new Set(catalogue)
-  const deadline = performance.now() + 120_000
+  const deadline = performance.now() + DRAIN_DEADLINE_MS
   await node.setDraining(true)
   while (pending.size) {
     let checked = 0
@@ -208,7 +213,6 @@ export async function mixed(children, restart) {
   const promoted = new Set()
   const recoveryTimes = new Map()
   let probes = 0
-  const planned = process.argv.includes('--drain')
   let controller
   let drainMs
   let outageStarted
@@ -218,7 +222,7 @@ export async function mixed(children, restart) {
   const start = performance.now()
   async function issue(position) {
     const index = indexFor(position)
-    const scheduled = position >= requests ? outageStarted : start + position * 10
+    const scheduled = position >= requests ? outageStarted : start + position * REQUEST_INTERVAL_MS
     const displaced = position >= healthy && affected.has(index)
     if (displaced && position % 3 === 0) firstAffectedWriteMs ??= Math.ceil(performance.now() - outageStarted)
     let pause = 50
@@ -298,7 +302,12 @@ export async function mixed(children, restart) {
     )
   }
   let restarting
-  let stopping
+  let issued = 0
+  let restartAt = Number.POSITIVE_INFINITY
+  function restartAfterOutage() {
+    restartAt = issued + outagePositions
+    if (restartAt >= requests) throw new Error('The selected voter stopped too late to leave traffic after its restart')
+  }
   function schedule(position) {
     outstanding++
     peak = Math.max(peak, outstanding)
@@ -338,22 +347,25 @@ export async function mixed(children, restart) {
     }
   }
   for (let position = 0; position < requests; position++) {
-    await delay(Math.max(0, start + position * 10 - performance.now()))
+    await delay(Math.max(0, start + position * REQUEST_INTERVAL_MS - performance.now()))
     if (failure) throw failure
+    issued = position
     if (position === healthy) {
       report('healthy', position)
-      if (failover) await stop()
-      else {
+      if (failover) {
+        await stop()
+        restartAfterOutage()
+      } else {
         for (const [index, target] of routes) if (target === 0) affected.add(index)
         outageStarted = performance.now()
-        stopping = stop().catch(error => {
-          failure = error
-        })
+        void stop()
+          .then(restartAfterOutage)
+          .catch(error => {
+            failure = error
+          })
       }
     }
-    if (position === healthy + (smoke ? 2400 : 8000)) {
-      await stopping
-      if (failure) throw failure
+    if (position === restartAt) {
       report('outage', position)
       restarting = restart().catch(error => {
         failure = error

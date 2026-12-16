@@ -228,7 +228,7 @@ jobs:
         run: pnpm install --frozen-lockfile --ignore-scripts
 
       - name: Build
-        run: pnpm nx run sirannon-ts:build
+        run: pnpm nx run-many -t build -p sirannon-ts sirannon-mastra sirannon-langgraph
 
       - name: Confirm the release source after the build
         env:

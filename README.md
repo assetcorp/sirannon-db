@@ -58,9 +58,11 @@ On the [agents page](https://sirannon.sondelali.com/agents), you can copy a prom
 ## Quick start
 
 ```ts
+import { mkdir } from 'node:fs/promises'
 import { Sirannon } from '@delali/sirannon-db'
 import { betterSqlite3 } from '@delali/sirannon-db/driver/better-sqlite3'
 
+await mkdir('./data', { recursive: true })
 const sirannon = new Sirannon({ driver: betterSqlite3() })
 const db = await sirannon.open('app', './data/app.db')
 
@@ -130,6 +132,8 @@ const users = await db.query<{ id: number; name: string }>('SELECT * FROM users'
 | [Client SDK](docs/client.md) | Transports, subscriptions, topology-aware routing, and read concern |
 | [Python client](docs/python-client.md) | The sync and async Python clients, typed operation references, subscriptions, and replication groups |
 | [Go client](docs/go-client.md) | The Go client, typed operation references, subscriptions, and replication groups |
+| [Mastra storage](docs/mastra.md) | Keeping a Mastra agent's memory, threads, and workflow snapshots in a Sirannon database |
+| [LangGraph.js checkpoints](docs/langgraph.md) | Saving a LangGraph.js graph's checkpoints and pending writes in a Sirannon database, embedded or on a server |
 | [Device sync](docs/device-sync.md) | Offline-first two-way sync between a device's local database and a server |
 | [Distributed replication](docs/replication.md) | Replication, first sync, write and read concerns, coordinator failover, resolvers, and transports |
 | [Configuration reference](docs/configuration.md) | Every option table, from `SirannonOptions` to `GrpcReplicationOptions` |

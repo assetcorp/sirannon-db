@@ -1,0 +1,68 @@
+{
+  "name": "@delali/sirannon-mastra",
+  "type": "module",
+  "version": "0.0.0",
+  "description": "A Mastra storage adapter that keeps every record Mastra stores, including threads, messages, resources, and workflow snapshots, in a Sirannon database.",
+  "author": "Delali (https://sondelali.com)",
+  "license": "Apache-2.0",
+  "homepage": "https://github.com/assetcorp/sirannon-db",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/assetcorp/sirannon-db.git",
+    "directory": "packages/mastra"
+  },
+  "bugs": {
+    "url": "https://github.com/assetcorp/sirannon-db/issues"
+  },
+  "sideEffects": false,
+  "keywords": [
+    "sqlite",
+    "mastra",
+    "storage",
+    "agent",
+    "memory",
+    "workflows",
+    "sirannon"
+  ],
+  "scripts": {
+    "build": "rm -rf dist && tsup",
+    "test": "vitest run",
+    "typecheck": "tsc --noEmit && tsc --noEmit -p tsconfig.test.json",
+    "lint": "biome check --error-on-warnings .",
+    "lint:fix": "biome check --write ."
+  },
+  "exports": {
+    ".": {
+      "types": "./dist/index.d.ts",
+      "import": "./dist/index.mjs"
+    }
+  },
+  "files": [
+    "dist",
+    "LICENSE",
+    "NOTICE"
+  ],
+  "engines": {
+    "node": ">=22.20.0"
+  },
+  "devDependencies": {
+    "@delali/sirannon-db": "workspace:*",
+    "@mastra/core": "1.89.0",
+    "@mastra/memory": "1.44.0",
+    "@types/better-sqlite3": "7.6.13",
+    "@types/node": "26.1.2",
+    "better-sqlite3": "13.0.2",
+    "tsup": "8.5.1",
+    "typescript": "5.9.3",
+    "uWebSockets.js": "github:uNetworking/uWebSockets.js#dddd8ffd1b2c28a66022160923ca92f064cdacb4",
+    "vitest": "4.1.12",
+    "zod": "4.6.6"
+  },
+  "peerDependencies": {
+    "@delali/sirannon-db": "workspace:*",
+    "@mastra/core": ">=1.87.0 <2.0.0"
+  },
+  "dependencies": {
+    "@mastra/libsql": "1.34.0"
+  }
+}

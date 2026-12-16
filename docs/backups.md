@@ -120,6 +120,9 @@ Every backup above copies the whole database, however little of it has changed, 
 The `backups` option copies the whole database once and then, on each interval, sends only the changes made since the previous capture. Between two full copies, Sirannon uploads only the pages that your writes changed, so a 1 TB database that writes 200 MB to its log in an hour uploads about 200 MB for that hour.
 
 ```ts
+import { mkdir } from 'node:fs/promises'
+
+await mkdir('./data', { recursive: true })
 const db = await sirannon.open('main', './data/main.db', {
   backups: {
     destination,
@@ -188,8 +191,10 @@ Open every node of a group with the same `backups` option. At the start of each 
 Pass the same coordinator that your nodes use for failover:
 
 ```ts
+import { mkdir } from 'node:fs/promises'
 import { coordinatorBackupGroup } from '@delali/sirannon-db/replication'
 
+await mkdir('./data', { recursive: true })
 const db = await sirannon.open('main', './data/main.db', {
   backups: {
     destination,
@@ -222,9 +227,11 @@ A database that you open without `replicationGroup` takes every turn, which suit
 `restoreBackup()` rebuilds the database as it stood at the moment that you name, and it writes the result to a path that you choose:
 
 ```ts
+import { mkdir } from 'node:fs/promises'
 import { restoreBackup } from '@delali/sirannon-db/backup'
 import { betterSqlite3 } from '@delali/sirannon-db/driver/better-sqlite3'
 
+await mkdir('./data', { recursive: true })
 const report = await restoreBackup({
   destination,
   driver: betterSqlite3(),
@@ -239,6 +246,9 @@ report.changesApplied  // change files replayed over the full copy
 For an encrypted chain, enable encryption on the driver and supply the key that encrypted that chain:
 
 ```ts
+import { mkdir } from 'node:fs/promises'
+
+await mkdir('./data', { recursive: true })
 const report = await restoreBackup({
   destination,
   driver: betterSqlite3({ encryption: true }),
@@ -273,6 +283,9 @@ await restoreBackup({
 By default, `restoreBackup` brings back everything that Sirannon stored about the source database, including its change log, its replication and device-sync state, and its record of replication terms. Keep that default when the restored file replaces the source database. Pass `asNewDatabase: true` when you restore into a separate database, such as a copy for a new tenant or the first primary of a new replication group:
 
 ```ts
+import { mkdir } from 'node:fs/promises'
+
+await mkdir('./data', { recursive: true })
 await restoreBackup({
   destination,
   driver: betterSqlite3(),

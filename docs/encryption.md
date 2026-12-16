@@ -26,12 +26,13 @@ pnpm add -E @delali/sirannon-db @delali/sirannon-sqlite
 Create the better-sqlite3 driver with `encryption: true`, and give `sirannon.open` a function that returns the key:
 
 ```ts
-import { readFile } from 'node:fs/promises'
+import { mkdir, readFile } from 'node:fs/promises'
 import { Sirannon } from '@delali/sirannon-db'
 import { betterSqlite3 } from '@delali/sirannon-db/driver/better-sqlite3'
 
 const loadLedgerKey = async () => new Uint8Array(await readFile('/run/secrets/ledger-key'))
 
+await mkdir('./data', { recursive: true })
 const sirannon = new Sirannon({ driver: betterSqlite3({ encryption: true }) })
 const ledger = await sirannon.open('ledger', './data/ledger.db', { encryption: { key: loadLedgerKey } })
 ```
@@ -49,6 +50,9 @@ Sirannon calls the function each time it opens the database's connections, which
 Return `{ key, id }` to store an identifier with the key:
 
 ```ts
+import { mkdir } from 'node:fs/promises'
+
+await mkdir('./data', { recursive: true })
 const ledger = await sirannon.open('ledger', './data/ledger.db', {
   encryption: { key: async () => ({ key: await loadLedgerKey(), id: 'ledger-2026-11' }) },
 })
@@ -122,8 +126,10 @@ A key change makes the next capture of the backup cycle start a new chain with a
 Pass the key that a chain holds ciphertext under to `restoreBackup`, where `s3Destination` is a destination like the one in the [backups guide](backups.md#supplying-a-destination):
 
 ```ts
+import { mkdir } from 'node:fs/promises'
 import { restoreBackup } from '@delali/sirannon-db/backup'
 
+await mkdir('./restored', { recursive: true })
 await restoreBackup({
   destination: s3Destination,
   driver: betterSqlite3({ encryption: true }),

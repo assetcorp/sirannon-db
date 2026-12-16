@@ -2,7 +2,7 @@
   "name": "@delali/sirannon-db",
   "type": "module",
   "version": "0.5.1",
-  "description": "A production-grade library that turns SQLite databases into a networked data layer with real-time subscriptions.",
+  "description": "Distributed SQLite database with primary-replica replication, automatic failover, change data capture, and a separate database for every tenant.",
   "author": "Delali (https://sondelali.com)",
   "license": "Apache-2.0",
   "homepage": "https://github.com/assetcorp/sirannon-db",

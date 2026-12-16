@@ -17,12 +17,13 @@ When Sirannon is installed, read the `@delali/sirannon-sqlite` version from its 
 Enable encryption on the driver:
 
 ```ts
-import { readFile } from 'node:fs/promises'
+import { mkdir, readFile } from 'node:fs/promises'
 import { Sirannon } from '@delali/sirannon-db'
 import { betterSqlite3 } from '@delali/sirannon-db/driver/better-sqlite3'
 
 const loadKey = async () => new Uint8Array(await readFile('/run/secrets/app-database-key'))
 
+await mkdir('./data', { recursive: true })
 const sirannon = new Sirannon({ driver: betterSqlite3({ encryption: true }) })
 const db = await sirannon.open('app', './data/app.db', {
   encryption: { key: async () => ({ key: await loadKey(), id: 'app-key-1' }) },
@@ -52,8 +53,10 @@ Keep the current and target keys available until the key change finishes. If the
 Enable encryption on the restore driver and return the key recorded by the selected chain:
 
 ```ts
+import { mkdir } from 'node:fs/promises'
 import { restoreBackup } from '@delali/sirannon-db/backup'
 
+await mkdir('./data', { recursive: true })
 await restoreBackup({
   destination,
   driver: betterSqlite3({ encryption: true }),

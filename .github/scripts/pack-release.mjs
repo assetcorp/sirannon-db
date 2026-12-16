@@ -10,6 +10,11 @@ const npm = resolve('node_modules/.bin/npm')
 const database = 'packages/ts'
 const sqlite = 'native/sqlite/npm/sirannon-sqlite'
 const sqlitePackage = '@delali/sirannon-sqlite'
+const databasePackage = '@delali/sirannon-db'
+const frameworkAdapters = [
+  { directory: 'packages/mastra', name: '@delali/sirannon-mastra' },
+  { directory: 'packages/langgraph', name: '@delali/sirannon-langgraph' },
+]
 
 function prepare(directory, expectedName, fields = {}) {
   const file = join(directory, 'package.json')
@@ -68,5 +73,20 @@ prepare(database, '@delali/sirannon-db', {
   peerDependencies: { ...manifest.peerDependencies, [sqlitePackage]: version },
   devDependencies: { ...manifest.devDependencies, [sqlitePackage]: version },
 })
-const tarballs = [...vfsPlatforms.directories, ...sqlitePlatforms.directories, sqlite, database].map(pack)
+for (const adapter of frameworkAdapters) {
+  const adapterManifest = JSON.parse(readFileSync(join(adapter.directory, 'package.json'), 'utf8'))
+  copyLicences(adapter.directory)
+  prepare(adapter.directory, adapter.name, {
+    peerDependencies: { ...adapterManifest.peerDependencies, [databasePackage]: `^${version}` },
+    devDependencies: { ...adapterManifest.devDependencies, [databasePackage]: version },
+  })
+}
+const adapterDirectories = frameworkAdapters.map(adapter => adapter.directory)
+const tarballs = [
+  ...vfsPlatforms.directories,
+  ...sqlitePlatforms.directories,
+  sqlite,
+  database,
+  ...adapterDirectories,
+].map(pack)
 appendFileSync(output, `tarballs=${JSON.stringify(tarballs)}\n`)

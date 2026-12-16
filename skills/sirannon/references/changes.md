@@ -8,9 +8,9 @@ const subscription = db.on('orders').subscribe(event => handle(event), { onError
 ```
 
 - Execute `db.watch(table)` before the subscription and before the writes that it has to see.
-- Sirannon never awaits the callback. Chain the work onto one promise when each change has to finish before the next starts.
-- A delete arrives with `row` set to `{}` and the old row in `oldRow`. With `.filter(...)`, a row that joins the filtered set arrives as an insert, and one that leaves it arrives as a delete.
-- `onError` and `subscribe<T>` need 0.3.1 or newer.
+- Sirannon never awaits the callback, so chain the work onto one promise when each change has to finish before the next starts.
+- Sirannon delivers a delete with `row` set to `{}` and the old row in `oldRow`. With `.filter(...)`, Sirannon reports a row that enters the filtered set as an insert and a row that leaves it as a delete.
+- `onError` and `subscribe<T>` exist from 0.3.1 onwards.
 
 ## Keeping a result current
 
@@ -24,13 +24,13 @@ live.subscribe(() => {
 })
 ```
 
-Call `await live.close()` when the view goes away.
+Call `await live.close()` when the app stops showing the view.
 
-In React, install `react` and use `useLiveQuery(db, sql, params)` from `@delali/sirannon-db/react`. Through the client SDK, pass a registered read and its arguments in place of the SQL.
+In React, use `useLiveQuery(db, sql, params)` from `@delali/sirannon-db/react`, which uses `react` as a peer package. Through the client SDK, pass a registered read and its arguments in place of the SQL.
 
 ## Hooks and metrics
 
 - Pass hooks for every database as `new Sirannon({ hooks })`, or add them to one database with `db.onBeforeQuery` and `db.onAfterQuery`.
-- Keep `onBeforeQuery` synchronous, and throw `new HookDeniedError('onBeforeQuery', reason)` to refuse a statement. The server answers that refusal with status 403.
-- Sirannon calls `onAfterQuery` without awaiting it, and it never calls that hook for a refused statement.
+- Keep `onBeforeQuery` synchronous, and throw `new HookDeniedError('onBeforeQuery', reason)` to refuse a statement. The server returns status 403 for that refusal.
+- Sirannon calls `onAfterQuery` without awaiting it, and only for a statement that no hook refused.
 - Pass metrics callbacks as `new Sirannon({ metrics })`.

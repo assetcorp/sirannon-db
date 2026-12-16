@@ -69,7 +69,7 @@ The Bun driver is experimental. Tell the user so before you build on it, and wai
 ## Gotchas
 
 - `open` throws `DATABASE_OPEN_FAILED` when the directory is missing, so create it first. It throws `DATABASE_ALREADY_EXISTS` for an open identifier, so call `sirannon.get(id)` first.
-- pnpm 11 fails the `better-sqlite3` install with `ERR_PNPM_IGNORED_BUILDS`. Set `better-sqlite3: true` under `allowBuilds` in `pnpm-workspace.yaml`, then execute `pnpm rebuild better-sqlite3`.
+- pnpm 11 fails the `better-sqlite3` install with `ERR_PNPM_IGNORED_BUILDS`, because it runs the build script of a package only when the `allowBuilds` setting of the project lists that package. Ask the user to set `better-sqlite3: true` under `allowBuilds` in `pnpm-workspace.yaml` and to execute `pnpm rebuild better-sqlite3`, or use the `nodeSqlite()` driver, which needs no native build.
 - `db.on(table).subscribe` receives nothing until `await db.watch(table)` has executed, and it reports no error either. A watch misses every write made before it.
 - An `async` `onBeforeQuery` hook makes every query throw. Write it synchronously, and throw `HookDeniedError` to refuse a statement.
 - Integers beyond the safe range, and `ChangeEvent.seq`, arrive as `bigint`, which `JSON.stringify` refuses.

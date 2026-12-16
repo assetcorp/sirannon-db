@@ -29,7 +29,7 @@ const server = createServer<{ tenant: string }>(sirannon, {
 await server.listen()
 ```
 
-When each tenant has a separate database, put the tenants' `reads` and `writes` in `sharedOperations`, because the server serves that set on every database, including one that the registry opens after the server starts. `operations` maps one database identifier to operations for that database alone, which the server searches for a name before it searches `sharedOperations`. A 0.3.3 server has no `sharedOperations`, so on that release the app has to list one entry per tenant identifier in `operations`. A tenant who joins later has no operations on that server until the server restarts with an entry for that tenant. Take the shape of each operation from `ReadOperation` and `WriteOperation` in the installed types, and read `registered-operations.md` in the versioned documentation.
+When each tenant has a separate database, put the tenants' `reads` and `writes` in `sharedOperations`, because the server serves that set on every database, including one that the registry opens after the server starts. `operations` maps one database identifier to operations for that database alone, which the server searches for a name before it searches `sharedOperations`. A 0.3.3 server has no `sharedOperations`, so on that release the app has to list one entry per tenant identifier in `operations`. A tenant who joins later has no operations on that server until the server restarts with an entry for that tenant. Take the shape of each operation from `ReadOperation` and `WriteOperation` in the types of the version in use, and read `registered-operations.md` in the versioned documentation.
 
 ## 2. Keep it safe
 

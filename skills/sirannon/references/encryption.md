@@ -1,12 +1,12 @@
 # Encrypt a Sirannon database
 
-Read the installed package's declarations before you add encryption, because the project may use a release whose API differs from the repository documentation.
+Read the declarations of the Sirannon release that the project uses before you add encryption, because that release's API can differ from the repository documentation.
 
 ## Choose a supported driver
 
 Sirannon encrypts databases through the better-sqlite3 driver on Node.js and the Expo driver on React Native. The Node built-in, Bun, and wa-sqlite drivers refuse a database that has an encryption key.
 
-On Node.js, the better-sqlite3 driver encrypts through the `@delali/sirannon-sqlite` peer package, which contains a build of better-sqlite3 against SQLite3 Multiple Ciphers. The installed `@delali/sirannon-db` lists the version of `@delali/sirannon-sqlite` that it accepts in its `peerDependencies`. Releases before 0.4.0 have no `encryption` option in their declarations, so tell the user when the project depends on one of them.
+On Node.js, the better-sqlite3 driver encrypts through the `@delali/sirannon-sqlite` peer package, which contains a build of better-sqlite3 against SQLite3 Multiple Ciphers. Each release of `@delali/sirannon-db` lists the version of `@delali/sirannon-sqlite` that it accepts in its `peerDependencies`. Releases before 0.4.0 have no `encryption` option in their declarations, so tell the user when the project depends on one of them.
 
 Enable encryption on the driver:
 

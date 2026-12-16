@@ -1,12 +1,8 @@
 # Serving Sirannon
 
-## 1. Install the server's peer package
+## 1. Ask the user to install the server's peer package
 
-```bash
-pnpm add -E "uWebSockets.js@$(node -p "require('./node_modules/@delali/sirannon-db/package.json').devDependencies['uWebSockets.js']")"
-```
-
-The command installs uWebSockets.js from the GitHub source in the `devDependencies` of the installed `@delali/sirannon-db`, since its author publishes it only on GitHub. Ignore the packages with similar names on npm. When the package is missing, `server.listen()` throws `SERVER_DEPENDENCY_MISSING`, while on 0.3.3 the import itself fails.
+The server needs uWebSockets.js, which its author publishes only on GitHub. Read the `uWebSockets.js` entry under `devDependencies` in `node_modules/@delali/sirannon-db/package.json`, because it names the GitHub source for the installed release. Ask the user to install that source at an exact version with the project's package manager, such as `pnpm add -E uWebSockets.js@<that entry>`, and wait until they confirm the install before you write the server. Ignore the packages with similar names on npm. When the package is missing, `server.listen()` throws `SERVER_DEPENDENCY_MISSING`, while on 0.3.3 the import itself fails.
 
 ## 2. Write the server
 

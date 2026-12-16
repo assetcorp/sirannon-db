@@ -70,10 +70,10 @@ The Bun driver is experimental. Tell the user so before you build on it, and wai
 ## Gotchas
 
 - `open` throws `DATABASE_OPEN_FAILED` when the directory is missing, so create it first. It throws `DATABASE_ALREADY_EXISTS` for an open identifier, so call `sirannon.get(id)` first.
-- pnpm 11 fails the `better-sqlite3` install with `ERR_PNPM_IGNORED_BUILDS`, because it runs the build script of a package only when the `allowBuilds` setting of the project lists that package. Ask the user to set `better-sqlite3: true` under `allowBuilds` in `pnpm-workspace.yaml` and to execute `pnpm rebuild better-sqlite3`, or use the `nodeSqlite()` driver, which needs no native build.
+- pnpm 11 fails the `better-sqlite3` install with `ERR_PNPM_IGNORED_BUILDS`, so use the `nodeSqlite()` driver in that project, which needs no native build.
 - `db.on(table).subscribe` receives nothing until `await db.watch(table)` has executed, and it reports no error either. A watch misses every write made before it.
 - An `async` `onBeforeQuery` hook makes every query throw. Write it synchronously, and throw `HookDeniedError` to refuse a statement.
 - Integers beyond the safe range, and `ChangeEvent.seq`, arrive as `bigint`, which `JSON.stringify` refuses.
 - A live query or a subscription keeps no Node.js process alive, so a script that awaits only an update exits first. Give that wait a `setTimeout` deadline.
 - Tables named `_sirannon*` belong to Sirannon, and the query API refuses them with `FORBIDDEN_SQL`.
-- Version 0.3.3 and older fail at import, with `ERR_MODULE_NOT_FOUND`, when the server, gRPC, or etcd entry point lacks its peer package. Upgrade with `pnpm add -E @delali/sirannon-db@latest`, or install the peers that [references/server.md](references/server.md) and [references/replication.md](references/replication.md) list before the first import.
+- Version 0.3.3 and older fail at import, with `ERR_MODULE_NOT_FOUND`, when the server, gRPC, or etcd entry point lacks its peer package. Upgrade with `pnpm add -E @delali/sirannon-db@latest`, or install the peers that [references/replication.md](references/replication.md) lists before the first import.

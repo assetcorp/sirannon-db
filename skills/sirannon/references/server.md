@@ -1,10 +1,6 @@
 # Serving Sirannon
 
-## 1. Ask the user to install the server's peer package
-
-The server needs uWebSockets.js, which the npm registry doesn't hold. Tell the user so, point them to the install command on the server page of the documentation for the installed version, which `llms.txt` lists, and wait until they confirm the install before you write the server. Install nothing with a similar name from npm. When the package is missing, `server.listen()` throws `SERVER_DEPENDENCY_MISSING`, while on 0.3.3 the import itself fails.
-
-## 2. Write the server
+## 1. Write the server
 
 ```ts
 import { mkdirSync } from 'node:fs'
@@ -35,7 +31,7 @@ await server.listen()
 
 When each tenant has a separate database, put the tenants' `reads` and `writes` in `sharedOperations`, because the server serves that set on every database, including one that the registry opens after the server starts. `operations` maps one database identifier to operations for that database alone, and the server looks a name up there before it looks in `sharedOperations`. A 0.3.3 server has no `sharedOperations`, so on that release, build `operations` with one entry per tenant identifier and restart the server whenever a tenant joins. Take the shape of each operation from `ReadOperation` and `WriteOperation` in the installed types, and read `registered-operations.md` in the versioned documentation.
 
-## 3. Keep it safe
+## 2. Keep it safe
 
 - Refuse every caller in `authenticate` that may not use `ctx.databaseId`. Each tenant has a separate database, so this check is the tenant boundary, and it covers every HTTP route and every WebSocket upgrade.
 - Fill every owner or tenant argument through `fromIdentity`, so that a caller who sends it receives `ARGUMENT_NOT_ALLOWED`.
@@ -45,7 +41,7 @@ When each tenant has a separate database, put the tenants' `reads` and `writes` 
 - Keep the default bind of `127.0.0.1` on port 9876, and put a TLS-terminating proxy in front before anything outside the machine connects.
 - `acceptDeviceSync` and `acceptBackupRestore` each need an `authenticate` hook, and the constructor throws without one.
 
-## 4. Call it
+## 3. Call it
 
 From JavaScript or TypeScript, use `SirannonClient` from `@delali/sirannon-db/client` with references that `sirannon-codegen` generates:
 

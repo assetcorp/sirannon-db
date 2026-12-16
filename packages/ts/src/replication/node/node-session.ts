@@ -26,6 +26,7 @@ export class NodeSession {
   readonly authority: AuthorityReads
   readonly controller: ClusterController
   peerLost?: (groupId: string, peer: string) => void
+  poolChanged?: (groupId?: string) => void
   idleChanged?: (groupId?: string) => void
   records: ClusterRecords | null = null
   lease: string | null = null
@@ -107,6 +108,7 @@ export class NodeSession {
       this.updatePeers(view)
       for (const [group, attached] of this.groups) this.refresh(group, attached, true)
       if (replaced) this.idleChanged?.()
+      this.poolChanged?.()
     } else {
       const attached = this.groups.get(id)
       if (attached) this.refresh(id, attached, false)
@@ -277,6 +279,7 @@ export class NodeSession {
     else if (engine.coordinatorState && view.revision >= engine.coordinatorState.version)
       applyCoordinatorState(engine, null)
     if (!this.liveLease) engine.coordinatorAuthority = false
+    this.poolChanged?.(id)
   }
 
   async markStopping(unlessServing = false): Promise<void> {

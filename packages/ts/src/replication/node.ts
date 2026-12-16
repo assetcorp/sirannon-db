@@ -126,6 +126,7 @@ export class ReplicationNode {
     )
     this.session = session
     network.peerLost = (id, peer) => session.peerLost?.(id, peer)
+    network.groupChanged = id => session.poolChanged?.(id)
     await session.start(positive(controller.tickIntervalMs ?? 1000, 'tickIntervalMs'))
   }
   /**

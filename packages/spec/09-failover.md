@@ -42,8 +42,8 @@ From feature level 4, a process that hosts several groups must register one node
 
 A node that pools hosted groups must count groups that it opens or closes towards `maxOpen`.
 
-- At capacity, the pool must reject a request for another group with `WRITE_OVERLOADED` before it opens the file.
-- The pool must keep a group open until its last caller returns and `idleTimeoutMs` elapses.
+- When a full pool receives a request for another registered group, it must close the least recently used idle group that it can safely release under a live session lease. If no group qualifies, the pool must reject the request with `WRITE_OVERLOADED` before it opens the file.
+- The pool must keep a group open until its last caller returns. It must then wait `idleTimeoutMs` before it closes the group unless it needs to make room at capacity.
 - Before it releases an idle group, the primary must receive each other member's acknowledgement of its latest write on the current connection.
 - A replica must keep the group open while it has a connection to the primary for that group.
 - Each member must finish any pending backup capture before it releases the group.

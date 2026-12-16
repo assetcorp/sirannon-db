@@ -38,7 +38,9 @@ Pass `databasePool: pool` to the server that uses the same registry. The server 
 
 By default, the pool recovers a group on demand after a restart. Set `maxRecovering` on each voter to let it catch up in the background. In this example, recovery can use up to 24 of the 512 places in the pool.
 
-The pool counts groups that it opens or closes towards `maxOpen`. If the pool is full, a request to open another group fails with `WRITE_OVERLOADED`. Leave room for replicas that need to catch up and groups that need to finish a backup. Groups with row expiry stay open so that the primary can delete expired rows.
+The pool counts groups that it opens or closes towards `maxOpen`. When the pool is full, it can close an idle group before `idleTimeoutMs` elapses to make room for another registered group. It closes the least recently used group that it can safely release.
+
+The primary waits for every other member to acknowledge its latest write. A replica waits for its connection to the primary to close. Each voter needs a live lease and must finish any pending backup capture. Groups with row expiry stay open so that the primary can delete expired rows. If the pool cannot safely close any group, the request fails with `WRITE_OVERLOADED`.
 
 Close the server and finish any background work before you call `await pool.stop()`. Then close the node and the registry.
 

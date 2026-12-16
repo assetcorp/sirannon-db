@@ -1,3 +1,34 @@
+## 0.5.1 (2026-12-15)
+
+### 🩹 Fixes
+
+- **backup:** restore from the chain of the latest primary term ([2429207d](https://github.com/assetcorp/sirannon-db/commit/2429207d))
+- **client:** check SQL support on the selected server after failover ([f37f76a1](https://github.com/assetcorp/sirannon-db/commit/f37f76a1))
+- **client:** set a node aside only when the node itself is unreachable ([c90f86ca](https://github.com/assetcorp/sirannon-db/commit/c90f86ca))
+- **replication:** prioritise active databases and refresh client routes after failover ([9f8cf591](https://github.com/assetcorp/sirannon-db/commit/9f8cf591))
+- **replication:** prioritise active databases and reduce disk writes during failover ([32f130f5](https://github.com/assetcorp/sirannon-db/commit/32f130f5))
+- **replication:** renew expired leases before retrying node registration ([5dc9bf7e](https://github.com/assetcorp/sirannon-db/commit/5dc9bf7e))
+- **replication:** finish a received copy when the source disconnects during commit ([403a759a](https://github.com/assetcorp/sirannon-db/commit/403a759a))
+- **replication:** isolate stalled promotions and resume after clock overflow ([e2e531df](https://github.com/assetcorp/sirannon-db/commit/e2e531df))
+- **replication:** keep pooled replicas open when the primary connection drops ([eab5f11b](https://github.com/assetcorp/sirannon-db/commit/eab5f11b))
+- **replication:** renew the node session alongside the controller lease and preserve peer recovery ([a98c006c](https://github.com/assetcorp/sirannon-db/commit/a98c006c))
+- **replication:** record idle promotions before voters rejoin after session loss ([2a8f4716](https://github.com/assetcorp/sirannon-db/commit/2a8f4716))
+- **replication:** keep idle promotions and writes moving during backup delays ([0a2ccbd8](https://github.com/assetcorp/sirannon-db/commit/0a2ccbd8))
+- **replication:** reduce repeated work on hosted writes and idle backups ([6ab0f18b](https://github.com/assetcorp/sirannon-db/commit/6ab0f18b))
+- **replication:** promote without waiting when a new controller saw the old primary alive ([76d31aea](https://github.com/assetcorp/sirannon-db/commit/76d31aea))
+- **replication:** stop a failing backup destination from stalling idle promotions ([87e8bd74](https://github.com/assetcorp/sirannon-db/commit/87e8bd74))
+- **replication:** return a group to service when every voter restarts before its new primary records its term ([2bbd93d9](https://github.com/assetcorp/sirannon-db/commit/2bbd93d9))
+- **replication:** promote no database onto a node while it shuts down ([ad031ca3](https://github.com/assetcorp/sirannon-db/commit/ad031ca3))
+- **sync:** keep an applied batch when merging its clock overflows ([9437101d](https://github.com/assetcorp/sirannon-db/commit/9437101d))
+
+### 🔥 Performance
+
+- **backup:** release idle writers without extra backup turns ([d08a9f60](https://github.com/assetcorp/sirannon-db/commit/d08a9f60))
+
+### ❤️ Thank You
+
+- assetcorp @assetcorp
+
 ## 0.5.0 (2026-12-14)
 
 ### 🚀 Features

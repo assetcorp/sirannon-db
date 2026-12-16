@@ -47,10 +47,16 @@ function withBase(chains: readonly BackupChain[]): (BackupChain & { base: Backup
   return chains.filter((chain): chain is BackupChain & { base: BackupChainBase } => chain.base !== undefined)
 }
 
+function latestTermFirst(left: BackupChainBase, right: BackupChainBase): number {
+  return (right.term ?? 0) - (left.term ?? 0) || right.finishedAt - left.finishedAt
+}
+
 /**
- * Returns what a restore to a given moment reads: the newest full copy that
- * finished at or before that moment, and every change piece of its chain that
- * Sirannon captured up to it.
+ * Returns what a restore to a given moment reads: the full copy with the
+ * highest term among those that finished at or before that moment, the newest
+ * of those where several share that term, and every change piece of its chain
+ * that Sirannon captured up to that moment. A full copy without a term ranks
+ * below every full copy with one.
  *
  * The plan also states the moment that the restored database reflects, which
  * is the capture time of its last piece. Each change piece holds every write
@@ -71,7 +77,7 @@ function withBase(chains: readonly BackupChain[]): (BackupChain & { base: Backup
 export function planBackupRestore(chains: readonly BackupChain[], moment: number): BackupRestorePlan {
   const candidates = withBase(chains)
     .filter(chain => chain.base.finishedAt <= moment)
-    .sort((left, right) => right.base.finishedAt - left.base.finishedAt)
+    .sort((left, right) => latestTermFirst(left.base, right.base))
 
   const chain = candidates[0]
   if (!chain) {
@@ -109,8 +115,8 @@ export function planBackupRestore(chains: readonly BackupChain[], moment: number
  * The list always includes the change pieces of a chain whose full copy is
  * gone, and every change piece after a gap in a chain, since a restore can
  * replay nothing past the gap. When you pass `restorableFrom`, the list also
- * includes every chain whose full copy finished before the full copy that a
- * restore to that moment would start from.
+ * includes every chain whose full copy ranks below the full copy that a
+ * restore to that moment would start from, by term and then by finish time.
  *
  * @param chains - The chains at a destination, as {@link readBackupChains} returns them.
  * @param options - The earliest moment that a restore must still reach.
@@ -128,7 +134,7 @@ export function backupPiecesSafeToDelete(
       ? undefined
       : withBase(chains)
           .filter(chain => chain.base.finishedAt <= restorableFrom)
-          .sort((left, right) => right.base.finishedAt - left.base.finishedAt)[0]
+          .sort((left, right) => latestTermFirst(left.base, right.base))[0]
 
   const oldestFirst = [...chains].sort((left, right) => left.startedAt - right.startedAt)
   const deletable: BackupChainRecord[] = []
@@ -138,7 +144,7 @@ export function backupPiecesSafeToDelete(
       deletable.push(...chain.changes)
       continue
     }
-    if (superseded && chain.base.finishedAt < superseded.base.finishedAt) {
+    if (superseded && latestTermFirst(chain.base, superseded.base) > 0) {
       deletable.push(chain.base, ...chain.changes)
       continue
     }

@@ -42,6 +42,9 @@ type BackupChainBase struct {
 	// The identifier that came with the key that this copy holds ciphertext under, where the key came with
 	// one.
 	KeyID *string `json:"keyId,omitempty"`
+	// The term of the primary when the copy started, where the replication group reports one. Sirannon
+	// restores from the chain of the highest term.
+	Term *float64 `json:"term,omitempty"`
 }
 
 // BackupChainChange: One change piece, which holds the log frames that a database writes between the
@@ -1441,7 +1444,7 @@ func (u *BackupChainRecord) UnmarshalJSON(data []byte) error {
 }
 
 var backupChainRecordShapes = []variantShape{
-	{required: []string{"kind", "chainId", "name", "runId", "finishedAt", "pieceCount", "pieceBytes", "bytesWritten"}, known: []string{"kind", "chainId", "name", "runId", "finishedAt", "pieceCount", "pieceBytes", "bytesWritten", "fingerprint", "keyId"}, consts: []string{"kind", "full"}},
+	{required: []string{"kind", "chainId", "name", "runId", "finishedAt", "pieceCount", "pieceBytes", "bytesWritten"}, known: []string{"kind", "chainId", "name", "runId", "finishedAt", "pieceCount", "pieceBytes", "bytesWritten", "fingerprint", "keyId", "term"}, consts: []string{"kind", "full"}},
 	{required: []string{"kind", "chainId", "name", "runId", "sequence", "position", "capturedAt", "frameCount", "pieceCount", "pieceBytes", "bytesWritten", "checkpointed"}, known: []string{"kind", "chainId", "name", "runId", "sequence", "position", "capturedAt", "frameCount", "pieceCount", "pieceBytes", "bytesWritten", "checkpointed", "fingerprint", "keyId"}, consts: []string{"kind", "change"}},
 }
 

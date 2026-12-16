@@ -16,6 +16,7 @@ export class EtcdClusterCoordinator implements ClusterCoordinator {
     constructor(options: EtcdClusterCoordinatorOptions);
     addVoter(input: AddVoterInput): Promise<VoterChangeResult>;
     admitNodeToInSyncSet(input: AdmitNodeToInSyncSetInput): Promise<ReplicationGroupState | null>;
+    admitTakeoverCandidate(input: AdmitTakeoverCandidateInput): Promise<ReplicationGroupState | null>;
     close(): Promise<void>;
     // @internal
     clusterStore(clusterId: string): Promise<EtcdClusterStore>;
@@ -28,6 +29,7 @@ export class EtcdClusterCoordinator implements ClusterCoordinator {
     observeLease(id: string, contact: () => void, lost: () => void): CoordinatorWatchDisposer;
     promoteEligibleReplica(input: PromoteEligibleReplicaInput): Promise<ReplicationGroupState>;
     raiseFeatureLevel(input: RaiseFeatureLevelInput): Promise<ReplicationGroupState | null>;
+    recordHistoryTail(input: RecordHistoryTailInput): Promise<ReplicationGroupState | null>;
     registerNodeSession(input: RegisterNodeSessionInput): Promise<CoordinatorNodeSession>;
     releaseLease(leaseId: string): Promise<boolean>;
     removeVoter(input: RemoveVoterInput): Promise<VoterChangeResult>;

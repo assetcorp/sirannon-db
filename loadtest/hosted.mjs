@@ -19,7 +19,9 @@ import {
 } from '../packages/ts/dist/replication/index.mjs'
 import { directoryDestination } from '../packages/ts/src/__tests__/failover/directory-destination.ts'
 
-import { launch, mixed, recovery, seed, serve, verifyTraffic, voters } from './hosted-traffic.mjs'
+import { failover, leases, startVoters, status } from './hosted-failover.mjs'
+import { assertEmptyFolder, folderOption, restoreRun, saveRun, stopVoters } from './hosted-saved.mjs'
+import { drain, launch, mixed, recovery, seed, serve, verifyTraffic, voters } from './hosted-traffic.mjs'
 
 const endpoint = process.env.SIRANNON_ETCD_ENDPOINT
 if (!endpoint || !/^http:\/\/127\.0\.0\.1:\d+$/.test(endpoint))
@@ -35,10 +37,21 @@ const rounds = 2
 const capacity = 2 * 1024 ** 3
 
 async function measure() {
+  const from = folderOption('--from')
+  const save = folderOption('--save')
+  if (from && save) throw new Error('Choose either --from or --save')
+  if (save) await assertEmptyFolder(save)
   const root = await mkdtemp(join(tmpdir(), 'sirannon-hosted-'))
-  const prefix = `hosted-${randomUUID()}`
+  const saved = from
+    ? await restoreRun(from, root, endpoint, { databases, smallPages }).catch(error => {
+        rmSync(root, { recursive: true, force: true })
+        throw error
+      })
+    : undefined
+  const prefix = saved?.prefix ?? `hosted-${randomUUID()}`
   const children = []
-  const master = randomBytes(32).toString('hex')
+  let probes
+  const master = saved?.master ?? randomBytes(32).toString('hex')
   function voterProcess(id) {
     return launch([id, root, prefix, ...process.argv.slice(2)])
   }
@@ -49,7 +62,7 @@ async function measure() {
     console.log(JSON.stringify({ action: 'returned', reading }))
   }
   async function send(action, start, round) {
-    const request = { action, start, round, master: action === 'start' ? master : undefined }
+    const request = { action, start, round, probes: action === 'verify' ? probes : undefined }
     const replies = await Promise.allSettled(children.map(child => child.request(request)))
     return replies.map(reply => {
       if (reply.status === 'rejected') throw reply.reason
@@ -71,16 +84,23 @@ async function measure() {
   }
   try {
     for (const id of voters) {
-      await mkdir(join(root, id))
+      if (!from) await mkdir(join(root, id))
       children.push(voterProcess(id))
     }
-    console.log(JSON.stringify({ action: 'start', readings: await send('start') }))
-    await phase('create')
+    console.log(JSON.stringify({ action: 'start', readings: await startVoters(children, master) }))
+    if (!from) await phase('create')
     if (databases === batch) await send('idle')
+    if (save) {
+      await send('close')
+      await stopVoters(children)
+      await saveRun(save, root, endpoint, { prefix, master, databases, smallPages })
+      children.splice(0, children.length, ...voters.map(id => voterProcess(id)))
+      console.log(JSON.stringify({ action: 'start', readings: await startVoters(children, master) }))
+    }
     for (let i = 1; i <= rounds; i++) {
       await phase('write', i)
       if (databases === batch || (recovery && i === 1)) await send('idle')
-      if (recovery && i === 1) await mixed(children, restart)
+      if (recovery && i === 1) probes = await mixed(children, restart)
     }
     if (databases > batch) await send('idle')
     console.log(JSON.stringify({ action: 'idle', databases }))
@@ -92,19 +112,7 @@ async function measure() {
     console.error(error)
     throw error
   } finally {
-    await Promise.all(
-      children.map(
-        child =>
-          new Promise(resolve => {
-            if (child.exitCode !== null || child.signalCode !== null) {
-              resolve()
-              return
-            }
-            child.once('exit', resolve)
-            child.kill()
-          }),
-      ),
-    )
+    await stopVoters(children)
     rmSync(root, { recursive: true, force: true })
   }
 }
@@ -120,7 +128,7 @@ async function voter() {
   )
   const sqlite = createRequire(new URL('../packages/ts/package.json', import.meta.url))('@delali/sirannon-sqlite')
   const driver = betterSqlite3({ encryption: true, sqliteBindingPath: binding })
-  const registry = new Sirannon({ driver, writerPoolSize: recovery ? 2 : 4 })
+  const registry = new Sirannon({ driver, writerPoolSize: failover ? concurrency : recovery ? 2 : 4 })
   const coordinator = createEtcdCoordinator({ hosts: [endpoint], keyPrefix, allowInsecure: true })
   const clusterId = 'storage'
   const node = new ReplicationNode({
@@ -128,8 +136,8 @@ async function voter() {
     clusterId,
     coordinator,
     transport: { host: '127.0.0.1', insecure: true },
-    maxConcurrentSyncs: recovery ? 8 : concurrency * voters.length,
-    controller: true,
+    maxConcurrentSyncs: recovery && !failover ? 8 : reserve,
+    ...leases,
     maxConcurrentBackups: 8,
     onError,
   })
@@ -145,7 +153,7 @@ async function voter() {
   function onRun() {
     backups++
   }
-  function verify(path, index, id) {
+  function verify(path, index, id, probes) {
     const key = keyFor(id)
     const reader = new sqlite(path, { readonly: true, nativeBinding: binding })
     try {
@@ -155,7 +163,7 @@ async function voter() {
       const rows = reader.prepare('SELECT id, quantity FROM orders').all()
       const keys = [
         ...Array.from({ length: rounds }, (_, round) => String(round + 1)),
-        ...verifyTraffic(reader, index, path),
+        ...verifyTraffic(reader, index, path, probes),
       ]
       const receipts = new Set(reader.prepare('SELECT request_key FROM write_receipts').pluck().all())
       for (const requestId of keys) {
@@ -183,6 +191,7 @@ async function voter() {
       replication: {
         role: isPrimary(id) ? 'primary' : 'replica',
         votingDataBearingNodeIds: voters,
+        ...(failover ? { maxReplicaLagMs: write.writeConcern.timeoutMs } : {}),
         ...(recovery ? {} : { ackTimeoutMs: 1000 }),
       },
       options: {
@@ -265,7 +274,7 @@ async function voter() {
       pause = Math.min(500, pause * 2)
     }
   }
-  async function apply(action, index, round) {
+  async function apply(action, index, round, probes) {
     const id = `orders-${index}`
     const path = join(root, nodeId, `${id}.sqlite`)
     const primary = isPrimary(id)
@@ -279,12 +288,12 @@ async function voter() {
       }
       await yieldToIO()
     } else if (action === 'verify') {
-      verify(path, index, id)
+      verify(path, index, id, probes)
       if (primary) {
         const destination = directoryDestination(join(root, 'backups', id))
         const destPath = `${path}.restored`
         await restoreBackup({ driver, encryption, destination, destPath })
-        verify(destPath, index, id)
+        verify(destPath, index, id, probes)
         await rm(destPath)
       }
     } else if (primary)
@@ -313,7 +322,8 @@ async function voter() {
       })
   }
   process.on('disconnect', () => process.exit(1))
-  process.on('message', async ({ action, start, round, serial, position, master: secret, returning }) => {
+  process.on('message', async message => {
+    const { action, start, round, serial, position, master: secret, returning, unavailable, probes } = message
     try {
       if (action === 'start') {
         master = Buffer.from(secret, 'hex')
@@ -326,9 +336,15 @@ async function voter() {
           maxRecovering: returning ? 24 : 0,
         })
         await pool.start()
+        if (returning && process.argv.includes('--drain')) await node.setDraining(false)
+      } else if (action === 'drain') {
+        await drain(node, pool, nodeId, catalogue)
+      } else if (action === 'status') {
+        process.send({ serial, ...status(node, pool, nodeId, message.starting) })
+        return
       } else if (action === 'request') {
         if (failure) throw failure
-        const reply = await serve(pool, nodeId, position)
+        const reply = await serve(pool, nodeId, position, unavailable)
         process.send({ serial, ...reply })
         return
       } else if (action === 'idle') {
@@ -350,7 +366,7 @@ async function voter() {
           while (next < end) {
             const index = next++
             try {
-              await apply(action, index, round)
+              await apply(action, index, round, probes)
             } catch (error) {
               console.error(JSON.stringify({ action, nodeId, index, error: error.message }))
               throw error

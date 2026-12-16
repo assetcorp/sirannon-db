@@ -110,11 +110,8 @@ func (c *Client) Database(id string) (*RemoteDatabase, error) {
 	} else {
 		transport = newWSTransport(webSocketBase(c.base)+"/db/"+escapePathSegment(id), c.settings, c.lifetime)
 	}
-	capabilities := c.capabilities
 	var database *RemoteDatabase
-	database = newRemoteDatabase(c.lifetime, id, transport, func(context.Context) (*capabilityCache, error) {
-		return capabilities, nil
-	}, func() {
+	database = newRemoteDatabase(c.lifetime, id, transport, c.capabilities, func() {
 		c.mutex.Lock()
 		if c.databases[id] == database {
 			delete(c.databases, id)

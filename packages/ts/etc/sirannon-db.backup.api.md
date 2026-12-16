@@ -44,6 +44,7 @@ export interface BackupChainBase {
     pieceBytes: number;
     pieceCount: number;
     runId: string;
+    term?: number;
 }
 
 // @public
@@ -90,8 +91,6 @@ export class BackupCycle {
     constructor(request: BackupCycleRequest);
     // @internal
     canReleaseWriter(): Promise<boolean>;
-    // @internal
-    captureOnIdle(): Promise<void>;
     chains(): Promise<BackupChain[]>;
     forgetChain(): Promise<void>;
     // @internal
@@ -174,6 +173,7 @@ export interface BackupFileReport {
 export interface BackupGroupMembership {
     nodeIds: string[];
     primaryNodeId: string | null;
+    primaryTerm?: number;
 }
 
 // @public

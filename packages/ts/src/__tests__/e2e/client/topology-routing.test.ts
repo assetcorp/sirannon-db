@@ -1,8 +1,18 @@
+import { join } from 'node:path'
 import { afterEach, describe, expect, it } from 'vitest'
 import { TopologyAwareClient } from '../../../client/topology.js'
 import { operationRef } from '../../../core/operation-registry.js'
 import type { OperationRegistry } from '../../../core/types.js'
-import { DATABASE_ID, droppingListener, INSERT_ORDER, pause, releaseClientServers, storedCustomers } from './harness.js'
+import { scratchDirectory } from '../lib/served-registry.js'
+import {
+  DATABASE_ID,
+  droppingListener,
+  INSERT_ORDER,
+  middlebox,
+  pause,
+  releaseClientServers,
+  storedCustomers,
+} from './harness.js'
 import {
   clusterNode,
   coordinatedNode,
@@ -122,6 +132,47 @@ describe('a topology client routing between nodes it is given', () => {
     expect(silent.attempts).toBe(3)
   }, 20_000)
 
+  it('keeps reading from a replica that unloads another database, and sets it aside once its connection drops', async () => {
+    const primary = await clusterNode('primary-row')
+    const replica = await clusterNode('replica-row')
+    const box = await middlebox(replica.shop.served.port)
+    const ledger = await replica.shop.sirannon.open('ledger', join(scratchDirectory('ledger'), 'ledger.db'))
+    await ledger.execute('CREATE TABLE entries (node TEXT NOT NULL)')
+    await ledger.execute("INSERT INTO entries (node) VALUES ('replica-ledger')")
+    const client = new TopologyAwareClient({ primary: primary.base, replicas: [box.base], readPreference: 'replica' })
+    const readLedger = () => client.database('ledger').query<{ node: string }>('SELECT node FROM entries')
+
+    const ledgerBeforeUnload = await readLedger()
+    const shopBeforeUnload = await answeringNode(client)
+    await replica.shop.sirannon.close('ledger')
+    const ledgerAfterUnload = await codeOf(readLedger())
+    const shopAfterUnload = await answeringNode(client)
+    box.dropConnectionWhenClientSends(message => message.type === 'query')
+    const shopWhenDropped = await answeringNode(client)
+    box.dropConnectionWhenClientSends(null)
+    const upgradesWhenDropped = box.upgrades
+    const shopWhileSetAside = await answeringNode(client)
+    client.close()
+
+    expect({
+      ledgerBeforeUnload,
+      shopBeforeUnload,
+      ledgerAfterUnload,
+      shopAfterUnload,
+      shopWhenDropped,
+      shopWhileSetAside,
+    }).toEqual({
+      ledgerBeforeUnload: [{ node: 'replica-ledger' }],
+      shopBeforeUnload: 'replica-row',
+      ledgerAfterUnload: 'CONNECTION_ERROR',
+      shopAfterUnload: 'replica-row',
+      shopWhenDropped: 'primary-row',
+      shopWhileSetAside: 'primary-row',
+    })
+    expect(box.upgrades).toBe(upgradesWhenDropped)
+    expect(replica.tally.upgrades.filter(ctx => ctx.path === `/db/${DATABASE_ID}`)).toHaveLength(1)
+  })
+
   it('refuses a configured address that is not a plain http or https endpoint before it sends anything', async () => {
     const node = await clusterNode('primary-row')
     const unsafe = [
@@ -155,6 +206,59 @@ describe('a topology client routing between nodes it is given', () => {
 })
 
 describe('a topology client discovering its group from a coordinator', () => {
+  it('finds the new primary when the old one disappears before the first SQL capability check', async () => {
+    const holder = routingHolder()
+    const silent = await droppingListener()
+    const replacement = await coordinatedNode('primary-row', holder)
+    const replica = await coordinatedNode('replica-row', holder, { acceptSql: false })
+    const client = new TopologyAwareClient({
+      endpoints: [replacement.base],
+      discovery: 'coordinator',
+      readPreference: 'replica',
+      transport: 'http',
+    })
+    const db = client.database(DATABASE_ID)
+    try {
+      holder.current = healthyRouting(silent.base, [readable('replica', replacement.base, 'local', 'majority')])
+      expect(await codeOf(db.execute(INSERT_ORDER, ['before', 1]))).toBe('CONNECTION_ERROR')
+      holder.current = healthyRouting(replacement.base, [readable('replica', replica.base, 'local', 'majority')])
+      await db.execute(INSERT_ORDER, ['after', 2])
+      expect(storedCustomers(replacement.shop.path)).toEqual(['primary-row', 'after'])
+      expect(dataRequests(replacement, 'execute')).toBe(1)
+      expect(await codeOf(db.query('SELECT customer FROM orders'))).toBe('SQL_NOT_ACCEPTED')
+      expect(dataRequests(replica, 'query')).toBe(0)
+    } finally {
+      client.close()
+    }
+  })
+
+  it('resumes writes and linearizable reads after an election without replaying a refused write', async () => {
+    const holder = routingHolder()
+    const replica = await coordinatedNode('replica-row', holder)
+    const primary = await coordinatedNode('primary-row', holder)
+    holder.current = healthyRouting(null, [readable('replica', replica.base, 'local', 'majority')])
+    const options = { endpoints: [replica.base], discovery: 'coordinator' as const, transport: 'http' as const }
+    const writer = new TopologyAwareClient(options)
+    const reader = new TopologyAwareClient({ ...options, readConcern: 'linearizable' })
+    const db = writer.database(DATABASE_ID)
+    try {
+      expect(await codeOf(db.execute(INSERT_ORDER, ['refused', 1]))).toBe('NO_SAFE_PRIMARY')
+      expect(await codeOf(answeringNode(reader))).toBe('NO_SAFE_PRIMARY')
+      const discoveries = () => replica.tally.requests.filter(ctx => ctx.path.endsWith('/cluster')).length
+      const beforeElection = discoveries()
+      holder.current = healthyRouting(primary.base, [readable('primary', primary.base, 'local', 'linearizable')])
+      const orders = ['delivery', 'collection']
+      await Promise.all(orders.map(order => db.execute(INSERT_ORDER, [order, 2])))
+      expect(await Promise.all([answeringNode(reader), answeringNode(reader)])).toEqual(['primary-row', 'primary-row'])
+      expect(discoveries() - beforeElection).toBe(2)
+      expect(storedCustomers(primary.shop.path).sort()).toEqual(['collection', 'delivery', 'primary-row'])
+      expect(storedCustomers(replica.shop.path)).toEqual(['replica-row'])
+    } finally {
+      reader.close()
+      writer.close()
+    }
+  })
+
   it('routes writes to the current primary and each read to a node that serves its read concern', async () => {
     const holder = routingHolder()
     const discoveries: string[] = []

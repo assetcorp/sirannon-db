@@ -228,6 +228,12 @@ export class EtcdGroupStore {
           '==',
           0,
         )
+        .and(
+          'clusters/' + encodeURIComponent(input.clusterId) + '/stopping/' + encodeURIComponent(id),
+          'Version',
+          '==',
+          0,
+        )
     }
     const nextRaw = serializeGroupState(
       await proveInSyncMajority(this.namespace, compare, next, current.inSyncMajorityTerm),

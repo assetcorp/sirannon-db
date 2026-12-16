@@ -58,6 +58,7 @@ export class BatchApplier {
   async applyBatch(
     batch: ReplicationBatch,
     resolver: ConflictResolver | ((table: string) => ConflictResolver),
+    recordProgress?: (tx: SQLiteConnection) => Promise<void>,
   ): Promise<ApplyResult> {
     const expectedChecksum = computeChecksum(batch.changes)
     if (batch.checksum !== expectedChecksum) {
@@ -84,6 +85,13 @@ export class BatchApplier {
     }
 
     const plan = await planBatch(this.conn, batch, seqs, lastApplied)
+    if (recordProgress && !plan.skipped && plan.groups.length === 1 && plan.groups[0].kind === 'apply') {
+      const finish = async (tx: SQLiteConnection) => {
+        await this.mergeHlc(batch.hlcRange.max, tx)
+        await recordProgress(tx)
+      }
+      return this.applyGroup(this.groupOptions(batch.sourceNodeId, plan.groups[0], resolver, finish))
+    }
     const total: ApplyResult = { applied: 0, skipped: plan.skipped, conflicts: 0, droppedTables: [] }
     if (
       this.options.groupReplicationWrites &&
@@ -150,18 +158,21 @@ export class BatchApplier {
     sourceNodeId: string,
     group: PlannedGroup,
     resolver: ApplyGroupOptions['resolver'],
+    finish?: ApplyGroupOptions['withinTx'],
   ): ApplyGroupOptions {
     return {
       sourceNodeId,
       txId: group.txId,
       resolver,
       changes: group.entries.map(entry => entry.change),
-      withinTx: tx =>
-        recordAppliedSeqs(
+      withinTx: async tx => {
+        await recordAppliedSeqs(
           tx,
           sourceNodeId,
           group.entries.flatMap(entry => entry.seqs),
-        ),
+        )
+        if (finish) await finish(tx)
+      },
     }
   }
 
@@ -200,9 +211,7 @@ export class BatchApplier {
   private async applyWithin(tx: SQLiteConnection, options: ApplyGroupOptions, effects: SchemaChangeEffects) {
     const { sourceNodeId, txId, changes, resolver, withinTx } = options
     const seqBefore = await this.selectMaxChangeSeq(tx)
-    if (this.options.beforeApply) {
-      await this.options.beforeApply(tx)
-    }
+    if (this.options.beforeApply) await this.options.beforeApply(tx)
     const tally: ApplyTally = { applied: 0, skipped: 0, conflicts: 0, writtenRows: new Set() }
     for (const change of changes) {
       await this.applyChange(tx, sourceNodeId, change, effects, tally, resolver)
@@ -210,9 +219,7 @@ export class BatchApplier {
 
     await this.stampAppliedEcho(tx, seqBefore, sourceNodeId, txId, changes)
 
-    if (withinTx) {
-      await withinTx(tx)
-    }
+    if (withinTx) await withinTx(tx)
 
     return { applied: tally.applied, skipped: tally.skipped, conflicts: tally.conflicts }
   }
@@ -349,10 +356,10 @@ export class BatchApplier {
     }
   }
 
-  async mergeHlc(remoteHlc: string): Promise<void> {
+  async mergeHlc(remoteHlc: string, conn: SQLiteConnection = this.conn): Promise<void> {
     try {
       const merged = this.hlc.receive(remoteHlc)
-      await persistHlcClock(this.conn, merged)
+      await persistHlcClock(conn, merged)
     } catch {
       return
     }

@@ -7,10 +7,11 @@ from pathlib import Path
 
 import pytest
 
-from sirannon_client import AsyncTopologyAwareClient, SirannonError
-from tests.servers import SirannonNode, read_rows
+from sirannon_client import AsyncSirannonClient, AsyncTopologyAwareClient, ErrorCodes, SirannonError
+from tests.servers import SirannonNode, TcpRelay, read_rows
 
 DATABASE_ID = "items"
+UNSERVED_DATABASE_ID = "Unserved-Ledger"
 WRITERS = 4
 READERS = 4
 WRITES_PER_WRITER = 60
@@ -106,3 +107,44 @@ async def test_reads_reach_the_primary_once_the_replica_stops_and_each_acknowled
     assert sorted(stored) == sorted(acknowledged)
     assert all(count == 1 for count in stored.values())
     assert [row["label"] for row in final] == sorted(acknowledged)
+
+
+@pytest.mark.anyio
+async def test_a_replica_that_closes_another_database_keeps_serving_reads_until_its_connection_drops(
+    node: SirannonNode, relay: TcpRelay, database_id: str, tmp_path: Path
+) -> None:
+    primary = SirannonNode({"directory": str(tmp_path)}).start()
+    try:
+        for url, label in ((primary.url, "primary-row"), (node.url, "replica-row")):
+            async with AsyncSirannonClient(url) as direct:
+                await direct.database(database_id).execute(INSERT, [label, 1, label.encode()])
+
+        async with AsyncTopologyAwareClient(
+            primary=primary.url, replicas=[relay.url], read_preference="replica"
+        ) as client:
+            database = client.database(database_id)
+
+            async def answering_node() -> str:
+                rows = await database.query("SELECT label FROM items LIMIT 1")
+                return str(rows[0]["label"])
+
+            before_close = await answering_node()
+            with pytest.raises(SirannonError) as closed:
+                await client.database(UNSERVED_DATABASE_ID).query("SELECT 1")
+            after_close = await answering_node()
+            relay.refusing = True
+            relay.cut()
+            when_dropped = await answering_node()
+            accepted_when_dropped = relay.accepted
+            while_set_aside = await answering_node()
+    finally:
+        primary.stop()
+
+    assert closed.value.code == ErrorCodes.CONNECTION_ERROR
+    assert [before_close, after_close, when_dropped, while_set_aside] == [
+        "replica-row",
+        "replica-row",
+        "primary-row",
+        "primary-row",
+    ]
+    assert relay.accepted == accepted_when_dropped

@@ -355,6 +355,9 @@ export function cloneReplicationGroupState(state: ReplicationGroupState): Replic
   return {
     ...state,
     ...(state.inSyncSessionLeases ? { inSyncSessionLeases: { ...state.inSyncSessionLeases } } : {}),
+    ...(state.historyTails
+      ? { historyTails: Object.fromEntries(Object.entries(state.historyTails).map(([id, tail]) => [id, { ...tail }])) }
+      : {}),
     currentPrimary: state.currentPrimary ? { ...state.currentPrimary } : null,
     votingDataBearingNodeIds: [...state.votingDataBearingNodeIds],
     durabilityPointSeq: state.durabilityPointSeq,

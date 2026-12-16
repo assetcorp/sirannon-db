@@ -79,7 +79,9 @@ export class GroupTransport extends GrpcReplicationTransport {
         },
       })
       .catch(() => {
-        if (this.offers.get(peer) === openId) this.offers.delete(peer)
+        if (this.offers.get(peer) !== openId) return
+        this.offers.delete(peer)
+        this.host.groupChanged?.(this.group)
       })
   }
   opened(peer: string, frame: GroupOpen, offer = true): void {
@@ -137,6 +139,7 @@ export class GroupTransport extends GrpcReplicationTransport {
     if (pending) pending.draining = false
     this.host.copies?.closeGroup(this.group, peer)
     if (this.connectedPeers.delete(peer)) this.peerDisconnectedHandler?.(peer)
+    if (clearOffer && this.connected) this.host.groupChanged?.(this.group)
   }
   admitted(peer: string): boolean {
     const info = this.connectedPeers.get(peer)

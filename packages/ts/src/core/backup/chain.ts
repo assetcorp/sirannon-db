@@ -50,6 +50,8 @@ export interface BackupChainBase {
   fingerprint?: string
   /** The identifier that came with the key that this copy holds ciphertext under, where the key came with one. */
   keyId?: string
+  /** The term of the primary when the copy started, where the replication group reports one. Sirannon restores from the chain of the highest term. */
+  term?: number
 }
 
 /**
@@ -123,6 +125,7 @@ export interface BackupChainHead {
 }
 
 const HEAD_APPEND_ATTEMPTS = 8
+const CONCURRENT_RECORD_READS = 8
 
 const encoder = new TextEncoder()
 const decoder = new TextDecoder()
@@ -212,12 +215,38 @@ async function readRecord(destination: BackupDestination, name: string, index: n
   }
 }
 
-async function readRecords(destination: BackupDestination, name: string): Promise<unknown[]> {
-  const ordered = (await listRecordIndices(destination, name)).sort((left, right) => left - right)
-  const records: unknown[] = []
-  for (const index of ordered) {
-    records.push(await readRecord(destination, name, index))
+async function readConcurrently<T>(items: Iterable<T>, read: (item: T) => Promise<void>): Promise<void> {
+  const queue = items[Symbol.iterator]()
+  let failed = false
+  async function consume() {
+    try {
+      while (!failed) {
+        const next = queue.next()
+        if (next.done) return
+        await read(next.value)
+      }
+    } catch (error) {
+      failed = true
+      throw error
+    }
   }
+  await Promise.all(Array.from({ length: CONCURRENT_RECORD_READS }, consume))
+}
+
+async function readLogs(destination: BackupDestination, logs: string[]): Promise<unknown[][]> {
+  const indices: number[][] = []
+  await readConcurrently(logs.entries(), async ([position, name]) => {
+    indices[position] = (await listRecordIndices(destination, name)).sort((a, b) => a - b)
+  })
+  const records = logs.map((): unknown[] => [])
+  function* positions() {
+    for (const [log, ordered] of indices.entries()) {
+      for (const [offset, index] of ordered.entries()) yield { log, offset, index }
+    }
+  }
+  await readConcurrently(positions(), async ({ log, offset, index }) => {
+    records[log][offset] = await readRecord(destination, logs[log], index)
+  })
   return records
 }
 
@@ -327,7 +356,7 @@ export async function readChainHeadAt(
  * @returns One entry per chain, newest first.
  */
 export async function readChainHeads(destination: BackupDestination, chainName: string): Promise<BackupChainHead[]> {
-  const records = await readRecords(destination, chainName)
+  const [records] = await readLogs(destination, [chainName])
   return records.filter(isBackupChainHead).reverse()
 }
 
@@ -347,21 +376,20 @@ export async function readBackupChains(
   chainName: string = DEFAULT_CHAIN_NAME,
 ): Promise<BackupChain[]> {
   const heads = await readChainHeads(destination, chainName)
-  const chains: BackupChain[] = []
-  for (const head of heads) {
-    const logName = chainLogName(chainName, head.chainId)
-    const records = chainRecords(await readRecords(destination, logName), logName)
+  const logs = heads.map(head => chainLogName(chainName, head.chainId))
+  const history = await readLogs(destination, logs)
+  return heads.map((head, index) => {
+    const records = chainRecords(history[index], logs[index])
     const changes = records
       .filter((record): record is BackupChainChange => record.kind === 'change')
       .sort((left, right) => left.sequence - right.sequence)
     const base = records.find((record): record is BackupChainBase => record.kind === 'full')
-    chains.push({
+    return {
       chainId: head.chainId,
       startedAt: head.startedAt,
       ...(head.previousChainId ? { previousChainId: head.previousChainId } : {}),
       ...(base ? { base } : {}),
       changes,
-    })
-  }
-  return chains
+    }
+  })
 }

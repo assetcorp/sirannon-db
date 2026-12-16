@@ -1,3 +1,4 @@
+import { setTimeout as delay } from 'node:timers/promises'
 import type { WriteGate } from '../../core/worker/gate.js'
 import type { ClusterRecords } from '../coordinator/cluster-records.js'
 import type { EtcdClusterCoordinator } from '../coordinator/etcd.js'
@@ -9,8 +10,11 @@ import { applyCoordinatorRestartRules } from '../engine/local-membership.js'
 import { beginRestartProof } from '../engine/restart-proof.js'
 import type { CoordinatorControllerConfig } from '../types.js'
 import { AuthorityReads } from './authority-reads.js'
+import type { BackupLimit } from './backup-limit.js'
 import { ClusterController } from './cluster-controller.js'
 import { GroupSchedule } from './group-schedule.js'
+
+const STOPPING_VIEW_POLL_MS = 10
 
 interface AttachedGroup {
   engine: ReplicationEngine
@@ -21,6 +25,9 @@ export class NodeSession {
   readonly schedule = new GroupSchedule(1000, 20)
   readonly authority: AuthorityReads
   readonly controller: ClusterController
+  peerLost?: (groupId: string, peer: string) => void
+  poolChanged?: (groupId?: string) => void
+  idleChanged?: (groupId?: string) => void
   records: ClusterRecords | null = null
   lease: string | null = null
   private readonly groups = new Map<string, AttachedGroup>()
@@ -33,6 +40,8 @@ export class NodeSession {
   private needsMembershipRead = false
   private stopped = false
   private checkingSession = false
+  private stoppingMarked = false
+  private stoppingWrite: Promise<unknown> = Promise.resolve()
   private readonly pendingProofs = new Set<string>()
   private readonly retryProofs = new Set<string>()
   private readonly proving = new Map<string, Promise<void>>()
@@ -45,6 +54,7 @@ export class NodeSession {
     private readonly report: (error: unknown) => void,
     private readonly updatePeers: (sessions: ClusterRecords) => void,
     readonly writes: WriteGate,
+    readonly backups: BackupLimit,
   ) {
     this.authority = new AuthorityReads(store, registration.nodeId, () => this.lease)
     this.controller = new ClusterController(
@@ -89,6 +99,7 @@ export class NodeSession {
 
   private changed(view: ClusterRecords, id?: string): void {
     if (this.stopped) return
+    const replaced = this.records !== view
     this.records = view
     this.controller.changed(view, id)
     if (id === undefined) {
@@ -96,9 +107,12 @@ export class NodeSession {
       this.resumeProofs()
       this.updatePeers(view)
       for (const [group, attached] of this.groups) this.refresh(group, attached, true)
+      if (replaced) this.idleChanged?.()
+      this.poolChanged?.()
     } else {
       const attached = this.groups.get(id)
       if (attached) this.refresh(id, attached, false)
+      else this.idleChanged?.(id)
     }
     this.controller.tick()
   }
@@ -124,7 +138,6 @@ export class NodeSession {
       return
     }
     const id = session.lease.id
-    this.lease = id
     this.disposeContact = this.coordinator.observeLease(
       id,
       () => {
@@ -135,6 +148,7 @@ export class NodeSession {
         this.lose(id)
       },
     )
+    this.lease = id
     for (const [group, { engine }] of this.groups) {
       engine.nodeSessionLeaseId = id
       this.pendingProofs.add(group)
@@ -233,6 +247,7 @@ export class NodeSession {
     const attached = { engine, changed }
     this.groups.set(id, attached)
     this.recent.delete(id)
+    this.clearStopping().catch(this.report)
     this.peakAttached = Math.max(this.peakAttached, this.groups.size)
     this.refresh(id, attached, true)
     return () => {
@@ -264,6 +279,31 @@ export class NodeSession {
     else if (engine.coordinatorState && view.revision >= engine.coordinatorState.version)
       applyCoordinatorState(engine, null)
     if (!this.liveLease) engine.coordinatorAuthority = false
+    this.poolChanged?.(id)
+  }
+
+  async markStopping(unlessServing = false): Promise<void> {
+    const lease = this.liveLease
+    if (!lease || this.stopped || this.stoppingMarked || (unlessServing && this.groups.size)) return
+    this.stoppingMarked = true
+    const revision = await this.writeStopping(lease)
+    const deadline = performance.now() + this.registration.ttlMs
+    while (!this.stopped && (this.records?.revision ?? 0n) < revision && performance.now() < deadline)
+      await delay(STOPPING_VIEW_POLL_MS)
+  }
+
+  async clearStopping(): Promise<void> {
+    if (!this.stoppingMarked || this.stopped) return
+    this.stoppingMarked = false
+    await this.writeStopping(null)
+  }
+
+  private writeStopping(lease: string | null): Promise<bigint> {
+    const write = this.stoppingWrite
+      .catch(() => undefined)
+      .then(() => this.store.setStopping(this.registration.nodeId, lease))
+    this.stoppingWrite = write
+    return write
   }
 
   async stop(): Promise<void> {

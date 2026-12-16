@@ -4,6 +4,10 @@ import type { CapabilityReport } from './sync-capabilities.js'
 import { fetchCapabilityReport } from './sync-capabilities.js'
 import { RemoteError } from './types.js'
 
+export abstract class RoutedTransport {
+  abstract checkLoadEndpoint(): Promise<void>
+}
+
 /**
  * The message that the client throws when the server accepts no SQL over the network.
  *
@@ -125,4 +129,68 @@ export class ServerCapabilities implements ServerCapabilityCheck {
 
 function isMissingEndpoint(err: unknown): boolean {
   return err instanceof RemoteError && err.code === 'NOT_FOUND'
+}
+
+export class TransportLifetime {
+  private readonly controller = new AbortController()
+
+  get closed(): boolean {
+    return this.controller.signal.aborted
+  }
+
+  close(): void {
+    this.controller.abort()
+  }
+
+  assertOpen(): void {
+    if (this.closed) throw new RemoteError('TRANSPORT_ERROR', 'Transport is closed')
+  }
+
+  async wait<T>(work: () => Promise<T>): Promise<T> {
+    this.assertOpen()
+    const signal = this.controller.signal
+    let cancel = () => {}
+    try {
+      return await new Promise<T>((resolve, reject) => {
+        cancel = () => reject(new RemoteError('TRANSPORT_ERROR', 'Transport is closed'))
+        signal.addEventListener('abort', cancel, { once: true })
+        work().then(resolve, reject)
+      })
+    } finally {
+      signal.removeEventListener('abort', cancel)
+    }
+  }
+}
+
+export class EndpointCapabilities {
+  private readonly servers = new Map<string, { server: ServerCapabilities; readers: number }>()
+
+  constructor(private readonly create: (url: string) => ServerCapabilities) {}
+
+  async read<T>(
+    url: string,
+    lifetime: TransportLifetime,
+    read: (server: ServerCapabilities) => Promise<T>,
+  ): Promise<T> {
+    lifetime.assertOpen()
+    let entry = this.servers.get(url)
+    if (!entry) {
+      entry = { server: this.create(url), readers: 0 }
+      this.servers.set(url, entry)
+    }
+    entry.readers++
+    try {
+      return await lifetime.wait(() => read(entry.server))
+    } finally {
+      entry.readers--
+      if (lifetime.closed && entry.readers === 0) {
+        this.servers.delete(url)
+        entry.server.close()
+      }
+    }
+  }
+
+  acceptsSql(url: string): boolean {
+    return this.servers.get(url)?.server.knownToAcceptSql() === true
+  }
 }

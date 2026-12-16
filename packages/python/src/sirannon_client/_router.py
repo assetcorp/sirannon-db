@@ -12,7 +12,7 @@ import httpx
 
 from sirannon_client._errors import ErrorCodes, SirannonError
 from sirannon_client._exchange import Exchange, path_segment
-from sirannon_client._http import AsyncHttp, CapabilityReport
+from sirannon_client._http import AsyncHttp, CapabilityReport, refuse_sql
 from sirannon_client._options import ClientSettings
 from sirannon_client._routing import (
     ClusterRouting,
@@ -20,6 +20,7 @@ from sirannon_client._routing import (
     ReadConcernLevel,
     ReadPreference,
     parse_cluster_routing,
+    refreshes_routing,
 )
 from sirannon_client._tasks import shared_task
 
@@ -59,6 +60,7 @@ class TopologyRouter:
         self._latency_measured_at = 0.0
         self._measuring: asyncio.Task[None] | None = None
         self._routing: dict[str, ClusterRouting] = {}
+        self._stale: set[str] = set()
         self._refreshing: dict[str, asyncio.Task[None]] = {}
         self._listeners: dict[str, RoutingListener] = {}
 
@@ -98,24 +100,43 @@ class TopologyRouter:
         return True
 
     async def capabilities(self, database_id: str, refresh: bool) -> CapabilityReport:
-        if self.coordinator:
-            routing = await self.routing(database_id)
-            url = routing.current_primary or await self.read_endpoint(database_id, None)
-        else:
+        if not self.coordinator:
             url = await self.write_endpoint(database_id)
-        return await self.server(url).capabilities(refresh)
+            return await self.server(url).capabilities(refresh)
+        wanted = self.read_concern or "majority"
+        routing = await self.routing(database_id, needs_primary=wanted == "linearizable")
+        url = routing.current_primary or self._routed_read(routing, wanted)
+        return await self.endpoint_capabilities(database_id, url, refresh)
+
+    async def require_sql(self, database_id: str, url: str) -> None:
+        refuse_sql(await self.endpoint_capabilities(database_id, url, False))
+
+    async def endpoint_capabilities(self, database_id: str, url: str, refresh: bool) -> CapabilityReport:
+        routing = self._routing.get(database_id)
+        try:
+            return await self.server(url).capabilities(refresh)
+        except SirannonError as error:
+            retryable = refreshes_routing(error) or error.code == ErrorCodes.TIMEOUT
+            if retryable and routing is not None and self._routing.get(database_id) is routing:
+                if error.code in (ErrorCodes.CONNECTION_ERROR, ErrorCodes.TIMEOUT):
+                    self.set_aside(url)
+                if routing.current_primary in (None, url):
+                    self._stale.add(database_id)
+            raise
 
     async def write_endpoint(self, database_id: str) -> str:
         if not self.coordinator:
             return self._primary or self._base
-        routing = await self.routing(database_id)
+        routing = await self.routing(database_id, needs_primary=True)
         if routing.current_primary is None:
             raise SirannonError(ErrorCodes.NO_SAFE_PRIMARY, "No current primary is available")
         return routing.current_primary
 
     async def read_endpoint(self, database_id: str, level: str | None) -> str:
         if self.coordinator:
-            return await self._routed_read(database_id, level)
+            wanted = level or self.read_concern or "majority"
+            routing = await self.routing(database_id, needs_primary=wanted == "linearizable")
+            return self._routed_read(routing, wanted)
         fallback = self._primary or self._base
         if self.read_preference == "primary":
             return fallback
@@ -126,9 +147,7 @@ class TopologyRouter:
         reachable = [entry for entry in self._latencies if self.usable(entry[0])]
         return min(reachable, key=lambda entry: entry[1])[0] if reachable else fallback
 
-    async def _routed_read(self, database_id: str, level: str | None) -> str:
-        routing = await self.routing(database_id)
-        wanted = level or self.read_concern or "majority"
+    def _routed_read(self, routing: ClusterRouting, wanted: str) -> str:
         if wanted == "linearizable":
             if routing.current_primary is not None:
                 return routing.current_primary
@@ -149,10 +168,14 @@ class TopologyRouter:
                 return endpoint.url
         raise SirannonError(ErrorCodes.ROUTING_ERROR, "No usable read endpoint is available")
 
-    async def routing(self, database_id: str) -> ClusterRouting:
+    async def routing(self, database_id: str, *, needs_primary: bool = False) -> ClusterRouting:
         existing = self._routing.get(database_id)
         if existing is not None:
-            return existing
+            usable = existing.current_primary is not None or (not needs_primary and existing.read_endpoints)
+            if usable and database_id not in self._stale:
+                return existing
+            if self._refreshing.get(database_id) is asyncio.current_task():
+                return existing
         await self.refresh(database_id)
         refreshed = self._routing.get(database_id)
         if refreshed is None:
@@ -174,6 +197,7 @@ class TopologyRouter:
                 continue
             previous = self._routing.get(database_id)
             self._routing[database_id] = found
+            self._stale.discard(database_id)
             if previous is not None and previous.fingerprint() == found.fingerprint():
                 return
             listener = self._listeners.get(database_id)
@@ -186,6 +210,7 @@ class TopologyRouter:
                     self._routing.pop(database_id, None)
                 else:
                     self._routing[database_id] = previous
+                    self._stale.add(database_id)
                 raise
             return
         raise _undiscovered(database_id)
@@ -216,7 +241,7 @@ class TopologyRouter:
             listed.update(dict.fromkeys(sorted(existing.urls())))
         if self._base:
             listed[self._base] = None
-        return list(listed)
+        return sorted(listed, key=lambda url: not self.usable(url))
 
     async def _measure_latency(self) -> None:
         if self._latencies and time.monotonic() - self._latency_measured_at < LATENCY_TTL_SECONDS:

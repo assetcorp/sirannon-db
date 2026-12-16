@@ -3,7 +3,7 @@ import type { SQLiteConnection } from '../driver/types.js'
 import { selectChangePageSql } from '../system-catalog/changes-table.js'
 import {
   prepareDeleteRowColumnVersions,
-  prepareUpsertNewerColumnVersion,
+  prepareUpsertColumnVersions,
   selectNodeChangesAfterSeqSql,
   updateChangeStampsAfterSeqSql,
   upsertMetaValue,
@@ -27,7 +27,7 @@ export async function recordLocalColumnVersions(
   const bounded = !!check && (through === undefined || through - afterSeq > 1n)
   const chunkSize = 256
   const stmt = await tx.prepare(bounded ? selectChangePageSql(changesTable, select + ' LIMIT ?') : select)
-  const upsertStmt = await prepareUpsertNewerColumnVersion(tx)
+  const upsert = prepareUpsertColumnVersions(tx, 'newer')
   const keys = new Map<string, RowKey>()
   let cursor = afterSeq
   for (;;) {
@@ -43,7 +43,7 @@ export async function recordLocalColumnVersions(
       if (checked) await checked
       if (row.operation === 'DDL' || row.operation === 'MIGRATION' || row.operation === 'EXPIRY') continue
       if (row.operation === 'DELETE') {
-        await upsertStmt.run(row.table_name, String(row.row_id), ROW_TOMBSTONE_COLUMN, row.hlc, row.node_id)
+        await upsert(row.table_name, String(row.row_id), [ROW_TOMBSTONE_COLUMN], row.hlc, row.node_id)
         continue
       }
 
@@ -60,7 +60,7 @@ export async function recordLocalColumnVersions(
         const oldId = await previousRowId(tx, key, row.table_name, oldData, newData, String(row.row_id), row.old_data)
         if (oldId !== String(row.row_id)) {
           await (await prepareDeleteRowColumnVersions(tx)).run(row.table_name, oldId)
-          await upsertStmt.run(row.table_name, oldId, ROW_TOMBSTONE_COLUMN, row.hlc, row.node_id)
+          await upsert(row.table_name, oldId, [ROW_TOMBSTONE_COLUMN], row.hlc, row.node_id)
         }
         for (const key of Object.keys(newData)) {
           if (
@@ -72,9 +72,7 @@ export async function recordLocalColumnVersions(
         }
       }
 
-      for (const col of changedCols) {
-        await upsertStmt.run(row.table_name, String(row.row_id), col, row.hlc, row.node_id)
-      }
+      await upsert(row.table_name, String(row.row_id), changedCols, row.hlc, row.node_id)
     }
     if (
       !bounded ||

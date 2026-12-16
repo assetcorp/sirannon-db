@@ -306,9 +306,9 @@ export class WebSocketTransport implements Transport {
         onRefused: error => {
           this.refusal = error
         },
-        onDisconnected: () => {
+        onDisconnected: error => {
           this.ws = null
-          this.handleDisconnect()
+          this.handleDisconnect(error)
         },
         onMessage: raw =>
           routeServerMessage(raw, {
@@ -320,8 +320,8 @@ export class WebSocketTransport implements Transport {
     )
   }
 
-  private handleDisconnect(): void {
-    this.pending.rejectAll(this.refusal ?? new RemoteError('CONNECTION_ERROR', 'WebSocket disconnected'))
+  private handleDisconnect(error: RemoteError): void {
+    this.pending.rejectAll(this.refusal ?? error)
 
     this.liveQueries.markDisconnected()
     markSubscriptionsDisconnected(this.activeSubscriptions)

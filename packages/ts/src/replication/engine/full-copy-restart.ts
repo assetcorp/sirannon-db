@@ -51,7 +51,16 @@ export async function rebuildStillRequested(engine: ReplicationEngine): Promise<
   return false
 }
 
-async function selectHistoryTail(engine: ReplicationEngine): Promise<SyncHistoryPoint | null> {
+/**
+ * Returns the history transaction that this node names as its `historyTail`: the newest history transaction in its
+ * change log, or the transaction that its last full copy ended with when that one is newer.
+ *
+ * @param engine - The node's engine.
+ * @returns That transaction, or null when the change log holds no history transaction and no copy recorded one.
+ *
+ * @internal
+ */
+export async function selectHistoryTail(engine: ReplicationEngine): Promise<SyncHistoryPoint | null> {
   const conn = engine.writerConn
   const newest = await selectNewestHistoryChange(conn, CHANGES_TABLE, historyOrigins(engine))
   const base = await selectHistoryBase(conn)

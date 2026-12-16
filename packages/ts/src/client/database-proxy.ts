@@ -16,7 +16,7 @@ import { checkpointResponseFrom } from './checkpoint-answer.js'
 import { COLUMN_READS_UNSUPPORTED_MESSAGE, columnQueryRequest } from './column-answers.js'
 import type { LoadAllOptions } from './load-all-options.js'
 import { RemoteLiveQuery } from './remote-live-query.js'
-import type { ServerCapabilityCheck } from './server-capabilities.js'
+import { RoutedTransport, type ServerCapabilityCheck } from './server-capabilities.js'
 import { RemoteSubscriptionBuilderImpl } from './subscription.js'
 import type { RemoteSubscriptionBuilder, Transport } from './types.js'
 import { RemoteError } from './types.js'
@@ -126,6 +126,7 @@ export class RemoteDatabase {
   private assertSqlAccepted(): Promise<void> {
     const closed = this.lifetime.signal
     if (closed.aborted) return Promise.reject(closedDatabaseError())
+    if (this.transport instanceof RoutedTransport) return SQL_ACCEPTED
     if (this.capabilities.knownToAcceptSql?.() === true) return SQL_ACCEPTED
     return new Promise((resolve, reject) => {
       const refuse = (): void => reject(closedDatabaseError())
@@ -279,7 +280,8 @@ export class RemoteDatabase {
     if (!Number.isInteger(batchSize) || batchSize <= 0) {
       throw new RemoteError('INVALID_ARGUMENT', 'loadAll batchSize must be a positive integer')
     }
-    await this.assertSqlAccepted()
+    if (this.transport instanceof RoutedTransport) await this.transport.checkLoadEndpoint()
+    else await this.assertSqlAccepted()
     const durability = options?.durability
     const total: BulkLoadResult = { rowsLoaded: 0, changes: 0 }
 

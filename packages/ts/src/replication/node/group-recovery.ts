@@ -10,6 +10,7 @@ export class GroupRecovery {
   private lease?: string
   private pending?: IterableIterator<string>
   private retryAt = 0
+  private timer?: ReturnType<typeof setTimeout>
 
   fill(
     session: NodeSession | undefined,
@@ -20,6 +21,8 @@ export class GroupRecovery {
     const limit = options.maxRecovering
     const lease = session?.liveLease
     if (!limit || !lease || !session?.records) return
+    clearTimeout(this.timer)
+    if (this.active.size >= limit || size() >= options.maxOpen) return
     const { groups } = session.records
     if (lease !== this.lease || (!this.pending && performance.now() >= this.retryAt)) {
       this.lease = lease
@@ -35,7 +38,7 @@ export class GroupRecovery {
       if (next.done) {
         this.pending = undefined
         this.retryAt = performance.now() + RETRY_INTERVAL_MS
-        return
+        break
       }
       const group = groups.get(next.value)
       if (
@@ -49,9 +52,14 @@ export class GroupRecovery {
         continue
       open(next.value)
     }
+    if (this.active.size >= limit || size() >= options.maxOpen) return
+    const delay = this.pending ? 0 : Math.ceil(this.retryAt - performance.now())
+    this.timer = setTimeout(() => this.fill(session, options, size, open), delay)
+    this.timer.unref()
   }
 
   clear(): void {
+    clearTimeout(this.timer)
     this.pending = undefined
     this.active.clear()
   }

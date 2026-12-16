@@ -1,7 +1,9 @@
 import { existsSync } from 'node:fs'
 import { join } from 'node:path'
 import { afterEach, beforeEach, describe, expect, it } from 'vitest'
+import { restoreBackup } from '../../../backup/index.js'
 import type { BackupNodePreference } from '../../../core/backup/preferred-node.js'
+import { betterSqlite3 } from '../../../drivers/better-sqlite3/index.js'
 import {
   addOrders,
   type CycleNode,
@@ -212,6 +214,51 @@ describe('backups across the nodes of one replication group', () => {
     await addOrders(returning.db, ['packed', 'sent'])
     await returning.db.close()
     await expectRestoresTo(workspace, destination, ['paid', 'packed', 'sent'], 'returned')
+  })
+
+  it('restores the writes of a primary that returns while the node it replaced is still finishing a full copy', async () => {
+    const bucket = workspace.path('orders')
+    const groups = ['node-a', 'node-b'].map(nodeId =>
+      controlledGroup(nodeId, { primaryNodeId: 'node-a', nodeIds: ['node-a', 'node-b'], primaryTerm: 1 }),
+    )
+    const promote = (primaryNodeId: string, primaryTerm: number) => {
+      for (const group of groups) group.membership = { primaryNodeId, nodeIds: ['node-a', 'node-b'], primaryTerm }
+    }
+    const nodes: CycleNode[] = []
+    for (const group of groups) {
+      const node = await openCycleNode(workspace, group.nodeId, {
+        destination: directoryDestination(bucket),
+        backups: { preferredNode: 'primary', replicationGroup: group },
+      })
+      await createOrders(node.db)
+      await addOrders(node.db, ['paid'])
+      nodes.push(node)
+    }
+    const [returning, replacement] = nodes
+    if (!returning || !replacement) throw new Error('Both nodes must open')
+    await returning.db.captureBackupChanges()
+
+    const lateCopy = gate()
+    let copyHeld = false
+    replacement.destination.faults.holdWrite = name => {
+      if (!name.endsWith('-full.db')) return undefined
+      copyHeld = true
+      return lateCopy.promise
+    }
+    promote('node-b', 2)
+    const replacementCopy = replacement.db.captureBackupChanges()
+    await waitFor(() => copyHeld, 'the replacement node to start its full copy')
+
+    promote('node-a', 3)
+    await addOrders(returning.db, ['packed'])
+    await returning.db.captureBackupChanges()
+    lateCopy.open()
+    await replacementCopy
+
+    const restored = workspace.path('returned-restored.db')
+    await restoreBackup({ destination: directoryDestination(bucket), driver: betterSqlite3(), destPath: restored })
+    expect(orderLabels(restored)).toEqual(['paid', 'packed'])
+    expect(storedHeads(directoryDestination(bucket))).toHaveLength(3)
   })
 
   it('sends its staged capture before it stands down, keeps it while the destination refuses, and offers it once a turn', async () => {

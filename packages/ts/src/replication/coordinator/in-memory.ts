@@ -29,6 +29,7 @@ import {
   findLeaseIn,
   findPromotablePrimary,
   isLeaseLiveAt,
+  liveLeaseAt,
   liveNodeIdsIn,
   movePrimary,
   NodeSessionWatchers,
@@ -36,11 +37,13 @@ import {
   ReplicationGroupWatchers,
   replicationGroupKey,
 } from './in-memory-helpers.js'
+import { nextHistoryTailState, nextTakeoverAdmissionState } from './takeover-rules.js'
 import type {
   AcquireControllerLeaseInput,
   AcquireControllerLeaseResult,
   AddVoterInput,
   AdmitNodeToInSyncSetInput,
+  AdmitTakeoverCandidateInput,
   ClusterCoordinator,
   CompareAndAdvancePrimaryTermInput,
   CompareAndAdvancePrimaryTermResult,
@@ -51,6 +54,7 @@ import type {
   NodeSessionWatcher,
   PromoteEligibleReplicaInput,
   RaiseFeatureLevelInput,
+  RecordHistoryTailInput,
   RegisterNodeSessionInput,
   RemoveVoterInput,
   ReplicationGroupState,
@@ -331,6 +335,19 @@ export class InMemoryClusterCoordinator implements ClusterCoordinator {
     return this.storeGroup(recordInSyncMajority(state))
   }
 
+  async recordHistoryTail(input: RecordHistoryTailInput): Promise<ReplicationGroupState | null> {
+    const lease = (id: string) => this.liveNodeSession(input.clusterId, id)?.lease.id
+    return this.transitionGroup(input.clusterId, input.groupId, s => nextHistoryTailState(s, input, lease, this.now()))
+      .state
+  }
+
+  async admitTakeoverCandidate(input: AdmitTakeoverCandidateInput): Promise<ReplicationGroupState | null> {
+    const lease = (id: string) => this.liveNodeSession(input.clusterId, id)?.lease.id
+    return this.transitionGroup(input.clusterId, input.groupId, s =>
+      nextTakeoverAdmissionState(s, input, lease, this.now()),
+    ).state
+  }
+
   private transitionGroup(
     clusterId: string,
     groupId: string,
@@ -362,8 +379,7 @@ export class InMemoryClusterCoordinator implements ClusterCoordinator {
   }
 
   private liveControllerLease(clusterId: string): CoordinatorLease | null {
-    const lease = this.controllerLeases.get(clusterId)
-    return lease && this.isLeaseLive(lease) ? lease : null
+    return liveLeaseAt(this.controllerLeases.get(clusterId), this.now())
   }
 
   private notifyNodeSessionWatchers(clusterId: string): void {
@@ -375,10 +391,7 @@ export class InMemoryClusterCoordinator implements ClusterCoordinator {
   }
 
   private notifyReplicationGroupWatchers(state: ReplicationGroupState): void {
-    this.replicationGroupWatchers.notify(
-      replicationGroupKey(state.clusterId, state.groupId),
-      state,
-      this.onWatcherError,
-    )
+    const key = replicationGroupKey(state.clusterId, state.groupId)
+    this.replicationGroupWatchers.notify(key, state, this.onWatcherError)
   }
 }

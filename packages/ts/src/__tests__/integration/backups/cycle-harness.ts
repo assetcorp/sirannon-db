@@ -158,7 +158,7 @@ export function controlledGroup(nodeId: string, membership: BackupGroupMembershi
     async readMembership() {
       group.reads++
       if (group.failure) throw group.failure
-      return { primaryNodeId: group.membership.primaryNodeId, nodeIds: [...group.membership.nodeIds] }
+      return { ...group.membership, nodeIds: [...group.membership.nodeIds] }
     },
   }
   return group

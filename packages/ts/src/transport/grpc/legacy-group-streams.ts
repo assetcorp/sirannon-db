@@ -98,7 +98,8 @@ export class LegacyGroupStreams {
     this.links.delete(key)
     link.scheduler.close()
     link.stream.end()
-    group.forget(peer)
+    if (reconnect && link.connected) this.host.disconnectGroup(group, peer)
+    else group.forget(peer)
     if (reconnect && this.host.legacyPeer(peer) && group.connected && group.member(peer) && this.host.nodeId < peer) {
       const timer = setTimeout(() => {
         this.retries.delete(key)

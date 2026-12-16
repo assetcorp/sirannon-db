@@ -187,16 +187,18 @@ export function rollBackToHistoryPoint(
       if (cut === null || (base !== null && base.hlc > cut)) return false
       const origins = historyOrigins(engine)
       const divergent = await selectHistoryChangesAfterHlc(tx, CHANGES_TABLE, origins, cut)
-      if (divergent.some(row => row.operation.toUpperCase() === 'DDL')) return false
-      await insertRolledBackChangesAfterHlc(tx, CHANGES_TABLE, origins, cut, term, Date.now() / 1000)
-      const pkColumnsByTable = new Map<string, RowKey>()
-      await tx.exec('PRAGMA defer_foreign_keys = ON')
-      const silenced = await insertTriggerSilence(tx)
-      for (const row of divergent) {
-        await undoChange(tx, row, pkColumnsByTable)
+      if (divergent.length) {
+        if (divergent.some(row => row.operation.toUpperCase() === 'DDL')) return false
+        await insertRolledBackChangesAfterHlc(tx, CHANGES_TABLE, origins, cut, term, Date.now() / 1000)
+        const pkColumnsByTable = new Map<string, RowKey>()
+        await tx.exec('PRAGMA defer_foreign_keys = ON')
+        const silenced = await insertTriggerSilence(tx)
+        for (const row of divergent) {
+          await undoChange(tx, row, pkColumnsByTable)
+        }
+        if (silenced) await deleteTriggerSilence(tx)
+        await deleteHistoryChangesAfterHlc(tx, CHANGES_TABLE, origins, cut)
       }
-      if (silenced) await deleteTriggerSilence(tx)
-      await deleteHistoryChangesAfterHlc(tx, CHANGES_TABLE, origins, cut)
       await deleteColumnVersionsAfterHlc(tx, cut)
       await deleteAppliedChangesAfterSeq(tx, sourceNodeId, sourceSeq)
       const recordStmt = await prepareInsertAppliedChange(tx)

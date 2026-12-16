@@ -54,6 +54,7 @@ export function coordinatorBackupGroup(options: CoordinatorBackupGroupOptions): 
       return {
         primaryNodeId: state.currentPrimary?.nodeId ?? null,
         nodeIds: state.inSyncNodeIds.filter(candidate => !unavailable.has(candidate)),
+        primaryTerm: Number(state.primaryTerm),
       }
     },
   }

@@ -38,9 +38,21 @@ Pass `databasePool: pool` to the server that uses the same registry. The server 
 
 By default, the pool recovers a group on demand after a restart. Set `maxRecovering` on each voter to let it catch up in the background. In this example, recovery can use up to 24 of the 512 places in the pool.
 
-The pool counts groups that it opens or closes towards `maxOpen`. If the pool is full, a request to open another group fails with `WRITE_OVERLOADED`. Leave room for replicas that need to catch up and groups that need to finish a backup. Groups with row expiry stay open so that the primary can delete expired rows.
+The pool counts groups that it opens or closes towards `maxOpen`. When the pool is full, it can close an idle group before `idleTimeoutMs` elapses to make room for another registered group. It closes the least recently used group that it can safely release.
+
+The primary waits for every other member to acknowledge its latest write. A replica waits for its connection to the primary to close. Each voter needs a live lease and must finish any pending backup capture. Groups with row expiry stay open so that the primary can delete expired rows. If the pool cannot safely close any group, the request fails with `WRITE_OVERLOADED`.
 
 Close the server and finish any background work before you call `await pool.stop()`. Then close the node and the registry.
+
+## Measure when writes resume after a crash
+
+Measure the time from the crash until each affected database confirms a majority write. A replacement primary can answer a read while the other voter checks which transactions the two copies share. On a three-voter cluster with one voter down, both survivors must hold the write before the primary can confirm it.
+
+The node session and the controller lease each default to ten seconds. To test shorter leases, give every `ReplicationNode` the same settings. The hosted failover test requests `sessionTtlMs: 3000` and `controller: { leaseTtlMs: 2000, tickIntervalMs: 100 }`. Check the lease lengths that etcd grants. Check that the nodes can renew both leases under peak load. If a busy node misses a renewal deadline, the controller can replace it while the process is alive.
+
+The test shares eight writer threads across databases on each voter. Each node allows 24 concurrent syncs and eight concurrent backups. Each group allows five seconds of replica lag. Keep backups on during the test so that the measurements include the disk writes that backups need.
+
+Test a crash that takes out the controller as well as one that leaves it in place. If the new controller hasn't seen the former primary's live session since it took the lease, it must wait a full session period before it can promote a replica. The write timeout limits how long the primary waits for acknowledgements. It sets no deadline for a new primary to take over.
 
 ## Write concerns
 

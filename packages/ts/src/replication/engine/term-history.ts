@@ -236,11 +236,16 @@ async function recordPrimaryTermStart(engine: ReplicationEngine, state: Replicat
   if (recorded !== null && recorded.term === term) {
     seq = recorded.seq
   } else {
-    if (engine.host) engine.history.assignedBeforeTerm = await selectMaxAssignedChangeSeq(conn)
-    seq = await selectMaxHistoryChangeSeq(conn, CHANGES_TABLE, historyOrigins(engine))
-    await deletePeerStates(conn)
+    const start = await conn.transaction(async tx => {
+      const assigned = engine.host ? await selectMaxAssignedChangeSeq(tx) : undefined
+      const position = await selectMaxHistoryChangeSeq(tx, CHANGES_TABLE, historyOrigins(engine))
+      await deletePeerStates(tx)
+      await upsertPrimaryTermStart(tx, { term, seq: position })
+      return { assigned, position }
+    })
+    if (start.assigned !== undefined) engine.history.assignedBeforeTerm = start.assigned
+    seq = start.position
     engine.peerTracker.restartProgress(seq)
-    await upsertPrimaryTermStart(conn, { term, seq })
   }
   if (!(await engine.log.isSyncCompleted())) await engine.log.setSyncMeta('ready')
   if (!(await raiseDurabilityPoint(engine, term, seq))) return

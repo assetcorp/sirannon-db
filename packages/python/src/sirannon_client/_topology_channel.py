@@ -5,7 +5,7 @@ from contextlib import suppress
 from typing import Any, Final, TypeVar
 
 from sirannon_client._channels import Channel, HttpChannel, Params, WebSocketChannel
-from sirannon_client._errors import ErrorCodes, SirannonError
+from sirannon_client._errors import ConnectionClosedByEndpoint, ErrorCodes, SirannonError
 from sirannon_client._exchange import path_segment
 from sirannon_client._router import TopologyRouter
 from sirannon_client._routing import refreshes_routing
@@ -87,31 +87,48 @@ class TopologyChannel:
     def _level(self) -> dict[str, Any] | None:
         return None if self._router.read_concern is None else {"level": self._router.read_concern}
 
-    async def _read(self, work: ReadWork[T]) -> T:
+    async def _read(self, work: ReadWork[T], *, statement: bool = True) -> T:
+        async def send(target: str, concern: dict[str, Any] | None) -> T:
+            if statement:
+                await self._router.require_sql(self._database_id, target)
+            return await self._pool.get(target).run(lambda channel: work(channel, concern))
+
         url = await self._router.read_endpoint(self._database_id, self._router.read_concern)
         level = self._level()
         try:
-            return await self._pool.get(url).run(lambda channel: work(channel, level))
+            return await send(url, level)
         except SirannonError as error:
-            unreachable = error.code in UNREACHABLE_FOR_READS
+            unreachable = error.code in UNREACHABLE_FOR_READS and not isinstance(error, ConnectionClosedByEndpoint)
             if self._router.coordinator and refreshes_routing(error):
                 if unreachable:
                     self._router.set_aside(url)
                 await self._router.refresh(self._database_id)
                 retry = await self._router.read_endpoint(self._database_id, self._router.read_concern)
-                return await self._pool.get(retry).run(lambda channel: work(channel, level))
-            if not unreachable or url == await self._router.write_endpoint(self._database_id):
+                return await send(retry, level)
+            if error.code not in UNREACHABLE_FOR_READS:
                 raise
-            self._router.set_aside(url)
-            fallback = await self._router.read_endpoint(self._database_id, None)
-            return await self._pool.get(fallback).run(lambda channel: work(channel, None))
+            fallback = await self._router.write_endpoint(self._database_id)
+            if url == fallback:
+                raise
+            if unreachable:
+                self._router.set_aside(url)
+                fallback = await self._router.read_endpoint(self._database_id, None)
+            return await send(fallback, None)
 
-    async def _write(self, work: WriteWork[T]) -> T:
+    async def check_load_endpoint(self) -> None:
         url = await self._router.write_endpoint(self._database_id)
+        await self._router.require_sql(self._database_id, url)
+
+    async def _write(self, work: WriteWork[T], *, statement: bool = True) -> T:
+        url = await self._router.write_endpoint(self._database_id)
+        if statement:
+            await self._router.require_sql(self._database_id, url)
         try:
             return await self._pool.get(url).run(work)
         except SirannonError as error:
             if self._router.coordinator and refreshes_routing(error):
+                if error.code in UNREACHABLE_FOR_READS and not isinstance(error, ConnectionClosedByEndpoint):
+                    self._router.set_aside(url)
                 with suppress(SirannonError):
                     await self._router.refresh(self._database_id)
             raise
@@ -141,9 +158,9 @@ class TopologyChannel:
     async def query_named(
         self, name: str, args: Mapping[str, Any] | None, read_concern: dict[str, Any] | None
     ) -> list[dict[str, Any]]:
-        return await self._read(lambda channel, level: channel.query_named(name, args, level))
+        return await self._read(lambda channel, level: channel.query_named(name, args, level), statement=False)
 
     async def execute_named(
         self, name: str, args: Mapping[str, Any] | None, write_concern: dict[str, Any] | None
     ) -> dict[str, Any]:
-        return await self._write(lambda channel: channel.execute_named(name, args, write_concern))
+        return await self._write(lambda channel: channel.execute_named(name, args, write_concern), statement=False)

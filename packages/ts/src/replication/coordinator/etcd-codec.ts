@@ -51,6 +51,7 @@ export interface SerializedReplicationGroupState {
   compatibility?: CoordinatorCompatibilityMetadata
   featureLevel?: number
   inSyncMajorityTerm?: string
+  historyTails?: Record<string, { sessionLeaseId: string; primaryTerm: string; hlc?: string; txId?: string }>
   updatedAtMs: number
 }
 
@@ -101,7 +102,8 @@ export interface GroupStateStamp {
 }
 
 export function serializeGroupState(state: ReplicationGroupState): string {
-  const { pendingVoterNodeIds, featureLevel, inSyncMajorityTerm, version, storeId, ...rest } = state
+  const { pendingVoterNodeIds, featureLevel, inSyncMajorityTerm, historyTails, version, storeId, ...rest } = state
+  const tails = Object.entries(historyTails ?? {})
   const serialized: SerializedReplicationGroupState = {
     ...rest,
     currentPrimary: state.currentPrimary ? { ...state.currentPrimary } : null,
@@ -116,6 +118,13 @@ export function serializeGroupState(state: ReplicationGroupState): string {
     compatibility: cloneCompatibility(state.compatibility),
     ...(featureLevel > FIRST_FEATURE_LEVEL ? { featureLevel } : {}),
     ...(inSyncMajorityTerm > 0n ? { inSyncMajorityTerm: inSyncMajorityTerm.toString() } : {}),
+    ...(tails.length > 0
+      ? {
+          historyTails: Object.fromEntries(
+            tails.map(([id, tail]) => [id, { ...tail, primaryTerm: tail.primaryTerm.toString() }]),
+          ),
+        }
+      : {}),
   }
   return JSON.stringify(serialized)
 }
@@ -146,6 +155,17 @@ const SERIALIZED_GROUP_STATE_SCHEMA = v.object({
   ),
   featureLevel: v.optional(v.pipe(v.number(), v.safeInteger(), v.minValue(FIRST_FEATURE_LEVEL))),
   inSyncMajorityTerm: v.optional(SEQUENCE_SCHEMA),
+  historyTails: v.optional(
+    v.record(
+      v.string(),
+      v.object({
+        sessionLeaseId: v.string(),
+        primaryTerm: SEQUENCE_SCHEMA,
+        hlc: v.optional(v.string()),
+        txId: v.optional(v.string()),
+      }),
+    ),
+  ),
   updatedAtMs: v.number(),
 })
 
@@ -176,9 +196,16 @@ export function parseGroupState(raw: string, stamp: GroupStateStamp): Replicatio
       issues: result.issues.map(issue => `${v.getDotPath(issue) ?? '(record)'}: ${issue.message}`),
     })
   }
-  const value = result.output
+  const { historyTails, ...value } = result.output
   return {
     ...value,
+    ...(historyTails
+      ? {
+          historyTails: Object.fromEntries(
+            Object.entries(historyTails).map(([id, tail]) => [id, { ...tail, primaryTerm: BigInt(tail.primaryTerm) }]),
+          ),
+        }
+      : {}),
     currentPrimary: value.currentPrimary ? { ...value.currentPrimary } : null,
     votingDataBearingNodeIds: [...value.votingDataBearingNodeIds],
     primaryTerm: BigInt(value.primaryTerm),

@@ -11,21 +11,26 @@ import type {
 import type { TopologyRouting } from './cluster-routing.js'
 import { shouldRefreshRouting } from './cluster-routing.js'
 import { COLUMN_READS_UNSUPPORTED_MESSAGE, type ColumnQueryRequest } from './column-answers.js'
+import { type EndpointCapabilities, RoutedTransport, TransportLifetime } from './server-capabilities.js'
 import { TopologySubscriptionSet } from './topology-subscriptions.js'
+import { ConnectionClosedByEndpoint } from './transport/ws-connect.js'
 import type { LiveHandlers, RegistryDigestSource, RemoteSubscription, SubscribeOptions, Transport } from './types.js'
 import { RemoteError } from './types.js'
 
 function isEndpointUnreachable(err: unknown): boolean {
+  if (err instanceof ConnectionClosedByEndpoint) return false
   return err instanceof Error && (err.name !== 'RemoteError' || (err as { code?: string }).code === 'CONNECTION_ERROR')
 }
 
-export class TopologyAwareTransport implements Transport {
-  private closed = false
+export class TopologyAwareTransport extends RoutedTransport implements Transport {
+  private readonly lifetime = new TransportLifetime()
+  private readonly endpoints = new WeakMap<Transport, string>()
   private readTransport: Transport | null = null
   private writeTransport: Transport | null = null
   private readTransportRequest: Promise<Transport> | null = null
   private writeTransportRequest: Promise<Transport> | null = null
   private readonly subscriptionSet: TopologySubscriptionSet
+  private readonly inFlight = new Map<Transport, number>()
   private currentReadUrl = ''
   private currentWriteUrl = ''
 
@@ -33,8 +38,39 @@ export class TopologyAwareTransport implements Transport {
     private readonly databaseId: string,
     private readonly routing: TopologyRouting,
     private readonly onClose: (transport: TopologyAwareTransport) => void,
+    private readonly capabilities: EndpointCapabilities,
+    private readonly failedEndpoint: (url: string, unreachable: boolean) => void,
   ) {
-    this.subscriptionSet = new TopologySubscriptionSet(databaseId, routing, () => this.assertOpen())
+    super()
+    this.subscriptionSet = new TopologySubscriptionSet(databaseId, routing, this.lifetime, (url, refresh) =>
+      this.capabilities.read(url, this.lifetime, server => server.registryDigest(refresh)),
+    )
+  }
+
+  async checkLoadEndpoint(): Promise<void> {
+    const transport = await this.getWriteTransport()
+    await this.checkSql(transport)
+  }
+
+  private endpoint(transport: Transport): string {
+    const url = this.endpoints.get(transport)
+    if (!url) throw new RemoteError('ROUTING_ERROR', 'The transport has no endpoint')
+    return url
+  }
+
+  private async checkSql(transport: Transport): Promise<void> {
+    const url = this.endpoint(transport)
+    try {
+      if (!this.capabilities.acceptsSql(url)) {
+        await this.capabilities.read(url, this.lifetime, server => server.assertSqlAccepted())
+      }
+    } catch (error) {
+      this.lifetime.assertOpen()
+      const timeout = error instanceof RemoteError && error.code === 'TIMEOUT'
+      if (shouldRefreshRouting(error) || timeout) this.failedEndpoint(url, timeout || isEndpointUnreachable(error))
+      throw error
+    }
+    this.lifetime.assertOpen()
   }
 
   async query(sql: string, params?: Params): Promise<QueryResponse> {
@@ -43,39 +79,70 @@ export class TopologyAwareTransport implements Transport {
 
   private async onReadTransport<T>(
     read: (transport: Transport, readConcern: ReadConcernLevel | undefined) => Promise<T>,
+    statement = true,
   ): Promise<T> {
     const readConcern = this.routing._getReadConcern()
     const transport = await this.getReadTransport(readConcern)
-    const endpointUsed = this.currentReadUrl
+    const endpointUsed = this.endpoint(transport)
+    const send = async (target: Transport, level: ReadConcernLevel | undefined) => {
+      if (statement) await this.checkSql(target)
+      this.lifetime.assertOpen()
+      return read(target, level)
+    }
     try {
-      return await read(transport, readConcern)
+      return await this.use(transport, current => send(current, readConcern))
     } catch (err) {
       const unreachable = isEndpointUnreachable(err)
       if (this.routing._usesCoordinatorDiscovery() && shouldRefreshRouting(err)) {
         if (unreachable && endpointUsed) {
           this.routing._setEndpointAside(endpointUsed)
         }
-        await this.routing._refreshClusterRouting(this.databaseId)
-        this.clearReadTransport()
+        await this.lifetime.wait(() => this.routing._refreshClusterRouting(this.databaseId))
+        if (this.readTransport === transport) this.clearReadTransport()
         const refreshed = await this.getReadTransport(readConcern)
-        return read(refreshed, readConcern)
+        return this.use(refreshed, current => send(current, readConcern))
       }
-      const writeEndpoint = await this.routing._getWriteEndpoint(this.databaseId)
+      const closedByEndpoint = err instanceof ConnectionClosedByEndpoint
+      if (!unreachable && !closedByEndpoint) throw err
+      const writeEndpoint = await this.lifetime.wait(() => this.routing._getWriteEndpoint(this.databaseId))
+      if (closedByEndpoint && endpointUsed && endpointUsed !== writeEndpoint) {
+        const primary = await this.getWriteTransport()
+        return this.use(primary, current => send(current, undefined))
+      }
       if (unreachable && endpointUsed && endpointUsed !== writeEndpoint) {
         this.routing._setEndpointAside(endpointUsed)
         if (this.currentReadUrl === endpointUsed) {
           this.clearReadTransport()
         }
         const fallback = await this.getReadTransport()
-        return read(fallback, undefined)
+        return this.use(fallback, current => send(current, undefined))
       }
       throw err
     }
   }
 
   private clearReadTransport(): void {
+    if (this.readTransport) this.retire(this.readTransport)
     this.readTransport = null
     this.currentReadUrl = ''
+  }
+
+  private async use<T>(transport: Transport, operation: (current: Transport) => Promise<T>): Promise<T> {
+    this.lifetime.assertOpen()
+    this.inFlight.set(transport, (this.inFlight.get(transport) ?? 0) + 1)
+    try {
+      return await operation(transport)
+    } finally {
+      const count = this.inFlight.get(transport)
+      if (count === 1) {
+        this.inFlight.delete(transport)
+        if (transport !== this.readTransport && transport !== this.writeTransport) transport.close()
+      } else if (count) this.inFlight.set(transport, count - 1)
+    }
+  }
+
+  private retire(transport: Transport): void {
+    if (!this.inFlight.has(transport)) transport.close()
   }
 
   async execute(sql: string, params?: Params): Promise<ExecuteResponse> {
@@ -100,18 +167,30 @@ export class TopologyAwareTransport implements Transport {
   }
 
   async checkpoint(): Promise<CheckpointResponse> {
-    return this.onWriteTransport(transport => transport.checkpoint())
+    return this.onWriteTransport(transport => transport.checkpoint(), false)
   }
 
-  private async onWriteTransport<T>(operation: (transport: Transport) => Promise<T>): Promise<T> {
+  private async onWriteTransport<T>(operation: (transport: Transport) => Promise<T>, statement = true): Promise<T> {
     const transport = await this.getWriteTransport()
+    const endpointUsed = this.endpoint(transport)
+    let sent = false
     try {
-      return await operation(transport)
+      return await this.use(transport, async target => {
+        if (statement) await this.checkSql(target)
+        this.lifetime.assertOpen()
+        sent = true
+        return operation(target)
+      })
     } catch (err) {
+      if (!sent) throw err
       if (this.routing._usesCoordinatorDiscovery() && shouldRefreshRouting(err)) {
-        await this.routing._refreshClusterRouting(this.databaseId)
-        this.writeTransport = null
-        this.currentWriteUrl = ''
+        if (isEndpointUnreachable(err) && endpointUsed) this.routing._setEndpointAside(endpointUsed)
+        if (this.writeTransport === transport) {
+          this.writeTransport = null
+          this.currentWriteUrl = ''
+          this.retire(transport)
+        }
+        await this.lifetime.wait(() => this.routing._refreshClusterRouting(this.databaseId))
       }
       throw err
     }
@@ -126,7 +205,10 @@ export class TopologyAwareTransport implements Transport {
   }
 
   async queryNamed(name: string, args?: Record<string, unknown>): Promise<QueryResponse> {
-    return this.onReadTransport((transport, level) => transport.queryNamed(name, args, level ? { level } : undefined))
+    return this.onReadTransport(
+      (transport, level) => transport.queryNamed(name, args, level ? { level } : undefined),
+      false,
+    )
   }
 
   async executeNamed(
@@ -134,7 +216,7 @@ export class TopologyAwareTransport implements Transport {
     args?: Record<string, unknown>,
     writeConcern?: WriteConcern,
   ): Promise<TransactionResponse> {
-    return this.onWriteTransport(transport => transport.executeNamed(name, args, writeConcern))
+    return this.onWriteTransport(transport => transport.executeNamed(name, args, writeConcern), false)
   }
 
   async liveSubscribe(
@@ -160,26 +242,29 @@ export class TopologyAwareTransport implements Transport {
   }
 
   close(): void {
-    this.closed = true
-    const sameTransport = this.readTransport !== null && this.readTransport === this.writeTransport
+    this.lifetime.close()
     this.subscriptionSet.closeAll()
-    if (this.readTransport) {
-      this.readTransport.close()
-      this.readTransport = null
-    }
-    if (this.writeTransport && !sameTransport) {
-      this.writeTransport.close()
-    }
+    const transports = new Set(this.inFlight.keys())
+    if (this.readTransport) transports.add(this.readTransport)
+    if (this.writeTransport) transports.add(this.writeTransport)
+    this.inFlight.clear()
+    for (const transport of transports) transport.close()
+    this.readTransport = null
     this.writeTransport = null
     this.onClose(this)
   }
 
   private async getReadTransport(readConcern?: ReadConcernLevel): Promise<Transport> {
-    this.assertOpen()
+    this.lifetime.assertOpen()
 
+    if (this.readTransportRequest && readConcern === 'linearizable') {
+      const transport = await this.readTransportRequest
+      this.lifetime.assertOpen()
+      return transport
+    }
     while (this.readTransportRequest) {
       await this.readTransportRequest.catch(() => undefined)
-      this.assertOpen()
+      this.lifetime.assertOpen()
     }
 
     const request = this.resolveReadTransport(readConcern)
@@ -194,31 +279,31 @@ export class TopologyAwareTransport implements Transport {
   }
 
   private async resolveReadTransport(readConcern?: ReadConcernLevel): Promise<Transport> {
-    const endpoint = await this.routing._getReadEndpoint(this.databaseId, readConcern)
-    this.assertOpen()
+    const endpoint = await this.lifetime.wait(() => this.routing._getReadEndpoint(this.databaseId, readConcern))
+    this.lifetime.assertOpen()
 
     if (this.readTransport && this.currentReadUrl === endpoint) {
       return this.readTransport
     }
 
     const nextTransport = this.routing._createTransportForEndpoint(endpoint, this.databaseId)
+    this.endpoints.set(nextTransport, endpoint)
     const oldTransport = this.readTransport
     this.readTransport = nextTransport
     this.currentReadUrl = endpoint
 
-    if (oldTransport) {
-      oldTransport.close()
-    }
+    if (oldTransport) this.retire(oldTransport)
 
     return this.readTransport
   }
 
   private async getWriteTransport(): Promise<Transport> {
-    this.assertOpen()
+    this.lifetime.assertOpen()
 
-    while (this.writeTransportRequest) {
-      await this.writeTransportRequest.catch(() => undefined)
-      this.assertOpen()
+    if (this.writeTransportRequest) {
+      const transport = await this.writeTransportRequest
+      this.lifetime.assertOpen()
+      return transport
     }
 
     const request = this.resolveWriteTransport()
@@ -233,28 +318,21 @@ export class TopologyAwareTransport implements Transport {
   }
 
   private async resolveWriteTransport(): Promise<Transport> {
-    const endpoint = await this.routing._getWriteEndpoint(this.databaseId)
-    this.assertOpen()
+    const endpoint = await this.lifetime.wait(() => this.routing._getWriteEndpoint(this.databaseId))
+    this.lifetime.assertOpen()
 
     if (this.writeTransport && this.currentWriteUrl === endpoint) {
       return this.writeTransport
     }
 
     const nextTransport = this.routing._createTransportForEndpoint(endpoint, this.databaseId)
+    this.endpoints.set(nextTransport, endpoint)
     const oldTransport = this.writeTransport
     this.writeTransport = nextTransport
     this.currentWriteUrl = endpoint
 
-    if (oldTransport) {
-      oldTransport.close()
-    }
+    if (oldTransport) this.retire(oldTransport)
 
     return this.writeTransport
-  }
-
-  private assertOpen(): void {
-    if (this.closed) {
-      throw new RemoteError('TRANSPORT_ERROR', 'Transport is closed')
-    }
   }
 }

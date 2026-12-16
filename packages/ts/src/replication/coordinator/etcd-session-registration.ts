@@ -3,6 +3,7 @@ import { CoordinatorError } from '../errors.js'
 import { parseNodeSession, type SerializedNodeSession } from './etcd-codec.js'
 import { nodeSessionKey, ttlMsToSeconds } from './etcd-connection.js'
 import { type EtcdLeaseRegistry, revokeLeaseQuietly } from './etcd-lease-registry.js'
+import { loadEtcd3Module } from './etcd-loader.js'
 import { cloneCompatibility, cloneMetadata } from './group-rules.js'
 import type { CoordinatorNodeSession, RegisterNodeSessionInput } from './types.js'
 
@@ -17,30 +18,20 @@ const SESSION_REGISTRATION_ATTEMPTS = 3
  * @param leases - The registry of leases that this coordinator granted.
  * @param input - The node and the addresses, groups, and versions to record.
  * @returns The session as etcd stores it.
- * @throws CoordinatorError when concurrent writes to the session key outlast three attempts.
+ * @throws CoordinatorError when the session changes or its lease expires on all three tries.
  */
 export async function registerEtcdNodeSession(
   namespace: Namespace,
   leases: EtcdLeaseRegistry,
   input: RegisterNodeSessionInput,
 ): Promise<CoordinatorNodeSession> {
-  const key = nodeSessionKey(input.clusterId, input.nodeId)
-  const lease = namespace.lease(ttlMsToSeconds(input.ttlMs))
-  const leaseId = await lease.grant()
-  const grantedAtMs = Date.now()
-  const session: SerializedNodeSession = {
-    clusterId: input.clusterId,
-    nodeId: input.nodeId,
-    lease: {
-      id: leaseId,
-      kind: 'node-session',
-      clusterId: input.clusterId,
-      holderId: input.nodeId,
-      ttlMs: input.ttlMs,
-      grantedAtMs,
-      expiresAtMs: grantedAtMs + input.ttlMs,
-      metadata: cloneMetadata(input.metadata),
-    },
+  const { clusterId, nodeId, ttlMs } = input
+  const key = nodeSessionKey(clusterId, nodeId)
+  const ttlSeconds = ttlMsToSeconds(ttlMs)
+  const metadata = cloneMetadata(input.metadata)
+  const nodeSession: Omit<SerializedNodeSession, 'lease'> = {
+    clusterId,
+    nodeId,
     endpoint: input.endpoint,
     replicationEndpoint: input.replicationEndpoint,
     groupIds: [...(input.groupIds ?? [])],
@@ -48,47 +39,56 @@ export async function registerEtcdNodeSession(
     voting: input.voting ?? true,
     compatibility: cloneCompatibility(input.compatibility),
     ...(input.featureLevel === undefined ? {} : { featureLevel: input.featureLevel }),
-    metadata: cloneMetadata(input.metadata),
+    metadata,
   }
 
-  const rawSession = JSON.stringify(session)
-  let registered = false
-  for (let attempt = 0; attempt < SESSION_REGISTRATION_ATTEMPTS && !registered; attempt++) {
-    const existingRawSession = await namespace.get(key).string()
-    const transaction = existingRawSession
-      ? namespace.if(key, 'Value', '==', existingRawSession)
-      : namespace.if(key, 'Create', '==', 0)
-    const result = await transaction.then(namespace.put(key).value(rawSession).lease(leaseId)).commit()
-    registered = result.succeeded === true
+  for (let attempt = 0; attempt < SESSION_REGISTRATION_ATTEMPTS; attempt++) {
+    const existing = await namespace.get(key).string()
+    const transaction =
+      existing === null ? namespace.if(key, 'Create', '==', 0) : namespace.if(key, 'Value', '==', existing)
+    const lease = namespace.lease(ttlSeconds)
+    const leaseId = await lease.grant()
+    let tracked = false
+    try {
+      const grantedAtMs = Date.now()
+      const rawSession = JSON.stringify({
+        ...nodeSession,
+        lease: {
+          id: leaseId,
+          kind: 'node-session',
+          clusterId,
+          holderId: nodeId,
+          ttlMs,
+          grantedAtMs,
+          expiresAtMs: grantedAtMs + ttlMs,
+          metadata,
+        },
+      })
+      const result = await transaction.then(namespace.put(key).value(rawSession).lease(leaseId)).commit()
+      if (!result.succeeded || lease.revoked()) continue
+      await leases.discardSuperseded(key, leaseId)
+      if (lease.revoked()) continue
+      leases.track(lease, {
+        leaseId,
+        key,
+        ttlMs,
+        ttlSeconds,
+        kind: 'node-session',
+        clusterId,
+        holderId: nodeId,
+        metadata,
+        nodeSession,
+      })
+      tracked = true
+      return parseNodeSession(rawSession)
+    } catch (error) {
+      const { EtcdLeaseInvalidError } = await loadEtcd3Module()
+      if (!(error instanceof EtcdLeaseInvalidError)) throw error
+    } finally {
+      if (!tracked) await revokeLeaseQuietly(lease)
+    }
   }
-  if (!registered) {
-    await revokeLeaseQuietly(lease)
-    throw new CoordinatorError(`Node session '${input.nodeId}' registration conflicted with a concurrent write`)
-  }
-
-  await leases.discardSuperseded(key, leaseId)
-  leases.track(lease, {
-    leaseId,
-    key,
-    ttlMs: input.ttlMs,
-    ttlSeconds: ttlMsToSeconds(input.ttlMs),
-    kind: 'node-session',
-    clusterId: input.clusterId,
-    holderId: input.nodeId,
-    metadata: cloneMetadata(input.metadata),
-    nodeSession: {
-      clusterId: session.clusterId,
-      nodeId: session.nodeId,
-      endpoint: session.endpoint,
-      replicationEndpoint: session.replicationEndpoint,
-      groupIds: [...session.groupIds],
-      dataBearing: session.dataBearing,
-      voting: session.voting,
-      compatibility: cloneCompatibility(session.compatibility),
-      ...(session.featureLevel === undefined ? {} : { featureLevel: session.featureLevel }),
-      metadata: cloneMetadata(session.metadata),
-    },
-  })
-
-  return parseNodeSession(rawSession)
+  throw new CoordinatorError(
+    `Could not register node '${nodeId}' with a live lease after ${SESSION_REGISTRATION_ATTEMPTS} attempts`,
+  )
 }

@@ -78,6 +78,34 @@ function names(records: readonly { name: string }[]): string[] {
 }
 
 describe('planning a restore', () => {
+  it('keeps the newest backup first when storage returns older records late and limits concurrent requests', async () => {
+    const node = await openCycleNode(workspace, 'orders', { backups: { fullCopyIntervalMs: 0 } })
+    await createOrders(node.db)
+    const labels = Array.from({ length: 20 }, (_, i) => `shipment-${i}`)
+    for (const label of labels) {
+      await addOrders(node.db, [label])
+      await node.db.captureBackupChanges()
+    }
+    const expected = storedHeads(node.destination)
+      .reverse()
+      .map(head => head.chainId)
+    let active = 0
+    let peak = 0
+    node.destination.faults.holdRead = async (name, index) => {
+      peak = Math.max(peak, ++active)
+      if (active > 8) throw new Error('The store refused a ninth concurrent read')
+      if (name === CHAIN_LIST_NAME && index === 0) await new Promise<void>(resolve => setImmediate(resolve))
+    }
+    node.destination.faults.afterRead = () => {
+      active--
+    }
+    expect((await node.db.backupChain()).map(chain => chain.chainId)).toEqual(expected)
+    expect(peak).toBeGreaterThan(1)
+    const destPath = workspace.path('latest.db')
+    await restoreBackup({ destination: node.destination, driver: betterSqlite3(), destPath })
+    expect(orderLabels(destPath)).toEqual(labels)
+  })
+
   it('plans the newest full copy at or before the moment and every change piece of its chain up to it, as a restore applies', async () => {
     const { node, older, newer } = await twoChains()
     const olderBase = older[0]

@@ -21,18 +21,20 @@ type Promotion = (tx: ReturnType<Namespace['if']>) => ReturnType<Namespace['put'
 
 export class EtcdClusterStore {
   private readonly ns: Namespace
+  private readonly watched = new WeakSet<ClusterRecords>()
 
   constructor(
     private readonly root: Namespace,
     readonly clusterId: string,
     private readonly watchers: EtcdWatchers,
+    readonly refreshControllerSession: (nodeId: string, sessionId: string, controllerId: string) => Promise<void>,
     private readonly report?: (error: Error) => void,
   ) {
     assertNonEmpty(clusterId, 'clusterId')
     this.ns = root.namespace(`clusters/${encodeURIComponent(clusterId)}/`)
   }
 
-  async list(prefix: '' | 'nodes/' = ''): Promise<ClusterRecords> {
+  async list(prefix: '' | 'nodes/' = '', current?: ClusterRecords | null): Promise<ClusterRecords> {
     const namespace = prefix ? this.ns.namespace(prefix) : this.ns
     let records: ClusterRecords | undefined
     let start = Buffer.from([0])
@@ -44,6 +46,14 @@ export class EtcdClusterStore {
         .sort('Key', 'Ascend')
       if (records) read.revision(records.revision.toString())
       const page = await read.exec()
+      if (
+        !prefix &&
+        current &&
+        this.watched.has(current) &&
+        page.header.cluster_id === current.storeId &&
+        current.revision >= BigInt(page.header.revision)
+      )
+        return current
       records ??= new ClusterRecords(page.header.cluster_id, BigInt(page.header.revision))
       if (page.header.cluster_id !== records.storeId)
         throw new CoordinatorError('The etcd cluster changed during a range read')
@@ -67,6 +77,7 @@ export class EtcdClusterStore {
         )
         try {
           assertReadFromWatchedCluster(opened, records.storeId)
+          this.watched.add(records)
           const apply = (kv: IKeyValue, deleted: boolean) => {
             try {
               const group = records.update(
@@ -76,6 +87,7 @@ export class EtcdClusterStore {
               )
               change(records, group)
             } catch (error) {
+              this.watched.delete(records)
               this.report?.(error instanceof Error ? error : new Error(String(error)))
             }
           }
@@ -123,6 +135,14 @@ export class EtcdClusterStore {
         return [id, state ? records.effective(state) : null]
       }),
     )
+  }
+
+  async setStopping(nodeId: string, leaseId: string | null): Promise<bigint> {
+    const key = 'stopping/' + encodeURIComponent(nodeId)
+    const result = leaseId
+      ? await this.ns.put(key).value('stopping').lease(leaseId).exec()
+      : await this.ns.delete().key(key).exec()
+    return BigInt(result.header.revision)
   }
 
   async setDraining(nodeId: string, draining: boolean): Promise<void> {
@@ -191,6 +211,7 @@ export class EtcdClusterStore {
       tx.and(key, 'Mod', '==', group.version.toString())
         .and('nodes/' + encodeURIComponent(target), 'Lease', '==', session.lease.id)
         .and('maintenance/' + encodeURIComponent(target), 'Version', '==', 0)
+        .and('stopping/' + encodeURIComponent(target), 'Version', '==', 0)
       if (previous) {
         const id = encodeURIComponent(previous)
         if (lease) tx.and('nodes/' + id, 'Lease', '==', lease)

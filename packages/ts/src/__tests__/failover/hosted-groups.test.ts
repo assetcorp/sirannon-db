@@ -216,8 +216,17 @@ describe('databases on a shared replication node', () => {
       await nodes[0].setDraining(true)
       try {
         await until(() => pools[1].groupState(id)?.currentPrimary?.nodeId === ids[1], 'A closed replica must take over')
+        await Promise.all(coordinators.map((coordinator, i) => coordinator.deregisterNodeSession('warehouse', ids[i])))
+        await until(
+          () => pools.every(pool => pool.groupState(id)?.inSyncNodeIds.length === 0),
+          'All three voters must replace their sessions before the next request',
+        )
         await pools[1].withDatabase(id, async (engine, database) => {
-          await until(() => primary(id) === 1, 'The promoted copy must accept writes')
+          await until(
+            () => primary(id) === 1 && engine.status().coordinator?.inSyncNodeIds.includes(ids[2]) === true,
+            'The new primary must recover and admit the voter that is not draining',
+          )
+          expect(nodes.map(node => node.database(id)?.status().health.canWrite)).toEqual([false, true, false])
           await executeOnce(engine, request, write)
           await database.execute('UPDATE invoices SET total = total + 1 WHERE id = 27', undefined, write)
         })
@@ -479,23 +488,24 @@ describe('databases on a shared replication node', () => {
           (error: Error & { code?: string }) => error.code,
         )
       await started
-      const previous = statements.engine.status().coordinator?.primaryTerm ?? 0n
+      const statementsTerm = statements.engine.status().coordinator?.primaryTerm ?? 0n
+      const billingTerm = billing.engine.status().coordinator?.primaryTerm ?? 0n
       try {
         await coordinator.deregisterNodeSession(clusterId, nodeId)
-        await until(
-          () => (statements.engine.status().coordinator?.primaryTerm ?? 0n) > previous,
-          'The free group must renew its term',
-        )
+        await until(() => {
+          const status = statements.engine.status()
+          return (status.coordinator?.primaryTerm ?? 0n) > statementsTerm && status.health.canWrite
+        }, 'The free group must accept writes in its new term')
         expect(billing.engine.status().health).toMatchObject({ state: 'failing_over', canWrite: false })
         await statements.db.execute('INSERT INTO receipts VALUES (2)', undefined, write)
       } finally {
         release()
       }
       expect(await held).toBe('STALE_PRIMARY')
-      await until(
-        () => (billing.engine.status().coordinator?.primaryTerm ?? 0n) > previous,
-        'The held group must renew its term',
-      )
+      await until(() => {
+        const status = billing.engine.status()
+        return (status.coordinator?.primaryTerm ?? 0n) > billingTerm && status.health.canWrite
+      }, 'The held group must accept writes in its new term')
       await billing.db.execute('INSERT INTO receipts VALUES (3)', undefined, write)
       for (const [group, id] of [
         ['billing', 3],

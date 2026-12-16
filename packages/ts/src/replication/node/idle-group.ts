@@ -1,6 +1,15 @@
 import { stat } from 'node:fs/promises'
 import type { Database } from '../../core/database.js'
-import { selectAnchoredTerm } from '../../core/system-catalog/index.js'
+import { CHANGES_TABLE } from '../../core/internal-tables.js'
+import {
+  deletePeerStates,
+  selectAnchoredTerm,
+  selectMaxHistoryChangeSeq,
+  selectPrimaryTermStart,
+  selectSyncMetaRow,
+  upsertPrimaryTermStart,
+} from '../../core/system-catalog/index.js'
+import { groupMemberIds, ROW_EXPIRY_FEATURE_LEVEL, SHARED_NODE_FEATURE_LEVEL } from '../coordinator/group-rules.js'
 import type { ReplicationGroupState } from '../coordinator/types.js'
 import type { ReplicationEngine } from '../engine/engine.js'
 import type { CopyProof } from '../engine/in-sync-state.js'
@@ -34,6 +43,8 @@ export class IdleGroup {
   private readonly assignedBeforeTerm: bigint
   private readonly proofs: Map<string, CopyProof> | undefined
   private identity?: string
+  private recorded?: bigint
+  private promotion?: ReplicationGroupState
 
   constructor(engine: ReplicationEngine, state: ReplicationGroupState) {
     this.lease = engine.host?.liveLease ?? null
@@ -46,6 +57,38 @@ export class IdleGroup {
     if (engine.inSync.copyProofs.size) this.proofs = new Map(engine.inSync.copyProofs)
   }
 
+  static settled(engine: ReplicationEngine): boolean {
+    const state = engine.coordinatorState
+    const primary = state?.currentPrimary?.nodeId
+    if (
+      !state ||
+      !primary ||
+      !engine.running ||
+      engine.syncState.phase !== 'ready' ||
+      !engine.host?.liveLease ||
+      state.inSyncSessionLeases?.[engine.nodeId] !== engine.host.liveLease ||
+      !state.inSyncNodeIds.includes(engine.nodeId) ||
+      engine.database.rowExpiryEnabled ||
+      engine.backgroundWrites ||
+      engine.history.reconciling ||
+      engine.history.anchoredTerm !== state.primaryTerm ||
+      engine.history.pendingTermStart ||
+      engine.inSync.restartProof ||
+      engine.inSync.pendingAdmissions.size
+    )
+      return false
+    if (primary !== engine.nodeId) return !engine.config.transport.peers().has(primary)
+    return (
+      engine.coordinatorAuthority &&
+      groupMemberIds(state).every(
+        id =>
+          id === primary ||
+          (state.inSyncNodeIds.includes(id) &&
+            (engine.peerTracker.connectionAckedSeq(id) ?? -1n) >= engine.lastLocalSeq),
+      )
+    )
+  }
+
   async remember(): Promise<boolean> {
     this.identity = await fileIdentity(this.path)
     return this.identity !== undefined
@@ -53,6 +96,53 @@ export class IdleGroup {
 
   async unchanged(path: string): Promise<boolean> {
     return path === this.path && this.identity !== undefined && this.identity === (await fileIdentity(path))
+  }
+
+  observe(state: ReplicationGroupState | undefined, node: string, lease: string | null): boolean {
+    if (
+      state &&
+      this.lease &&
+      this.store === state.storeId &&
+      state.retiredToClusterId === undefined &&
+      state.featureLevel >= SHARED_NODE_FEATURE_LEVEL &&
+      state.featureLevel <= ROW_EXPIRY_FEATURE_LEVEL &&
+      state.primaryTerm > (this.recorded ?? this.term) &&
+      state.currentPrimary?.nodeId === node &&
+      state.votingDataBearingNodeIds.includes(node) &&
+      state.inSyncNodeIds.includes(node) &&
+      state.inSyncSessionLeases?.[node] === this.lease &&
+      !state.repairingNodeIds.includes(node) &&
+      !state.faultedNodeIds.includes(node) &&
+      (this.lease === lease || this.promotion?.version === state.version)
+    ) {
+      this.promotion = state
+      return true
+    }
+    this.promotion = undefined
+    return false
+  }
+
+  async recordPromotion(database: Database, current: () => ReplicationGroupState | undefined): Promise<void> {
+    const state = this.promotion
+    if (!state || current() !== state) return
+    const term = await database.admitReplicationWrite(lease =>
+      lease(conn =>
+        conn.transaction(async tx => {
+          if ((await selectSyncMetaRow(tx))?.status !== 'ready' || (await selectAnchoredTerm(tx)) !== this.term) return
+          const previous = await selectPrimaryTermStart(tx)
+          if (previous && previous.term >= state.primaryTerm) return
+          const seq = await selectMaxHistoryChangeSeq(tx, CHANGES_TABLE, state.votingDataBearingNodeIds)
+          if (current() !== state) return
+          await deletePeerStates(tx)
+          await upsertPrimaryTermStart(tx, { term: state.primaryTerm, seq })
+          return state.primaryTerm
+        }),
+      ),
+    )
+    if (term !== undefined) {
+      this.recorded = term
+      if (this.promotion === state) this.promotion = undefined
+    }
   }
 
   resume(database: Database): void {
@@ -83,6 +173,8 @@ export class IdleGroup {
       const assigned = idle.assignedBeforeTerm > idle.acknowledged ? idle.assignedBeforeTerm : idle.acknowledged
       if (engine.lastLocalSeq !== assigned) return false
       engine.history.assignedBeforeTerm = idle.assignedBeforeTerm
+    } else if (idle.recorded === state.primaryTerm) {
+      engine.history.assignedBeforeTerm = engine.lastLocalSeq
     }
     await ensurePrimaryTermStart(engine)
     if (idle.term === state.primaryTerm && engine.history.termStartTerm === idle.term) {

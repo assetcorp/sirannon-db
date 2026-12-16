@@ -1,3 +1,32 @@
+## 0.5.2 (2026-12-16)
+
+### 🚀 Features
+
+- **adapters:** keep Mastra storage and LangGraph.js checkpoints in Sirannon ([dbed5976](https://github.com/assetcorp/sirannon-db/commit/dbed5976))
+
+### 🩹 Fixes
+
+- **adapters:** support Knowledge savepoints, numbered parameters, and refuse in-memory databases ([93e18047](https://github.com/assetcorp/sirannon-db/commit/93e18047))
+- **adapters:** recognise in-memory URIs with fragments and percent-encoded modes ([45512b40](https://github.com/assetcorp/sirannon-db/commit/45512b40))
+- **adapters:** read an empty checkpoint id as the latest, refuse maxRetries below 1, and correct the examples and write docs ([38f0f1c1](https://github.com/assetcorp/sirannon-db/commit/38f0f1c1))
+- **mastra:** refuse a remote database at construction and state that the store is embedded-only ([172c061f](https://github.com/assetcorp/sirannon-db/commit/172c061f))
+- **replication:** make room for registered groups when the pool is full ([9cb102cd](https://github.com/assetcorp/sirannon-db/commit/9cb102cd))
+- **skills:** have the user install uWebSockets.js and approve native builds ([d8c5cce0](https://github.com/assetcorp/sirannon-db/commit/d8c5cce0))
+- **skills:** point the user to the docs to install uWebSockets.js ([8b36b789](https://github.com/assetcorp/sirannon-db/commit/8b36b789))
+- **skills:** leave the uWebSockets.js install to the server's error message ([bb05e1aa](https://github.com/assetcorp/sirannon-db/commit/bb05e1aa))
+- **skills:** describe the product without install or run steps ([75d2e63f](https://github.com/assetcorp/sirannon-db/commit/75d2e63f))
+
+### 🔥 Performance
+
+- **backup:** read chain histories with up to eight concurrent requests ([d1c4302b](https://github.com/assetcorp/sirannon-db/commit/d1c4302b))
+- **core:** limit cached statements per writer thread ([e347c50d](https://github.com/assetcorp/sirannon-db/commit/e347c50d))
+- **core:** keep reused statements cached on their connection ([edfc1ab6](https://github.com/assetcorp/sirannon-db/commit/edfc1ab6))
+- **replication:** schedule idle releases and retry rejected group opens ([629ec9c4](https://github.com/assetcorp/sirannon-db/commit/629ec9c4))
+
+### ❤️ Thank You
+
+- assetcorp @assetcorp
+
 ## 0.5.1 (2026-12-15)
 
 ### 🩹 Fixes

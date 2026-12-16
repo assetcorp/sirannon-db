@@ -11,11 +11,11 @@ On Node.js, the better-sqlite3 driver encrypts through the `@delali/sirannon-sql
 Enable encryption on the driver:
 
 ```ts
-import { mkdir, readFile } from 'node:fs/promises'
+import { mkdir } from 'node:fs/promises'
 import { Sirannon } from '@delali/sirannon-db'
 import { betterSqlite3 } from '@delali/sirannon-db/driver/better-sqlite3'
 
-const loadKey = async () => new Uint8Array(await readFile('/run/secrets/app-database-key'))
+declare function loadKey(): Promise<Uint8Array>
 
 await mkdir('./data', { recursive: true })
 const sirannon = new Sirannon({ driver: betterSqlite3({ encryption: true }) })

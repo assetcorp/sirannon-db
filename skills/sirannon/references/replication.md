@@ -1,10 +1,11 @@
 # Replication across nodes
 
-Replication adds read replicas behind one primary, and every write still goes to the primary. Primary-replica replication and automatic failover through etcd are both stable.
+Replication adds read replicas behind one primary, which receives every write. Primary-replica replication and automatic failover through etcd are both stable.
 
-1. Install the transport's peers with `pnpm add -E @grpc/grpc-js @bufbuild/protobuf grpc-health-check`, and `pnpm add -E etcd3` for failover.
-2. Read `distributed-replication.md` in the versioned documentation, and take every option from the installed types for `@delali/sirannon-db/replication`, `/transport/grpc`, and `/replication/coordinator/etcd`.
-3. Build the group on `InMemoryTransport` from `@delali/sirannon-db/transport/memory` first, since it needs no certificates. Switch to `GrpcReplicationTransport` with mutual TLS once the group behaves.
-4. Route clients with `TopologyAwareClient` from `@delali/sirannon-db/client/topology`, which sends writes to the primary and reads to eligible replicas.
+The gRPC transport uses the peer packages `@grpc/grpc-js`, `@bufbuild/protobuf`, and `grpc-health-check`, while the etcd coordinator uses the peer package `etcd3`.
 
-A missing peer makes the gRPC transport throw `TRANSPORT_DEPENDENCY_MISSING` when it connects, and makes the etcd coordinator throw `COORDINATOR_DEPENDENCY_MISSING` on its first call. On 0.3.3, the import itself fails.
+1. Read `distributed-replication.md` in the versioned documentation, and take every option from the installed types for `@delali/sirannon-db/replication`, `/transport/grpc`, and `/replication/coordinator/etcd`.
+2. Build the group on `InMemoryTransport` from `@delali/sirannon-db/transport/memory` first, since it works without certificates. Switch to `GrpcReplicationTransport` with mutual TLS once the group behaves as the user expects.
+3. Route clients with `TopologyAwareClient` from `@delali/sirannon-db/client/topology`, which sends writes to the primary and reads to eligible replicas.
+
+When a peer package is missing, the gRPC transport throws `TRANSPORT_DEPENDENCY_MISSING` as it connects, and the etcd coordinator throws `COORDINATOR_DEPENDENCY_MISSING` on its first call. On 0.3.3, the import itself fails.

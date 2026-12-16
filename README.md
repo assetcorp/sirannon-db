@@ -45,7 +45,7 @@ When the process cannot load uWebSockets.js, `server.listen()` fails with code `
 
 ## Add Sirannon with a coding agent
 
-The [Sirannon skill](skills/sirannon/) tells a coding agent which driver suits the app's runtime, which packages to install alongside it, and which server settings keep the data safe. Install the skill into the coding agents on your machine with the skills CLI:
+The [Sirannon skill](skills/sirannon/) describes, for a coding agent, which driver and peer package suit the app's runtime, which API calls each capability uses, and how to configure the server so that it admits only the callers that may use each database. Install the skill into the coding agents on your machine with the skills CLI:
 
 ```bash
 npx skills add assetcorp/sirannon-db

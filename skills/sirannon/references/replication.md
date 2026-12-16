@@ -4,7 +4,7 @@ Replication adds read replicas behind one primary, which receives every write. P
 
 The gRPC transport uses the peer packages `@grpc/grpc-js`, `@bufbuild/protobuf`, and `grpc-health-check`, while the etcd coordinator uses the peer package `etcd3`.
 
-1. Read `distributed-replication.md` in the versioned documentation, and take every option from the installed types for `@delali/sirannon-db/replication`, `/transport/grpc`, and `/replication/coordinator/etcd`.
+1. Read `distributed-replication.md` in the versioned documentation, and take every option from the types for `@delali/sirannon-db/replication`, `/transport/grpc`, and `/replication/coordinator/etcd`.
 2. Build the group on `InMemoryTransport` from `@delali/sirannon-db/transport/memory` first, since it works without certificates. Switch to `GrpcReplicationTransport` with mutual TLS once the group behaves as the user expects.
 3. Route clients with `TopologyAwareClient` from `@delali/sirannon-db/client/topology`, which sends writes to the primary and reads to eligible replicas.
 

@@ -2,7 +2,7 @@
 
 ## 1. Ask the user to install the server's peer package
 
-The server needs uWebSockets.js, which its author publishes only on GitHub. Read the `uWebSockets.js` entry under `devDependencies` in `node_modules/@delali/sirannon-db/package.json`, because it names the GitHub source for the installed release. Ask the user to install that source at an exact version with the project's package manager, such as `pnpm add -E uWebSockets.js@<that entry>`, and wait until they confirm the install before you write the server. Ignore the packages with similar names on npm. When the package is missing, `server.listen()` throws `SERVER_DEPENDENCY_MISSING`, while on 0.3.3 the import itself fails.
+The server needs uWebSockets.js, which the npm registry doesn't hold. Tell the user so, point them to the install command on the server page of the documentation for the installed version, which `llms.txt` lists, and wait until they confirm the install before you write the server. Install nothing with a similar name from npm. When the package is missing, `server.listen()` throws `SERVER_DEPENDENCY_MISSING`, while on 0.3.3 the import itself fails.
 
 ## 2. Write the server
 

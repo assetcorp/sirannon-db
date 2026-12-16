@@ -58,9 +58,11 @@ On the [agents page](https://sirannon.sondelali.com/agents), you can copy a prom
 ## Quick start
 
 ```ts
+import { mkdir } from 'node:fs/promises'
 import { Sirannon } from '@delali/sirannon-db'
 import { betterSqlite3 } from '@delali/sirannon-db/driver/better-sqlite3'
 
+await mkdir('./data', { recursive: true })
 const sirannon = new Sirannon({ driver: betterSqlite3() })
 const db = await sirannon.open('app', './data/app.db')
 

@@ -74,6 +74,9 @@ The server executes each transaction, batch, and load in one transaction and rep
 Turn on `writerWorker` to move writes, checkpoints, loads, migrations, and backups onto a worker thread, so that a disk flush leaves the serving thread free. A write still returns only after its flush completes, so full durability stays intact:
 
 ```ts
+import { mkdir } from 'node:fs/promises'
+
+await mkdir('./data', { recursive: true })
 const db = await sirannon.open('app', './data/app.db', {
   synchronous: 'full',
   writerWorker: { maxPendingWrites: 1024, writeTimeoutMs: 30_000, maxRestarts: 5 },

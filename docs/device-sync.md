@@ -5,6 +5,7 @@ Device sync keeps the local database on an end-user device in step with a server
 A server keeps device sync off until you set `acceptDeviceSync: true`. With that option set, the server refuses to start unless you also give it an `authenticate` hook that identifies each caller. A push can write rows into any table of the database, so register an `onBeforePush` hook that checks that the caller owns the device. The hook below records the account that first pushes from each device and refuses every other account from then on:
 
 ```ts
+import { mkdir } from 'node:fs/promises'
 import { HookDeniedError, Sirannon } from '@delali/sirannon-db'
 
 const deviceOwners = new Map<string, string>()
@@ -21,6 +22,7 @@ const sirannon = new Sirannon({
   },
 })
 
+await mkdir('./data', { recursive: true })
 const db = await sirannon.open('app', './data/app.db')
 await db.watch('tasks')
 

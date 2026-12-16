@@ -55,9 +55,11 @@ On the [agents page](https://sirannon.sondelali.com/agents), you can copy a prom
 ## Quick start
 
 ```ts
+import { mkdir } from 'node:fs/promises'
 import { Sirannon } from '@delali/sirannon-db'
 import { betterSqlite3 } from '@delali/sirannon-db/driver/better-sqlite3'
 
+await mkdir('./data', { recursive: true })
 const sirannon = new Sirannon({ driver: betterSqlite3() })
 const db = await sirannon.open('app', './data/app.db')
 
@@ -92,12 +94,13 @@ pnpm add -E @delali/sirannon-db @delali/sirannon-sqlite
 Create the better-sqlite3 driver with encryption enabled. Return 32 raw key bytes when Sirannon opens the database:
 
 ```ts
-import { readFile } from 'node:fs/promises'
+import { mkdir, readFile } from 'node:fs/promises'
 import { Sirannon } from '@delali/sirannon-db'
 import { betterSqlite3 } from '@delali/sirannon-db/driver/better-sqlite3'
 
 const loadLedgerKey = async () => new Uint8Array(await readFile('/run/secrets/ledger-key'))
 
+await mkdir('./data', { recursive: true })
 const sirannon = new Sirannon({ driver: betterSqlite3({ encryption: true }) })
 const db = await sirannon.open('ledger', './data/ledger.db', {
   encryption: { key: async () => ({ key: await loadLedgerKey(), id: 'ledger-2026-11' }) },

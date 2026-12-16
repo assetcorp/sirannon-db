@@ -53,7 +53,11 @@ export interface SirannonStoreConfig {
   disableInit?: boolean
   /** The age after which `prune()` deletes the rows of each table, per storage domain. Rows are kept by default. */
   retention?: RetentionConfig
-  /** How many times the store retries a write that fails because the database is busy. Defaults to 5. */
+  /**
+   * The most tries that the store makes at one write, counting the first, when SQLite keeps reporting that the
+   * database is busy or locked. The default of 5 therefore allows up to four retries, and the value has to be a
+   * whole number of at least 1.
+   */
   maxRetries?: number
   /** The wait before the first retry, in milliseconds, which doubles with each retry. Defaults to 100. */
   initialBackoffMs?: number
@@ -91,6 +95,16 @@ function writableDatabase(database: Database): Database {
   return database
 }
 
+function writeAttempts(maxRetries: number | undefined): number | undefined {
+  if (maxRetries === undefined) return undefined
+  if (typeof maxRetries !== 'number' || !Number.isSafeInteger(maxRetries) || maxRetries < 1) {
+    throw new RangeError(
+      `SirannonStore needs maxRetries to be a whole number of at least 1, because it counts every try of a write including the first, and it is ${String(maxRetries)}`,
+    )
+  }
+  return maxRetries
+}
+
 /**
  * A Mastra storage adapter that keeps every record Mastra stores in a Sirannon database embedded in this process.
  *
@@ -107,16 +121,18 @@ export class SirannonStore extends LibSQLStore {
    *
    * @param config - The store identifier, the database, and the optional storage settings.
    * @throws A `TypeError` when the database is read-only, is in memory, is a `RemoteDatabase` from the Sirannon client,
-   * or is not a database that Sirannon opened in this process.
+   * or is not a database that Sirannon opened in this process, and a `RangeError` when `maxRetries` is not a whole
+   * number of at least 1.
    */
   constructor(config: SirannonStoreConfig) {
     const database = writableDatabase(config?.database)
+    const maxRetries = writeAttempts(config.maxRetries)
     super({
       id: config.id,
       client: embeddedSqliteClient(database),
       disableInit: config.disableInit,
       retention: config.retention,
-      maxRetries: config.maxRetries,
+      maxRetries,
       initialBackoffMs: config.initialBackoffMs,
       storageIsolationKey: config.storageIsolationKey ?? `sirannon:${database.path}`,
     })

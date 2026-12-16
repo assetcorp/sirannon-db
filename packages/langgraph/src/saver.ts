@@ -11,7 +11,14 @@ import {
   type SerializerProtocol,
   WRITES_IDX_MAP,
 } from '@langchain/langgraph-checkpoint'
-import { definedFilter, listLimit, matchesFilter, optionalKey, requiredKey } from './configurable.js'
+import {
+  definedFilter,
+  listLimit,
+  matchesFilter,
+  optionalCheckpointId,
+  optionalKey,
+  requiredKey,
+} from './configurable.js'
 import { type SirannonDatabase, type SqlTarget, sqlTarget } from './sql-target.js'
 import {
   type CheckpointListQuery,
@@ -78,7 +85,7 @@ export class SirannonSaver extends BaseCheckpointSaver {
 
   /**
    * Returns one checkpoint of a thread with its pending writes: the one that `configurable.checkpoint_id` names, or the
-   * latest checkpoint of the thread when the config names none.
+   * latest checkpoint of the thread when the config holds no `checkpoint_id` or an empty one.
    *
    * @param config - The config whose `configurable` holds `thread_id`, and optionally `checkpoint_ns` and
    * `checkpoint_id`.
@@ -88,7 +95,7 @@ export class SirannonSaver extends BaseCheckpointSaver {
     await this.setup()
     const threadId = requiredKey(config, 'thread_id', 'read a checkpoint')
     const namespace = optionalKey(config, 'checkpoint_ns') ?? ''
-    const checkpointId = optionalKey(config, 'checkpoint_id')
+    const checkpointId = optionalCheckpointId(config)
     const statement =
       checkpointId === undefined
         ? selectLatestCheckpoint(threadId, namespace)
@@ -108,7 +115,7 @@ export class SirannonSaver extends BaseCheckpointSaver {
    * The saver reads checkpoints in pages of 100, so a caller that stops early reads no further pages.
    *
    * @param config - The config whose `configurable` narrows the list to one `thread_id`, one `checkpoint_ns`, or one
-   * `checkpoint_id`. Leave a key out to list across every value of it.
+   * `checkpoint_id`. Leave a key out to list across every value of it. An empty `checkpoint_id` counts as absent.
    * @param options - `limit` caps the number of checkpoints, `before` yields only checkpoints older than the one that it
    * names, and `filter` yields only checkpoints whose metadata holds each listed key with an equal value.
    * @returns The checkpoint tuples, newest first.
@@ -121,8 +128,8 @@ export class SirannonSaver extends BaseCheckpointSaver {
     const query: CheckpointListQuery = {
       threadId: optionalKey(config, 'thread_id'),
       namespace: optionalKey(config, 'checkpoint_ns'),
-      checkpointId: optionalKey(config, 'checkpoint_id'),
-      before: optionalKey(options?.before, 'checkpoint_id'),
+      checkpointId: optionalCheckpointId(config),
+      before: optionalCheckpointId(options?.before),
       after: undefined,
       pageSize: filter.length === 0 && remaining !== undefined ? Math.min(remaining, LIST_PAGE_SIZE) : LIST_PAGE_SIZE,
     }
@@ -165,7 +172,7 @@ export class SirannonSaver extends BaseCheckpointSaver {
     await this.setup()
     const threadId = requiredKey(config, 'thread_id', 'save a checkpoint')
     const namespace = optionalKey(config, 'checkpoint_ns') ?? ''
-    const parentId = optionalKey(config, 'checkpoint_id')
+    const parentId = optionalCheckpointId(config)
     if (typeof checkpoint?.id !== 'string' || checkpoint.id === '') {
       throw new TypeError('Failed to save a checkpoint: the checkpoint has no string "id"')
     }
@@ -196,8 +203,10 @@ export class SirannonSaver extends BaseCheckpointSaver {
    * Saves the writes that one task made against a checkpoint, all in one transaction.
    *
    * When every write goes to one of LangGraph's special channels, such as an error or an interrupt, the writes replace
-   * the task's earlier writes at their positions. Otherwise every position keeps the first value that the task saved
-   * there, so the rows of one task always come from one call.
+   * the task's earlier writes at their positions. Otherwise each position keeps the first value that the task saved
+   * there. When two calls for one task write different numbers of positions, the positions can therefore come from
+   * different calls: after a call with three writes and then a call with five, positions 0 to 2 hold the first call's
+   * values and positions 3 and 4 hold the second call's values.
    *
    * @param config - The config whose `configurable` holds `thread_id` and the `checkpoint_id` that the writes belong to.
    * @param writes - The channel and value of each write, in the order that the task made them.

@@ -360,6 +360,11 @@ describe.each(DRIVERS)('SirannonStore on an embedded database with the %s driver
     const readOnly = await node.registry().open('reader', node.path, { readOnly: true })
     expect(() => new SirannonStore({ id: 'read-only', database: readOnly })).toThrow(/read-only/)
     expect(() => new SirannonStore({ id: 'nothing', database: {} as Database })).toThrow(TypeError)
+    for (const maxRetries of [0, -1, 1.5, Number.NaN, Number.POSITIVE_INFINITY]) {
+      expect(() => new SirannonStore({ id: 'no-tries', database, maxRetries })).toThrow(RangeError)
+    }
+    await saveThreads(new SirannonStore({ id: 'single-try', database, maxRetries: 1 }), ['one-try'])
+    expect(await database.query("SELECT id FROM mastra_threads WHERE id = 'one-try'")).toEqual([{ id: 'one-try' }])
     const client = new SirannonClient('http://127.0.0.1:9')
     const remote = client.database('agents') as unknown as Database
     expect(() => new SirannonStore({ id: 'remote', database: remote })).toThrow(/RemoteDatabase/)

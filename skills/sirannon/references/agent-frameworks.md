@@ -7,7 +7,7 @@ Use these adapters when the app builds its agents with Mastra or with LangGraph.
 | Mastra | `@delali/sirannon-mastra` | `new SirannonStore({ id, database })` as `storage` to `new Mastra(...)` or to `new Memory(...)` |
 | LangGraph.js | `@delali/sirannon-langgraph` | `new SirannonSaver(database)` as `checkpointer` to `graph.compile(...)` |
 
-Install the adapter at an exact version, together with `@delali/sirannon-db` and the framework packages, for example `pnpm add -E @delali/sirannon-langgraph @delali/sirannon-db @langchain/langgraph @langchain/langgraph-checkpoint @langchain/core better-sqlite3`.
+Install the adapter at an exact version, together with `@delali/sirannon-db` and the framework packages, for example `pnpm add -E @delali/sirannon-langgraph @delali/sirannon-db @langchain/langgraph @langchain/langgraph-checkpoint @langchain/core better-sqlite3`. Create the folder that holds an embedded database file before `sirannon.open`, because Sirannon creates the file but not the folder.
 
 ## Mastra
 
@@ -19,7 +19,7 @@ Install the adapter at an exact version, together with `@delali/sirannon-db` and
 
 1. Pass the embedded `Database`, or `client.database(id)` from `SirannonClient` over either transport, to `new SirannonSaver(...)`. The saver creates `langgraph_checkpoints` and `langgraph_writes` on first use.
 2. A server has to set `acceptSql: true` for the saver, so its `authenticate` hook has to refuse every caller that may not read and write that whole database. Read [server.md](server.md) first.
-3. Every call needs `configurable.thread_id`. Give each conversation or job a separate thread identifier, and each tenant or agent a separate database when they must not see each other's state.
+3. Every graph run needs `configurable.thread_id`, because `getTuple`, `put`, and `putWrites` fail without one, while `list` returns checkpoints from every thread when the config holds none. Give each conversation or job a separate thread identifier, and each tenant or agent a separate database when they must not see each other's state.
 
 ## Verify
 

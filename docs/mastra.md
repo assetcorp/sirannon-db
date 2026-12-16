@@ -11,11 +11,13 @@ pnpm add -E @delali/sirannon-mastra @delali/sirannon-db @mastra/core better-sqli
 ## Give Mastra a Sirannon database
 
 ```ts
+import { mkdir } from 'node:fs/promises'
 import { Sirannon } from '@delali/sirannon-db'
 import { betterSqlite3 } from '@delali/sirannon-db/driver/better-sqlite3'
 import { SirannonStore } from '@delali/sirannon-mastra'
 import { Mastra } from '@mastra/core/mastra'
 
+await mkdir('./data', { recursive: true })
 const sirannon = new Sirannon({ driver: betterSqlite3() })
 const database = await sirannon.open('assistant', './data/assistant.db')
 
@@ -25,6 +27,8 @@ export const mastra = new Mastra({
   workflows: { approvalFlow },
 })
 ```
+
+Sirannon creates the database file but not the folder that holds it, which is why the example creates `./data` first.
 
 An agent's memory takes the same store:
 
@@ -57,7 +61,7 @@ The store creates Mastra's tables, which all start with `mastra_`, the first tim
 | `database` | Required | The writable embedded database that keeps the records |
 | `disableInit` | `false` | Skip creating tables on first use, so that `init()` creates them when you call it |
 | `retention` | Keep every row | The age, per domain and table, after which `prune()` deletes rows |
-| `maxRetries` | `5` | How many times the store retries a write that fails because the database is busy |
+| `maxRetries` | `5` | The most tries that the store makes at one write, counting the first, when SQLite keeps reporting that the database is busy or locked, so `5` allows up to four retries. The constructor throws a `RangeError` for a value that is not a whole number of at least 1 |
 | `initialBackoffMs` | `100` | The wait before the first retry, in milliseconds, which doubles with each retry |
 | `storageIsolationKey` | The database's file path | The key that tells Mastra which database holds the Knowledge tables, which matters only when two stores open one file through different paths |
 

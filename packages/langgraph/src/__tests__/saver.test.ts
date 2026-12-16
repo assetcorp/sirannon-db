@@ -8,6 +8,7 @@ import {
   type CheckpointTuple,
   emptyCheckpoint,
   JsonPlusSerializer,
+  MemorySaver,
 } from '@langchain/langgraph-checkpoint'
 import { afterEach, describe, expect, it } from 'vitest'
 import { type SirannonDatabase, SirannonSaver } from '../index.js'
@@ -276,6 +277,41 @@ describe.each(KINDS)('SirannonSaver on a %s database', kind => {
     await expect(saver.getTuple({ configurable: { thread_id: { id: 1 } } })).rejects.toThrow(TypeError)
     await expect(collect(saver.list({}, { limit: -1 }))).rejects.toThrow(RangeError)
     expect(readRaw(node.path, 'SELECT * FROM langgraph_checkpoints')).toEqual([])
+  })
+
+  it('reads an empty checkpoint_id as the latest checkpoint, as the reference in-memory saver does', async () => {
+    const node = deployment(kind)
+    const saver = new SirannonSaver(await node.open())
+    const reference = new MemorySaver()
+    for (const target of [saver, reference]) {
+      let config: RunnableConfig = { configurable: { thread_id: 'blank-id', checkpoint_id: '' } }
+      for (let step = 1; step <= 3; step++) {
+        config = await target.put(config, checkpointAt(step), metadataAt(step), {})
+      }
+    }
+    const blank = { configurable: { thread_id: 'blank-id', checkpoint_id: '' } }
+    const summary = (tuple: CheckpointTuple | undefined) => ({
+      id: tuple?.config.configurable?.checkpoint_id,
+      parent: tuple?.parentConfig?.configurable?.checkpoint_id,
+      values: tuple?.checkpoint.channel_values,
+    })
+
+    const latest = await saver.getTuple(blank)
+    expect(summary(latest)).toEqual(summary(await reference.getTuple(blank)))
+    expect(latest?.checkpoint.channel_values).toEqual({ step: 3 })
+    const everyCheckpoint = (tuples: CheckpointTuple[]) =>
+      tuples.map(tuple => ({ id: tuple.config.configurable?.checkpoint_id, values: tuple.checkpoint.channel_values }))
+    const blankBefore = { before: { configurable: { checkpoint_id: '' } } }
+    const listed = everyCheckpoint(await collect(saver.list(blank, blankBefore)))
+    expect(listed).toHaveLength(3)
+    expect(listed).toEqual(everyCheckpoint(await collect(reference.list(blank, blankBefore))))
+    expect(readRaw(node.path, 'SELECT parent_checkpoint_id FROM langgraph_checkpoints ORDER BY checkpoint_id')).toEqual(
+      [
+        { parent_checkpoint_id: null },
+        { parent_checkpoint_id: checkpointAt(1).id },
+        { parent_checkpoint_id: checkpointAt(2).id },
+      ],
+    )
   })
 
   it('deletes every row of one thread and leaves the other threads whole', async () => {

@@ -10,6 +10,11 @@ export function optionalKey(config: RunnableConfig | undefined, key: Configurabl
   throw new TypeError(`"configurable.${key}" must be a string, but the config holds a value of type ${typeof value}`)
 }
 
+export function optionalCheckpointId(config: RunnableConfig | undefined): string | undefined {
+  const checkpointId = optionalKey(config, 'checkpoint_id')
+  return checkpointId === '' ? undefined : checkpointId
+}
+
 export function requiredKey(config: RunnableConfig | undefined, key: ConfigurableKey, operation: string): string {
   const value = optionalKey(config, key)
   if (value === undefined || value === '') {

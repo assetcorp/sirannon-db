@@ -26,6 +26,7 @@ export class SnapshotWindow {
     this.failure ??= error
     clearTimeout(this.timer)
     this.wake?.()
+    if (this.compact) this.group.engine.peerTracker.recheckWaiters()
   }
 
   acknowledge(ack: SyncAck) {
@@ -45,6 +46,16 @@ export class SnapshotWindow {
 
   async send(part: PagePart) {
     if (this.failure) throw this.failure
+    const { engine, history } = this.group
+    const through = this.compact && history.peers.get(this.peer)?.pending[this.limit - 1]
+    if (through) {
+      await engine.peerTracker.waitUntil(
+        () => !!this.failure || history.holds(this.peer, through.order),
+        engine.ackTimeoutMs,
+        'The replica did not confirm the writes ahead of the compacted file',
+      )
+      if (this.failure) throw this.failure
+    }
     const verify = this.compact && part.last
     if (verify) clearTimeout(this.timer)
     if (this.sent === this.received || verify) {

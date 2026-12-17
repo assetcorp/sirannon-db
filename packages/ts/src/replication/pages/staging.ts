@@ -95,7 +95,7 @@ export class Installation {
 }
 
 type Snapshot = PageLayout & PagePosition
-const SNAPSHOT_FLUSH_BYTES = 64 * 1024 * 1024
+export const SNAPSHOT_FLUSH_BYTES = 64 * 1024 * 1024
 
 export class SnapshotBlocks {
   private readonly blocks = new Map<number, Promise<PageImage>>()

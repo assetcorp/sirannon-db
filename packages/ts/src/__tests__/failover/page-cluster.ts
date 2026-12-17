@@ -73,7 +73,7 @@ export function pageCluster(
     await node.start()
     return { node, registry, nodeId }
   }
-  async function openNode(i: number, featureLevel?: 5 | 6) {
+  async function openNode(i: number, featureLevel?: 5 | 6, maxPendingBatches?: number) {
     const { node, registry, nodeId } = await startNode(i)
     const fileKey = i === 2 ? lastKey : key
     const db = await registry.open(groupId, join(directory, `${nodeId}.db`), {
@@ -85,6 +85,7 @@ export function pageCluster(
       role: i ? 'replica' : 'primary',
       votingDataBearingNodeIds: ids,
       featureLevel,
+      maxPendingBatches,
       maxChangeBytes: 4096,
       maxReplicaLagMs: 3000,
     })

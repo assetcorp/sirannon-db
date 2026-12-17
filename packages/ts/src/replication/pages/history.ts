@@ -140,7 +140,7 @@ export class PageHistory {
     if (this.current !== previous) throw new ReplicationError('The primary changed during replacement')
     const point = { commitId, sequence: previous.sequence, time: Date.now(), order: previous.order + 1 }
     this.writer = undefined
-    this.copies.clear()
+    for (const id of this.copies.readers.keys()) if (!prepared.has(id)) this.copies.release(id)
     this.current = point
     this.resumeFloor = point.order
     this.commits.push({ ...point, previousId: previous.commitId, image, compact: true })
@@ -165,7 +165,7 @@ export class PageHistory {
       if (this.commits[0].order > through && (!overLimit || this.commits.length === 1)) break
       const removed = this.commits.shift()
       if (!removed) break
-      this.copies.keep(removed, this.engine.database.path)
+      this.copies.keep(removed, this.engine.database.path, removed.order > through ? this.peers : undefined)
       this.retained -= removed.image.data.buffer.byteLength
       this.origin = positionOf(removed)
     }
@@ -285,7 +285,7 @@ export class PageHistory {
     if (peer.credited && position.order < peer.credited.order) return
     peer.progress = Date.now()
     peer.credited = position
-    if (position.order === this.current?.order) this.copies.release(id)
+    if (this.origin && position.order >= this.origin.order) this.copies.release(id)
     while (peer.pending[0] && peer.pending[0].order <= position.order) peer.pending.shift()
     this.trim(state)
     this.engine.peerTracker.onAckReceived(id, position.sequence)

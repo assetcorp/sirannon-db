@@ -136,6 +136,36 @@ async function install(call: NativePages, request: Extract<PageRequest, PageLayo
   }
 }
 
+async function applyImage(
+  db: Database,
+  conn: SQLiteConnection,
+  call: NativePages,
+  info: ReturnType<typeof pageInfo>,
+  request: Extract<PageRequest, PageLayout>,
+  onStep?: PageProgress,
+) {
+  if (request.pageSize !== info.pageSize) fail('The databases have different page sizes')
+  if (request.previousId) {
+    if (request.previousId !== (await selectPageCommit(conn))?.commitId) fail('The previous commit has changed')
+    if (await selectPageCommit(conn, request.commitId)) fail('The primary reused a commit ID')
+  }
+  if (request.kind === 'inspect') inspect(call, info, request, onStep)
+  else {
+    await install(call, request, onStep)
+    call(request.previousId ? FINISH : REPLACE, EMPTY, request.databasePages)
+  }
+  const installed = await selectPageCommit(conn)
+  if (
+    request.commitId !== installed?.commitId ||
+    request.sequence !== installed.sequence ||
+    request.sequence !== (await selectMaxAssignedChangeSeq(conn))
+  )
+    fail('The installed pages do not match the advertised position')
+  if (!request.previousId && db.pragma('quick_check', { simple: true }) !== 'ok') fail('The snapshot is corrupt')
+  if (Atomics.load(request.cancelled, 0)) fail('The group closed during installation')
+  return installed.commitId
+}
+
 async function operate(
   db: Database,
   conn: SQLiteConnection,
@@ -159,32 +189,29 @@ async function operate(
     if (begin) db.exec(installing ? 'BEGIN IMMEDIATE' : 'BEGIN')
     db.pragma('page_count', { simple: true })
     const info = pageInfo(call)
+    let installedCommitId: string | undefined
     let data: Uint8Array = EMPTY
     if (snapshot || request.kind === 'capture') {
       data = snapshot ? readPages(call, info, request.first) : readPages(call, info, undefined, request.prefixBytes)
     } else if (installing || request.kind === 'inspect') {
-      if (request.pageSize !== info.pageSize) fail('The databases have different page sizes')
-      if (request.previousId) {
-        if (request.previousId !== (await selectPageCommit(conn))?.commitId) fail('The previous commit has changed')
-        if (await selectPageCommit(conn, request.commitId)) fail('The primary reused a commit ID')
+      installedCommitId = await applyImage(db, conn, call, info, request, onStep)
+      if (request.following) {
+        let previous = request
+        for (const delta of request.following) {
+          if (
+            previous.kind !== 'install' ||
+            !previous.previousId ||
+            delta.previousId !== previous.commitId ||
+            delta.sequence < previous.sequence
+          )
+            fail('The page commits are out of order')
+          previous = { ...delta, kind: 'install', cancelled: request.cancelled }
+          installedCommitId = await applyImage(db, conn, call, info, previous)
+        }
       }
-      if (request.kind === 'inspect') inspect(call, info, request, onStep)
-      else {
-        await install(call, request, onStep)
-        call(request.previousId ? FINISH : REPLACE, EMPTY, request.databasePages)
-      }
-      const installed = await selectPageCommit(conn)
-      if (
-        request.commitId !== installed?.commitId ||
-        request.sequence !== installed.sequence ||
-        request.sequence !== (await selectMaxAssignedChangeSeq(conn))
-      )
-        fail('The installed pages do not match the advertised position')
-      if (!request.previousId && db.pragma('quick_check', { simple: true }) !== 'ok') fail('The snapshot is corrupt')
-      if (Atomics.load(request.cancelled, 0)) fail('The group closed during installation')
     }
     if (begin) db.exec(request.kind === 'verify' ? 'ROLLBACK' : 'COMMIT')
-    return { pageSize: info.pageSize, databasePages: info.databasePages, serial: info.serial, data }
+    return { pageSize: info.pageSize, databasePages: info.databasePages, serial: info.serial, data, installedCommitId }
   } finally {
     if (begin && db.inTransaction) db.exec('ROLLBACK')
     if (restoreSync !== undefined) db.pragma(`synchronous = ${restoreSync}`)

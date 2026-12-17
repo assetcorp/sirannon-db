@@ -1,4 +1,5 @@
 import { randomBytes } from 'node:crypto'
+import { open } from 'node:fs/promises'
 import { CompactionError } from '../../core/compaction/errors.js'
 import { type PageImage, type PagePosition, replicationPages } from '../../core/driver/pages.js'
 import type { SQLiteConnection } from '../../core/driver/types.js'
@@ -13,9 +14,10 @@ import { ReplicationError } from '../errors.js'
 import type { Point } from './copy-log.js'
 import type { PageGroup } from './group.js'
 import { SnapshotWindow } from './snapshot-window.js'
-import { readSnapshot, type StagedImage } from './staging.js'
+import { readSnapshot, SNAPSHOT_FLUSH_BYTES, type StagedImage } from './staging.js'
 
 export const COMPACT_WINDOW = 8
+const EXPORT_FLUSH_INTERVAL_MS = 50
 
 function abort(message: string): never {
   throw new CompactionError(message, 'COMPACTION_ABORTED')
@@ -34,6 +36,7 @@ export class PrimaryCompaction implements PageCompaction {
   private serial?: number
   private closed = false
   private published = false
+  private closeExport?: () => Promise<void>
 
   constructor(
     private readonly group: PageGroup,
@@ -141,6 +144,42 @@ export class PrimaryCompaction implements PageCompaction {
       }
       if (last) this.windows.clear()
     }
+  }
+
+  async beginExport(path: string) {
+    const file = await open(path, 'wx', 0o600)
+    let flushed = 0
+    let pending: Promise<void> | undefined
+    const flush = async () => {
+      const { size } = await file.stat()
+      if (size - flushed < SNAPSHOT_FLUSH_BYTES) return
+      await file.datasync()
+      flushed = size
+    }
+    const timer = setInterval(() => {
+      if (pending) return
+      pending = flush()
+      void pending.then(
+        () => {
+          pending = undefined
+        },
+        () => clearInterval(timer),
+      )
+    }, EXPORT_FLUSH_INTERVAL_MS)
+    this.closeExport = async () => {
+      clearInterval(timer)
+      try {
+        await pending
+      } finally {
+        await file.close()
+      }
+    }
+  }
+
+  async endExport() {
+    const close = this.closeExport
+    this.closeExport = undefined
+    await close?.()
   }
 
   async stage(path: string, target: SQLiteConnection) {

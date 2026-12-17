@@ -126,7 +126,13 @@ export class CopyLog {
   private readonly entries = new Map<string, () => Promise<Commit>>()
   private segment?: Segment
 
-  keep(commit: Commit, path: string) {
+  keep(commit: Commit, path: string, followers?: ReadonlyMap<string, Follower>) {
+    if (followers) {
+      for (const [id, peer] of followers) {
+        const sent = peer.pending.at(-1) ?? peer.credited ?? peer.offered
+        if (sent.order < commit.order && !this.readers.has(id)) this.readers.set(id, sent)
+      }
+    }
     if (!this.readers.size) return
     if (![...this.readers.values()].some(p => p.order < commit.order)) return
     const { pageSize, databasePages, data } = commit.image

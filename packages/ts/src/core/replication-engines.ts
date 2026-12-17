@@ -12,6 +12,8 @@ export type PageMaintenance = <T>(
 
 export interface PageCompaction {
   verify(): Promise<void>
+  beginExport(path: string): Promise<void>
+  endExport(): Promise<void>
   stage(path: string, target: SQLiteConnection): Promise<void>
   catchUp(target: SQLiteConnection): Promise<void>
   prepare(target: SQLiteConnection): Promise<void>

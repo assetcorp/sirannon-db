@@ -15,6 +15,12 @@ export interface PageLayout {
 export interface PageImage extends PageLayout {
   serial: number
   data: Uint8Array
+  installedCommitId?: string
+}
+
+export interface PageDelta extends PageLayout, PagePosition {
+  previousId: string
+  data: Uint8Array
 }
 
 export type PageRequest =
@@ -27,6 +33,7 @@ export type PageRequest =
       previousId: string
       cancelled: Int32Array
       stallTimeoutMs?: number
+      following?: PageDelta[]
     } & PageLayout &
       PagePosition)
 

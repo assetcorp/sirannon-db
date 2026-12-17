@@ -198,6 +198,7 @@ export class KeyChangeRun {
     if (exportFunction === null && this.target !== null) throw exportFunctionMissing()
     const openNewFile = () => this.deps.driver.open(this.newPath, { walMode: false, synchronous: 'full' })
     const plan = exportFunction === null ? await createTablesThroughSql(snapshot, openNewFile) : null
+    if (!plan) await this.pages?.beginExport(keyChangeFilePath(this.nativePath))
     const targetKey = this.target === null ? undefined : await resolveEncryptionKey(this.target)
     try {
       await attachNewFile(snapshot, keyChangeFilePath(this.nativePath), targetKey?.bytes)
@@ -219,6 +220,7 @@ export class KeyChangeRun {
     await detachNewFile(snapshot)
     this.snapshot = null
     await snapshot.close()
+    await this.pages?.endExport()
     if (plan !== null) await finishSchemaThroughSql(plan, openNewFile)
     this.progress.update({ rowsCopied })
     this.checkOpen()
@@ -366,6 +368,7 @@ export class KeyChangeRun {
       await detachNewFile(snapshot).catch(() => undefined)
       await snapshot.close().catch(() => undefined)
     }
+    await this.pages?.endExport().catch(() => undefined)
     await this.targetConn?.close().catch(() => undefined)
     const capture = this.capture
     if (capture !== null) await writerLock.run(() => capture.stop()).catch(() => undefined)

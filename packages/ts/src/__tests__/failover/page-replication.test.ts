@@ -89,7 +89,7 @@ async function compact(directory: string, hosts: string[], interrupt?: 'stop' | 
     await source.watch('inventory')
     await source.execute('INSERT INTO inventory VALUES (1, 0)')
     await stop(0)
-    await openNode(0, 6)
+    await openNode(0, 6, plaintext ? 1 : undefined)
     await openNode(1)
     await openNode(2)
     await until(() =>
@@ -132,7 +132,14 @@ async function compact(directory: string, hosts: string[], interrupt?: 'stop' | 
       await stop(0)
       await rejected
       const survivors = engines.slice(1)
-      await until(() => survivors.some(engine => engine.status().health.canWrite))
+      await until(() => {
+        const nodes = survivors.map(engine => engine.status())
+        const primary = nodes.find(node => node.health.canWrite)
+        return (
+          !!primary &&
+          nodes.every(node => node.health.canRead && node.coordinator?.currentPrimary?.nodeId === primary.nodeId)
+        )
+      })
       await until(async () => !(await readdir(directory)).some(name => name.includes('.pages-incoming-')))
       for (const [i, engine] of survivors.entries()) {
         expect((await stat(files[i + 1])).ino).toBe(before[i + 1].ino)
@@ -147,6 +154,9 @@ async function compact(directory: string, hosts: string[], interrupt?: 'stop' | 
         finished = true
       }),
       (async () => {
+        const burst = Array.from({ length: 24 }, () => primary.transaction(tx => tx.execute(update), all))
+        await Promise.all(burst)
+        stock += burst.length
         while (!finished) {
           await primary.execute(update, undefined, all)
           stock++
@@ -431,7 +441,11 @@ async function replicate(directory: string, hosts: string[], differentKey = fals
     if (differentKey) {
       await until(async () => {
         const state = await coordinators[0].getReplicationGroupState(clusterId, groupId)
-        return state?.featureLevel === 5 && !state.pageUpgrade && engines.every(e => e.status().health.canRead)
+        return (
+          state?.featureLevel === 5 &&
+          !state.pageUpgrade &&
+          engines.every(e => e.status().health.canRead && e.status().coordinator?.inSyncNodeIds.length === 3)
+        )
       })
       await writer.execute('UPDATE inventory SET stock = 12 WHERE id = 1', undefined, all)
       for (const engine of engines) expect(await engine.query('SELECT stock FROM inventory')).toEqual([{ stock: 12 }])

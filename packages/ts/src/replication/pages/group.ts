@@ -26,6 +26,7 @@ import { LiveCompaction } from './compaction.js'
 import { PageCopies } from './copies.js'
 import { PageHistory } from './history.js'
 import { installSnapshot } from './install.js'
+import { PageInstalls } from './page-installs.js'
 import { pageGroups } from './registry.js'
 import { IncomingPages, Installation, PageFile, type StagedImage } from './staging.js'
 import { PageUpgrade } from './upgrade.js'
@@ -45,7 +46,7 @@ export class PageGroup {
   private pending?: string
   private busy = false
   private scheduled = false
-  private installing = Promise.resolve()
+  private readonly installs = new PageInstalls(this)
   readonly installation: Installation
   replaced = false
   private ready = false
@@ -329,46 +330,7 @@ export class PageGroup {
     const saved = file?.accept(part)
     if (!part.last) return saved
     this.incoming = undefined
-    const task = Promise.allSettled([this.installing, saved])
-      .then(async ([, stored]) => {
-        if (stored.status === 'rejected') throw stored.reason
-        if (epoch !== this.epoch) return
-        this.check(peer, part.primaryTerm)
-        const current = this.history.current
-        if (current?.commitId === part.commitId) {
-          if (current.sequence !== part.sequence) throw new ReplicationError('The retry changed its sequence')
-          return this.report(peer, true)
-        }
-        if (!current || part.previousId !== current.commitId) return this.report(peer)
-        if (part.sequence < current.sequence) throw new ReplicationError('The primary lowered its sequence')
-        const data = file ? (await file.finish(false)).data : part.data
-        if (compact) await this.compaction.install(peer, part, data, epoch)
-        else
-          await withReplicationLease(this.engine.writerConn, async conn => {
-            if (epoch !== this.epoch) return
-            this.check(peer, part.primaryTerm)
-            await replicationPages(conn, {
-              kind: 'install',
-              data,
-              previousId: part.previousId,
-              cancelled: epoch,
-              commitId: part.commitId,
-              sequence: part.sequence,
-              pageSize: part.pageSize,
-              databasePages: part.databasePages,
-            })
-          })
-        if (epoch !== this.epoch) return
-        this.history.advance(part.commitId, part.sequence)
-        this.engine.lastSentSeq = this.engine.lastLocalSeq = part.sequence
-        this.engine.appliedSeqByPeer.set(peer, part.sequence)
-        await this.report(peer, true)
-      })
-      .finally(() => file?.file.remove())
-    this.installing = task.catch(error => {
-      if (epoch === this.epoch) reportEngineError(this.engine, error, 'install-pages', true)
-    })
-    return task
+    return this.installs.enqueue(peer, part, epoch, compact, file, saved)
   }
 
   async report(peer: string, commit = false) {

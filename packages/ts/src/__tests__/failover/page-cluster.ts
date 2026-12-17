@@ -11,12 +11,12 @@ export const ids = ['warehouse', 'store', 'depot']
 export const clusterId = 'stock'
 
 /**
- * Opens encrypted copies of a hosted database in the test process.
+ * Opens copies of a hosted database in the test process.
  * @param hosts - The coordinator endpoints.
  * @param keyPrefix - The key prefix for this group.
  * @param groupId - The database that the nodes share.
  * @param directory - The directory that holds the three files.
- * @param key - The key for the encrypted databases.
+ * @param key - The shared key. Omit it for plaintext.
  * @param lastKey - The key for the last voter in the failed upgrade test.
  * @returns The nodes and the connections that the test controls.
  * @internal
@@ -26,12 +26,12 @@ export function pageCluster(
   keyPrefix: string,
   groupId: string,
   directory: string,
-  key: Uint8Array,
+  key?: Uint8Array,
   lastKey = key,
 ) {
   const binding = builtSirannonSqliteBindingPath()
-  if (!binding) throw new Error('The encrypted database needs Sirannon SQLite')
-  const driver = betterSqlite3({ encryption: true, sqliteBindingPath: binding })
+  if (!binding) throw new Error('Page replication needs Sirannon SQLite')
+  const driver = betterSqlite3({ encryption: !!key, rowCounts: !key, sqliteBindingPath: binding })
   const registries: Sirannon[] = []
   const coordinators: ReturnType<typeof createEtcdCoordinator>[] = []
   const nodes: ReplicationNode[] = []
@@ -75,9 +75,10 @@ export function pageCluster(
   }
   async function openNode(i: number, featureLevel?: 5 | 6) {
     const { node, registry, nodeId } = await startNode(i)
+    const fileKey = i === 2 ? lastKey : key
     const db = await registry.open(groupId, join(directory, `${nodeId}.db`), {
       replicated: true,
-      encryption: { key: () => Uint8Array.from(i === 2 ? lastKey : key) },
+      encryption: fileKey && { key: () => Uint8Array.from(fileKey) },
     })
     const engine = await node.attach(db, {
       groupId,

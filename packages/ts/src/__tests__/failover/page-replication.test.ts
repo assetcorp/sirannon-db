@@ -38,6 +38,149 @@ it.skipIf(!binding)('keeps serving reads and confirming writes while a new voter
   exercise(copyUnderLoad),
 )
 
+it.skipIf(!binding)('confirms writes on all three files while both replicas copy the compacted database', () =>
+  exercise(compact),
+)
+
+it.skipIf(!binding)('keeps confirmed writes when the primary stops during a live compaction', () =>
+  exercise((directory, hosts) => compact(directory, hosts, 'stop')),
+)
+
+it.skipIf(!binding)('keeps the live files writable when a replica loses the compacted copy', () =>
+  exercise((directory, hosts) => compact(directory, hosts, 'remove')),
+)
+
+it.skipIf(!binding)('preserves rowids during live compaction on a plaintext primary', () =>
+  exercise((directory, hosts) => compact(directory, hosts, undefined, true)),
+)
+
+async function compact(directory: string, hosts: string[], interrupt?: 'stop' | 'remove', plaintext = false) {
+  const key = plaintext ? undefined : randomBytes(32)
+  const { startNode, openNode, stop, registries, nodes, engines, until, errors } = pageCluster(
+    hosts,
+    randomUUID(),
+    groupId,
+    directory,
+    key,
+  )
+  const files = ids.map(id => join(directory, `${id}.db`))
+  const sql = 'SELECT stock, (SELECT count(*) FROM audit) AS updates FROM inventory WHERE id = 1'
+  const update = 'UPDATE inventory SET stock = stock + 1 WHERE id = 1'
+  const incoming = async () => {
+    const entries = await readdir(directory)
+    return Promise.all(
+      ids.slice(1).map(async id => {
+        const file = entries.find(name => name.startsWith(`${id}.db.pages-incoming-`) && name.endsWith('.part'))
+        return file && (await stat(join(directory, file), { bigint: true }).catch(() => undefined))?.ino
+      }),
+    )
+  }
+  try {
+    const { registry } = await startNode(0)
+    const source = await registry.open(groupId, files[0], { encryption: key && { key: () => Uint8Array.from(key) } })
+    await source.execute('CREATE TABLE photos (id INTEGER PRIMARY KEY, content BLOB)')
+    await source.execute('INSERT INTO photos VALUES (1, zeroblob(8388608)), (2, zeroblob(25165824))')
+    await source.execute('DELETE FROM photos WHERE id = 1')
+    await source.execute('CREATE TABLE inventory (id INTEGER PRIMARY KEY, stock INTEGER)')
+    await source.execute('CREATE TABLE audit (stock INTEGER)')
+    await source.execute(
+      'CREATE TRIGGER record_stock AFTER UPDATE ON inventory BEGIN INSERT INTO audit VALUES (NEW.stock); END',
+    )
+    await source.watch('inventory')
+    await source.execute('INSERT INTO inventory VALUES (1, 0)')
+    await stop(0)
+    await openNode(0, 6)
+    await openNode(1)
+    await openNode(2)
+    await until(() =>
+      engines.every(e => e.status().health.canRead && e.status().coordinator?.inSyncNodeIds.length === 3),
+    )
+    const primary = registries[0].get(groupId)
+    const replica = registries[1].get(groupId)
+    if (!primary || !replica) throw new Error('The group closed')
+    await expect(replica.compact()).rejects.toMatchObject({ code: 'REPLICATION_ACTIVE' })
+    const before = await Promise.all(files.map(file => stat(file)))
+    const copying = primary.compact()
+    await expect(primary.compact()).rejects.toMatchObject({ code: 'COMPACTION_IN_PROGRESS' })
+    const during = await Promise.race([
+      copying.then(() => {
+        throw new Error('The replicas skipped the copy')
+      }),
+      until(async () => (await incoming()).every(Boolean)).then(incoming),
+    ])
+    await primary.execute(update, undefined, all)
+    for (const engine of engines) expect(await engine.query(sql)).toEqual([{ stock: 1, updates: 1 }])
+    expect(await incoming()).toEqual(during)
+    if (interrupt === 'remove') {
+      const file = (await readdir(directory)).find(
+        name => name.startsWith(`${ids[1]}.db.pages-incoming-`) && name.endsWith('.part'),
+      )
+      if (!file) throw new Error('The incoming file is missing')
+      const rejected = expect(copying).rejects.toThrow()
+      await rm(join(directory, file))
+      await rejected
+      await until(async () => !(await readdir(directory)).some(name => name.includes('.pages-incoming-')))
+      await primary.execute(update, undefined, all)
+      for (const [i, engine] of engines.entries()) {
+        expect((await stat(files[i])).ino).toBe(before[i].ino)
+        expect(await engine.query(sql)).toEqual([{ stock: 2, updates: 2 }])
+      }
+      return
+    }
+    if (interrupt === 'stop') {
+      const rejected = expect(copying).rejects.toThrow()
+      await stop(0)
+      await rejected
+      const survivors = engines.slice(1)
+      await until(() => survivors.some(engine => engine.status().health.canWrite))
+      await until(async () => !(await readdir(directory)).some(name => name.includes('.pages-incoming-')))
+      for (const [i, engine] of survivors.entries()) {
+        expect((await stat(files[i + 1])).ino).toBe(before[i + 1].ino)
+        expect(await engine.query(sql)).toEqual([{ stock: 1, updates: 1 }])
+      }
+      return
+    }
+    let finished = false
+    let stock = 1
+    const [result] = await Promise.all([
+      copying.finally(() => {
+        finished = true
+      }),
+      (async () => {
+        while (!finished) {
+          await primary.execute(update, undefined, all)
+          stock++
+        }
+      })(),
+    ])
+    expect(result.bytesAfter).toBeLessThan(result.bytesBefore)
+    for (const [i, file] of files.entries()) {
+      const after = await stat(file, { bigint: true })
+      expect(Number(after.size)).toBeLessThan(before[i].size)
+      if (i) expect(after.ino).toBe(during[i - 1])
+      if (key) expect(readWithIndependentAegis(file, key, sql)).toEqual([{ stock, updates: stock }])
+      expect(await engines[i].query('SELECT rowid,stock FROM audit ORDER BY rowid')).toEqual(
+        Array.from({ length: stock }, (_, i) => ({ rowid: i + 1, stock: i + 1 })),
+      )
+    }
+    await primary.execute(update, undefined, all)
+    stock++
+    for (const engine of engines) expect(await engine.query(sql)).toEqual([{ stock, updates: stock }])
+    await stop(0)
+    const survivors = engines.slice(1)
+    await until(() => survivors.some(engine => engine.status().health.canWrite))
+    const promoted = survivors.find(engine => engine.status().health.canWrite)
+    if (!promoted) throw new Error('No primary after compaction')
+    await promoted.execute(update, undefined, { writeConcern: { level: 'majority', timeoutMs: 8000 } })
+    stock++
+    for (const engine of survivors) expect(await engine.query(sql)).toEqual([{ stock, updates: stock }])
+  } catch (error) {
+    throw new Error([...errors].join(', ') || 'Compaction failed', { cause: error })
+  } finally {
+    await Promise.allSettled(nodes.map((_, i) => stop(i)))
+  }
+}
+
 async function copyUnderLoad(directory: string, hosts: string[]) {
   const key = randomBytes(32)
   const { startNode, openNode, stop, nodes, engines, errors, until } = pageCluster(
@@ -281,6 +424,7 @@ async function replicate(directory: string, hosts: string[], differentKey = fals
     const survivors = engines.filter(e => e !== writer)
     await writer.execute('CREATE TABLE inventory (id INTEGER PRIMARY KEY, stock INTEGER)', undefined, all)
     await writer.execute('INSERT INTO inventory VALUES (1, 21)', undefined, all)
+    await expect(registries[0].get(groupId)?.compact()).rejects.toMatchObject({ code: 'REPLICATION_ACTIVE' })
     operation = 'switch to page replication'
     const pending = await coordinators[0].raiseFeatureLevel({ clusterId, groupId, featureLevel: 6 })
     expect(pending?.pageUpgrade?.id).toBeTruthy()
@@ -346,6 +490,9 @@ async function replicate(directory: string, hosts: string[], differentKey = fals
     await pushLabels(writer, batch, 1)
     for (const engine of engines)
       expect(await engine.query('SELECT label FROM labels WHERE id = 385')).toEqual([{ label: 'Fragile' }])
+    operation = 'compact the upgraded group'
+    await catalogue.compact()
+    await pushLabels(writer, batch, 0)
     const offline = engines.indexOf(survivors[0])
     operation = `write without ${ids[offline]}`
     await stop(offline)

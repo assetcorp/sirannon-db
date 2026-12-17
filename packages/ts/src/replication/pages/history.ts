@@ -1,11 +1,10 @@
 import { randomBytes } from 'node:crypto'
-import { type PagePosition, replicationPages } from '../../core/driver/pages.js'
+import { type PageImage, type PagePosition, replicationPages } from '../../core/driver/pages.js'
 import type { SQLiteConnection } from '../../core/driver/types.js'
 import { DEFAULT_MAX_CHANGE_BYTES } from '../../core/sync/change-bytes.js'
 import { insertPageCommit, selectPageCommit } from '../../core/system-catalog/page-commits-table.js'
 import { framePageCommit, pagePrefixBytes } from '../../transport/grpc/group-message-size.js'
 import type { GroupTransport } from '../../transport/grpc/group-transport.js'
-import { PageEncoder } from '../../transport/grpc/page-transfer.js'
 import { groupMemberIds, majorityOf } from '../coordinator/group-rules.js'
 import type { ReplicationGroupState } from '../coordinator/types.js'
 import { DEFAULT_WRITE_CONCERN_TIMEOUT_MS } from '../engine/constants.js'
@@ -19,7 +18,7 @@ import { noteRestartReport } from '../engine/restart-proof.js'
 import { ReplicationError, WriteConcernError } from '../errors.js'
 import { commitHooks } from '../node/pooled-writer.js'
 import type { ReplicationAck } from '../types.js'
-import { type Commit, CopyLog, type Follower, type Point } from './copy-log.js'
+import { type Commit, CopyLog, commitParts, type Follower, type Point } from './copy-log.js'
 
 function positionOf({ commitId, sequence, order, time }: Point): Point {
   return { commitId, sequence, order, time }
@@ -32,6 +31,7 @@ export class PageHistory {
   private readonly targets = new WeakMap<PrimarySchemaWrite, Point>()
   private writes?: PrimarySchemaWrite[]
   private origin?: Point
+  private resumeFloor = 0
   private confirmed = 0
   private serial?: number
   private retained = 0
@@ -52,6 +52,7 @@ export class PageHistory {
     this.current = position && { commitId: position.commitId, sequence: position.sequence, order: 0, time: Date.now() }
     this.origin = this.current
     this.serial = serial
+    this.resumeFloor = 0
     this.confirmed = 0
     this.engine.peerTracker.restartProgress(position?.sequence ?? 0n)
   }
@@ -135,6 +136,22 @@ export class PageHistory {
     this.writes.push(write)
   }
 
+  compact(previous: Point, commitId: string, image: PageImage, prepared: ReadonlyMap<string, string>) {
+    if (this.current !== previous) throw new ReplicationError('The primary changed during replacement')
+    const point = { commitId, sequence: previous.sequence, time: Date.now(), order: previous.order + 1 }
+    this.writer = undefined
+    this.copies.clear()
+    this.current = point
+    this.resumeFloor = point.order
+    this.commits.push({ ...point, previousId: previous.commitId, image, compact: true })
+    this.retained += image.data.buffer.byteLength
+    this.trim()
+    for (const id of this.transport.peers().keys()) {
+      if (prepared.has(id) && this.transport.remoteIds.get(id) === prepared.get(id)) this.send(id)
+      else this.reopen(id)
+    }
+  }
+
   private trim(state?: ReplicationGroupState) {
     let through = 0
     if (state && this.current) {
@@ -162,7 +179,7 @@ export class PageHistory {
 
   lookup(id: string, sequence: bigint): Point | undefined {
     const point = this.origin?.commitId === id ? this.origin : this.commits.find(c => c.commitId === id)
-    if (point?.sequence !== sequence) return
+    if (point?.sequence !== sequence || point.order < this.resumeFloor) return
     return point
   }
 
@@ -304,32 +321,18 @@ export class PageHistory {
         this.commits.find(c => c.previousId === after.commitId) ?? (await this.copies.next(id, after.commitId))
       if (!this.live(id, peer) || term !== this.engine.coordinatorState?.primaryTerm) return
       if (!next) return this.reopen(id)
-      const { pageSize, databasePages, data } = next.image
-      const header = {
-        pageSize,
-        databasePages,
-        groupId: this.transport.group,
-        primaryTerm: term,
-        sequence: next.sequence,
-        commitId: next.commitId,
-        previousId: after.commitId,
-        requestId: '',
-      }
-      const parts =
-        next.part?.primaryTerm === term
-          ? [next.part]
-          : new PageEncoder(header, this.transport.sizeLimit).parts(data, true)
-      for (const part of parts) {
+      for (const part of commitParts(next, this.transport, term)) {
         if (!this.live(id, peer) || term !== this.engine.coordinatorState?.primaryTerm) return
         if (part.last) {
           if (part.partIndex === 0n && !next.part) {
-            framePageCommit(part)
+            if (!next.compact) framePageCommit(part)
             next.part = part
           }
           if (!peer.pending.length) peer.progress = Date.now()
           peer.pending.push(positionOf(next))
         }
-        await this.transport.sendPage(id, part)
+        if (next.compact) await this.transport.sendCompact(id, { compactCommit: part })
+        else await this.transport.sendPage(id, part)
       }
     }
   }

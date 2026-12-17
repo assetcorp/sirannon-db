@@ -22,6 +22,7 @@ import { ReplicationError } from '../errors.js'
 import { commitHooks, withReplicationLease } from '../node/pooled-writer.js'
 import type { ReplicationAck } from '../types.js'
 import { createBase, PAGE_BASE } from './base.js'
+import { LiveCompaction } from './compaction.js'
 import { PageCopies } from './copies.js'
 import { PageHistory } from './history.js'
 import { installSnapshot } from './install.js'
@@ -31,6 +32,8 @@ import { PageUpgrade } from './upgrade.js'
 
 export class PageGroup {
   readonly history: PageHistory
+  readonly compaction = new LiveCompaction(this)
+  private compactCommit = false
   readonly copies = new PageCopies(this)
   private incoming?: IncomingPages
   readonly upgrade = new PageUpgrade(this)
@@ -119,6 +122,7 @@ export class PageGroup {
     this.ready = false
     Atomics.store(this.epoch, 0, 1)
     this.epoch = new Int32Array(new SharedArrayBuffer(4))
+    this.compaction.close()
     this.joined = false
     this.history.copies.clear()
     this.history.peers.clear()
@@ -135,6 +139,7 @@ export class PageGroup {
   }
 
   disconnected(peer: string) {
+    this.compaction.close(peer)
     this.history.copies.release(peer)
     this.copies.close(peer)
     this.history.peers.delete(peer)
@@ -264,6 +269,9 @@ export class PageGroup {
     const id = state.pageSnapshotId
     if (!id) throw new ReplicationError('The coordinator has no page snapshot')
     const file = new PageFile(engine.database.path, id)
+    const epoch = this.epoch
+    await PageFile.discardInterruptedCopies(engine.database.path, () => epoch === this.epoch)
+    if (epoch !== this.epoch) return
     const saved = await file.recover()
     const base = await selectMetaValue(engine.writerConn, PAGE_BASE)
     if (saved && base !== id) {
@@ -307,11 +315,13 @@ export class PageGroup {
     this.copies.close(peer, id, interrupted)
   }
 
-  async commit(peer: string, part: PagePart) {
+  async commit(peer: string, part: PagePart, compact: boolean) {
     const state = this.check(peer, part.primaryTerm)
     if (part.groupId !== state.groupId || part.requestId || !this.joined || !this.ready)
       throw new ReplicationError('The replica has no verified base')
     const epoch = this.epoch
+    if (this.incoming && this.compactCommit !== compact) throw new ReplicationError('The commit changed type')
+    this.compactCommit = compact
     const single = part.last && part.partIndex === 0n && !this.incoming
     if (single) new PageDecoder(part).accept(part)
     else this.incoming ??= new IncomingPages(this.engine.database.path, part)
@@ -332,20 +342,22 @@ export class PageGroup {
         if (!current || part.previousId !== current.commitId) return this.report(peer)
         if (part.sequence < current.sequence) throw new ReplicationError('The primary lowered its sequence')
         const data = file ? (await file.finish(false)).data : part.data
-        await withReplicationLease(this.engine.writerConn, async conn => {
-          if (epoch !== this.epoch) return
-          this.check(peer, part.primaryTerm)
-          await replicationPages(conn, {
-            kind: 'install',
-            data,
-            previousId: part.previousId,
-            cancelled: epoch,
-            commitId: part.commitId,
-            sequence: part.sequence,
-            pageSize: part.pageSize,
-            databasePages: part.databasePages,
+        if (compact) await this.compaction.install(peer, part, data, epoch)
+        else
+          await withReplicationLease(this.engine.writerConn, async conn => {
+            if (epoch !== this.epoch) return
+            this.check(peer, part.primaryTerm)
+            await replicationPages(conn, {
+              kind: 'install',
+              data,
+              previousId: part.previousId,
+              cancelled: epoch,
+              commitId: part.commitId,
+              sequence: part.sequence,
+              pageSize: part.pageSize,
+              databasePages: part.databasePages,
+            })
           })
-        })
         if (epoch !== this.epoch) return
         this.history.advance(part.commitId, part.sequence)
         this.engine.lastSentSeq = this.engine.lastLocalSeq = part.sequence

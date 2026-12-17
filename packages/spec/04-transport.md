@@ -138,6 +138,13 @@ message GroupOpen {
   bool   encrypted        = 5;
   string open_id          = 6;
   optional bool history_term_reports = 7;
+  optional bool live_compaction = 8;
+}
+
+message CompactionCancel {
+  string group_id = 1;
+  int64 primary_term = 2;
+  string request_id = 3;
 }
 
 message GroupClose {
@@ -154,6 +161,11 @@ message ReplicationMessage {
     AckPayload ack = 3;
     GroupOpen group_open = 4;
     GroupClose group_close = 5;
+    PagePart page_part = 6;
+    PagePart compact_part = 7;
+    SyncAckPayload compact_ack = 8;
+    PagePart compact_commit = 9;
+    CompactionCancel compact_cancel = 10;
   }
 }
 
@@ -252,7 +264,18 @@ message ForwardResponse {
 
 ### Page Transfers
 
-For [page replication](03-replication.md#page-replication), the primary must send `PagePart` as payload field 6 of `ReplicationMessage` for commits and of `SyncMessage` for snapshots.
+For [page replication](03-replication.md#page-replication), the primary must send live commits in `ReplicationMessage.page_part` and full sync snapshots in `SyncMessage` field 6.
+
+For [live compaction](09-failover.md#live-compaction), both peers must set `GroupOpen.live_compaction` to true.
+
+- The primary must send the private snapshot in `compact_part` with the proposed replacement commit ID as `request_id`.
+- The primary must keep at most eight unacknowledged parts per replica.
+- Each later change in `compact_part` must advance the private copy from its previous commit to the last commit that the change includes.
+- The replica must acknowledge each part in `compact_ack` under the snapshot request ID or the change's commit ID.
+- The replica must verify the snapshot or apply the change before acknowledging its last part.
+- The primary must wait for that acknowledgement before sending the next change.
+- The primary must send the final change in `compact_commit` with the proposed ID and the last live commit as `previous_id`.
+- The replica must discard the private copy on a matching `compact_cancel`.
 
 ```text
 PagePart {
@@ -276,7 +299,7 @@ PagePart {
 - The primary must set `sequence` to the highest change-log sequence that it has assigned through that commit, or zero if it has assigned none.
 - The primary must set `database_pages` to the final page count.
 - The receiver must enforce SQLite's page size and page count limits and the database's [size limit](02-core.md#size-limit).
-- For a snapshot, the primary must set `request_id` to the non-empty sync request ID and leave `previous_id` empty.
+- For a snapshot, the primary must set `request_id` to the non-empty sync or compaction request ID and leave `previous_id` empty.
 - For a commit, the primary must set `previous_id` to the preceding commit ID and leave `request_id` empty.
 - The primary must encode each page in `data` as its unsigned four-byte big-endian page number followed by `page_size` bytes.
 - The primary must omit SQLite's lock-byte page.
@@ -296,7 +319,7 @@ PagePart {
 - On success, the primary must return the snapshot or resume position in `SyncCompletePayload` string field 8, `commit_id`, and `snapshot_seq` with no manifests.
 - The primary must set `resumed` to true only for an accepted resume.
 - On a refused resume, the primary must send `SyncComplete` with `resumed` false, an empty `commit_id`, and zero `snapshot_seq`.
-- The replica must match the request ID, commit ID, and sequence in `SyncComplete` before it installs a snapshot or resumes.
+- The replica must match the request ID, commit ID, and sequence in `SyncComplete` before it installs a sync snapshot or resumes.
 - In `AckPayload`, the replica must set string field 8, `commit_id`, to the installed commit ID and `acked_seq` to its sequence.
 - The replica must set `batch_id` to the commit ID for a commit and leave it empty for a position report.
 

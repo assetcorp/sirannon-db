@@ -15,6 +15,7 @@ export class SnapshotWindow {
     private readonly peer: string,
     private readonly group: PageGroup,
     private readonly limit: number,
+    private readonly compact = false,
   ) {}
 
   get interruptedBurst() {
@@ -44,14 +45,17 @@ export class SnapshotWindow {
 
   async send(part: PagePart) {
     if (this.failure) throw this.failure
-    if (this.sent === this.received) {
+    const verify = this.compact && part.last
+    if (verify) clearTimeout(this.timer)
+    if (this.sent === this.received || verify) {
       this.timer = setTimeout(
         () => this.close(new ReplicationError('The snapshot timed out')),
-        this.group.engine.syncAckTimeoutMs,
+        verify ? this.group.engine.maxSyncDurationMs : this.group.engine.syncAckTimeoutMs,
       )
     }
     this.sent++
-    await this.group.transport.sendPage(this.peer, part)
+    if (this.compact) await this.group.transport.sendCompact(this.peer, { compactPart: part })
+    else await this.group.transport.sendPage(this.peer, part)
     const limit = part.last ? 1 : this.limit
     while (!this.failure && this.sent - this.received >= limit) {
       await new Promise<void>(resolve => {

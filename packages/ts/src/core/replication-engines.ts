@@ -10,12 +10,24 @@ export type PageMaintenance = <T>(
   work: (writer: SQLiteConnection, source: { nodeId: string; hlc: HLC }) => Promise<T>,
 ) => Promise<T>
 
+export interface PageCompaction {
+  verify(): Promise<void>
+  stage(path: string, target: SQLiteConnection): Promise<void>
+  catchUp(target: SQLiteConnection): Promise<void>
+  prepare(target: SQLiteConnection): Promise<void>
+  capture(target: SQLiteConnection): Promise<void>
+  installed(): Promise<void>
+  wait(): Promise<void>
+  cancel(): void
+}
+
 export type ReplicatedWrites = Pick<
   Database,
   'execute' | 'executeBatch' | 'executeTransaction' | 'transaction' | 'migrate' | 'rollback'
 > & {
   stop(): Promise<void>
   inTransaction(): boolean
+  readonly compaction?: PageCompaction
   maintenance?: PageMaintenance
   skipPrune?: boolean
   sweep?: (sql: string, params: unknown[]) => Promise<ExecuteResult | null>
@@ -38,6 +50,10 @@ export class RegisteredReplicationEngines {
   private readonly replacements = new Set<() => SirannonError>()
 
   constructor(private readonly databaseId: string) {}
+
+  get keepsWriterOpen(): boolean {
+    return this.replacements.size > 0 || (this.count > 0 && !this.pooled)
+  }
 
   /** Returns `true` while an engine runs or an operation replaces the database file. */
   get active(): boolean {
@@ -86,20 +102,21 @@ export class RegisteredReplicationEngines {
   }
 
   /**
-   * Refuses the operation while an engine runs, and otherwise refuses every engine that starts before the returned
-   * call ends the replacement.
-   *
-   * @param operation - The operation that replaces the file, as the error message states it.
-   * @param refuseEngine - Builds the error that an engine which starts during the replacement receives.
-   * @returns The call that ends the replacement.
-   * @throws A `ReplicationError` with `REPLICATION_ACTIVE` while an engine runs.
+   * Reserves the file for replacement and keeps new engines from opening it.
+   * @param operation - The reason for replacing the file.
+   * @param refuseEngine - The error for an engine that starts during replacement.
+   * @returns The primary's copy operation, if any, and the call that releases the file.
    */
-  beginReplacement(operation: string, refuseEngine: () => SirannonError): () => void {
-    this.assertNone(operation)
+  beginReplacement(operation: 'compaction' | 'key change', refuseEngine: () => SirannonError) {
+    const pages = operation === 'compaction' && this.pooled && this.count === 1 ? this.writes?.compaction : undefined
+    if (!pages && operation === 'compaction' && this.pooled && this.count > 0)
+      throw new ReplicationError(
+        'Only a primary at feature level 6 or higher can compact a live group',
+        'REPLICATION_ACTIVE',
+      )
+    if (!pages) this.assertNone(operation)
     const refusal = () => refuseEngine()
     this.replacements.add(refusal)
-    return () => {
-      this.replacements.delete(refusal)
-    }
+    return { pages, end: () => this.replacements.delete(refusal) }
   }
 }

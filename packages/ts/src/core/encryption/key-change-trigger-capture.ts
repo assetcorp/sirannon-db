@@ -18,6 +18,7 @@ import {
   selectDistinctKeyChangeLogKeys,
   selectKeyChangeTouchedKeysSql,
 } from '../system-catalog/key-change-capture-tables.js'
+import { runInSavepoint } from '../writer-transaction.js'
 import { ORIGINAL_SCHEMA } from './key-change-copy.js'
 import { assertSameWriter, type CapturedRound, type KeyChangeCapture, keyChangeAborted } from './key-change-round.js'
 import { freeRowidAlias } from './key-change-rowids.js'
@@ -102,20 +103,19 @@ function touchedRows(table: CapturedTable): string {
 
 async function applyKeys(target: SQLiteConnection, drained: ReadonlyMap<CapturedTable, KeyRow[]>): Promise<void> {
   if (drained.size === 0) return
-  await target.exec('BEGIN IMMEDIATE')
   try {
-    for (const [table, keys] of drained) await stageKeys(target, table, keys)
-    for (const table of drained.keys())
-      await target.exec(`DELETE FROM main.${table.quoted} WHERE ${touchedRows(table)}`)
-    for (const table of drained.keys()) {
-      const columns = table.columns.join(', ')
-      await target.exec(
-        `INSERT INTO main.${table.quoted} (${columns}) SELECT ${columns} FROM ${ORIGINAL_SCHEMA}.${table.quoted} WHERE ${touchedRows(table)}`,
-      )
-    }
-    await target.exec('COMMIT')
+    await runInSavepoint(target, async () => {
+      for (const [table, keys] of drained) await stageKeys(target, table, keys)
+      for (const table of drained.keys())
+        await target.exec(`DELETE FROM main.${table.quoted} WHERE ${touchedRows(table)}`)
+      for (const table of drained.keys()) {
+        const columns = table.columns.join(', ')
+        await target.exec(
+          `INSERT INTO main.${table.quoted} (${columns}) SELECT ${columns} FROM ${ORIGINAL_SCHEMA}.${table.quoted} WHERE ${touchedRows(table)}`,
+        )
+      }
+    })
   } catch (err) {
-    await target.exec('ROLLBACK').catch(() => undefined)
     if (err instanceof SirannonError) throw err
     throw keyChangeAborted('A write committed during the key change could not be applied exactly to the new file', err)
   }

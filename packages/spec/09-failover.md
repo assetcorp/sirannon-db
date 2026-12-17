@@ -182,6 +182,19 @@ Each group records a `featureLevel`, which is 1 in a group state written without
 - A node must invalidate its page position after compaction, restore, or a key change.
 - A primary that proves its authority after a file replacement must assign a new commit ID to the replacement snapshot.
 
+### Live Compaction
+
+- At feature level 6 or higher, the primary must keep accepting writes under the same durability rule while the replicas copy the compacted file.
+- Each participating replica must serve reads and acknowledge writes from its current file until it installs the replacement.
+- A private copy must never count towards promotion or write durability.
+- Before replacing its file, the primary must include every intervening commit and prove its authority in the same term.
+- The replacement must follow the last live commit in replication order under a new commit ID at the same sequence.
+- A replica must install the replacement atomically before acknowledging it or applying later commits.
+- Both peers must retain the last full copy's `copyRequestId` for acknowledgements across the switch.
+- The primary must refuse a resume from the old layout.
+- The primary must release the writer after the switch and wait for each participating replica to acknowledge the replacement before returning success.
+- If the primary switches files, a replica that misses the replacement must request a full copy before resuming page replication.
+
 ## Node Health
 
 ```text

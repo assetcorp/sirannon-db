@@ -42,6 +42,7 @@ export class DatabaseBackups extends DatabaseLifecycle {
     install: (writer: SQLiteConnection) => Promise<void>,
     replace?: () => Promise<void>,
   ): Promise<void> {
+    await this.runtime.encryption.waitForReplacement()
     const { backups, cdc, pool, writerLock, fileConnections } = this.runtime
     const drainTimeoutMs = 30_000
     await backups.pauseCopies()

@@ -121,7 +121,7 @@ function plainStatement(stmt: import('better-sqlite3').Statement): SQLiteStateme
 }
 
 function createConnection(opened: OpenedDatabase): SQLiteConnection {
-  const { db, taker, encrypting, interrupting } = opened
+  const { db, taker, capture, interrupting } = opened
   const batchStatementFor = createStatementCache(sql => db.prepare(sql))
   const conn: SQLiteConnection = {
     async exec(sql: string): Promise<void> {
@@ -196,16 +196,16 @@ function createConnection(opened: OpenedDatabase): SQLiteConnection {
     conn.withTimeLimit = timeLimitMs => timeLimitedBatches({ runBatch, runBatchSummary }, interrupting, timeLimitMs)
   }
 
-  if (encrypting) {
+  if (capture) {
     conn.startChangeCapture = async () => {
-      encrypting.startChangeCapture()
+      capture.startChangeCapture()
     }
-    conn.takeCapturedChanges = async () => encrypting.takeCapturedChanges()
+    conn.takeCapturedChanges = async () => capture.takeCapturedChanges()
     conn.stopChangeCapture = async () => {
-      encrypting.stopChangeCapture()
+      capture.stopChangeCapture()
     }
     conn.applyCapturedChanges = async changes => {
-      encrypting.applyChanges(changes)
+      capture.applyChanges(changes)
     }
   }
 
@@ -215,7 +215,10 @@ function createConnection(opened: OpenedDatabase): SQLiteConnection {
 interface OpenedDatabase {
   db: BetterSqlite3Database
   taker: RowCountTaker | null
-  encrypting: EncryptingDatabase | null
+  capture: Pick<
+    EncryptingDatabase,
+    'startChangeCapture' | 'takeCapturedChanges' | 'stopChangeCapture' | 'applyChanges'
+  > | null
   interrupting: InterruptingDatabase | null
 }
 
@@ -236,7 +239,7 @@ async function openDatabase(
   const [first, ...rest] = sirannonSqliteFeatures(driverOptions)
   if (first === undefined) {
     const Database = (await import('better-sqlite3')).default
-    return { db: new Database(path, { readonly }), taker: null, encrypting: null, interrupting: null }
+    return { db: new Database(path, { readonly }), taker: null, capture: null, interrupting: null }
   }
   const sqlite = await loadSirannonSqlite([first, ...rest], driverOptions?.sqliteBindingPath)
   const openConnection = () => new sqlite.Database(path, { readonly, nativeBinding: sqlite.bindingPath })
@@ -261,7 +264,7 @@ async function openDatabase(
   return {
     db,
     taker: driverOptions?.rowCounts === true ? new RowCountTaker() : null,
-    encrypting,
+    capture: db as unknown as EncryptingDatabase,
     interrupting: driverOptions?.executionTimeouts === true ? (db as unknown as InterruptingDatabase) : null,
   }
 }

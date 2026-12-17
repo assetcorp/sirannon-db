@@ -225,7 +225,7 @@ return merge(merged)
 - The primary must allow the replica `maxSyncDurationMs` to confirm installation after the last part of a full copy.
 - A node must restart the `maxSyncDurationMs` deadline after each block of pages that it installs or verifies for a full copy.
 - The replica must accept pages only from the group's current primary under the same term and live connection through installation.
-- The replica must match each snapshot to its active request.
+- The replica must match each snapshot to its active request or [live compaction](09-failover.md#live-compaction).
 - For a new commit, the replica must match `previous_id` and `page_size` to its installed database.
 - The replica must reject a new commit that reuses an ID or lowers the change-log sequence.
 - The replica must install the verified pages, final file size, commit ID, and highest assigned change-log sequence atomically.

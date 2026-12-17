@@ -93,7 +93,8 @@ export function queueMessage(message: ReplicationMessage): number {
 
 function decode(bytes: Buffer): ReplicationMessage {
   const message = ReplicationMessage.decode(bytes)
-  if (message.batch || message.pagePart) sizes.set(message, bytes.length)
+  if (message.batch || message.pagePart || message.compactPart || message.compactCommit)
+    sizes.set(message, bytes.length)
   return message
 }
 

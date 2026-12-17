@@ -276,7 +276,9 @@ export class NodeTransport {
     for (const group of this.groups.values()) group.offer(id)
   }
   private receive(peer: string, msg: ReplicationMessage): Promise<void> | void {
-    const frame = msg.groupOpen ?? msg.groupClose ?? msg.batch ?? msg.ack ?? msg.pagePart
+    const compact = msg.compactPart ?? msg.compactCommit ?? msg.compactAck ?? msg.compactCancel
+    const page = msg.pagePart ?? compact
+    const frame = msg.groupOpen ?? msg.groupClose ?? msg.batch ?? msg.ack ?? page
     if (!frame) return
     const group = this.groups.get(frame.groupId)
     if (!group) {
@@ -286,7 +288,14 @@ export class NodeTransport {
       }
       return
     }
-    if (msg.pagePart && frame !== msg.pagePart) {
+    if (
+      page &&
+      (frame !== page ||
+        msg.hello ||
+        (compact &&
+          (msg.pagePart ||
+            [msg.compactPart, msg.compactCommit, msg.compactAck, msg.compactCancel].filter(Boolean).length !== 1)))
+    ) {
       group.forget(peer)
       return
     }
@@ -299,13 +308,14 @@ export class NodeTransport {
     } else return group.receive(peer, msg)
   }
   send(peer: string, id: string, msg: ReplicationMessage): Promise<void> {
+    const page = msg.pagePart ?? msg.compactPart ?? msg.compactCommit ?? msg.compactAck ?? msg.compactCancel
     if (this.legacyPeer(peer)) {
-      if (msg.pagePart || msg.ack?.commitId) return Promise.reject(new TransportError('Pages require a shared stream'))
+      if (page || msg.ack?.commitId) return Promise.reject(new TransportError('Pages require a shared stream'))
       return this.legacy.send(peer, id, msg)
     }
     const link = this.peers.get(peer)?.link
     if (!link) return Promise.reject(new TransportError('The peer stream is closed'))
-    if ((msg.batch || msg.ack || msg.pagePart) && !this.groups.get(id)?.admitted(peer))
+    if ((msg.batch || msg.ack || page) && !this.groups.get(id)?.admitted(peer))
       return Promise.reject(new TransportError('The peer has not opened this group'))
     return link.send(id, msg)
   }

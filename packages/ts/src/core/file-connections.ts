@@ -42,10 +42,11 @@ export class DatabaseFileConnections {
    * Opens a connection to the database file, after any file replacement under way has ended.
    *
    * @param options - The open settings, without a key, which this method adds.
+   * @param background - Use a worker for a long copy so that writes can continue.
    * @param snapshotPath - A private copy that a primary prepares or a replica verifies.
    * @returns The connection, which the caller closes.
    */
-  async open(options: OpenOptions, snapshotPath?: string): Promise<SQLiteConnection> {
+  async open(options: OpenOptions, snapshotPath?: string, background = false): Promise<SQLiteConnection> {
     while (this.replacement !== null) await this.replacement.done
     this.active++
     let connection: SQLiteConnection
@@ -56,9 +57,10 @@ export class DatabaseFileConnections {
           ? this.policy
           : { ...this.policy, pragmas: { ...this.policy?.pragmas, secure_delete: 1 } }
       connection = await this.extensions.open(() => {
-        if (snapshotPath && options.readonly && this.driver.startWriterHost)
+        if ((background || (snapshotPath && options.readonly)) && this.driver.startWriterHost)
           return this.driver.startWriterHost(path, options, {
             policy,
+            ...(background && { writeTimeoutMs: 0, maxRestarts: 0 }),
             encryptionKey: this.keyring.encrypted ? () => this.keyring.freshKeyBytes() : undefined,
           })
         return this.keyring.openWith(keyed => {

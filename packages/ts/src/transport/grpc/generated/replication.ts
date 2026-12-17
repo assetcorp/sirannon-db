@@ -119,6 +119,13 @@ export interface GroupOpen {
   encrypted: boolean;
   openId: string;
   historyTermReports?: boolean | undefined;
+  liveCompaction?: boolean | undefined;
+}
+
+export interface CompactionCancel {
+  groupId: string;
+  primaryTerm: bigint;
+  requestId: string;
 }
 
 export interface GroupClose {
@@ -135,6 +142,10 @@ export interface ReplicationMessage {
   groupOpen?: GroupOpen | undefined;
   groupClose?: GroupClose | undefined;
   pagePart?: PagePart | undefined;
+  compactPart?: PagePart | undefined;
+  compactAck?: SyncAckPayload | undefined;
+  compactCommit?: PagePart | undefined;
+  compactCancel?: CompactionCancel | undefined;
 }
 
 export interface SyncRequestPayload {
@@ -1939,6 +1950,7 @@ function createBaseGroupOpen(): GroupOpen {
     encrypted: false,
     openId: "",
     historyTermReports: undefined,
+    liveCompaction: undefined,
   };
 }
 
@@ -1967,6 +1979,9 @@ export const GroupOpen: MessageFns<GroupOpen> = {
     }
     if (message.historyTermReports !== undefined) {
       writer.uint32(56).bool(message.historyTermReports);
+    }
+    if (message.liveCompaction !== undefined) {
+      writer.uint32(64).bool(message.liveCompaction);
     }
     return writer;
   },
@@ -2034,6 +2049,14 @@ export const GroupOpen: MessageFns<GroupOpen> = {
           message.historyTermReports = reader.bool();
           continue;
         }
+        case 8: {
+          if (tag !== 64) {
+            break;
+          }
+
+          message.liveCompaction = reader.bool();
+          continue;
+        }
       }
       if ((tag & 7) === 4 || tag === 0) {
         break;
@@ -2072,6 +2095,11 @@ export const GroupOpen: MessageFns<GroupOpen> = {
         : isSet(object.history_term_reports)
         ? globalThis.Boolean(object.history_term_reports)
         : undefined,
+      liveCompaction: isSet(object.liveCompaction)
+        ? globalThis.Boolean(object.liveCompaction)
+        : isSet(object.live_compaction)
+        ? globalThis.Boolean(object.live_compaction)
+        : undefined,
     };
   },
 
@@ -2098,6 +2126,9 @@ export const GroupOpen: MessageFns<GroupOpen> = {
     if (message.historyTermReports !== undefined) {
       obj.historyTermReports = message.historyTermReports;
     }
+    if (message.liveCompaction !== undefined) {
+      obj.liveCompaction = message.liveCompaction;
+    }
     return obj;
   },
 
@@ -2113,6 +2144,114 @@ export const GroupOpen: MessageFns<GroupOpen> = {
     message.encrypted = object.encrypted ?? false;
     message.openId = object.openId ?? "";
     message.historyTermReports = object.historyTermReports ?? undefined;
+    message.liveCompaction = object.liveCompaction ?? undefined;
+    return message;
+  },
+};
+
+function createBaseCompactionCancel(): CompactionCancel {
+  return { groupId: "", primaryTerm: 0n, requestId: "" };
+}
+
+export const CompactionCancel: MessageFns<CompactionCancel> = {
+  encode(message: CompactionCancel, writer: BinaryWriter = new BinaryWriter()): BinaryWriter {
+    if (message.groupId !== "") {
+      writer.uint32(10).string(message.groupId);
+    }
+    if (message.primaryTerm !== 0n) {
+      if (BigInt.asIntN(64, message.primaryTerm) !== message.primaryTerm) {
+        throw new globalThis.Error("value provided for field message.primaryTerm of type int64 too large");
+      }
+      writer.uint32(16).int64(message.primaryTerm);
+    }
+    if (message.requestId !== "") {
+      writer.uint32(26).string(message.requestId);
+    }
+    return writer;
+  },
+
+  decode(input: BinaryReader | Uint8Array, length?: number): CompactionCancel {
+    const reader = input instanceof BinaryReader ? input : new BinaryReader(input);
+    const end = length === undefined ? reader.len : reader.pos + length;
+    const message = createBaseCompactionCancel();
+    while (reader.pos < end) {
+      const tag = reader.uint32();
+      switch (tag >>> 3) {
+        case 1: {
+          if (tag !== 10) {
+            break;
+          }
+
+          message.groupId = reader.string();
+          continue;
+        }
+        case 2: {
+          if (tag !== 16) {
+            break;
+          }
+
+          message.primaryTerm = reader.int64() as bigint;
+          continue;
+        }
+        case 3: {
+          if (tag !== 26) {
+            break;
+          }
+
+          message.requestId = reader.string();
+          continue;
+        }
+      }
+      if ((tag & 7) === 4 || tag === 0) {
+        break;
+      }
+      reader.skip(tag & 7);
+    }
+    return message;
+  },
+
+  fromJSON(object: any): CompactionCancel {
+    return {
+      groupId: isSet(object.groupId)
+        ? globalThis.String(object.groupId)
+        : isSet(object.group_id)
+        ? globalThis.String(object.group_id)
+        : "",
+      primaryTerm: isSet(object.primaryTerm)
+        ? BigInt(object.primaryTerm)
+        : isSet(object.primary_term)
+        ? BigInt(object.primary_term)
+        : 0n,
+      requestId: isSet(object.requestId)
+        ? globalThis.String(object.requestId)
+        : isSet(object.request_id)
+        ? globalThis.String(object.request_id)
+        : "",
+    };
+  },
+
+  toJSON(message: CompactionCancel): unknown {
+    const obj: any = {};
+    if (message.groupId !== "") {
+      obj.groupId = message.groupId;
+    }
+    if (message.primaryTerm !== 0n) {
+      obj.primaryTerm = message.primaryTerm.toString();
+    }
+    if (message.requestId !== "") {
+      obj.requestId = message.requestId;
+    }
+    return obj;
+  },
+
+  create<I extends Exact<DeepPartial<CompactionCancel>, I>>(base?: I): CompactionCancel {
+    return CompactionCancel.fromPartial(base ?? ({} as any));
+  },
+  fromPartial<I extends Exact<DeepPartial<CompactionCancel>, I>>(object: I): CompactionCancel {
+    const message = createBaseCompactionCancel();
+    message.groupId = object.groupId ?? "";
+    message.primaryTerm = object.primaryTerm ?? 0n;
+    message.requestId = object.requestId ?? "";
     return message;
   },
 };
@@ -2245,6 +2384,10 @@ function createBaseReplicationMessage(): ReplicationMessage {
     groupOpen: undefined,
     groupClose: undefined,
     pagePart: undefined,
+    compactPart: undefined,
+    compactAck: undefined,
+    compactCommit: undefined,
+    compactCancel: undefined,
   };
 }
 
@@ -2267,6 +2410,18 @@ export const ReplicationMessage: MessageFns<ReplicationMessage> = {
     }
     if (message.pagePart !== undefined) {
       PagePart.encode(message.pagePart, writer.uint32(50).fork()).join();
+    }
+    if (message.compactPart !== undefined) {
+      PagePart.encode(message.compactPart, writer.uint32(58).fork()).join();
+    }
+    if (message.compactAck !== undefined) {
+      SyncAckPayload.encode(message.compactAck, writer.uint32(66).fork()).join();
+    }
+    if (message.compactCommit !== undefined) {
+      PagePart.encode(message.compactCommit, writer.uint32(74).fork()).join();
+    }
+    if (message.compactCancel !== undefined) {
+      CompactionCancel.encode(message.compactCancel, writer.uint32(82).fork()).join();
     }
     return writer;
   },
@@ -2326,6 +2481,38 @@ export const ReplicationMessage: MessageFns<ReplicationMessage> = {
           message.pagePart = PagePart.decode(reader, reader.uint32());
           continue;
         }
+        case 7: {
+          if (tag !== 58) {
+            break;
+          }
+
+          message.compactPart = PagePart.decode(reader, reader.uint32());
+          continue;
+        }
+        case 8: {
+          if (tag !== 66) {
+            break;
+          }
+
+          message.compactAck = SyncAckPayload.decode(reader, reader.uint32());
+          continue;
+        }
+        case 9: {
+          if (tag !== 74) {
+            break;
+          }
+
+          message.compactCommit = PagePart.decode(reader, reader.uint32());
+          continue;
+        }
+        case 10: {
+          if (tag !== 82) {
+            break;
+          }
+
+          message.compactCancel = CompactionCancel.decode(reader, reader.uint32());
+          continue;
+        }
       }
       if ((tag & 7) === 4 || tag === 0) {
         break;
@@ -2355,6 +2542,26 @@ export const ReplicationMessage: MessageFns<ReplicationMessage> = {
         : isSet(object.page_part)
         ? PagePart.fromJSON(object.page_part)
         : undefined,
+      compactPart: isSet(object.compactPart)
+        ? PagePart.fromJSON(object.compactPart)
+        : isSet(object.compact_part)
+        ? PagePart.fromJSON(object.compact_part)
+        : undefined,
+      compactAck: isSet(object.compactAck)
+        ? SyncAckPayload.fromJSON(object.compactAck)
+        : isSet(object.compact_ack)
+        ? SyncAckPayload.fromJSON(object.compact_ack)
+        : undefined,
+      compactCommit: isSet(object.compactCommit)
+        ? PagePart.fromJSON(object.compactCommit)
+        : isSet(object.compact_commit)
+        ? PagePart.fromJSON(object.compact_commit)
+        : undefined,
+      compactCancel: isSet(object.compactCancel)
+        ? CompactionCancel.fromJSON(object.compactCancel)
+        : isSet(object.compact_cancel)
+        ? CompactionCancel.fromJSON(object.compact_cancel)
+        : undefined,
     };
   },
 
@@ -2378,6 +2585,18 @@ export const ReplicationMessage: MessageFns<ReplicationMessage> = {
     if (message.pagePart !== undefined) {
       obj.pagePart = PagePart.toJSON(message.pagePart);
     }
+    if (message.compactPart !== undefined) {
+      obj.compactPart = PagePart.toJSON(message.compactPart);
+    }
+    if (message.compactAck !== undefined) {
+      obj.compactAck = SyncAckPayload.toJSON(message.compactAck);
+    }
+    if (message.compactCommit !== undefined) {
+      obj.compactCommit = PagePart.toJSON(message.compactCommit);
+    }
+    if (message.compactCancel !== undefined) {
+      obj.compactCancel = CompactionCancel.toJSON(message.compactCancel);
+    }
     return obj;
   },
 
@@ -2399,6 +2618,18 @@ export const ReplicationMessage: MessageFns<ReplicationMessage> = {
       : undefined;
     message.pagePart = (object.pagePart !== undefined && object.pagePart !== null)
       ? PagePart.fromPartial(object.pagePart)
+      : undefined;
+    message.compactPart = (object.compactPart !== undefined && object.compactPart !== null)
+      ? PagePart.fromPartial(object.compactPart)
+      : undefined;
+    message.compactAck = (object.compactAck !== undefined && object.compactAck !== null)
+      ? SyncAckPayload.fromPartial(object.compactAck)
+      : undefined;
+    message.compactCommit = (object.compactCommit !== undefined && object.compactCommit !== null)
+      ? PagePart.fromPartial(object.compactCommit)
+      : undefined;
+    message.compactCancel = (object.compactCancel !== undefined && object.compactCancel !== null)
+      ? CompactionCancel.fromPartial(object.compactCancel)
       : undefined;
     return message;
   },

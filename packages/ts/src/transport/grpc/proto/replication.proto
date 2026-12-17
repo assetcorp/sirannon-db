@@ -101,6 +101,13 @@ message GroupOpen {
   bool encrypted = 5;
   string open_id = 6;
   optional bool history_term_reports = 7;
+  optional bool live_compaction = 8;
+}
+
+message CompactionCancel {
+  string group_id = 1;
+  int64 primary_term = 2;
+  string request_id = 3;
 }
 
 message GroupClose {
@@ -118,6 +125,10 @@ message ReplicationMessage {
     GroupOpen group_open = 4;
     GroupClose group_close = 5;
     PagePart page_part = 6;
+    PagePart compact_part = 7;
+    SyncAckPayload compact_ack = 8;
+    PagePart compact_commit = 9;
+    CompactionCancel compact_cancel = 10;
   }
 }
 

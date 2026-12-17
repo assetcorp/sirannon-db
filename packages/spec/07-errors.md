@@ -141,7 +141,7 @@ A runtime whose writer isolation differs may raise further internal codes for th
 | `NODE_DRAINING` | The node is in maintenance drain mode. |
 | `PROTOCOL_VERSION_MISMATCH` | Node compatibility metadata is incompatible with the cluster. |
 | `UNSAFE_RECOVERY_REQUIRED` | Automatic recovery needs explicit operator action. |
-| `REPLICATION_ACTIVE` | A key change, a compaction, or a restore was started on a database that a running replication engine writes to. |
+| `REPLICATION_ACTIVE` | An active replication engine prevents a key change, a restore, or [compaction](09-failover.md#live-compaction). |
 
 ---
 

@@ -159,7 +159,7 @@ export async function createDatabaseRuntime(
       readPoolSize: options?.readPoolSize ?? 4,
       connectionIdleTimeout: options?.connectionIdleTimeout,
       ...(closesIdleWriter ? { closeIdleWriterExclusively } : {}),
-      keepsWriterOpen: () => opening || (replicationEngines.active && !replicationEngines.pooled) || backups.copying,
+      keepsWriterOpen: () => opening || replicationEngines.keepsWriterOpen || backups.copying,
       walMode: options?.walMode ?? true,
       synchronous: options?.synchronous,
       ...(options?.backups ? { walAutoCheckpoint: 0 } : {}),

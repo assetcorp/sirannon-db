@@ -197,6 +197,17 @@ export function databaseWrites(engine: ReplicationEngine): ReplicatedWrites {
     transaction: engine.transaction.bind(engine),
     stop: () => engine.stop(),
     inTransaction: () => !!activeTransaction(engine),
+    get compaction() {
+      const group = pageGroups.get(engine)
+      if (
+        !group?.active() ||
+        activeTransaction(engine) ||
+        engine.coordinatorState?.currentPrimary?.nodeId !== engine.nodeId
+      )
+        return undefined
+      assertReadyPhase(engine, 'accept operations')
+      return group.compaction.begin()
+    },
     get maintenance(): PageMaintenance | undefined {
       const state = engine.coordinatorState
       if (!state?.pageSnapshotId && !state?.pageUpgrade) return undefined

@@ -3,6 +3,8 @@ import { type FileHandle, open, unlink } from 'node:fs/promises'
 import type { PageImage, PagePosition } from '../../core/driver/pages.js'
 import { DEFAULT_MAX_CHANGE_BYTES } from '../../core/sync/change-bytes.js'
 import type { PagePart } from '../../transport/grpc/generated/replication.js'
+import type { GroupTransport } from '../../transport/grpc/group-transport.js'
+import { PageEncoder } from '../../transport/grpc/page-transfer.js'
 import { ReplicationError } from '../errors.js'
 
 export interface Point extends PagePosition {
@@ -24,6 +26,31 @@ export interface Commit extends Point {
   previousId: string
   image: PageImage
   part?: PagePart
+  compact?: boolean
+}
+
+/**
+ * Frames one commit for every replica that follows the same history.
+ * @param next - The commit after the replica's last position.
+ * @param transport - The group's shared stream.
+ * @param term - The term that authorised the transfer.
+ * @returns The parts in transmission order.
+ * @internal
+ */
+export function commitParts(next: Commit, transport: GroupTransport, term: bigint) {
+  if (next.part?.primaryTerm === term) return [next.part]
+  const { pageSize, databasePages, data } = next.image
+  const header = {
+    pageSize,
+    databasePages,
+    groupId: transport.group,
+    primaryTerm: term,
+    sequence: next.sequence,
+    commitId: next.commitId,
+    previousId: next.previousId,
+    requestId: '',
+  }
+  return new PageEncoder(header, transport.sizeLimit).parts(data, true)
 }
 
 async function temporaryFile(database: string) {

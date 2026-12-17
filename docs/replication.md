@@ -190,7 +190,17 @@ Change one node at a time, so that the rest of the group keeps serving while tha
 
 ## Compact a node
 
-[`compact()`](core.md#compaction) replaces the database file as a key change does, so it fails with `REPLICATION_ACTIVE` while an engine is active. In the same way, an engine that starts during a compaction fails with `COMPACTION_IN_PROGRESS`. Compact one node at a time, so that the rest of the group goes on serving, with the `startReplication` function from the section above:
+At feature level 6, call [`compact()`](core.md#compaction) once on the current primary. Keep replication active on every node. Each node needs space for a second file and the writes that arrive during the copy.
+
+```ts
+const { bytesBefore, bytesAfter } = await db.compact()
+```
+
+The primary keeps accepting writes while the replicas copy the smaller file. Each replica reads from its current file and confirms writes there. The primary sends the pages that changed during the copy before the replicas switch files. Writes wait for the final changes and the file switch. The write concern stays the same.
+
+The call waits for the participating replicas to confirm the switch and returns the sizes of the primary's file. If a replica misses the switch, the primary keeps the smaller file even if the call fails. The replica takes a full copy when it rejoins. Upgrade every in-sync node before you compact the group.
+
+At feature level 5, compact one node at a time. Use the `startReplication` function from the section above.
 
 ```ts
 await node.engine.stop()
@@ -200,7 +210,7 @@ await db.compact()
 node = await startReplication(loadKey)
 ```
 
-Compact the replicas first, then fail over to one of them, and compact the former primary last.
+At level 5, compact the replicas first, then fail over to one of them, and compact the former primary last.
 
 ## Write concerns
 

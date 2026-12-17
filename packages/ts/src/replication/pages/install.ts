@@ -8,7 +8,15 @@ import { PAGE_BASE } from './base.js'
 import type { PageGroup } from './group.js'
 import { PageFile, type StagedImage, syncDirectory } from './staging.js'
 
-async function verify(group: PageGroup, image: StagedImage, epoch: Int32Array) {
+/**
+ * Checks the contents and identity of a private database before installation.
+ * @param group - The group that receives the snapshot.
+ * @param image - The saved file and the position that the sender advertised.
+ * @param epoch - Cancels verification when the primary changes.
+ * @returns A check that detects changes to the verified file.
+ * @internal
+ */
+export async function verifySnapshot(group: PageGroup, image: StagedImage, epoch: Int32Array) {
   const { engine } = group
   const path = image.data.path
   const before = await lstat(path, { bigint: true })
@@ -28,6 +36,20 @@ async function verify(group: PageGroup, image: StagedImage, epoch: Int32Array) {
   } finally {
     await copy.close()
   }
+  return unchanged(path, before)
+}
+
+/**
+ * Records the identity of a private file after a verified page update.
+ * @param path - The private database.
+ * @returns A check to perform before opening or moving the file.
+ * @internal
+ */
+export async function checkFile(path: string) {
+  return unchanged(path, await lstat(path, { bigint: true }))
+}
+
+function unchanged(path: string, before: import('node:fs').BigIntStats) {
   return async () => {
     const after = await lstat(path, { bigint: true })
     if (before.ino !== after.ino || before.ctimeNs !== after.ctimeNs || before.dev !== after.dev)
@@ -41,6 +63,7 @@ async function verify(group: PageGroup, image: StagedImage, epoch: Int32Array) {
  * @param image - The incoming database or the pages of a saved upgrade.
  * @param requestId - The request that acknowledgements must match after installation.
  * @param peer - The primary that sent a full copy.
+ * @param compacted - Checks the verified replacement of the current live history.
  * @param term - The term in which the primary sent the copy.
  * @internal
  */
@@ -50,6 +73,7 @@ export async function installSnapshot(
   requestId: string,
   peer?: string,
   term?: bigint,
+  compacted?: () => Promise<void>,
 ) {
   const { engine, epoch, installation } = group
   const path = engine.database.path
@@ -57,7 +81,7 @@ export async function installSnapshot(
     if (group.epoch !== epoch || !engine.running) throw new ReplicationError('The group closed during installation')
     if (peer) group.check(peer, term)
   }
-  const verified = peer && (await verify(group, image, epoch))
+  const verified = compacted ?? (peer && (await verifySnapshot(group, image, epoch)))
   check()
   async function replace() {
     if (!verified) throw new ReplicationError('The replica has no verified snapshot')
@@ -84,7 +108,12 @@ export async function installSnapshot(
         if (pageSize !== image.pageSize || !limit || Number(limit.max_page_count) < image.databasePages)
           throw new ReplicationError('The snapshot exceeds the replica limit or uses a different page size')
       }
-      await new PageFile(path).snapshot(conn, true, group.history.current?.commitId ?? randomBytes(16).toString('hex'))
+      if (!compacted)
+        await new PageFile(path).snapshot(
+          conn,
+          true,
+          group.history.current?.commitId ?? randomBytes(16).toString('hex'),
+        )
       check()
       await installation.invalidate()
       group.replaced = true

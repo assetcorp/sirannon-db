@@ -32,9 +32,11 @@ export class GroupTransport extends GrpcReplicationTransport {
   pages?: {
     active(): boolean
     snapshot(peer: string, part: PagePart): Promise<void>
-    commit(peer: string, part: PagePart): Promise<void>
+    commit(peer: string, part: PagePart, compact: boolean): Promise<void>
+    compaction: { receive(peer: string, message: ReplicationMessage): void }
     closed(peer: string, requestId: string, interrupted: boolean): void
   }
+  readonly compactPeers = new Set<string>()
   readonly remoteIds = new Map<string, string>()
   readonly offers = new Map<string, string>()
   private readonly pending = new Map<string, { count: number; draining: boolean }>()
@@ -82,6 +84,7 @@ export class GroupTransport extends GrpcReplicationTransport {
           protocolVersion: this.localProtocolVersion ?? '',
           encrypted: this.localEncrypted,
           historyTermReports: true,
+          liveCompaction: true,
         },
       })
       .catch(() => {
@@ -121,6 +124,7 @@ export class GroupTransport extends GrpcReplicationTransport {
     this.forget(peer, false)
     if (offer) this.offer(peer)
     this.remoteIds.set(peer, frame.openId)
+    if (frame.liveCompaction) this.compactPeers.add(peer)
     const now = Date.now()
     const info = {
       id: peer,
@@ -142,6 +146,7 @@ export class GroupTransport extends GrpcReplicationTransport {
     if (this.pages?.active()) this.pending.delete(peer)
     if (clearOffer) this.offers.delete(peer)
     this.remoteIds.delete(peer)
+    this.compactPeers.delete(peer)
     const pending = this.pending.get(peer)
     if (pending) pending.draining = false
     this.host.copies?.closeGroup(this.group, peer)
@@ -161,19 +166,19 @@ export class GroupTransport extends GrpcReplicationTransport {
   receive(peer: string, message: ReplicationMessage): Promise<void> | void {
     if (!this.admitted(peer)) return
     const active = this.pages?.active() ?? false
-    if (message.pagePart) {
-      if (
-        !active ||
-        this.host.legacyPeer(peer) ||
-        message.hello ||
-        message.ack ||
-        message.batch ||
-        message.groupClose ||
-        message.groupOpen ||
-        message.pagePart.requestId
-      )
+    const compact = message.compactPart ?? message.compactAck ?? message.compactCancel ?? message.compactCommit
+    if (compact || message.pagePart) {
+      if (!active || this.host.legacyPeer(peer) || (compact && !this.compactPeers.has(peer)))
         return void this.refusePeer(peer, new ReplicationError('Unexpected page transfer'))
-      return this.receivePart(peer, message, message.pagePart)
+      const part = message.pagePart ?? message.compactCommit
+      if (part) return this.receivePart(peer, message, part)
+      try {
+        if (message.compactPart) checkPageSize(message, this.sizeLimit)
+        this.pages?.compaction.receive(peer, message)
+      } catch {
+        void this.refusePeer(peer, new ReplicationError('Invalid compaction message'))
+      }
+      return
     }
     if (message.ack) {
       if (active !== (message.ack.commitId !== undefined)) return
@@ -224,7 +229,7 @@ export class GroupTransport extends GrpcReplicationTransport {
         this.pending.set(peer, pending)
       }
       const saved = pages
-        .commit(peer, part)
+        .commit(peer, part, !!message.compactCommit)
         .then(() => {
           if (part.last && --pending.count === 0 && this.pending.get(peer) === pending) this.pending.delete(peer)
         })
@@ -239,6 +244,11 @@ export class GroupTransport extends GrpcReplicationTransport {
         error instanceof ReplicationError ? error : new ReplicationError('Invalid page transfer'),
       )
     }
+  }
+  sendCompact(peer: string, message: ReplicationMessage) {
+    if (!this.compactPeers.has(peer))
+      return Promise.reject(new TransportError('The peer cannot compact a live database'))
+    return this.host.send(peer, this.group, message)
   }
   sendPage(peer: string, part: PagePart): Promise<void> {
     return part.requestId

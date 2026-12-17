@@ -52,6 +52,7 @@ export class PageGroup {
     readonly engine: ReplicationEngine,
     readonly transport: GroupTransport,
     readonly creationLevel: 5 | 6 = ROW_EXPIRY_FEATURE_LEVEL,
+    readonly openSnapshot?: ReplicationEngine['snapshotConnectionFactory'],
   ) {
     if (creationLevel !== ROW_EXPIRY_FEATURE_LEVEL && creationLevel !== PAGE_FEATURE_LEVEL)
       throw new RangeError('A hosted group must start at feature level 5 or 6')
@@ -119,6 +120,7 @@ export class PageGroup {
     Atomics.store(this.epoch, 0, 1)
     this.epoch = new Int32Array(new SharedArrayBuffer(4))
     this.joined = false
+    this.history.copies.clear()
     this.history.peers.clear()
     for (const id of this.transport.peers().keys()) this.copies.close(id)
     void this.incoming?.cancel()
@@ -133,6 +135,7 @@ export class PageGroup {
   }
 
   disconnected(peer: string) {
+    this.history.copies.release(peer)
     this.copies.close(peer)
     this.history.peers.delete(peer)
     if (peer !== this.engine.coordinatorState?.currentPrimary?.nodeId) return

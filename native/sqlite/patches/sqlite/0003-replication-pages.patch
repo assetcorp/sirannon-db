@@ -22,7 +22,7 @@ Ulrich Telle, MIT licence. NOTICE at the repository root contains the licence te
        walIndexWriteHdr(pWal);
        pWal->iCallback = iFrame;
      }
-@@ -373435,7 +373441,123 @@
+@@ -373435,7 +373441,143 @@
    sqlite3_mutex_leave(pDest->mutex);
    return rc;
  }
@@ -34,17 +34,35 @@ Ulrich Telle, MIT licence. NOTICE at the repository root contains the licence te
 +  return 0;
 +}
 +
-+static int sirannonReadPage(Pager *pager, Pgno pgno, u8 *dest){
++static int sirannonReadPages(Pager *pager, Pgno pgno, u8 *buf, u64 length, u32 *count){
 +  u32 frame = 0;
++  u32 size = pager->pageSize;
++  u32 width = size+4;
 +  int rc = sqlite3WalFindFrame(pager->pWal, pgno, &frame);
 +  if( rc!=SQLITE_OK ) return rc;
 +  sqlite3_file *file = sirannonRawFile(frame ? pager->pWal->pWalFd : pager->fd);
 +  if( !file ) return SQLITE_CANTOPEN;
-+  i64 offset = frame ? walFrameOffset(frame, pager->pageSize) + WAL_FRAME_HDRSIZE
-+                     : (i64)(pgno-1)*pager->pageSize;
-+  return sqlite3OsRead(file, dest, pager->pageSize, offset);
++  if( frame ){
++    i64 offset = walFrameOffset(frame, size) + WAL_FRAME_HDRSIZE;
++    return sqlite3OsRead(file, buf+4, size, offset);
++  }
++  u32 n = 1;
++  while( n<1048576/size && (u64)(n+1)*width<=length && n<=pager->dbSize-pgno ){
++    if( pgno+n==PAGER_SJ_PGNO(pager) || sqlite3Get4byte(buf+n*width)!=pgno+n ) break;
++    rc = sqlite3WalFindFrame(pager->pWal, pgno+n, &frame);
++    if( rc!=SQLITE_OK ) return rc;
++    if( frame ) break;
++    n++;
++  }
++  rc = sqlite3OsRead(file, buf+4, n*size, (i64)(pgno-1)*size);
++  if( rc!=SQLITE_OK ) return rc;
++  *count = n;
++  while( --n ){
++    memmove(buf+n*width+4, buf+n*size+4, size);
++    sqlite3Put4byte(buf+n*width, pgno+n);
++  }
++  return SQLITE_OK;
 +}
-+
 +static int sirannonAcceptPage(Btree *bt, Pgno pgno, u8 *src, Pgno pages, int verify){
 +  Pager *pager = sqlite3BtreePager(bt);
 +  Codec *codec = sqlite3mcGetCodec(bt->db, "main");
@@ -125,10 +143,12 @@ Ulrich Telle, MIT licence. NOTICE at the repository root contains the licence te
 +  for(u64 i=0; i<length; i+=width){
 +    Pgno page = sqlite3Get4byte(buf+i);
 +    if( page<=previous || page>pages || page==PAGER_SJ_PGNO(pager) ) return SQLITE_RANGE;
-+    int rc = op==2 ? sirannonReadPage(pager, page, buf+i+4)
++    u32 readCount = 1;
++    int rc = op==2 ? sirannonReadPages(pager, page, buf+i, length-i, &readCount)
 +                   : sirannonAcceptPage(bt, page, buf+i+4, pages, op==3);
 +    if( rc!=SQLITE_OK ) return rc;
-+    previous = page;
++    previous = page+readCount-1;
++    i += (readCount-1)*width;
 +  }
 +  return SQLITE_OK;
 +}

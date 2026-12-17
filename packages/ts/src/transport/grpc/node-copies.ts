@@ -277,11 +277,13 @@ export class NodeCopies {
         return this.close(copy)
       checkPageSize(msg, group.sizeLimit)
       copy.receiving = true
+      copy.stream.pause()
       try {
         await group.pages.snapshot(peer, msg.pagePart)
       } finally {
         copy.receiving = false
       }
+      if (!copy.ended) copy.stream.resume()
     } else if (copy.client && msg.syncBatch && !group.pages?.active()) {
       copy.receiving = true
       try {

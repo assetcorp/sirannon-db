@@ -2,7 +2,7 @@ import { createHash, randomUUID } from 'node:crypto'
 import { type FileHandle, open, readdir, readFile, rename, rm, stat } from 'node:fs/promises'
 import { basename, dirname, join } from 'node:path'
 import * as v from 'valibot'
-import { type PageLayout, type PagePosition, replicationPages } from '../../core/driver/pages.js'
+import { type PageImage, type PageLayout, type PagePosition, replicationPages } from '../../core/driver/pages.js'
 import type { SQLiteConnection } from '../../core/driver/types.js'
 import { BATCH_TARGET_BYTES } from '../../core/sync/change-bytes.js'
 import { selectMaxAssignedChangeSeq } from '../../core/system-catalog/changes-table.js'
@@ -12,7 +12,7 @@ import { PageDecoder, type PageHeader } from '../../transport/grpc/page-transfer
 import { ReplicationError } from '../errors.js'
 
 export interface StagedImage extends PagePosition, PageLayout {
-  data: { path: string; hash: string }
+  data: { path: string; hash: string; prefix?: Uint8Array }
 }
 
 const manifest = v.object({
@@ -95,12 +95,32 @@ export class Installation {
 }
 
 type Snapshot = PageLayout & PagePosition
+const SNAPSHOT_FLUSH_BYTES = 64 * 1024 * 1024
+
+export class SnapshotBlocks {
+  private readonly blocks = new Map<number, Promise<PageImage>>()
+  private latest = 0
+
+  read(tx: SQLiteConnection, first: number) {
+    const shared = this.blocks.get(first)
+    if (shared) return shared
+    const block = replicationPages(tx, { kind: 'snapshot', first })
+    if (first > this.latest) {
+      this.latest = first
+      this.blocks.set(first, block)
+      const oldest = this.blocks.keys().next()
+      if (this.blocks.size > 32 && !oldest.done) this.blocks.delete(oldest.value)
+    }
+    return block
+  }
+}
 
 /**
  * Reads one committed image in page order while the caller holds a read transaction.
  * @param tx - The connection that pins the snapshot.
- * @param consume - Receives each part before the reader fetches the next one.
+ * @param consume - Receives the blocks in order while the worker reads the next one.
  * @param originalId - Identifies the local copy that a replica keeps before it replaces its database.
+ * @param share - Shares recent blocks with other readers of the same commit.
  * @returns The layout and position of the snapshot.
  * @internal
  */
@@ -108,25 +128,38 @@ export async function readSnapshot(
   tx: SQLiteConnection,
   consume: (snapshot: Snapshot, data: Uint8Array, last: boolean) => Promise<void>,
   originalId?: string,
+  share?: (position: PagePosition) => SnapshotBlocks,
 ): Promise<Snapshot> {
   const sequence = await selectMaxAssignedChangeSeq(tx)
   const position = originalId ? { commitId: originalId, sequence } : await selectPageCommit(tx)
   if (!position || position.sequence !== sequence)
     throw new ReplicationError('The database lacks a matching page commit')
-  let first = 1
+  const blocks = share?.(position)
+  const read = (first: number) => blocks?.read(tx, first) ?? replicationPages(tx, { kind: 'snapshot', first })
+  let block = await read(1)
   for (;;) {
-    const { pageSize, databasePages, data } = await replicationPages(tx, { kind: 'snapshot', first })
+    const { pageSize, databasePages, data } = block
     const snapshot = { ...position, pageSize, databasePages }
-    first = new DataView(data.buffer, data.byteOffset, data.length).getUint32(data.length - pageSize - 4) + 1
+    let first = new DataView(data.buffer, data.byteOffset, data.length).getUint32(data.length - pageSize - 4) + 1
     if (first === 0x40000000 / pageSize + 1) first++
-    const last = first > databasePages
-    await consume(snapshot, data, last)
-    if (last) return snapshot
+    if (first > databasePages) {
+      await consume(snapshot, data, true)
+      return snapshot
+    }
+    if (blocks && tx.copyRunsOffCallerThread) {
+      const [next] = await Promise.all([read(first), consume(snapshot, data, false)])
+      block = next
+    } else {
+      await consume(snapshot, data, false)
+      block = await read(first)
+    }
   }
 }
 
 export class PageFile {
   private file?: FileHandle
+  private unsynced = 0
+  private flushing?: Promise<void>
   private readonly hash = createHash('sha256')
   readonly path: string
   private readonly temp: string
@@ -150,16 +183,36 @@ export class PageFile {
     }
   }
 
-  async write(data: Uint8Array, numbered = data) {
+  async write(data: Uint8Array) {
     this.file ??= await open(this.temp, 'wx', 0o600)
-    await this.file.writeFile(data)
-    this.hash.update(numbered)
+    let offset = 0
+    while (offset < data.length) {
+      const { bytesWritten } = await this.file.write(data, offset, data.length - offset)
+      if (!bytesWritten) throw new ReplicationError('The replica could not save the pages')
+      offset += bytesWritten
+    }
+    if (!this.database) {
+      this.hash.update(data)
+      return
+    }
+    this.unsynced += data.length
+    if (this.unsynced >= SNAPSHOT_FLUSH_BYTES) {
+      await this.flushing
+      this.unsynced = 0
+      this.flushing = this.file.datasync()
+      void this.flushing.catch(() => undefined)
+    }
   }
 
-  async finish(layout: PageLayout & PagePosition, durable: boolean): Promise<StagedImage> {
+  async finish(
+    layout: PageLayout & PagePosition,
+    durable: boolean,
+    checksum?: { hash: string; prefix: Uint8Array },
+  ): Promise<StagedImage> {
     if (!this.file) throw new ReplicationError('The page transfer was empty')
     const { commitId, sequence, databasePages, pageSize } = layout
-    const hash = this.hash.digest('hex')
+    const hash = checksum?.hash ?? this.hash.digest('hex')
+    if (this.flushing) await this.flushing
     if (durable || this.database) await this.file.sync()
     await this.file.close()
     await rename(this.temp, this.path)
@@ -174,7 +227,7 @@ export class PageFile {
       await rename(this.temp, `${this.path}.json`)
       await syncDirectory(this.path)
     }
-    return { commitId, sequence, databasePages, pageSize, data: { hash, path: this.path } }
+    return { commitId, sequence, databasePages, pageSize, data: { hash, path: this.path, prefix: checksum?.prefix } }
   }
 
   async recover(): Promise<StagedImage | null> {
@@ -188,6 +241,7 @@ export class PageFile {
   }
 
   async discard() {
+    await this.flushing?.catch(() => undefined)
     await this.file?.close()
     await rm(this.temp, { force: true })
   }
@@ -247,14 +301,14 @@ export class IncomingPages {
   accept(part: PagePart) {
     const data = this.decoder.accept(part, this.database)
     this.finished = part.last
-    this.tail = this.tail.then(() => this.file.write(data, part.data))
+    this.tail = this.tail.then(() => this.file.write(data))
     return this.tail
   }
 
   async finish(durable: boolean) {
     if (!this.finished) throw new ReplicationError('The peer ended a partial transfer')
     await this.tail
-    return this.file.finish(this.decoder.header, durable)
+    return this.file.finish(this.decoder.header, durable, this.database ? this.decoder.verifiedChecksum() : undefined)
   }
 
   async cancel() {

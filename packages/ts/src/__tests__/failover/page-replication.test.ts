@@ -34,6 +34,63 @@ it.skipIf(!binding)('promotes a replica that opened before the pool created its 
 
 it.skipIf(!binding)('copies an uploaded database by page after the first primary restarts', () => exercise(upload))
 
+it.skipIf(!binding)('keeps serving reads and confirming writes while a new voter copies the database', () =>
+  exercise(copyUnderLoad),
+)
+
+async function copyUnderLoad(directory: string, hosts: string[]) {
+  const key = randomBytes(32)
+  const { startNode, openNode, stop, nodes, engines, errors, until } = pageCluster(
+    hosts,
+    randomUUID(),
+    groupId,
+    directory,
+    key,
+  )
+  const sql = 'SELECT stock FROM inventory WHERE id = 1'
+  try {
+    const { registry, nodeId } = await startNode(0)
+    const db = await registry.open(groupId, join(directory, `${nodeId}.db`), {
+      encryption: { key: () => Uint8Array.from(key) },
+    })
+    await db.execute('CREATE TABLE photos (id INTEGER PRIMARY KEY, content BLOB)')
+    await db.execute('INSERT INTO photos VALUES (1, zeroblob(25165824))')
+    await db.execute('CREATE TABLE inventory (id INTEGER PRIMARY KEY, stock INTEGER)')
+    await db.watch('inventory')
+    await db.execute('INSERT INTO inventory VALUES (1, 0)')
+    await stop(0)
+    await openNode(0, 6)
+    await openNode(1)
+    await until(() => engines[0].status().coordinator?.inSyncNodeIds.length === 2)
+    await openNode(2)
+    let incoming: bigint | undefined
+    await until(async () => {
+      const path = (await readdir(directory)).find(
+        name => name.startsWith(`${ids[2]}.db.pages-incoming-`) && name.endsWith('.part'),
+      )
+      if (!path) return false
+      incoming = (await stat(join(directory, path), { bigint: true })).ino
+      return true
+    })
+    expect(engines[2].status().health.canRead).toBe(false)
+    for (let stock = 1; stock <= 24; stock++) {
+      await engines[0].execute('UPDATE inventory SET stock = stock + 1 WHERE id = 1', undefined, {
+        writeConcern: { level: 'majority', timeoutMs: 3000 },
+      })
+      for (const engine of engines.slice(0, 2)) expect(await engine.query(sql)).toEqual([{ stock }])
+    }
+    await until(() =>
+      engines.every(e => e.status().health.canRead && e.status().coordinator?.inSyncNodeIds.length === 3),
+    )
+    expect((await stat(join(directory, `${ids[2]}.db`), { bigint: true })).ino).toBe(incoming)
+    for (const id of ids)
+      expect(readWithIndependentAegis(join(directory, `${id}.db`), key, sql)).toEqual([{ stock: 24 }])
+    expect([...errors].filter(error => error.includes('out of date') || error.includes('copy log'))).toEqual([])
+  } finally {
+    await Promise.allSettled(nodes.map((_, i) => stop(i)))
+  }
+}
+
 async function upload(directory: string, hosts: string[]) {
   const key = randomBytes(32)
   const { startNode, openNode, stop, nodes, coordinators, engines, until } = pageCluster(

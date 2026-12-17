@@ -23,7 +23,7 @@ export type PageRequest =
   | { kind: 'snapshot'; first: number }
   | ({
       kind: 'install' | 'verify' | 'inspect'
-      data: Uint8Array | { path: string; hash: string }
+      data: Uint8Array | { path: string; hash: string; prefix?: Uint8Array }
       previousId: string
       cancelled: Int32Array
       stallTimeoutMs?: number

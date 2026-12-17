@@ -9,7 +9,8 @@ import { reportEngineError } from '../engine/report-error.js'
 import { ReplicationError } from '../errors.js'
 import type { SyncAck, SyncComplete, SyncRequest } from '../types.js'
 import type { PageGroup } from './group.js'
-import { IncomingPages, PageFile, readSnapshot } from './staging.js'
+import { SnapshotWindow } from './snapshot-window.js'
+import { IncomingPages, PageFile, readSnapshot, SnapshotBlocks } from './staging.js'
 
 interface Copy {
   id: string
@@ -19,16 +20,11 @@ interface Copy {
   upgrade: boolean
 }
 
-interface Progress {
-  id: string
-  index: bigint
-  finish(error?: Error): void
-}
-
 export class PageCopies {
   private request?: Copy
-  private readonly progress = new Map<string, Progress>()
-  private readonly serving = new Set<string>()
+  private readonly progress = new Map<string, SnapshotWindow>()
+  private readonly blocks = new Map<string, { readers: number; blocks: SnapshotBlocks }>()
+  private readonly serial = new Set<string>()
 
   constructor(private readonly group: PageGroup) {}
 
@@ -43,7 +39,7 @@ export class PageCopies {
           .catch(error => reportEngineError(this.group.engine, error, 'abort-page-upgrade', true))
     }
     const progress = this.progress.get(peer)
-    if (progress && (!id || id === progress.id)) progress.finish(new ReplicationError('The snapshot stream closed'))
+    if (progress && (!id || id === progress.id)) progress.close()
   }
 
   async join(peer: string, full = false) {
@@ -181,27 +177,7 @@ export class PageCopies {
       ack.joinerNodeId !== peer
     )
       return
-    pending.finish(
-      ack.success && ack.partIndex === pending.index && ack.table === '' && ack.batchIndex === 0
-        ? undefined
-        : new ReplicationError('The replica refused a snapshot part'),
-    )
-  }
-
-  private send(peer: string, part: PagePart) {
-    const { engine, transport } = this.group
-    return new Promise<void>((resolve, reject) => {
-      const finish = (error?: Error) => {
-        if (this.progress.get(peer)?.finish !== finish) return
-        this.progress.delete(peer)
-        clearTimeout(timer)
-        if (error) reject(error)
-        else resolve()
-      }
-      const timer = setTimeout(() => finish(new ReplicationError('The snapshot timed out')), engine.syncAckTimeoutMs)
-      this.progress.set(peer, { id: part.requestId, index: part.partIndex, finish })
-      void transport.sendPage(peer, part).catch(finish)
-    })
+    pending.acknowledge(ack)
   }
 
   async serve(peer: string, request: SyncRequest) {
@@ -216,7 +192,7 @@ export class PageCopies {
       groupId !== state.groupId ||
       primaryTerm !== state.primaryTerm ||
       request.joinerNodeId !== peer ||
-      this.serving.has(peer) ||
+      this.progress.has(peer) ||
       request.completedTables.length ||
       request.historyTail ||
       (commitId === undefined) !== (sequence === undefined) ||
@@ -224,10 +200,17 @@ export class PageCopies {
       (!upgrade && (!history.current || engine.inSync.restartProof || engine.history.termStartTerm !== primaryTerm))
     )
       throw new ReplicationError('Invalid request for a page copy')
-    this.serving.add(peer)
+    const epoch = this.group.epoch
+    const limit = upgrade || this.serial.has(peer) ? 1 : Math.min(engine.maxPendingBatches, 8)
+    const window = new SnapshotWindow(requestId, peer, this.group, limit)
+    this.progress.set(peer, window)
     const check = () => {
       const current = this.group.check(peer, primaryTerm, true)
-      if (transport.remoteIds.get(peer) !== opening || engine.coordinatorState?.pageUpgrade?.id !== upgrade?.id)
+      if (
+        epoch !== this.group.epoch ||
+        transport.remoteIds.get(peer) !== opening ||
+        current.pageUpgrade?.id !== upgrade?.id
+      )
         throw new ReplicationError('The group changed during the copy')
       return current
     }
@@ -246,7 +229,7 @@ export class PageCopies {
           )
           for (const part of encoder.parts(chunk, last)) {
             check()
-            await this.send(peer, part)
+            await window.send(part)
           }
         }
         if (upgrade) {
@@ -259,13 +242,32 @@ export class PageCopies {
           if (engine.coordinatorState?.inSyncNodeIds.includes(peer))
             throw new ReplicationError('The replica is in sync')
           history.peers.delete(peer)
+          history.copies.release(peer)
           await resetJoinerForCopy(engine, peer, request)
           if (check().inSyncNodeIds.includes(peer)) throw new ReplicationError('The replica joined during the copy')
-          const reader = await engine.snapshotConnectionFactory?.()
-          if (!reader) throw new ReplicationError('A page copy requires a snapshot connection')
+          if (!engine.snapshotConnectionFactory)
+            throw new ReplicationError('A page copy requires a snapshot connection')
+          const reader = await (this.group.openSnapshot?.() ??
+            engine.database.openReplicationSnapshot(engine.database.path, true))
+          let release: (() => void) | undefined
+          const share = (position: PagePosition) => {
+            check()
+            const point = history.lookup(position.commitId, position.sequence)
+            if (!point) throw new ReplicationError('The copy is out of date')
+            history.copies.readers.set(peer, { ...position, order: point.order, time: point.time })
+            const key = `${primaryTerm}/${position.commitId}/${position.sequence}`
+            const shared = this.blocks.get(key) ?? { readers: 0, blocks: new SnapshotBlocks() }
+            this.blocks.set(key, shared)
+            shared.readers++
+            release = () => {
+              if (--shared.readers === 0) this.blocks.delete(key)
+            }
+            return shared.blocks
+          }
           try {
-            position = await reader.transaction(tx => readSnapshot(tx, send))
+            position = await reader.transaction(tx => readSnapshot(tx, send, undefined, share))
           } finally {
+            release?.()
             await reader.close()
           }
         }
@@ -282,11 +284,16 @@ export class PageCopies {
         commitId: position?.commitId ?? '',
       })
     } catch (error) {
+      if (!upgrade && commitId === undefined) {
+        history.copies.release(peer)
+        if (window.interruptedBurst) this.serial.add(peer)
+      }
       reportEngineError(engine, error, 'serve-page-snapshot', true)
       if (upgrade) await this.group.upgrade.abortUpgrade(upgrade.id)
       throw error
     } finally {
-      this.serving.delete(peer)
+      window.close()
+      this.progress.delete(peer)
     }
   }
 }

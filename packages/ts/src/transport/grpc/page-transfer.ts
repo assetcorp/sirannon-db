@@ -103,6 +103,7 @@ export class PageEncoder {
 
 export class PageDecoder {
   private readonly hash: Hash
+  private digest?: string
   private next = 0n
   private readonly lockPage: number
   private readonly number = Buffer.allocUnsafe(4)
@@ -116,6 +117,11 @@ export class PageDecoder {
     this.lockPage = LOCK_BYTE / header.pageSize + 1
   }
 
+  verifiedChecksum() {
+    if (!this.digest) throw new BatchValidationError('The snapshot checksum is missing')
+    return { hash: this.digest, prefix: prefix(this.header) }
+  }
+
   accept(part: PagePart, unpack = false): Uint8Array {
     if (
       this.ended ||
@@ -127,10 +133,24 @@ export class PageDecoder {
       throw new BatchValidationError('The page transfer changed or skipped a part')
     this.next++
     this.hash.update(part.data)
-    const database = unpack ? Buffer.alloc(part.data.length + part.pageSize) : undefined
-    let written = 0
     const width = part.pageSize + 4
+    const aligned = !this.offset && part.data.length % width === 0
+    const beforeLock = this.previous + part.data.length / width + 1 < this.lockPage
+    const reuse = unpack && aligned && (beforeLock || this.previous > this.lockPage)
+    const pages = reuse ? new DataView(part.data.buffer, part.data.byteOffset, part.data.length) : undefined
+    const database = unpack ? (reuse ? part.data : Buffer.alloc(part.data.length + part.pageSize)) : undefined
+    let written = 0
     for (let pos = 0; pos < part.data.length; ) {
+      if (pages) {
+        const page = pages.getUint32(pos)
+        if (page !== this.previous + 1 || page > part.databasePages)
+          throw new BatchValidationError('Invalid page number in transfer')
+        this.previous = page
+        part.data.copyWithin(written, pos + 4, pos + width)
+        written += part.pageSize
+        pos += width
+        continue
+      }
       if (this.offset < 4) {
         const count = Math.min(4 - this.offset, part.data.length - pos)
         this.number.set(part.data.subarray(pos, pos + count), this.offset)
@@ -164,13 +184,10 @@ export class PageDecoder {
     if (!part.last) return database?.subarray(0, written) ?? part.data
     this.ended = true
     const end = part.databasePages === this.lockPage ? this.lockPage - 1 : part.databasePages
-    if (
-      this.offset ||
-      !this.previous ||
-      (part.requestId && this.previous !== end) ||
-      !this.hash.digest().equals(part.checksum)
-    )
+    const digest = this.hash.digest()
+    if (this.offset || !this.previous || (part.requestId && this.previous !== end) || !digest.equals(part.checksum))
       throw new BatchValidationError('The page transfer is incomplete or its checksum is invalid')
+    if (unpack) this.digest = digest.toString('hex')
     if (part.databasePages === this.lockPage) written += part.pageSize
     return database?.subarray(0, written) ?? part.data
   }

@@ -1,9 +1,8 @@
 import { randomBytes } from 'node:crypto'
-import { type PageImage, type PagePosition, replicationPages } from '../../core/driver/pages.js'
+import { type PagePosition, replicationPages } from '../../core/driver/pages.js'
 import type { SQLiteConnection } from '../../core/driver/types.js'
 import { DEFAULT_MAX_CHANGE_BYTES } from '../../core/sync/change-bytes.js'
 import { insertPageCommit, selectPageCommit } from '../../core/system-catalog/page-commits-table.js'
-import type { PagePart } from '../../transport/grpc/generated/replication.js'
 import { framePageCommit, pagePrefixBytes } from '../../transport/grpc/group-message-size.js'
 import type { GroupTransport } from '../../transport/grpc/group-transport.js'
 import { PageEncoder } from '../../transport/grpc/page-transfer.js'
@@ -20,32 +19,14 @@ import { noteRestartReport } from '../engine/restart-proof.js'
 import { ReplicationError, WriteConcernError } from '../errors.js'
 import { commitHooks } from '../node/pooled-writer.js'
 import type { ReplicationAck } from '../types.js'
-
-interface Point extends PagePosition {
-  order: number
-  time: number
-}
-interface Commit extends Point {
-  previousId: string
-  image: PageImage
-  part?: PagePart
-}
-
-interface Follower {
-  opening: string
-  credited?: Point
-  offered: Point
-  snapshot: boolean
-  sending: boolean
-  pending: Point[]
-  progress: number
-}
+import { type Commit, CopyLog, type Follower, type Point } from './copy-log.js'
 
 function positionOf({ commitId, sequence, order, time }: Point): Point {
   return { commitId, sequence, order, time }
 }
 
 export class PageHistory {
+  readonly copies = new CopyLog()
   readonly peers = new Map<string, Follower>()
   private readonly commits: Commit[] = []
   private readonly targets = new WeakMap<PrimarySchemaWrite, Point>()
@@ -63,6 +44,7 @@ export class PageHistory {
   ) {}
 
   reset(position?: PagePosition, serial?: number) {
+    this.copies.clear()
     this.peers.clear()
     this.commits.length = 0
     this.retained = 0
@@ -128,6 +110,7 @@ export class PageHistory {
           this.trim()
         } catch (error) {
           if (check() !== previous) throwNotCurrentPrimary(engine)
+          this.copies.clear()
           this.commits.length = 0
           this.retained = 0
           this.writer = undefined
@@ -165,6 +148,7 @@ export class PageHistory {
       if (this.commits[0].order > through && (!overLimit || this.commits.length === 1)) break
       const removed = this.commits.shift()
       if (!removed) break
+      this.copies.keep(removed, this.engine.database.path)
       this.retained -= removed.image.data.buffer.byteLength
       this.origin = positionOf(removed)
     }
@@ -184,7 +168,11 @@ export class PageHistory {
 
   offer(id: string, position: PagePosition, snapshot: boolean) {
     const opening = this.transport.remoteIds.get(id)
-    const offered = this.lookup(position.commitId, position.sequence)
+    const pinned = snapshot && this.copies.readers.get(id)
+    const offered =
+      pinned && pinned.commitId === position.commitId && pinned.sequence === position.sequence
+        ? pinned
+        : this.lookup(position.commitId, position.sequence)
     if (!opening || !offered || !this.transport.admitted(id)) throw new ReplicationError('The copy is out of date')
     this.engine.peerTracker.forgetConnectionAcks(id)
     this.peers.set(id, {
@@ -198,6 +186,7 @@ export class PageHistory {
   }
 
   private reopen(id: string) {
+    this.copies.release(id)
     this.peers.delete(id)
     this.engine.peerTracker.forgetConnectionAcks(id)
     void this.transport.refusePeer(id, new ReplicationError('The replica needs a fresh position'))
@@ -279,6 +268,7 @@ export class PageHistory {
     if (peer.credited && position.order < peer.credited.order) return
     peer.progress = Date.now()
     peer.credited = position
+    if (position.order === this.current?.order) this.copies.release(id)
     while (peer.pending[0] && peer.pending[0].order <= position.order) peer.pending.shift()
     this.trim(state)
     this.engine.peerTracker.onAckReceived(id, position.sequence)
@@ -310,7 +300,9 @@ export class PageHistory {
     while (term && this.live(id, peer) && peer.credited && peer.pending.length < this.engine.maxPendingBatches) {
       const after = peer.pending.at(-1) ?? peer.credited
       if (after.order === this.current?.order) return
-      const next = this.commits.find(c => c.previousId === after.commitId)
+      const next =
+        this.commits.find(c => c.previousId === after.commitId) ?? (await this.copies.next(id, after.commitId))
+      if (!this.live(id, peer) || term !== this.engine.coordinatorState?.primaryTerm) return
       if (!next) return this.reopen(id)
       const { pageSize, databasePages, data } = next.image
       const header = {

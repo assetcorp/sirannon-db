@@ -78,6 +78,7 @@ function inspect(
   if (request.data instanceof Uint8Array || databasePages !== request.databasePages)
     fail('The snapshot has the wrong length')
   const hash = createHash('sha256')
+  if (request.data.prefix) hash.update(request.data.prefix)
   let first = 1
   while (first <= databasePages) {
     if (Atomics.load(request.cancelled, 0)) fail('The group closed during verification')

@@ -28,6 +28,29 @@ export function pagePrefixBytes(group: string): number {
   return 152 + Buffer.byteLength(group)
 }
 
+function pageHeader(part: PagePart) {
+  const { data } = part
+  const fields = PagePart.encode({ ...part, data: EMPTY })
+    .tag(PAGE_DATA_FIELD, WireType.LengthDelimited)
+    .uint32(data.length)
+    .finish()
+  return new BinaryWriter()
+    .tag(PAGE_PART_FIELD, WireType.LengthDelimited)
+    .uint32(fields.length + data.length)
+    .raw(fields)
+    .finish()
+}
+
+function encodeSync(message: SyncMessage): Buffer {
+  const part = message.pagePart
+  if (!part) return ReplicationService.sync.responseSerialize(message)
+  const header = pageHeader(part)
+  const bytes = Buffer.allocUnsafe(header.length + part.data.length)
+  bytes.set(header)
+  bytes.set(part.data, header.length)
+  return bytes
+}
+
 /**
  * Writes the protobuf header into the space that the writer reserved before a complete commit.
  * @param part - The single part that every replica receives for this commit.
@@ -37,15 +60,7 @@ export function framePageCommit(part: PagePart): void {
   const { data } = part
   if (data.byteOffset !== pagePrefixBytes(part.groupId) || data.byteOffset + data.length !== data.buffer.byteLength)
     return
-  const fields = PagePart.encode({ ...part, data: EMPTY })
-    .tag(PAGE_DATA_FIELD, WireType.LengthDelimited)
-    .uint32(data.length)
-    .finish()
-  const header = new BinaryWriter()
-    .tag(PAGE_PART_FIELD, WireType.LengthDelimited)
-    .uint32(fields.length + data.length)
-    .raw(fields)
-    .finish()
+  const header = pageHeader(part)
   if (header.length > data.byteOffset) return
   const bytes = Buffer.from(data.buffer, data.byteOffset - header.length, header.length + data.length)
   bytes.set(header)
@@ -103,7 +118,12 @@ export function checkPageSize(message: ReplicationMessage | SyncMessage, limit: 
 export function groupService() {
   const service = {
     ...ReplicationService,
-    sync: { ...ReplicationService.sync, requestDeserialize: decodeSync, responseDeserialize: decodeSync },
+    sync: {
+      ...ReplicationService.sync,
+      requestDeserialize: decodeSync,
+      responseDeserialize: decodeSync,
+      responseSerialize: encodeSync,
+    },
     replicate: {
       ...ReplicationService.replicate,
       requestDeserialize: decode,

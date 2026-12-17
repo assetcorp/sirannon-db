@@ -25,12 +25,12 @@ export type { ReplicationGroupConfig, ReplicationNodeOptions } from './node/opti
 const GROUPS_PER_SHUTDOWN_BATCH = 64
 
 function positive(value: number, label: string): number {
-  if (!Number.isSafeInteger(value) || value < 1) throw new RangeError(label + ' must be a positive integer')
+  if (!Number.isSafeInteger(value) || value < 1) throw new RangeError(`${label} must be a positive integer`)
   return value
 }
 function boundedId(id: string, label: string): void {
   if (typeof id !== 'string' || !id.trim() || Buffer.byteLength(id) > 1024)
-    throw new TopologyError(label + ' must contain between 1 and 1024 bytes')
+    throw new TopologyError(`${label} must contain between 1 and 1024 bytes`)
 }
 
 /**
@@ -249,7 +249,7 @@ export class ReplicationNode {
       session,
     )
     const { PageGroup } = await import('./pages/group.js')
-    new PageGroup(engine, transport, group.featureLevel)
+    new PageGroup(engine, transport, group.featureLevel, group.snapshotConnectionFactory)
     await engine.start()
     if (db.closed || this.closed) {
       await engine.stop()

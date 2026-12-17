@@ -230,7 +230,7 @@ export async function handleCoordinatorAckProgress(
       expectedPrimaryTerm: state.primaryTerm,
     })
     .then(admitted => {
-      if (admitted) applyCoordinatorState(engine, admitted)
+      if (admitted && engine.running) applyCoordinatorState(engine, admitted)
     })
     .finally(() => {
       if (pendingAdmissions.get(nodeId) === admission) pendingAdmissions.delete(nodeId)

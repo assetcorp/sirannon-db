@@ -15,6 +15,7 @@ import { ReplicationPool } from '../../replication/replication-pool.js'
 import { directoryDestination } from './directory-destination.js'
 import { cleanupRunResources, failoverRunPrefix, startEtcdCluster, waitForEtcdHealthy } from './docker.js'
 import { EtcdOracle } from './etcd-oracle.js'
+import { EtcdWriteOrder } from './etcd-write-order.js'
 
 const ids = ['treasury-east', 'treasury-north', 'treasury-west']
 const east = 0
@@ -66,8 +67,14 @@ async function openVoter(
   index: number,
   { catalogue = ledgers, maxOpen = ledgers.length + 2, controller = true, idleTimeoutMs = 200, backup = '' } = {},
   onBackup?: () => void,
+  order?: EtcdWriteOrder,
 ): Promise<Voter> {
-  const coordinator = createEtcdCoordinator({ hosts: endpoints, keyPrefix: namespace, allowInsecure: true })
+  const coordinator = createEtcdCoordinator({
+    hosts: endpoints,
+    keyPrefix: namespace,
+    allowInsecure: true,
+    grpcOptions: order && { interceptors: [order.intercept] },
+  })
   const registry = new Sirannon({ driver: nodeSqlite() })
   const node = new ReplicationNode({
     nodeId: ids[index],
@@ -212,7 +219,8 @@ describe('voters that stop their pools while the rest of the cluster keeps servi
   it('keeps a majority write available for the voter that has yet to join', async () => {
     const catalogue = ['arrears', 'arrears-payments']
     const options = { catalogue, maxOpen: 1, idleTimeoutMs: 300000, controller: false }
-    const voters = [await openVoter(east, options), await openVoter(north, options)]
+    const admission = new EtcdWriteOrder(`${namespace}/clusters/${cluster}/groups/arrears`)
+    const voters = [await openVoter(east, options, undefined, admission), await openVoter(north, options)]
     const { pool, node } = voters[east]
     try {
       await pool.withDatabase('arrears', async engine => {
@@ -224,14 +232,17 @@ describe('voters that stop their pools while the rest of the cluster keeps servi
         code: 'WRITE_OVERLOADED',
         message: expect.stringContaining('1 waiting for a lease, replication, or backup'),
       })
+      admission.hold()
       voters.push(await openVoter(west, options))
       await until(
-        () => node.database('arrears')?.status().coordinator?.inSyncNodeIds.length === 3,
+        () =>
+          admission.watchPrecedesReply && node.database('arrears')?.status().coordinator?.inSyncNodeIds.length === 3,
         'The last voter must catch up',
       )
       await deposit(pool, 'arrears-payments', 55)
       for (const index of ids.keys()) expect(entries(index, 'arrears')).toEqual([{ id: 1, amount: 420 }])
     } finally {
+      admission.release()
       await Promise.allSettled(voters.map(voter => voter.close()))
     }
   })

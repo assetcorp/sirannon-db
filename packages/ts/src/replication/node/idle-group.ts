@@ -80,10 +80,14 @@ export class IdleGroup {
       engine.history.reconciling ||
       engine.history.anchoredTerm !== state.primaryTerm ||
       engine.history.pendingTermStart ||
-      engine.inSync.restartProof ||
-      engine.inSync.pendingAdmissions.size
+      engine.inSync.restartProof
     )
       return false
+    for (const id of engine.inSync.pendingAdmissions.keys()) {
+      const lease = state.inSyncSessionLeases?.[id]
+      if (primary !== engine.nodeId || !state.inSyncNodeIds.includes(id)) return false
+      if (!lease || lease !== engine.host.peerLease(engine, id)) return false
+    }
     if (state.pageSnapshotId) {
       const pages = pageGroups.get(engine)
       const point = pages?.history.current

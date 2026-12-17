@@ -1,4 +1,5 @@
-import { mkdtempSync, rmSync } from 'node:fs'
+import { mkdtempSync } from 'node:fs'
+import { rm } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
@@ -41,6 +42,14 @@ let dir: string
 let sirannon: Sirannon
 let reported: QueryMetrics[]
 
+async function closeTestDatabase(): Promise<void> {
+  try {
+    await sirannon.shutdown()
+  } finally {
+    await rm(dir, { recursive: true, force: true, maxRetries: 3 })
+  }
+}
+
 function reportsFor(sql: string): QueryMetrics[] {
   return reported.filter(metrics => metrics.sql === sql)
 }
@@ -81,10 +90,7 @@ describe.skipIf(binding === null)('rows read and rows written in onQueryComplete
     })
   })
 
-  afterEach(async () => {
-    await sirannon.shutdown()
-    rmSync(dir, { recursive: true, force: true })
-  })
+  afterEach(closeTestDatabase)
 
   describe.each(TOPOLOGIES)('with $label', topology => {
     it('bills a scan for every row it reads and a primary-key lookup for one row', async () => {
@@ -342,36 +348,31 @@ describe.skipIf(binding === null)('a write that outlives the writer worker deadl
   beforeEach(() => {
     dir = mkdtempSync(join(tmpdir(), 'sirannon-unknown-row-counts-'))
     reported = []
-  })
-
-  afterEach(() => {
-    rmSync(dir, { recursive: true, force: true })
-  })
-
-  it('reports once, after the worker answers, with the rows that SQLite wrote', async () => {
-    const registry = new Sirannon({
+    sirannon = new Sirannon({
       driver: sleepingDriver({ sqliteBindingPath: binding ?? undefined }),
       metrics: { onQueryComplete: metrics => reported.push(metrics) },
     })
-    const release = join(dir, 'release-held-write')
-    try {
-      const db = await registry.open('tenant', join(dir, 'tenant.db'), {
-        writerWorker: { writeTimeoutMs: HELD_WRITE_DEADLINE_MS },
-      })
-      await db.execute('CREATE TABLE marker (n INTEGER NOT NULL)')
-      const heldInsert = heldSql('INSERT INTO marker (n) VALUES (1)', release)
+  })
 
+  afterEach(closeTestDatabase)
+
+  it('reports once, after the worker answers, with the rows that SQLite wrote', async () => {
+    const release = join(dir, 'release-held-write')
+    const db = await sirannon.open('tenant', join(dir, 'tenant.db'), {
+      writerWorker: { writeTimeoutMs: HELD_WRITE_DEADLINE_MS },
+    })
+    await db.execute('CREATE TABLE marker (n INTEGER NOT NULL)')
+    const heldInsert = heldSql('INSERT INTO marker (n) VALUES (1)', release)
+    try {
       await expect(db.execute(heldInsert)).rejects.toMatchObject({ code: 'WRITER_WORKER_TIMEOUT' })
       expect(reportsFor(heldInsert)).toEqual([])
-      releaseHeldWrite(release)
-      await vi.waitFor(() => expect(reportsFor(heldInsert)).toHaveLength(1), { timeout: 10_000, interval: 20 })
-      const late = onlyReportFor(heldInsert)
-      expect([late.error, late.rowsRead, late.rowsWritten]).toEqual([true, 0, 1])
-      expect(late.durationMs).toBeGreaterThanOrEqual(HELD_WRITE_DEADLINE_MS)
-      expect(await db.query('SELECT n FROM marker')).toEqual([{ n: 1 }])
     } finally {
       releaseHeldWrite(release)
-      await registry.shutdown().catch(() => {})
     }
+    await vi.waitFor(() => expect(reportsFor(heldInsert)).toHaveLength(1), { timeout: 10_000, interval: 20 })
+    const late = onlyReportFor(heldInsert)
+    expect([late.error, late.rowsRead, late.rowsWritten]).toEqual([true, 0, 1])
+    expect(late.durationMs).toBeGreaterThanOrEqual(HELD_WRITE_DEADLINE_MS)
+    expect(await db.query('SELECT n FROM marker')).toEqual([{ n: 1 }])
   }, 30_000)
 })

@@ -101,3 +101,12 @@ export async function selectCompletedSyncTableNames(conn: SQLiteConnection): Pro
 export async function deleteSyncTableStates(conn: SQLiteConnection): Promise<void> {
   await conn.exec(`DELETE FROM ${SYNC_STATE_TABLE} WHERE table_name != '${SYNC_META_ROW}'`)
 }
+
+/**
+ * Removes the source node's sync progress from a shared snapshot.
+ * @param conn - The connection to the private copy.
+ * @internal
+ */
+export async function deleteSyncState(conn: SQLiteConnection): Promise<void> {
+  await conn.exec(`DELETE FROM ${SYNC_STATE_TABLE}`)
+}

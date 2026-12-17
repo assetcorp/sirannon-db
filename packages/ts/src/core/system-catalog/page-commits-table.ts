@@ -1,0 +1,49 @@
+import type { PagePosition } from '../driver/pages.js'
+import type { SQLiteConnection } from '../driver/types.js'
+import { CHANGES_TABLE, PAGE_COMMITS_TABLE } from '../internal-tables.js'
+import { trustedStatement } from '../prepared-statements.js'
+
+/**
+ * Creates the history that a voter checks when another voter reports a commit.
+ * @param conn - The writer that prepares the first snapshot.
+ * @internal
+ */
+export async function ensurePageCommits(conn: SQLiteConnection): Promise<void> {
+  await conn.exec(`CREATE TABLE IF NOT EXISTS "${PAGE_COMMITS_TABLE}" (id BLOB NOT NULL UNIQUE, seq INTEGER NOT NULL)`)
+}
+
+/**
+ * Records a commit even when it leaves the change log empty.
+ * @param conn - The transaction that made the changes.
+ * @param id - The new commit ID in hexadecimal.
+ * @returns The highest sequence that SQLite has assigned to the change log.
+ * @internal
+ */
+export async function insertPageCommit(conn: SQLiteConnection, id: string): Promise<bigint> {
+  const statement = await trustedStatement(
+    conn,
+    `INSERT INTO "${PAGE_COMMITS_TABLE}" (id, seq)
+    VALUES (unhex(?), max(coalesce((SELECT seq FROM sqlite_sequence WHERE name = '${CHANGES_TABLE}'), 0),
+    coalesce((SELECT max(seq) FROM "${CHANGES_TABLE}"), 0))) RETURNING seq`,
+  )
+  const row = await statement.get<{ seq: number | bigint }>(id)
+  if (!row) throw new Error('SQLite returned no commit sequence')
+  return BigInt(row.seq)
+}
+
+/**
+ * Finds a commit in the installed history.
+ * @param conn - The connection that holds the database image.
+ * @param id - The commit ID in hexadecimal. Omit it for the latest commit.
+ * @returns The recorded ID and sequence, or null when the history lacks the commit.
+ * @internal
+ */
+export async function selectPageCommit(conn: SQLiteConnection, id?: string): Promise<PagePosition | null> {
+  const sql = `SELECT lower(hex(id)) AS commitId, seq FROM "${PAGE_COMMITS_TABLE}"`
+  const statement = await trustedStatement(
+    conn,
+    sql + (id === undefined ? ' ORDER BY rowid DESC LIMIT 1' : ' WHERE id = unhex(?)'),
+  )
+  const row = await statement.get<{ commitId: string; seq: number | bigint }>(...(id === undefined ? [] : [id]))
+  return row ? { commitId: row.commitId, sequence: BigInt(row.seq) } : null
+}

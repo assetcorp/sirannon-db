@@ -5,11 +5,12 @@ import { pruneChangeLog } from './cdc/change-log-prune.js'
 import type { DatabaseChangeSignal } from './cdc/change-signal.js'
 import { ChangeTracker } from './cdc/change-tracker.js'
 import type { DeviceRetentionPolicy } from './cdc/device-retention.js'
-import { ensureCdcEpoch } from './cdc/epoch.js'
+import { ensureCdcEpoch, readCdcEpoch } from './cdc/epoch.js'
 import { readAtPosition } from './cdc/read-position.js'
 import { type ChangeDispatchObserver, SubscriptionBuilderImpl, SubscriptionManager } from './cdc/subscription.js'
 import type { SQLiteConnection } from './driver/types.js'
 import type { ExecutionDeadline } from './execution-deadline.js'
+import type { RegisteredReplicationEngines } from './replication-engines.js'
 import type { StampStatement } from './sync/stamper.js'
 import { SyncStamper } from './sync/stamper.js'
 import { type StatementMeter, Transaction } from './transaction.js'
@@ -26,6 +27,7 @@ const MAX_CONSECUTIVE_POLL_FAILURES = 10
  * @internal
  */
 export interface DatabaseCdcDeps {
+  replicationEngines: RegisteredReplicationEngines
   /** Holds the writer for an operation that can commit a write, and fires the change signal once it ends. */
   runExclusive: RunExclusive
   /** Holds the writer for a read of the change log or a prune, without firing the change signal. */
@@ -79,7 +81,13 @@ export class DatabaseCdcController {
     return this.deps.readChangeLog(read)
   }
 
+  resetEpoch() {
+    this.epochRequest = null
+    this.replanLiveQueries()
+  }
+
   ensureEpoch(): Promise<string> {
+    if (this.deps.replicationEngines.writes?.maintenance) return this.readChangeLog(readCdcEpoch)
     this.epochRequest ??= this.runExclusive(() => ensureCdcEpoch(this.acquireWriter())).catch((err: unknown) => {
       this.epochRequest = null
       throw err
@@ -322,8 +330,14 @@ export class DatabaseCdcController {
       signal: this.deps.signal,
       intervalMs: this.deps.pollInterval,
       readChanges: () => readChangeLog(conn => tracker.poll(conn)),
-      prune: () =>
-        runWithoutChangeSignal(() => pruneChangeLog(this.acquireWriter(), tracker, deviceRetention, retention)),
+      prune: async () => {
+        const writes = this.deps.replicationEngines.writes
+        if (writes?.skipPrune) return null
+        const prune = (conn: SQLiteConnection) => pruneChangeLog(conn, tracker, deviceRetention, retention)
+        return writes?.maintenance
+          ? writes.maintenance(prune)
+          : runWithoutChangeSignal(() => prune(this.acquireWriter()))
+      },
       onFailure: (error, consecutiveFailures) => {
         if (consecutiveFailures < MAX_CONSECUTIVE_POLL_FAILURES) return true
         manager.reportError(toError(error))

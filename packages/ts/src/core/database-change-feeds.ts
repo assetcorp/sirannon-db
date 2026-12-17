@@ -21,9 +21,24 @@ export class DatabaseChangeFeeds extends DatabaseBackups {
    *
    * @internal
    */
-  async runCdcMaintenance(op: (writer: SQLiteConnection) => Promise<unknown>): Promise<void> {
+  async runCdcMaintenance(op: (writer: SQLiteConnection) => Promise<unknown>, prune = false): Promise<void> {
     if (this.closed) return
+    const writes = this.runtime.replicationEngines.writes
+    if (prune && writes?.skipPrune) return
+    if (writes?.maintenance) {
+      await writes.maintenance(op)
+      return
+    }
     await this.runtime.writerLock.runWithoutChangeSignal(() => op(this.runtime.pool.acquireWriter()))
+  }
+
+  /**
+   * Reads the epoch that identifies this database's change log.
+   * @returns The epoch that subscribers include in their cursors.
+   * @internal
+   */
+  changeLogEpoch(): Promise<string> {
+    return this.runtime.cdc.ensureEpoch()
   }
 
   /**

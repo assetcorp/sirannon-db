@@ -216,6 +216,21 @@ export interface ReplicationGroupState {
   primaryTerm: bigint
   /** Holds the position in the current primary's change log up to which a majority of voting nodes stores the data durably. Each promotion sets it to 0, because the new primary numbers its change log independently, and the new primary then records its position. */
   durabilityPointSeq: bigint
+  /** Identifies the page commit at the durability point. */
+  durabilityCommitId?: string
+  /** Identifies the snapshot that switched this group to page replication. */
+  pageSnapshotId?: string
+  /** Records the sessions and the members that have saved the pending snapshot. */
+  pageUpgrade?: {
+    id: string
+    term: string
+    primary: string
+    leases: Record<string, string>
+    inSync: string[]
+    voters: string[]
+    saved: string[]
+    sequence?: string
+  }
   /** Lists the nodes that are in sync with the primary. */
   inSyncNodeIds: string[]
   /**

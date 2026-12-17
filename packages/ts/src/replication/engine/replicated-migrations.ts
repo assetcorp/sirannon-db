@@ -19,6 +19,7 @@ import { ReplicationError } from '../errors.js'
 const SWEEP_OPTIONS: QueryOptions = { writeConcern: { level: 'majority' } }
 
 import { withReplicationLease } from '../node/pooled-writer.js'
+import { pageGroups } from '../pages/registry.js'
 import { assertReadConcern, canAcceptLocalWrite, throwNotCurrentPrimary } from './coordinator-authority.js'
 import { assertReadyPhase } from './data-api.js'
 import type { ReplicationEngine } from './engine.js'
@@ -160,7 +161,7 @@ async function apply<T>(
         })
         schema.committed()
         if (seq) noteAssignedSeq(engine, seq)
-        if (schema.effects.droppedTables.length)
+        if (schema.effects.droppedTables.length && !engine.coordinatorState?.pageSnapshotId)
           await engine.tracker?.pruneDroppedTables(writer, schema.effects.droppedTables)
         return result
       } catch (error) {
@@ -187,6 +188,28 @@ export function databaseWrites(engine: ReplicationEngine): ReplicatedWrites {
     transaction: engine.transaction.bind(engine),
     stop: () => engine.stop(),
     inTransaction: () => !!activeTransaction(engine),
+    get maintenance() {
+      const state = engine.coordinatorState
+      if (!state?.pageSnapshotId && !state?.pageUpgrade) return undefined
+      return async <T>(work: (writer: SQLiteConnection) => Promise<T>) => {
+        const pages = pageGroups.get(engine)
+        if (!pages?.active() || !(await canAcceptLocalWrite(engine))) throwNotCurrentPrimary(engine)
+        assertReadyPhase(engine, 'accept operations')
+        const write = new PrimarySchemaWrite(engine, new PrimaryTriggerGuards(), randomUUID())
+        const result = await engine.writerConn.transaction(async () => {
+          pages.history.include(write)
+          return work(engine.writerConn)
+        })
+        await pages.history.wait(write, false)
+        return result
+      }
+    },
+    get skipPrune() {
+      return (
+        !!engine.coordinatorState?.pageUpgrade ||
+        (!!engine.coordinatorState?.pageSnapshotId && !engine.coordinatorAuthority)
+      )
+    },
     sweep: async (sql, params) => {
       if (!engine.running || activeTransaction(engine)) return null
       try {

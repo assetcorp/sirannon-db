@@ -1,0 +1,332 @@
+import { randomBytes } from 'node:crypto'
+import { type PageImage, type PagePosition, replicationPages } from '../../core/driver/pages.js'
+import type { SQLiteConnection } from '../../core/driver/types.js'
+import { DEFAULT_MAX_CHANGE_BYTES } from '../../core/sync/change-bytes.js'
+import { insertPageCommit, selectPageCommit } from '../../core/system-catalog/page-commits-table.js'
+import type { GroupTransport } from '../../transport/grpc/group-transport.js'
+import { PageEncoder } from '../../transport/grpc/page-transfer.js'
+import { majorityOf } from '../coordinator/group-rules.js'
+import type { ReplicationGroupState } from '../coordinator/types.js'
+import { DEFAULT_WRITE_CONCERN_TIMEOUT_MS } from '../engine/constants.js'
+import { throwNotCurrentPrimary } from '../engine/coordinator-authority.js'
+import { handleCoordinatorAckProgress } from '../engine/coordinator-membership.js'
+import type { ReplicationEngine } from '../engine/engine.js'
+import type { PrimarySchemaWrite } from '../engine/primary-schema.js'
+import { reportEngineError } from '../engine/report-error.js'
+import { ReplicationError, WriteConcernError } from '../errors.js'
+import { commitHooks } from '../node/pooled-writer.js'
+import type { ReplicationAck } from '../types.js'
+
+interface Point extends PagePosition {
+  order: number
+  time: number
+}
+interface Commit extends Point {
+  previousId: string
+  image: PageImage
+}
+
+interface Follower {
+  opening: string
+  credited?: Point
+  offered: Point
+  copied?: string
+  sending: boolean
+  pending: Point[]
+  progress: number
+}
+
+function positionOf({ commitId, sequence, order, time }: Point): Point {
+  return { commitId, sequence, order, time }
+}
+
+export class PageHistory {
+  readonly peers = new Map<string, Follower>()
+  private readonly commits: Commit[] = []
+  private readonly targets = new WeakMap<PrimarySchemaWrite, Point>()
+  private writes?: PrimarySchemaWrite[]
+  private origin?: Point
+  private confirmed = 0
+  private serial?: number
+  private retained = 0
+  private writer?: SQLiteConnection
+  current?: Point
+
+  constructor(
+    readonly engine: ReplicationEngine,
+    readonly transport: GroupTransport,
+  ) {}
+
+  reset(position?: PagePosition, serial?: number) {
+    this.peers.clear()
+    this.commits.length = 0
+    this.retained = 0
+    this.writer = undefined
+    this.current = position && { commitId: position.commitId, sequence: position.sequence, order: 0, time: Date.now() }
+    this.origin = this.current
+    this.serial = serial
+    this.confirmed = 0
+    this.engine.peerTracker.restartProgress(position?.sequence ?? 0n)
+  }
+
+  bind(term: bigint) {
+    const { engine } = this
+    const check = () => {
+      const state = engine.coordinatorState
+      if (
+        !engine.running ||
+        !engine.coordinatorAuthority ||
+        !engine.host?.liveLease ||
+        state?.primaryTerm !== term ||
+        engine.inSync.restartProof ||
+        state.pageUpgrade ||
+        engine.history.termStartTerm !== term ||
+        !this.current
+      )
+        throwNotCurrentPrimary(engine)
+      return this.current
+    }
+    commitHooks.set(engine.writerConn, async (conn, transaction) => {
+      const previous = check()
+      if (this.writer !== conn) {
+        this.serial = (await replicationPages(conn, { kind: 'enable' })).serial
+        this.writer = conn
+        check()
+      }
+      const writes: PrimarySchemaWrite[] = []
+      const commitId = randomBytes(16).toString('hex')
+      let sequence = previous.sequence
+      this.writes = writes
+      try {
+        const value = await transaction(async tx => {
+          check()
+          sequence = await insertPageCommit(tx, commitId)
+          if (sequence < previous.sequence) throw new ReplicationError('The page commit would lower the sequence')
+          check()
+        })
+        const point = { commitId, sequence, order: previous.order + 1, time: Date.now() }
+        try {
+          const image = await replicationPages(conn, { kind: 'capture' })
+          if (check() !== previous) throwNotCurrentPrimary(engine)
+          if (this.serial !== undefined && image.serial !== (this.serial + 1) >>> 0)
+            throw new ReplicationError('SQLite committed outside the replication writer')
+          this.serial = image.serial
+          this.commits.push({ ...point, previousId: previous.commitId, image })
+          this.retained += image.data.byteLength
+          while (
+            this.commits.length > 1 &&
+            (this.commits.length > engine.maxPendingBatches || this.retained > DEFAULT_MAX_CHANGE_BYTES)
+          ) {
+            const removed = this.commits.shift()
+            if (!removed) break
+            this.retained -= removed.image.data.byteLength
+            this.origin = positionOf(removed)
+          }
+        } catch (error) {
+          if (check() !== previous) throwNotCurrentPrimary(engine)
+          this.commits.length = 0
+          this.retained = 0
+          this.writer = undefined
+          this.peers.clear()
+          this.current = this.origin = point
+          for (const id of this.transport.peers().keys()) this.reopen(id)
+          reportEngineError(engine, error, 'page-capture', true)
+        }
+        this.current = point
+        engine.lastLocalSeq = engine.lastSentSeq = sequence
+        for (const write of writes) this.targets.set(write, point)
+        for (const id of this.peers.keys()) this.send(id)
+        return value
+      } finally {
+        this.writes = undefined
+      }
+    })
+  }
+
+  include(write: PrimarySchemaWrite) {
+    if (!this.writes) throw new ReplicationError('The primary has no open page transaction')
+    this.writes.push(write)
+  }
+
+  async contains(id: string, sequence: bigint) {
+    if (!this.current || sequence > this.current.sequence) return false
+    if (this.lookup(id, sequence)) return true
+    return (await selectPageCommit(this.engine.writerConn, id))?.sequence === sequence
+  }
+
+  lookup(id: string, sequence: bigint): Point | undefined {
+    const point = this.origin?.commitId === id ? this.origin : this.commits.find(c => c.commitId === id)
+    if (point?.sequence !== sequence) return
+    return point
+  }
+
+  offer(id: string, position: PagePosition, requestId?: string) {
+    const opening = this.transport.remoteIds.get(id)
+    const offered = this.lookup(position.commitId, position.sequence)
+    if (!opening || !offered || !this.transport.admitted(id)) throw new ReplicationError('The copy is out of date')
+    this.engine.peerTracker.forgetConnectionAcks(id)
+    this.peers.set(id, {
+      opening,
+      offered: positionOf(offered),
+      copied: requestId,
+      sending: false,
+      pending: [],
+      progress: Date.now(),
+    })
+  }
+
+  private reopen(id: string) {
+    this.peers.delete(id)
+    this.engine.peerTracker.forgetConnectionAcks(id)
+    void this.transport.refusePeer(id, new ReplicationError('The replica needs a fresh position'))
+  }
+
+  private live(id: string, peer: Follower) {
+    return (
+      this.peers.get(id) === peer &&
+      this.transport.admitted(id) &&
+      this.transport.remoteIds.get(id) === peer.opening &&
+      this.engine.coordinatorAuthority &&
+      this.engine.host?.peerLease(this.engine, id) !== undefined
+    )
+  }
+
+  ack(id: string, ack: ReplicationAck) {
+    const peer = this.peers.get(id)
+    const state = this.engine.coordinatorState
+    if (
+      !peer ||
+      !state ||
+      !this.live(id, peer) ||
+      ack.nodeId !== id ||
+      ack.groupId !== state.groupId ||
+      ack.primaryTerm !== state.primaryTerm ||
+      !ack.commitId ||
+      (ack.batchId && ack.batchId !== ack.commitId)
+    )
+      return
+    if (
+      !ack.batchId &&
+      peer.credited &&
+      peer.pending.length &&
+      ack.commitId === peer.credited.commitId &&
+      ack.ackedSeq === peer.credited.sequence
+    )
+      return this.reopen(id)
+    const position =
+      peer.offered.commitId === ack.commitId
+        ? peer.offered
+        : peer.pending.find(entry => entry.commitId === ack.commitId)
+    if (!position || position.sequence !== ack.ackedSeq || (peer.copied && peer.copied !== ack.copyRequestId)) return
+    if (!peer.credited && ack.batchId) return
+    if (peer.credited && position.order < peer.credited.order) return
+    peer.progress = Date.now()
+    peer.credited = position
+    peer.copied = undefined
+    while (peer.pending[0] && peer.pending[0].order <= position.order) peer.pending.shift()
+    this.engine.peerTracker.onAckReceived(id, position.sequence)
+    this.engine.peerTracker.recheckWaiters()
+    if (position === this.current || position.order >= this.confirmed)
+      void handleCoordinatorAckProgress(this.engine, id, position.sequence).catch(error =>
+        reportEngineError(this.engine, error, 'page-admission', true),
+      )
+    this.send(id)
+  }
+
+  send(id: string) {
+    const peer = this.peers.get(id)
+    if (!peer?.credited || peer.sending || !this.live(id, peer)) return
+    peer.sending = true
+    void this.pump(id, peer)
+      .catch(error => {
+        if (this.peers.get(id) === peer) this.reopen(id)
+        reportEngineError(this.engine, error, 'send-pages', true)
+      })
+      .finally(() => {
+        peer.sending = false
+      })
+  }
+
+  private async pump(id: string, peer: Follower) {
+    const term = this.engine.coordinatorState?.primaryTerm
+    while (term && this.live(id, peer) && peer.credited && peer.pending.length < this.engine.maxPendingBatches) {
+      const after = peer.pending.at(-1) ?? peer.credited
+      if (after.order === this.current?.order) return
+      const next = this.commits.find(c => c.previousId === after.commitId)
+      if (!next) return this.reopen(id)
+      const { pageSize, databasePages, data } = next.image
+      const header = {
+        pageSize,
+        databasePages,
+        groupId: this.transport.group,
+        primaryTerm: term,
+        sequence: next.sequence,
+        commitId: next.commitId,
+        previousId: after.commitId,
+        requestId: '',
+      }
+      for (const part of new PageEncoder(header, this.transport.sizeLimit).parts(data, true)) {
+        if (!this.live(id, peer) || term !== this.engine.coordinatorState?.primaryTerm) return
+        if (part.last) {
+          if (!peer.pending.length) peer.progress = Date.now()
+          peer.pending.push(positionOf(next))
+        }
+        await this.transport.sendPage(id, part)
+      }
+    }
+  }
+
+  holds(id: string, order: number) {
+    const peer = this.peers.get(id)
+    return id === this.engine.nodeId || !!(peer?.credited && peer.credited.order >= order && this.live(id, peer))
+  }
+
+  canAdmit(id: string) {
+    return this.holds(id, this.confirmed)
+  }
+
+  checkProgress() {
+    const now = Date.now()
+    for (const [id, peer] of this.peers) {
+      if ((!peer.credited || peer.pending.length) && now - peer.progress >= this.engine.ackTimeoutMs) this.reopen(id)
+      else this.send(id)
+    }
+  }
+
+  overdue(id: string, cutoff: number) {
+    if (this.origin && this.origin.time <= cutoff && !this.holds(id, this.origin.order)) return true
+    for (let i = this.commits.length - 1; i >= 0; i--) {
+      const due = this.commits[i]
+      if (due.time <= cutoff) return !this.holds(id, due.order)
+    }
+    return false
+  }
+
+  private enough(state: ReplicationGroupState, point: Point, all: boolean) {
+    const voters = state.votingDataBearingNodeIds
+    const holders = new Set([this.engine.nodeId, ...state.inSyncNodeIds])
+    if (voters.filter(id => holders.has(id)).length < majorityOf(voters.length)) return false
+    for (const id of this.engine.inSync.pendingAdmissions.keys()) holders.add(id)
+    if (all) for (const id of voters) if (!state.drainingNodeIds.includes(id)) holders.add(id)
+    return [...holders].every(id => this.holds(id, point.order))
+  }
+
+  async wait(write: PrimarySchemaWrite, all: boolean, timeout = DEFAULT_WRITE_CONCERN_TIMEOUT_MS) {
+    const target = this.targets.get(write)
+    if (!target) throw new WriteConcernError('No page commit holds this write')
+    await this.engine.peerTracker.waitUntil(
+      () => {
+        const state = write.currentPrimaryState
+        if (!state) return true
+        if (!this.enough(state, target, all)) return false
+        this.confirmed = Math.max(this.confirmed, target.order)
+        this.engine.inSync.acknowledgedSeq =
+          target.sequence > this.engine.inSync.acknowledgedSeq ? target.sequence : this.engine.inSync.acknowledgedSeq
+        return true
+      },
+      timeout,
+      'Timed out waiting for the replicas to save the page commit',
+    )
+    if (!write.currentPrimaryState) throwNotCurrentPrimary(this.engine)
+  }
+}

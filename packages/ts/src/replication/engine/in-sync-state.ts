@@ -12,7 +12,7 @@ export interface RestartProof {
   /** Lists the voters whose in-sync membership the primary is checking after a session notification. */
   readonly checkingVoters: Set<string>
   /** Holds the latest applied sequence of this node's log that each other voter has reported. */
-  readonly reports: Map<string, bigint>
+  readonly reports: Map<string, bigint | null>
   /** Is true while the node writes the outcome of the proof to the coordinator. */
   settling: boolean
 }

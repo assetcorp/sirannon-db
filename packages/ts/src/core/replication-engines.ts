@@ -11,6 +11,8 @@ export type ReplicatedWrites = Pick<
 > & {
   stop(): Promise<void>
   inTransaction(): boolean
+  maintenance?: <T>(work: (writer: SQLiteConnection) => Promise<T>) => Promise<T>
+  skipPrune?: boolean
   sweep?: (sql: string, params: unknown[]) => Promise<ExecuteResult | null>
   authorizeRead?: (
     level?: string,

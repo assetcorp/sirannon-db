@@ -2,9 +2,9 @@ import { makeGenericClientConstructor } from '@grpc/grpc-js'
 import { BATCH_ENVELOPE_BYTES, changeBytes, checkChangeBytes } from '../../core/sync/change-bytes.js'
 import { ReplicationError } from '../../replication/errors.js'
 import { fromProtoChange } from './codec.js'
-import { type ReplicationClient, ReplicationMessage, ReplicationService } from './generated/replication.js'
+import { type ReplicationClient, ReplicationMessage, ReplicationService, SyncMessage } from './generated/replication.js'
 
-const sizes = new WeakMap<ReplicationMessage, number>()
+const sizes = new WeakMap<ReplicationMessage | SyncMessage, number>()
 const encoded = new WeakMap<ReplicationMessage, Buffer>()
 
 function encode(message: ReplicationMessage): Buffer {
@@ -31,13 +31,32 @@ export function queueMessage(message: ReplicationMessage): number {
 
 function decode(bytes: Buffer): ReplicationMessage {
   const message = ReplicationMessage.decode(bytes)
-  if (message.batch) sizes.set(message, bytes.length)
+  if (message.batch || message.pagePart) sizes.set(message, bytes.length)
   return message
+}
+
+function decodeSync(bytes: Buffer): SyncMessage {
+  const message = SyncMessage.decode(bytes)
+  if (message.pagePart) sizes.set(message, bytes.length)
+  return message
+}
+
+/**
+ * Checks the size of the complete message, including fields that the decoder skips.
+ * @param message - The message from the shared stream.
+ * @param limit - The group's limit for one change in bytes.
+ * @internal
+ */
+export function checkPageSize(message: ReplicationMessage | SyncMessage, limit: number): void {
+  const bytes = sizes.get(message)
+  if (bytes === undefined || bytes > limit + BATCH_ENVELOPE_BYTES)
+    throw new ReplicationError('The page transfer exceeds the group message limit')
 }
 
 export function groupService() {
   const service = {
     ...ReplicationService,
+    sync: { ...ReplicationService.sync, requestDeserialize: decodeSync, responseDeserialize: decodeSync },
     replicate: {
       ...ReplicationService.replicate,
       requestDeserialize: decode,

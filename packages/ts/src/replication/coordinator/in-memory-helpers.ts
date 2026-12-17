@@ -195,7 +195,8 @@ export function findPromotablePrimary(
 export function movePrimary(state: ReplicationGroupState, nextPrimary: { nodeId: string; endpoint?: string }): void {
   const displacedPrimaryId = state.currentPrimary?.nodeId
   state.primaryTerm += 1n
-  state.durabilityPointSeq = 0n
+  if (!state.pageSnapshotId) state.durabilityPointSeq = 0n
+  delete state.pageUpgrade
   state.currentPrimary = { ...nextPrimary }
   removeDisplacedPrimaryFromInSyncSet(state, displacedPrimaryId, nextPrimary.nodeId)
 }

@@ -25,6 +25,7 @@ export const FIRST_FEATURE_LEVEL = 1
 export const IN_SYNC_ACKNOWLEDGEMENT_FEATURE_LEVEL = 2
 export const REPLICATED_SCHEMA_OBJECTS_FEATURE_LEVEL = 3
 export const ROW_EXPIRY_FEATURE_LEVEL = 5
+export const PAGE_FEATURE_LEVEL = 6
 const UNSTORED_GROUP_STATE_STAMP = { version: 0n, storeId: '' }
 
 /**
@@ -189,6 +190,28 @@ export function nextInSyncSetState(
   const inSyncNodeIds = normaliseNodeIds(input.inSyncNodeIds, 'inSyncNodeIds')
   assertSubset(inSyncNodeIds, state.votingDataBearingNodeIds, 'inSyncNodeIds')
   assertNoInSyncAdditions(state.inSyncNodeIds, inSyncNodeIds)
+  if (state.featureLevel >= PAGE_FEATURE_LEVEL && input.durabilityCommitId !== undefined) {
+    if (
+      !/^[0-9a-f]{32}$/.test(input.durabilityCommitId) ||
+      input.expectedPrimaryTerm !== state.primaryTerm ||
+      !input.expectedPrimaryNodeId ||
+      input.durabilityPointSeq === undefined ||
+      input.durabilityPointSeq < state.durabilityPointSeq
+    )
+      throw new RangeError('Invalid page durability point')
+    return {
+      ...state,
+      durabilityPointSeq: input.durabilityPointSeq,
+      durabilityCommitId: input.durabilityCommitId,
+      updatedAtMs: nowMs,
+    }
+  }
+  if (
+    state.pageSnapshotId &&
+    input.durabilityPointSeq !== undefined &&
+    state.durabilityPointSeq !== input.durabilityPointSeq
+  )
+    throw new RangeError('A page durability point requires a commit ID')
   const durabilityPointSeq =
     input.durabilityPointSeq !== undefined && input.durabilityPointSeq > state.durabilityPointSeq
       ? input.durabilityPointSeq
@@ -354,10 +377,9 @@ export function buildReplicationGroupState(
 export function cloneReplicationGroupState(state: ReplicationGroupState): ReplicationGroupState {
   return {
     ...state,
+    ...(state.pageUpgrade ? { pageUpgrade: structuredClone(state.pageUpgrade) } : {}),
     ...(state.inSyncSessionLeases ? { inSyncSessionLeases: { ...state.inSyncSessionLeases } } : {}),
-    ...(state.historyTails
-      ? { historyTails: Object.fromEntries(Object.entries(state.historyTails).map(([id, tail]) => [id, { ...tail }])) }
-      : {}),
+    ...(state.historyTails ? { historyTails: structuredClone(state.historyTails) } : {}),
     currentPrimary: state.currentPrimary ? { ...state.currentPrimary } : null,
     votingDataBearingNodeIds: [...state.votingDataBearingNodeIds],
     durabilityPointSeq: state.durabilityPointSeq,

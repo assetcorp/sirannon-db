@@ -1,3 +1,4 @@
+import { bindPages } from '../driver/pages.js'
 import { rowCountsOf, withRowCounts } from '../driver/row-counts.js'
 import { wrapStatementCalls } from '../driver/statement-calls.js'
 import type { GroupRunOutcome, SQLiteConnection, SQLiteStatement, TimeLimitedBatches } from '../driver/types.js'
@@ -112,5 +113,6 @@ export function reportEncryptedPageFailures(connection: SQLiteConnection): SQLit
   if (applyCapturedChanges) {
     guardedConnection.applyCapturedChanges = changes => guarded(() => applyCapturedChanges.call(connection, changes))
   }
+  bindPages(guardedConnection, connection)
   return guardedConnection
 }

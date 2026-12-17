@@ -15,6 +15,7 @@ import {
   selectCaptureCounts,
 } from '../../core/system-catalog/missed-capture-table.js'
 import { runInSavepoint } from '../../core/writer-transaction.js'
+import { pageGroups } from '../pages/registry.js'
 import { throwNotCurrentPrimary } from './coordinator-authority.js'
 import type { ReplicationEngine } from './engine.js'
 import {
@@ -107,6 +108,7 @@ export class PrimarySchemaWrite {
     this.term = engine.coordinatorState?.primaryTerm
     this.lease = engine.nodeSessionLeaseId
     this.store = engine.coordinatorState?.storeId
+    if (engine.coordinatorState?.pageSnapshotId) this.checkCapture = false
   }
 
   get currentPrimaryState() {
@@ -265,6 +267,12 @@ export class PrimarySchemaWrite {
    * @returns A promise that settles once the version is read.
    */
   async end(tx: SQLiteConnection): Promise<void> {
+    const pages = pageGroups.get(this.engine)
+    if (pages?.active()) {
+      pages.history.include(this)
+      if (this.effects.droppedTables.length)
+        await this.engine.tracker?.pruneDroppedTables(tx, this.effects.droppedTables)
+    }
     if (this.engine.isCoordinatorMode() && !this.currentPrimaryState) throwNotCurrentPrimary(this.engine)
     await this.finishCaptureCheck(tx)
     if (!this.schemaVersionStale || !groupReplaysSchemaObjects(this.engine)) return

@@ -21,6 +21,7 @@ export interface InSyncChange {
   inSyncNodeIds: string[]
   /** Holds the durability point that the update raises the group's to, when it raises one. */
   durabilityPointSeq?: bigint
+  durabilityCommitId?: string
 }
 
 /**

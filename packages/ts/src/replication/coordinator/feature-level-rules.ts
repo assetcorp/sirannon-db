@@ -3,8 +3,10 @@ import {
   assertNonEmpty,
   FIRST_FEATURE_LEVEL,
   groupMemberIds,
+  PAGE_FEATURE_LEVEL,
   REPLICATED_SCHEMA_OBJECTS_FEATURE_LEVEL,
 } from './group-rules.js'
+import { pageUpgradeState } from './page-upgrade.js'
 import type { CoordinatorNodeSession, RaiseFeatureLevelInput, ReplicationGroupState } from './types.js'
 
 /**
@@ -95,7 +97,11 @@ export function nextFeatureLevelState(
     )
   }
   if (input.featureLevel === state.featureLevel) return state
+  if (state.pageUpgrade) return pageUpgradeState(state, input, sessionFor, nowMs)
   assertMemberFeatureLevels(groupMemberIds(state), input.featureLevel, sessionFor)
+  if (input.featureLevel === PAGE_FEATURE_LEVEL) return pageUpgradeState(state, input, sessionFor, nowMs)
+  if (input.featureLevel > PAGE_FEATURE_LEVEL && state.featureLevel < PAGE_FEATURE_LEVEL)
+    throw new RangeError('A group must switch to page replication at level 6 first')
   const inSyncMajorityTerm = state.inSyncMajorityTerm > state.primaryTerm ? state.inSyncMajorityTerm : state.primaryTerm
   return { ...state, featureLevel: input.featureLevel, inSyncMajorityTerm, updatedAtMs: nowMs }
 }

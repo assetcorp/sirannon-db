@@ -1,3 +1,4 @@
+import { bindPages } from './driver/pages.js'
 import { rowCountsOf, withRowCounts } from './driver/row-counts.js'
 import type {
   GroupRunOutcome,
@@ -230,5 +231,6 @@ function wrapConnection(
     }
   const timed = conn.withTimeLimit?.bind(conn)
   if (timed) secured.withTimeLimit = ms => batches(timed(ms))
+  bindPages(secured, conn)
   return secured
 }

@@ -165,6 +165,7 @@ export async function canAcceptLocalWrite(engine: ReplicationEngine): Promise<bo
 }
 
 function assertEligiblePrimary(engine: ReplicationEngine, state: ReplicationGroupState): void {
+  if (state.pageUpgrade) throw new AuthorityError('Writes are paused during the page upgrade', 'AUTHORITY_LOST')
   if (engine.host && (!engine.host.lease || state.inSyncSessionLeases?.[engine.nodeId] !== engine.host.lease))
     throw new AuthorityError('This primary has not proved its session', 'AUTHORITY_LOST')
   assertLocalCompatibility(engine, state)

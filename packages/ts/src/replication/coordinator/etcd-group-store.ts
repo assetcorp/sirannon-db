@@ -198,9 +198,10 @@ export class EtcdGroupStore {
       ...current,
       currentPrimary: { ...input.nextPrimary },
       primaryTerm: current.primaryTerm + 1n,
-      durabilityPointSeq: 0n,
+      durabilityPointSeq: current.pageSnapshotId ? current.durabilityPointSeq : 0n,
       updatedAtMs: Date.now(),
     }
+    delete next.pageUpgrade
     removeDisplacedPrimaryFromInSyncSet(next, current.currentPrimary?.nodeId, input.nextPrimary.nodeId)
     if (input.sessionLeaseId && current.currentPrimary?.nodeId === input.nextPrimary.nodeId) {
       next.inSyncSessionLeases = { ...current.inSyncSessionLeases, [input.nextPrimary.nodeId]: input.sessionLeaseId }

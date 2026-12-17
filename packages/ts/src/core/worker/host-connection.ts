@@ -1,4 +1,5 @@
 import type { ColumnRead } from '../driver/column-reads.js'
+import { bindPages, type PageImage } from '../driver/pages.js'
 import type {
   BatchSummary,
   Counted,
@@ -108,7 +109,7 @@ export function workerHostConnection(
   ownCalls: WorkerHostOwnCalls,
 ): SQLiteConnection {
   const unlimited: TimeLimit = {}
-  return {
+  const connection: SQLiteConnection = {
     exec: sql => request({ kind: 'exec', sql }) as Promise<void>,
     prepare: async sql => hostStatement(request, features, sql, unlimited),
     ...hostBatches(request, unlimited),
@@ -139,4 +140,6 @@ export function workerHostConnection(
     },
     ...ownCalls,
   }
+  bindPages(connection, operation => request({ kind: 'pages', request: operation }) as Promise<PageImage>)
+  return connection
 }

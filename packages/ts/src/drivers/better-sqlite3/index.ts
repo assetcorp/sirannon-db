@@ -23,6 +23,7 @@ import {
   keyConnection,
   probeDatabaseFile,
 } from './encryption.js'
+import { bindDatabasePages } from './pages.js'
 import {
   countingStatement,
   ROW_COUNTS_FEATURE,
@@ -190,6 +191,7 @@ function createConnection(opened: OpenedDatabase): SQLiteConnection {
   }
 
   const { runBatch, runBatchSummary } = conn
+  bindDatabasePages(conn, db)
   if (interrupting && runBatch && runBatchSummary) {
     conn.withTimeLimit = timeLimitMs => timeLimitedBatches({ runBatch, runBatchSummary }, interrupting, timeLimitMs)
   }

@@ -2,6 +2,7 @@ export const INTERNAL_TABLE_PREFIX = '_sirannon_'
 
 export const CHANGES_TABLE = '_sirannon_changes'
 export const META_TABLE = '_sirannon_meta'
+export const PAGE_COMMITS_TABLE = '_sirannon_page_commits'
 export const MIGRATIONS_TABLE = '_sirannon_migrations'
 export const COPY_MIGRATIONS_TABLE = '_sirannon_copy_migrations'
 export const PEER_STATE_TABLE = '_sirannon_peer_state'

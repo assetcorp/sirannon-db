@@ -82,6 +82,22 @@ export interface AckPayload {
   primaryTerm: bigint;
   copyRequestId: string;
   historyTerm?: bigint | undefined;
+  commitId?: string | undefined;
+}
+
+export interface PagePart {
+  groupId: string;
+  primaryTerm: bigint;
+  commitId: string;
+  previousId: string;
+  sequence: bigint;
+  pageSize: number;
+  databasePages: number;
+  requestId: string;
+  partIndex: bigint;
+  last: boolean;
+  data: Buffer;
+  checksum: Buffer;
 }
 
 export interface Hello {
@@ -118,6 +134,7 @@ export interface ReplicationMessage {
   ack?: AckPayload | undefined;
   groupOpen?: GroupOpen | undefined;
   groupClose?: GroupClose | undefined;
+  pagePart?: PagePart | undefined;
 }
 
 export interface SyncRequestPayload {
@@ -128,6 +145,8 @@ export interface SyncRequestPayload {
   primaryTerm: bigint;
   supportsStreamVerification: boolean;
   historyTail: HistoryPointPayload | undefined;
+  commitId?: string | undefined;
+  sequence?: bigint | undefined;
 }
 
 export interface HistoryPointPayload {
@@ -156,6 +175,7 @@ export interface SyncCompletePayload {
   primaryTerm: bigint;
   historyPoint: HistoryPointPayload | undefined;
   resumed: boolean;
+  commitId?: string | undefined;
 }
 
 export interface SyncTableManifest {
@@ -174,6 +194,7 @@ export interface SyncAckPayload {
   error: string;
   groupId: string;
   primaryTerm: bigint;
+  partIndex?: bigint | undefined;
 }
 
 export interface SyncMessage {
@@ -182,6 +203,7 @@ export interface SyncMessage {
   syncBatch?: SyncBatchPayload | undefined;
   syncComplete?: SyncCompletePayload | undefined;
   syncAck?: SyncAckPayload | undefined;
+  pagePart?: PagePart | undefined;
 }
 
 export interface Statement {
@@ -1201,6 +1223,7 @@ function createBaseAckPayload(): AckPayload {
     primaryTerm: 0n,
     copyRequestId: "",
     historyTerm: undefined,
+    commitId: undefined,
   };
 }
 
@@ -1235,6 +1258,9 @@ export const AckPayload: MessageFns<AckPayload> = {
         throw new globalThis.Error("value provided for field message.historyTerm of type int64 too large");
       }
       writer.uint32(56).int64(message.historyTerm);
+    }
+    if (message.commitId !== undefined) {
+      writer.uint32(66).string(message.commitId);
     }
     return writer;
   },
@@ -1302,6 +1328,14 @@ export const AckPayload: MessageFns<AckPayload> = {
           message.historyTerm = reader.int64() as bigint;
           continue;
         }
+        case 8: {
+          if (tag !== 66) {
+            break;
+          }
+
+          message.commitId = reader.string();
+          continue;
+        }
       }
       if ((tag & 7) === 4 || tag === 0) {
         break;
@@ -1348,6 +1382,11 @@ export const AckPayload: MessageFns<AckPayload> = {
         : isSet(object.history_term)
         ? BigInt(object.history_term)
         : undefined,
+      commitId: isSet(object.commitId)
+        ? globalThis.String(object.commitId)
+        : isSet(object.commit_id)
+        ? globalThis.String(object.commit_id)
+        : undefined,
     };
   },
 
@@ -1374,6 +1413,9 @@ export const AckPayload: MessageFns<AckPayload> = {
     if (message.historyTerm !== undefined) {
       obj.historyTerm = message.historyTerm.toString();
     }
+    if (message.commitId !== undefined) {
+      obj.commitId = message.commitId;
+    }
     return obj;
   },
 
@@ -1389,6 +1431,297 @@ export const AckPayload: MessageFns<AckPayload> = {
     message.primaryTerm = object.primaryTerm ?? 0n;
     message.copyRequestId = object.copyRequestId ?? "";
     message.historyTerm = object.historyTerm ?? undefined;
+    message.commitId = object.commitId ?? undefined;
+    return message;
+  },
+};
+
+function createBasePagePart(): PagePart {
+  return {
+    groupId: "",
+    primaryTerm: 0n,
+    commitId: "",
+    previousId: "",
+    sequence: 0n,
+    pageSize: 0,
+    databasePages: 0,
+    requestId: "",
+    partIndex: 0n,
+    last: false,
+    data: Buffer.alloc(0),
+    checksum: Buffer.alloc(0),
+  };
+}
+
+export const PagePart: MessageFns<PagePart> = {
+  encode(message: PagePart, writer: BinaryWriter = new BinaryWriter()): BinaryWriter {
+    if (message.groupId !== "") {
+      writer.uint32(10).string(message.groupId);
+    }
+    if (message.primaryTerm !== 0n) {
+      if (BigInt.asIntN(64, message.primaryTerm) !== message.primaryTerm) {
+        throw new globalThis.Error("value provided for field message.primaryTerm of type int64 too large");
+      }
+      writer.uint32(16).int64(message.primaryTerm);
+    }
+    if (message.commitId !== "") {
+      writer.uint32(26).string(message.commitId);
+    }
+    if (message.previousId !== "") {
+      writer.uint32(34).string(message.previousId);
+    }
+    if (message.sequence !== 0n) {
+      if (BigInt.asIntN(64, message.sequence) !== message.sequence) {
+        throw new globalThis.Error("value provided for field message.sequence of type int64 too large");
+      }
+      writer.uint32(40).int64(message.sequence);
+    }
+    if (message.pageSize !== 0) {
+      writer.uint32(48).uint32(message.pageSize);
+    }
+    if (message.databasePages !== 0) {
+      writer.uint32(56).uint32(message.databasePages);
+    }
+    if (message.requestId !== "") {
+      writer.uint32(66).string(message.requestId);
+    }
+    if (message.partIndex !== 0n) {
+      if (BigInt.asIntN(64, message.partIndex) !== message.partIndex) {
+        throw new globalThis.Error("value provided for field message.partIndex of type int64 too large");
+      }
+      writer.uint32(72).int64(message.partIndex);
+    }
+    if (message.last !== false) {
+      writer.uint32(80).bool(message.last);
+    }
+    if (message.data.length !== 0) {
+      writer.uint32(90).bytes(message.data);
+    }
+    if (message.checksum.length !== 0) {
+      writer.uint32(98).bytes(message.checksum);
+    }
+    return writer;
+  },
+
+  decode(input: BinaryReader | Uint8Array, length?: number): PagePart {
+    const reader = input instanceof BinaryReader ? input : new BinaryReader(input);
+    const end = length === undefined ? reader.len : reader.pos + length;
+    const message = createBasePagePart();
+    while (reader.pos < end) {
+      const tag = reader.uint32();
+      switch (tag >>> 3) {
+        case 1: {
+          if (tag !== 10) {
+            break;
+          }
+
+          message.groupId = reader.string();
+          continue;
+        }
+        case 2: {
+          if (tag !== 16) {
+            break;
+          }
+
+          message.primaryTerm = reader.int64() as bigint;
+          continue;
+        }
+        case 3: {
+          if (tag !== 26) {
+            break;
+          }
+
+          message.commitId = reader.string();
+          continue;
+        }
+        case 4: {
+          if (tag !== 34) {
+            break;
+          }
+
+          message.previousId = reader.string();
+          continue;
+        }
+        case 5: {
+          if (tag !== 40) {
+            break;
+          }
+
+          message.sequence = reader.int64() as bigint;
+          continue;
+        }
+        case 6: {
+          if (tag !== 48) {
+            break;
+          }
+
+          message.pageSize = reader.uint32();
+          continue;
+        }
+        case 7: {
+          if (tag !== 56) {
+            break;
+          }
+
+          message.databasePages = reader.uint32();
+          continue;
+        }
+        case 8: {
+          if (tag !== 66) {
+            break;
+          }
+
+          message.requestId = reader.string();
+          continue;
+        }
+        case 9: {
+          if (tag !== 72) {
+            break;
+          }
+
+          message.partIndex = reader.int64() as bigint;
+          continue;
+        }
+        case 10: {
+          if (tag !== 80) {
+            break;
+          }
+
+          message.last = reader.bool();
+          continue;
+        }
+        case 11: {
+          if (tag !== 90) {
+            break;
+          }
+
+          message.data = Buffer.from(reader.bytes());
+          continue;
+        }
+        case 12: {
+          if (tag !== 98) {
+            break;
+          }
+
+          message.checksum = Buffer.from(reader.bytes());
+          continue;
+        }
+      }
+      if ((tag & 7) === 4 || tag === 0) {
+        break;
+      }
+      reader.skip(tag & 7);
+    }
+    return message;
+  },
+
+  fromJSON(object: any): PagePart {
+    return {
+      groupId: isSet(object.groupId)
+        ? globalThis.String(object.groupId)
+        : isSet(object.group_id)
+        ? globalThis.String(object.group_id)
+        : "",
+      primaryTerm: isSet(object.primaryTerm)
+        ? BigInt(object.primaryTerm)
+        : isSet(object.primary_term)
+        ? BigInt(object.primary_term)
+        : 0n,
+      commitId: isSet(object.commitId)
+        ? globalThis.String(object.commitId)
+        : isSet(object.commit_id)
+        ? globalThis.String(object.commit_id)
+        : "",
+      previousId: isSet(object.previousId)
+        ? globalThis.String(object.previousId)
+        : isSet(object.previous_id)
+        ? globalThis.String(object.previous_id)
+        : "",
+      sequence: isSet(object.sequence) ? BigInt(object.sequence) : 0n,
+      pageSize: isSet(object.pageSize)
+        ? globalThis.Number(object.pageSize)
+        : isSet(object.page_size)
+        ? globalThis.Number(object.page_size)
+        : 0,
+      databasePages: isSet(object.databasePages)
+        ? globalThis.Number(object.databasePages)
+        : isSet(object.database_pages)
+        ? globalThis.Number(object.database_pages)
+        : 0,
+      requestId: isSet(object.requestId)
+        ? globalThis.String(object.requestId)
+        : isSet(object.request_id)
+        ? globalThis.String(object.request_id)
+        : "",
+      partIndex: isSet(object.partIndex)
+        ? BigInt(object.partIndex)
+        : isSet(object.part_index)
+        ? BigInt(object.part_index)
+        : 0n,
+      last: isSet(object.last) ? globalThis.Boolean(object.last) : false,
+      data: isSet(object.data) ? Buffer.from(bytesFromBase64(object.data)) : Buffer.alloc(0),
+      checksum: isSet(object.checksum) ? Buffer.from(bytesFromBase64(object.checksum)) : Buffer.alloc(0),
+    };
+  },
+
+  toJSON(message: PagePart): unknown {
+    const obj: any = {};
+    if (message.groupId !== "") {
+      obj.groupId = message.groupId;
+    }
+    if (message.primaryTerm !== 0n) {
+      obj.primaryTerm = message.primaryTerm.toString();
+    }
+    if (message.commitId !== "") {
+      obj.commitId = message.commitId;
+    }
+    if (message.previousId !== "") {
+      obj.previousId = message.previousId;
+    }
+    if (message.sequence !== 0n) {
+      obj.sequence = message.sequence.toString();
+    }
+    if (message.pageSize !== 0) {
+      obj.pageSize = Math.round(message.pageSize);
+    }
+    if (message.databasePages !== 0) {
+      obj.databasePages = Math.round(message.databasePages);
+    }
+    if (message.requestId !== "") {
+      obj.requestId = message.requestId;
+    }
+    if (message.partIndex !== 0n) {
+      obj.partIndex = message.partIndex.toString();
+    }
+    if (message.last !== false) {
+      obj.last = message.last;
+    }
+    if (message.data.length !== 0) {
+      obj.data = base64FromBytes(message.data);
+    }
+    if (message.checksum.length !== 0) {
+      obj.checksum = base64FromBytes(message.checksum);
+    }
+    return obj;
+  },
+
+  create<I extends Exact<DeepPartial<PagePart>, I>>(base?: I): PagePart {
+    return PagePart.fromPartial(base ?? ({} as any));
+  },
+  fromPartial<I extends Exact<DeepPartial<PagePart>, I>>(object: I): PagePart {
+    const message = createBasePagePart();
+    message.groupId = object.groupId ?? "";
+    message.primaryTerm = object.primaryTerm ?? 0n;
+    message.commitId = object.commitId ?? "";
+    message.previousId = object.previousId ?? "";
+    message.sequence = object.sequence ?? 0n;
+    message.pageSize = object.pageSize ?? 0;
+    message.databasePages = object.databasePages ?? 0;
+    message.requestId = object.requestId ?? "";
+    message.partIndex = object.partIndex ?? 0n;
+    message.last = object.last ?? false;
+    message.data = object.data ?? Buffer.alloc(0);
+    message.checksum = object.checksum ?? Buffer.alloc(0);
     return message;
   },
 };
@@ -1905,7 +2238,14 @@ export const GroupClose: MessageFns<GroupClose> = {
 };
 
 function createBaseReplicationMessage(): ReplicationMessage {
-  return { hello: undefined, batch: undefined, ack: undefined, groupOpen: undefined, groupClose: undefined };
+  return {
+    hello: undefined,
+    batch: undefined,
+    ack: undefined,
+    groupOpen: undefined,
+    groupClose: undefined,
+    pagePart: undefined,
+  };
 }
 
 export const ReplicationMessage: MessageFns<ReplicationMessage> = {
@@ -1924,6 +2264,9 @@ export const ReplicationMessage: MessageFns<ReplicationMessage> = {
     }
     if (message.groupClose !== undefined) {
       GroupClose.encode(message.groupClose, writer.uint32(42).fork()).join();
+    }
+    if (message.pagePart !== undefined) {
+      PagePart.encode(message.pagePart, writer.uint32(50).fork()).join();
     }
     return writer;
   },
@@ -1975,6 +2318,14 @@ export const ReplicationMessage: MessageFns<ReplicationMessage> = {
           message.groupClose = GroupClose.decode(reader, reader.uint32());
           continue;
         }
+        case 6: {
+          if (tag !== 50) {
+            break;
+          }
+
+          message.pagePart = PagePart.decode(reader, reader.uint32());
+          continue;
+        }
       }
       if ((tag & 7) === 4 || tag === 0) {
         break;
@@ -1999,6 +2350,11 @@ export const ReplicationMessage: MessageFns<ReplicationMessage> = {
         : isSet(object.group_close)
         ? GroupClose.fromJSON(object.group_close)
         : undefined,
+      pagePart: isSet(object.pagePart)
+        ? PagePart.fromJSON(object.pagePart)
+        : isSet(object.page_part)
+        ? PagePart.fromJSON(object.page_part)
+        : undefined,
     };
   },
 
@@ -2019,6 +2375,9 @@ export const ReplicationMessage: MessageFns<ReplicationMessage> = {
     if (message.groupClose !== undefined) {
       obj.groupClose = GroupClose.toJSON(message.groupClose);
     }
+    if (message.pagePart !== undefined) {
+      obj.pagePart = PagePart.toJSON(message.pagePart);
+    }
     return obj;
   },
 
@@ -2038,6 +2397,9 @@ export const ReplicationMessage: MessageFns<ReplicationMessage> = {
     message.groupClose = (object.groupClose !== undefined && object.groupClose !== null)
       ? GroupClose.fromPartial(object.groupClose)
       : undefined;
+    message.pagePart = (object.pagePart !== undefined && object.pagePart !== null)
+      ? PagePart.fromPartial(object.pagePart)
+      : undefined;
     return message;
   },
 };
@@ -2051,6 +2413,8 @@ function createBaseSyncRequestPayload(): SyncRequestPayload {
     primaryTerm: 0n,
     supportsStreamVerification: false,
     historyTail: undefined,
+    commitId: undefined,
+    sequence: undefined,
   };
 }
 
@@ -2079,6 +2443,15 @@ export const SyncRequestPayload: MessageFns<SyncRequestPayload> = {
     }
     if (message.historyTail !== undefined) {
       HistoryPointPayload.encode(message.historyTail, writer.uint32(58).fork()).join();
+    }
+    if (message.commitId !== undefined) {
+      writer.uint32(66).string(message.commitId);
+    }
+    if (message.sequence !== undefined) {
+      if (BigInt.asIntN(64, message.sequence) !== message.sequence) {
+        throw new globalThis.Error("value provided for field message.sequence of type int64 too large");
+      }
+      writer.uint32(72).int64(message.sequence);
     }
     return writer;
   },
@@ -2146,6 +2519,22 @@ export const SyncRequestPayload: MessageFns<SyncRequestPayload> = {
           message.historyTail = HistoryPointPayload.decode(reader, reader.uint32());
           continue;
         }
+        case 8: {
+          if (tag !== 66) {
+            break;
+          }
+
+          message.commitId = reader.string();
+          continue;
+        }
+        case 9: {
+          if (tag !== 72) {
+            break;
+          }
+
+          message.sequence = reader.int64() as bigint;
+          continue;
+        }
       }
       if ((tag & 7) === 4 || tag === 0) {
         break;
@@ -2192,6 +2581,12 @@ export const SyncRequestPayload: MessageFns<SyncRequestPayload> = {
         : isSet(object.history_tail)
         ? HistoryPointPayload.fromJSON(object.history_tail)
         : undefined,
+      commitId: isSet(object.commitId)
+        ? globalThis.String(object.commitId)
+        : isSet(object.commit_id)
+        ? globalThis.String(object.commit_id)
+        : undefined,
+      sequence: isSet(object.sequence) ? BigInt(object.sequence) : undefined,
     };
   },
 
@@ -2218,6 +2613,12 @@ export const SyncRequestPayload: MessageFns<SyncRequestPayload> = {
     if (message.historyTail !== undefined) {
       obj.historyTail = HistoryPointPayload.toJSON(message.historyTail);
     }
+    if (message.commitId !== undefined) {
+      obj.commitId = message.commitId;
+    }
+    if (message.sequence !== undefined) {
+      obj.sequence = message.sequence.toString();
+    }
     return obj;
   },
 
@@ -2235,6 +2636,8 @@ export const SyncRequestPayload: MessageFns<SyncRequestPayload> = {
     message.historyTail = (object.historyTail !== undefined && object.historyTail !== null)
       ? HistoryPointPayload.fromPartial(object.historyTail)
       : undefined;
+    message.commitId = object.commitId ?? undefined;
+    message.sequence = object.sequence ?? undefined;
     return message;
   },
 };
@@ -2570,6 +2973,7 @@ function createBaseSyncCompletePayload(): SyncCompletePayload {
     primaryTerm: 0n,
     historyPoint: undefined,
     resumed: false,
+    commitId: undefined,
   };
 }
 
@@ -2601,6 +3005,9 @@ export const SyncCompletePayload: MessageFns<SyncCompletePayload> = {
     }
     if (message.resumed !== false) {
       writer.uint32(56).bool(message.resumed);
+    }
+    if (message.commitId !== undefined) {
+      writer.uint32(66).string(message.commitId);
     }
     return writer;
   },
@@ -2668,6 +3075,14 @@ export const SyncCompletePayload: MessageFns<SyncCompletePayload> = {
           message.resumed = reader.bool();
           continue;
         }
+        case 8: {
+          if (tag !== 66) {
+            break;
+          }
+
+          message.commitId = reader.string();
+          continue;
+        }
       }
       if ((tag & 7) === 4 || tag === 0) {
         break;
@@ -2708,6 +3123,11 @@ export const SyncCompletePayload: MessageFns<SyncCompletePayload> = {
         ? HistoryPointPayload.fromJSON(object.history_point)
         : undefined,
       resumed: isSet(object.resumed) ? globalThis.Boolean(object.resumed) : false,
+      commitId: isSet(object.commitId)
+        ? globalThis.String(object.commitId)
+        : isSet(object.commit_id)
+        ? globalThis.String(object.commit_id)
+        : undefined,
     };
   },
 
@@ -2734,6 +3154,9 @@ export const SyncCompletePayload: MessageFns<SyncCompletePayload> = {
     if (message.resumed !== false) {
       obj.resumed = message.resumed;
     }
+    if (message.commitId !== undefined) {
+      obj.commitId = message.commitId;
+    }
     return obj;
   },
 
@@ -2751,6 +3174,7 @@ export const SyncCompletePayload: MessageFns<SyncCompletePayload> = {
       ? HistoryPointPayload.fromPartial(object.historyPoint)
       : undefined;
     message.resumed = object.resumed ?? false;
+    message.commitId = object.commitId ?? undefined;
     return message;
   },
 };
@@ -2885,6 +3309,7 @@ function createBaseSyncAckPayload(): SyncAckPayload {
     error: "",
     groupId: "",
     primaryTerm: 0n,
+    partIndex: undefined,
   };
 }
 
@@ -2916,6 +3341,12 @@ export const SyncAckPayload: MessageFns<SyncAckPayload> = {
         throw new globalThis.Error("value provided for field message.primaryTerm of type int64 too large");
       }
       writer.uint32(64).int64(message.primaryTerm);
+    }
+    if (message.partIndex !== undefined) {
+      if (BigInt.asIntN(64, message.partIndex) !== message.partIndex) {
+        throw new globalThis.Error("value provided for field message.partIndex of type int64 too large");
+      }
+      writer.uint32(72).int64(message.partIndex);
     }
     return writer;
   },
@@ -2991,6 +3422,14 @@ export const SyncAckPayload: MessageFns<SyncAckPayload> = {
           message.primaryTerm = reader.int64() as bigint;
           continue;
         }
+        case 9: {
+          if (tag !== 72) {
+            break;
+          }
+
+          message.partIndex = reader.int64() as bigint;
+          continue;
+        }
       }
       if ((tag & 7) === 4 || tag === 0) {
         break;
@@ -3030,6 +3469,11 @@ export const SyncAckPayload: MessageFns<SyncAckPayload> = {
         : isSet(object.primary_term)
         ? BigInt(object.primary_term)
         : 0n,
+      partIndex: isSet(object.partIndex)
+        ? BigInt(object.partIndex)
+        : isSet(object.part_index)
+        ? BigInt(object.part_index)
+        : undefined,
     };
   },
 
@@ -3059,6 +3503,9 @@ export const SyncAckPayload: MessageFns<SyncAckPayload> = {
     if (message.primaryTerm !== 0n) {
       obj.primaryTerm = message.primaryTerm.toString();
     }
+    if (message.partIndex !== undefined) {
+      obj.partIndex = message.partIndex.toString();
+    }
     return obj;
   },
 
@@ -3075,6 +3522,7 @@ export const SyncAckPayload: MessageFns<SyncAckPayload> = {
     message.error = object.error ?? "";
     message.groupId = object.groupId ?? "";
     message.primaryTerm = object.primaryTerm ?? 0n;
+    message.partIndex = object.partIndex ?? undefined;
     return message;
   },
 };
@@ -3086,6 +3534,7 @@ function createBaseSyncMessage(): SyncMessage {
     syncBatch: undefined,
     syncComplete: undefined,
     syncAck: undefined,
+    pagePart: undefined,
   };
 }
 
@@ -3105,6 +3554,9 @@ export const SyncMessage: MessageFns<SyncMessage> = {
     }
     if (message.syncAck !== undefined) {
       SyncAckPayload.encode(message.syncAck, writer.uint32(42).fork()).join();
+    }
+    if (message.pagePart !== undefined) {
+      PagePart.encode(message.pagePart, writer.uint32(50).fork()).join();
     }
     return writer;
   },
@@ -3156,6 +3608,14 @@ export const SyncMessage: MessageFns<SyncMessage> = {
           message.syncAck = SyncAckPayload.decode(reader, reader.uint32());
           continue;
         }
+        case 6: {
+          if (tag !== 50) {
+            break;
+          }
+
+          message.pagePart = PagePart.decode(reader, reader.uint32());
+          continue;
+        }
       }
       if ((tag & 7) === 4 || tag === 0) {
         break;
@@ -3188,6 +3648,11 @@ export const SyncMessage: MessageFns<SyncMessage> = {
         : isSet(object.sync_ack)
         ? SyncAckPayload.fromJSON(object.sync_ack)
         : undefined,
+      pagePart: isSet(object.pagePart)
+        ? PagePart.fromJSON(object.pagePart)
+        : isSet(object.page_part)
+        ? PagePart.fromJSON(object.page_part)
+        : undefined,
     };
   },
 
@@ -3207,6 +3672,9 @@ export const SyncMessage: MessageFns<SyncMessage> = {
     }
     if (message.syncAck !== undefined) {
       obj.syncAck = SyncAckPayload.toJSON(message.syncAck);
+    }
+    if (message.pagePart !== undefined) {
+      obj.pagePart = PagePart.toJSON(message.pagePart);
     }
     return obj;
   },
@@ -3228,6 +3696,9 @@ export const SyncMessage: MessageFns<SyncMessage> = {
       : undefined;
     message.syncAck = (object.syncAck !== undefined && object.syncAck !== null)
       ? SyncAckPayload.fromPartial(object.syncAck)
+      : undefined;
+    message.pagePart = (object.pagePart !== undefined && object.pagePart !== null)
+      ? PagePart.fromPartial(object.pagePart)
       : undefined;
     return message;
   },

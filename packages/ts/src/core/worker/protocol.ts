@@ -1,5 +1,6 @@
 import type { ConnectionPolicy } from '../connection-settings.js'
 import type { ColumnReadLimits } from '../driver/column-reads.js'
+import type { PageRequest } from '../driver/pages.js'
 import { rowCountsOf, withRowCounts } from '../driver/row-counts.js'
 import type {
   BatchSummary,
@@ -69,6 +70,7 @@ type WorkerRequestKinds =
   | { id: number; kind: 'loadExtension'; path: string }
   | { id: number; kind: 'copyDatabase'; destPath: string; pagesPerStep: number; stallTimeoutMs?: number }
   | { id: number; kind: 'startChangeCapture' }
+  | { id: number; kind: 'pages'; request: PageRequest }
   | { id: number; kind: 'takeCapturedChanges' }
   | { id: number; kind: 'stopChangeCapture' }
   | { id: number; kind: 'close' }

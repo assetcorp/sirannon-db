@@ -269,7 +269,7 @@ export class NodeTransport {
     for (const group of this.groups.values()) group.offer(id)
   }
   private receive(peer: string, msg: ReplicationMessage): void {
-    const frame = msg.groupOpen ?? msg.groupClose ?? msg.batch ?? msg.ack
+    const frame = msg.groupOpen ?? msg.groupClose ?? msg.batch ?? msg.ack ?? msg.pagePart
     if (!frame) return
     const group = this.groups.get(frame.groupId)
     if (!group) {
@@ -277,6 +277,10 @@ export class NodeTransport {
         this.reject(peer, frame.groupId, msg.groupOpen.openId, 'TOPOLOGY_ERROR', 'The requested group is not attached')
         if (this.validateOpening(peer, msg.groupOpen)) this.activate?.(frame.groupId, peer)
       }
+      return
+    }
+    if (msg.pagePart && frame !== msg.pagePart) {
+      group.forget(peer)
       return
     }
     if (msg.groupOpen) group.opened(peer, msg.groupOpen)
@@ -288,10 +292,13 @@ export class NodeTransport {
     } else group.receive(peer, msg)
   }
   send(peer: string, id: string, msg: ReplicationMessage): Promise<void> {
-    if (this.legacyPeer(peer)) return this.legacy.send(peer, id, msg)
+    if (this.legacyPeer(peer)) {
+      if (msg.pagePart || msg.ack?.commitId) return Promise.reject(new TransportError('Pages require a shared stream'))
+      return this.legacy.send(peer, id, msg)
+    }
     const link = this.peers.get(peer)?.link
     if (!link) return Promise.reject(new TransportError('The peer stream is closed'))
-    if ((msg.batch || msg.ack) && !this.groups.get(id)?.admitted(peer))
+    if ((msg.batch || msg.ack || msg.pagePart) && !this.groups.get(id)?.admitted(peer))
       return Promise.reject(new TransportError('The peer has not opened this group'))
     return link.send(id, msg)
   }

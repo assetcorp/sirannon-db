@@ -5,7 +5,7 @@ import { DEFAULT_MAX_PENDING_WRITES, DEFAULT_RETRY_AFTER_MS } from '../core/work
 import { WriteGate } from '../core/worker/gate.js'
 import type { NodeTransport } from '../transport/grpc/node-transport.js'
 import { toClusterStatusInfo } from './cluster-status.js'
-import { isGroupMember, ROW_EXPIRY_FEATURE_LEVEL } from './coordinator/group-rules.js'
+import { isGroupMember, PAGE_FEATURE_LEVEL } from './coordinator/group-rules.js'
 import {
   DEFAULT_COORDINATOR_SESSION_TTL_MS,
   DEFAULT_MAX_CONCURRENT_SYNCS,
@@ -111,7 +111,7 @@ export class ReplicationNode {
       groupIds: [],
       voting: true,
       dataBearing: true,
-      featureLevel: ROW_EXPIRY_FEATURE_LEVEL,
+      featureLevel: PAGE_FEATURE_LEVEL,
       compatibility: config.compatibility,
     }
     const session = new NodeSession(
@@ -248,6 +248,8 @@ export class ReplicationNode {
       },
       session,
     )
+    const { PageGroup } = await import('./pages/group.js')
+    new PageGroup(engine, transport)
     await engine.start()
     if (db.closed || this.closed) {
       await engine.stop()

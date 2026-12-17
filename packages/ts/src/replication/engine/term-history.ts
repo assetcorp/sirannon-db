@@ -210,6 +210,7 @@ export async function loadTermHistory(engine: ReplicationEngine): Promise<void> 
  */
 export function ensurePrimaryTermStart(engine: ReplicationEngine): Promise<void> {
   const state = engine.coordinatorState
+  if (state?.pageSnapshotId || state?.pageUpgrade) return Promise.resolve()
   const history = engine.history
   if (!state || !hasCurrentPrimaryAuthorityFor(engine, state) || engine.inSync.restartProof) return Promise.resolve()
   if (state.repairingNodeIds.includes(engine.nodeId) || state.faultedNodeIds.includes(engine.nodeId)) {

@@ -30,6 +30,26 @@ export class DatabaseBackups extends DatabaseLifecycle {
   async backupSettled(): Promise<boolean> {
     return this.runtime.backups.canReleaseWriter()
   }
+
+  /**
+   * Starts a fresh backup chain when a full copy replaces the database.
+   * @param install - The call that installs the verified snapshot.
+   * @internal
+   */
+  async installReplicationSnapshot(install: () => Promise<void>): Promise<void> {
+    const backups = this.runtime.backups
+    await backups.pauseCopies()
+    let paused = false
+    try {
+      paused = await backups.pauseCycle()
+      if (paused) await backups.forgetPausedChain()
+      await install()
+      this.runtime.cdc.resetEpoch()
+    } finally {
+      backups.resumeCopies()
+      if (paused) await backups.resumeCycle({ newChain: false })
+    }
+  }
   /**
    * Copies this database to a file while it stays open for reads and writes.
    *

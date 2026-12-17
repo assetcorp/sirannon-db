@@ -158,6 +158,8 @@ export interface UpdateInSyncSetInput {
   inSyncNodeIds: string[]
   /** Sets the change-log position up to which a majority stores the data durably, and the coordinator keeps the higher of this value and the current one. */
   durabilityPointSeq?: bigint
+  /** Identifies the page commit that the primary recorded at the start of its term. */
+  durabilityCommitId?: string
   /** Holds the primary term under which the caller acts. When it is set, the coordinator applies the update only while the group is still at this term, and it returns the group unchanged once the term has moved on. */
   expectedPrimaryTerm?: bigint
   /** Identifies the primary under which the caller acts. When it is set, the coordinator applies the update only while this node is still the group's primary, and it returns the group unchanged once another node holds primary duty. */

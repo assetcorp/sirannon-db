@@ -5,6 +5,7 @@ import {
   setForeignKeysEnabled,
 } from '../../core/system-catalog/index.js'
 import { ReplicationError, SyncError } from '../errors.js'
+import { pageGroups } from '../pages/registry.js'
 import { startCoordinatorMode, stopCoordinatorMode, stopCoordinatorTimers } from './coordinator-lifecycle.js'
 import { prepareCoordinatorRejoinIfNeeded } from './coordinator-membership.js'
 import { validateExistingRows } from './copy-snapshot.js'
@@ -55,6 +56,7 @@ export async function startEngine(engine: ReplicationEngine): Promise<void> {
   engine.history.active = false
   await startEngineSteps(engine)
   engine.history.active = true
+  if (pageGroups.get(engine)?.changed()) return
   if (engine.host) ensureAnchoredToCurrentTerm(engine)
   await applyRegistryMigrations(engine)
 }
@@ -71,8 +73,11 @@ async function startEngineSteps(engine: ReplicationEngine): Promise<void> {
   engine.lastLocalSeq = engine.lastSentSeq
   await loadAppliedSeqs(engine)
   await startCoordinatorMode(engine)
-  await loadTermHistory(engine)
-  await prepareCoordinatorRejoinIfNeeded(engine)
+  const pages = pageGroups.get(engine)
+  if (!pages?.active()) {
+    await loadTermHistory(engine)
+    await prepareCoordinatorRejoinIfNeeded(engine)
+  }
 
   wireTransportHandlers(engine)
   const transportConfig = {
@@ -90,6 +95,7 @@ async function startEngineSteps(engine: ReplicationEngine): Promise<void> {
     reportEngineError(engine, err, 'coordinator-member-addresses', true),
   )
 
+  if (pages?.changed()) return
   const isPrimary = engine.isCoordinatorMode() ? engine.coordinatorAuthority : engine.config.topology.role === 'primary'
   const syncCompleted = await engine.log.isSyncCompleted()
 
@@ -184,6 +190,7 @@ async function stopRegisteredEngine(engine: ReplicationEngine): Promise<void> {
 }
 
 async function stopEngineSteps(engine: ReplicationEngine): Promise<void> {
+  pageGroups.get(engine)?.stop()
   await abortTransactionStream(engine)
   stopCoordinatorTimers(engine)
 

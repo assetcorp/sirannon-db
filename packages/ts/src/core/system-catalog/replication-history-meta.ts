@@ -9,6 +9,23 @@ const COPY_REQUEST_META_KEY = 'replication_copy_request_id'
 const DECIMAL_DIGITS = /^\d+$/
 
 /**
+ * Removes the source node's replication state from a shared snapshot.
+ * @param conn - The writer for the private copy.
+ * @internal
+ */
+export async function deleteLocalHistory(conn: SQLiteConnection): Promise<void> {
+  for (const key of [
+    PRIMARY_TERM_START_META_KEY,
+    ANCHORED_TERM_META_KEY,
+    HISTORY_BASE_META_KEY,
+    QUARANTINED_META_KEY,
+    COPY_REQUEST_META_KEY,
+  ]) {
+    await deleteMetaValue(conn, key)
+  }
+}
+
+/**
  * Identifies one transaction of a replication group's history by its `txId` and its highest HLC.
  *
  * @internal

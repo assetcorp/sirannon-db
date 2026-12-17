@@ -62,6 +62,8 @@ export class IdleGroup {
     const primary = state?.currentPrimary?.nodeId
     if (
       !state ||
+      state.pageSnapshotId ||
+      state.pageUpgrade ||
       !primary ||
       !engine.running ||
       engine.syncState.phase !== 'ready' ||

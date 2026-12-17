@@ -201,10 +201,11 @@ export class EtcdClusterStore {
       ...group,
       currentPrimary: { nodeId: target, endpoint: session.endpoint },
       primaryTerm: group.primaryTerm + 1n,
-      durabilityPointSeq: 0n,
+      durabilityPointSeq: group.pageSnapshotId ? group.durabilityPointSeq : 0n,
       updatedAtMs: Date.now(),
       inSyncNodeIds: records.effective(group).inSyncNodeIds,
     }
+    delete next.pageUpgrade
     removeDisplacedPrimaryFromInSyncSet(next, previous, target)
     const recorded = recordInSyncMajority(next)
     return tx => {

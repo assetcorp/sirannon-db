@@ -64,6 +64,22 @@ message AckPayload {
   int64 primary_term = 5;
   string copy_request_id = 6;
   optional int64 history_term = 7;
+  optional string commit_id = 8;
+}
+
+message PagePart {
+  string group_id = 1;
+  int64 primary_term = 2;
+  string commit_id = 3;
+  string previous_id = 4;
+  int64 sequence = 5;
+  uint32 page_size = 6;
+  uint32 database_pages = 7;
+  string request_id = 8;
+  int64 part_index = 9;
+  bool last = 10;
+  bytes data = 11;
+  bytes checksum = 12;
 }
 
 message Hello {
@@ -101,6 +117,7 @@ message ReplicationMessage {
     AckPayload ack = 3;
     GroupOpen group_open = 4;
     GroupClose group_close = 5;
+    PagePart page_part = 6;
   }
 }
 
@@ -112,6 +129,8 @@ message SyncRequestPayload {
   int64 primary_term = 5;
   bool supports_stream_verification = 6;
   HistoryPointPayload history_tail = 7;
+  optional string commit_id = 8;
+  optional int64 sequence = 9;
 }
 
 message HistoryPointPayload {
@@ -140,6 +159,7 @@ message SyncCompletePayload {
   int64 primary_term = 5;
   HistoryPointPayload history_point = 6;
   bool resumed = 7;
+  optional string commit_id = 8;
 }
 
 message SyncTableManifest {
@@ -158,6 +178,7 @@ message SyncAckPayload {
   string error = 6;
   string group_id = 7;
   int64 primary_term = 8;
+  optional int64 part_index = 9;
 }
 
 message SyncMessage {
@@ -167,6 +188,7 @@ message SyncMessage {
     SyncBatchPayload sync_batch = 3;
     SyncCompletePayload sync_complete = 4;
     SyncAckPayload sync_ack = 5;
+    PagePart page_part = 6;
   }
 }
 

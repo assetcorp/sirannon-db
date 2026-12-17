@@ -1,5 +1,6 @@
 import type { MessagePort } from 'node:worker_threads'
 import { type ConnectionPolicy, openConfigured } from '../connection-settings.js'
+import { replicationPages } from '../driver/pages.js'
 import { addRowCounts, type RowCounts, rowCountsOf, withRowCounts } from '../driver/row-counts.js'
 import type {
   GroupRunOutcome,
@@ -272,6 +273,8 @@ export function serveWriter(port: MessagePort): void {
           runningCopies.delete(req.id)
         }
       }
+      case 'pages':
+        return replicationPages(requireConnection(), req.request)
       case 'startChangeCapture':
         await captureCall('startChangeCapture')()
         return undefined

@@ -210,7 +210,7 @@ export class LocalExecutor {
   }
 
   private async afterSchemaChanges(write: PrimarySchemaWrite): Promise<void> {
-    if (!write.sawSchemaChange) return
+    if (!write.sawSchemaChange || this.engine.coordinatorState?.pageSnapshotId) return
     const tracker = this.engine.tracker
     if (write.effects.droppedTables.length > 0 && tracker) {
       await tracker.pruneDroppedTables(this.engine.writerConn, write.effects.droppedTables)

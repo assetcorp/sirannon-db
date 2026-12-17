@@ -1,0 +1,175 @@
+import { createHash, randomUUID } from 'node:crypto'
+import { type FileHandle, open, readFile, rename, rm } from 'node:fs/promises'
+import { dirname } from 'node:path'
+import * as v from 'valibot'
+import { type PageLayout, type PagePosition, replicationPages } from '../../core/driver/pages.js'
+import type { SQLiteConnection } from '../../core/driver/types.js'
+import { BATCH_TARGET_BYTES } from '../../core/sync/change-bytes.js'
+import { selectMaxAssignedChangeSeq } from '../../core/system-catalog/changes-table.js'
+import { selectPageCommit } from '../../core/system-catalog/page-commits-table.js'
+import type { PagePart } from '../../transport/grpc/generated/replication.js'
+import { PageDecoder, type PageHeader } from '../../transport/grpc/page-transfer.js'
+import { ReplicationError } from '../errors.js'
+
+export interface StagedImage extends PagePosition, PageLayout {
+  data: { path: string; hash: string }
+}
+
+const manifest = v.object({
+  commitId: v.pipe(v.string(), v.regex(/^[a-f0-9]{32}$/)),
+  sequence: v.pipe(v.string(), v.regex(/^\d+$/)),
+  hash: v.pipe(v.string(), v.regex(/^[a-f0-9]{64}$/)),
+  pageSize: v.pipe(v.number(), v.integer(), v.minValue(512), v.maxValue(65536)),
+  databasePages: v.pipe(v.number(), v.integer(), v.minValue(1), v.maxValue(4294967294)),
+})
+
+async function syncDirectory(path: string) {
+  if (process.platform === 'win32') return
+  const directory = await open(dirname(path), 'r')
+  try {
+    await directory.sync()
+  } finally {
+    await directory.close()
+  }
+}
+
+export class PageFile {
+  private file?: FileHandle
+  private readonly hash = createHash('sha256')
+  readonly path: string
+  private readonly temp: string
+
+  constructor(db: string, id: string = randomUUID()) {
+    this.path = db + '.pages-' + id
+    this.temp = this.path + '.' + randomUUID()
+  }
+
+  async write(data: Uint8Array) {
+    this.file ??= await open(this.temp, 'wx', 0o600)
+    await this.file.writeFile(data)
+    this.hash.update(data)
+  }
+
+  async finish(layout: PageLayout & PagePosition, durable: boolean): Promise<StagedImage> {
+    if (!this.file) throw new ReplicationError('The page transfer was empty')
+    const { commitId, sequence, databasePages, pageSize } = layout
+    const hash = this.hash.digest('hex')
+    if (durable) await this.file.sync()
+    await this.file.close()
+    await rename(this.temp, this.path)
+    if (durable) {
+      const file = await open(this.temp, 'wx', 0o600)
+      try {
+        await file.writeFile(JSON.stringify({ commitId, sequence: String(sequence), databasePages, pageSize, hash }))
+        await file.sync()
+      } finally {
+        await file.close()
+      }
+      await rename(this.temp, this.path + '.json')
+      await syncDirectory(this.path)
+    }
+    return { commitId, sequence, databasePages, pageSize, data: { hash, path: this.path } }
+  }
+
+  async recover(): Promise<StagedImage | null> {
+    const raw = await readFile(this.path + '.json', 'utf8').catch(error => {
+      if (error.code === 'ENOENT') return null
+      throw error
+    })
+    if (raw === null) return null
+    const { hash, sequence, ...layout } = v.parse(manifest, JSON.parse(raw))
+    return { ...layout, sequence: BigInt(sequence), data: { path: this.path, hash } }
+  }
+
+  async discard() {
+    await this.file?.close()
+    await rm(this.temp, { force: true })
+  }
+
+  async remove() {
+    await this.discard()
+    await rm(this.path + '.json', { force: true })
+    await rm(this.path, { force: true })
+  }
+
+  async snapshot(conn: SQLiteConnection, durable: boolean, originalId?: string): Promise<StagedImage> {
+    try {
+      return await conn.transaction(async tx => {
+        const commitId = originalId ?? (await selectPageCommit(tx))?.commitId
+        if (!commitId) throw new ReplicationError('The database has no page commit')
+        const sequence = await selectMaxAssignedChangeSeq(tx)
+        let first = 1
+        for (;;) {
+          const image = await replicationPages(tx, { kind: 'snapshot', first })
+          await this.write(image.data)
+          const lock = 0x40000000 / image.pageSize + 1
+          const width = image.pageSize + 4
+          first =
+            new DataView(image.data.buffer, image.data.byteOffset, image.data.length).getUint32(
+              image.data.length - width,
+            ) + 1
+          if (first === lock) first++
+          if (first > image.databasePages) return this.finish({ ...image, commitId, sequence }, durable)
+        }
+      })
+    } finally {
+      await this.discard()
+    }
+  }
+
+  async *chunks(image: StagedImage) {
+    const file = await open(this.path, 'r')
+    const hash = createHash('sha256')
+    try {
+      let remaining = (await file.stat()).size
+      while (remaining > 0) {
+        const data = Buffer.alloc(Math.min(BATCH_TARGET_BYTES, remaining))
+        const { bytesRead } = await file.read(data)
+        if (!bytesRead) throw new ReplicationError('The page file is incomplete')
+        remaining -= bytesRead
+        const chunk = data.subarray(0, bytesRead)
+        hash.update(chunk)
+        if (!remaining && hash.digest('hex') !== image.data.hash) throw new ReplicationError('The snapshot changed')
+        yield { chunk, last: !remaining }
+      }
+    } finally {
+      await file.close()
+    }
+  }
+}
+
+export class IncomingPages {
+  readonly decoder: PageDecoder
+  readonly file: PageFile
+  private tail = Promise.resolve()
+  private queued = 0
+  private finished = false
+
+  constructor(db: string, header: PageHeader, durable = false) {
+    this.decoder = new PageDecoder(header)
+    this.file = new PageFile(db, durable ? header.commitId : undefined)
+  }
+
+  accept(part: PagePart) {
+    this.decoder.accept(part)
+    if (this.queued > BATCH_TARGET_BYTES) throw new ReplicationError('The peer exceeded the page receive buffer')
+    this.queued += part.data.length
+    this.finished = part.last
+    this.tail = this.tail.then(async () => {
+      await this.file.write(part.data)
+      this.queued -= part.data.length
+    })
+    return this.tail
+  }
+
+  async finish(durable: boolean) {
+    if (!this.finished) throw new ReplicationError('The peer ended a partial transfer')
+    await this.tail
+    return this.file.finish(this.decoder.header, durable)
+  }
+
+  async cancel() {
+    await this.tail.catch(() => undefined)
+    await this.file.discard()
+  }
+}

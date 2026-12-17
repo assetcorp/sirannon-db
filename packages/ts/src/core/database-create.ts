@@ -199,6 +199,7 @@ export async function createDatabaseRuntime(
         ? pool.withReader(read)
         : writerLock.runWithoutChangeSignal(() => read(pool.acquireWriter()))
     const cdc = new DatabaseCdcController({
+      replicationEngines,
       runExclusive: op => writerLock.run(op),
       runWithoutChangeSignal: op => writerLock.runWithoutChangeSignal(op),
       readChangeLog,

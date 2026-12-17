@@ -103,6 +103,17 @@ export class DatabaseEncryption extends DatabaseChangeFeeds {
   }
 
   /**
+   * Opens the private working copy from which the primary prepares the upgrade snapshot.
+   * @param path - The path of the copy under the same key.
+   * @returns The connection that the primary closes before it removes the copy.
+   * @internal
+   */
+  openReplicationSnapshot(path: string): Promise<SQLiteConnection> {
+    this.ensureNotClosed()
+    return this.runtime.fileConnections.open({ walMode: true, synchronous: 'full' }, path)
+  }
+
+  /**
    * Registers a part of the server that keeps a connection from {@link DatabaseEncryption.openFileConnection} open
    * between calls, so that a key change or a compaction can close it before it replaces the file and reopen it
    * afterwards.

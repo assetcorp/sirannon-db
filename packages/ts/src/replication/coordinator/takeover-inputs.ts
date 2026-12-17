@@ -14,6 +14,8 @@ export interface RecordedHistoryTail {
   hlc?: string
   /** Holds the ID of the voter's newest history transaction, and is absent when its change log holds none. */
   txId?: string
+  /** Holds the installed commit and its sequence in a group that copies pages. */
+  pagePosition?: { commitId: string; sequence: string }
 }
 
 /**
@@ -32,6 +34,8 @@ export interface RecordHistoryTailInput {
   sessionLeaseId: string
   /** Holds the voter's newest history transaction, or is absent when its change log holds none. */
   historyTail?: { hlc: string; txId: string }
+  /** Reports the installed commit and its sequence, including zero for an empty log. */
+  pagePosition?: { commitId: string; sequence: string }
 }
 
 /**

@@ -1,6 +1,9 @@
 import { groupMemberIds } from '../coordinator/group-rules.js'
 import type { ReplicationGroupState } from '../coordinator/types.js'
 import type { ReplicationEngine } from './engine.js'
+import { reportEngineError } from './report-error.js'
+
+const MEMBER_ADDRESS_REFRESH_INTERVAL_MS = 5_000
 
 /**
  * Holds the addresses and session leases that this node last read from its group members' coordinator sessions.
@@ -100,5 +103,30 @@ export async function refreshMemberAddresses(engine: ReplicationEngine): Promise
     throw err
   } finally {
     addresses.refreshing = false
+  }
+}
+
+/**
+ * Refreshes the addresses and session leases that the transport uses.
+ * @param engine - The engine that holds the group.
+ * @internal
+ */
+export function keepAddressesCurrent(engine: ReplicationEngine): void {
+  const config = engine.config.coordinator
+  const state = engine.coordinatorState
+  if (!config || !state || !engine.running) return
+  const addresses = engine.memberAddresses
+  if (engine.host) {
+    if (addresses.stale)
+      void refreshMemberAddresses(engine).catch(err =>
+        reportEngineError(engine, err, 'coordinator-member-addresses', true),
+      )
+    return
+  }
+  const refreshDue = Date.now() - addresses.refreshedAtMs >= MEMBER_ADDRESS_REFRESH_INTERVAL_MS
+  if (addresses.stale || refreshDue || !config.coordinator.watchNodeSessions) {
+    refreshMemberAddresses(engine).catch((err: unknown) =>
+      reportEngineError(engine, err, 'coordinator-member-addresses', true),
+    )
   }
 }

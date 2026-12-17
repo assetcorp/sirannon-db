@@ -22,13 +22,19 @@ import {
   toSyncRequestPayload,
 } from './codec.js'
 import { forwardOverRpc } from './forward-rpc.js'
-import type { GroupOpen, ReplicationMessage } from './generated/replication.js'
-import { checkGroupBatchSize } from './group-message-size.js'
+import type { GroupOpen, PagePart, ReplicationMessage } from './generated/replication.js'
+import { checkGroupBatchSize, checkPageSize } from './group-message-size.js'
 import type { NodeTransport } from './node-transport.js'
 import { DEFAULT_FORWARD_DEADLINE_MS } from './options.js'
 import { GrpcReplicationTransport } from './transport.js'
 
 export class GroupTransport extends GrpcReplicationTransport {
+  pages?: {
+    active(): boolean
+    snapshot(peer: string, part: PagePart): Promise<void>
+    commit(peer: string, part: PagePart): Promise<void>
+    closed(peer: string, requestId: string, interrupted: boolean): void
+  }
   readonly remoteIds = new Map<string, string>()
   readonly offers = new Map<string, string>()
   private readonly pending = new Map<string, { count: number; draining: boolean }>()
@@ -37,7 +43,7 @@ export class GroupTransport extends GrpcReplicationTransport {
     readonly group: string,
     readonly member: (id: string) => boolean,
     private readonly window: number,
-    private readonly sizeLimit: number,
+    readonly sizeLimit: number,
   ) {
     super(host.options)
   }
@@ -133,6 +139,7 @@ export class GroupTransport extends GrpcReplicationTransport {
     this.peerConnectedHandler?.(info)
   }
   forget(peer: string, clearOffer = true): void {
+    if (this.pages?.active()) this.pending.delete(peer)
     if (clearOffer) this.offers.delete(peer)
     this.remoteIds.delete(peer)
     const pending = this.pending.get(peer)
@@ -153,11 +160,28 @@ export class GroupTransport extends GrpcReplicationTransport {
   }
   receive(peer: string, message: ReplicationMessage): void {
     if (!this.admitted(peer)) return
+    const active = this.pages?.active() ?? false
+    if (message.pagePart) {
+      if (
+        !active ||
+        this.host.legacyPeer(peer) ||
+        message.hello ||
+        message.ack ||
+        message.batch ||
+        message.groupClose ||
+        message.groupOpen ||
+        message.pagePart.requestId
+      )
+        return void this.refusePeer(peer, new ReplicationError('Unexpected page transfer'))
+      this.receivePart(peer, message, message.pagePart)
+      return
+    }
     if (message.ack) {
+      if (active !== (message.ack.commitId !== undefined)) return
       this.ackHandler?.(fromAckPayload(message.ack), peer)
       return
     }
-    if (!message.batch) return
+    if (!message.batch || active) return
     try {
       checkGroupBatchSize(message, this.sizeLimit)
     } catch (error) {
@@ -187,6 +211,39 @@ export class GroupTransport extends GrpcReplicationTransport {
         }
       })
       .catch(() => undefined)
+  }
+  private receivePart(peer: string, message: ReplicationMessage, part: PagePart): void {
+    const opening = this.remoteIds.get(peer)
+    const pages = this.pages
+    if (!opening || !pages) return
+    try {
+      checkPageSize(message, this.sizeLimit)
+      const pending = this.pending.get(peer) ?? { count: 0, draining: false }
+      if (part.partIndex === 0n) {
+        if (pending.count >= this.window) throw new ReplicationError('The peer exceeded the group receive window')
+        pending.count++
+        this.pending.set(peer, pending)
+      }
+      void pages
+        .commit(peer, part)
+        .then(() => {
+          if (part.last && --pending.count === 0 && this.pending.get(peer) === pending) this.pending.delete(peer)
+        })
+        .catch(() => {
+          if (opening === this.remoteIds.get(peer))
+            void this.refusePeer(peer, new ReplicationError('Page transfer failed'))
+        })
+    } catch (error) {
+      void this.refusePeer(
+        peer,
+        error instanceof ReplicationError ? error : new ReplicationError('Invalid page transfer'),
+      )
+    }
+  }
+  sendPage(peer: string, part: PagePart): Promise<void> {
+    return part.requestId
+      ? this.host.copies.send(this, peer, part.requestId, { pagePart: part })
+      : this.host.send(peer, this.group, { pagePart: part })
   }
   override async refusePeer(peer: string, error: SirannonError): Promise<void> {
     const id = this.remoteIds.get(peer)

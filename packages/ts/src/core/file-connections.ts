@@ -42,13 +42,13 @@ export class DatabaseFileConnections {
    * @param options - The open settings, without a key, which this method adds.
    * @returns The connection, which the caller closes.
    */
-  async open(options: OpenOptions): Promise<SQLiteConnection> {
+  async open(options: OpenOptions, path = this.path): Promise<SQLiteConnection> {
     while (this.replacement !== null) await this.replacement.done
     this.active++
     let connection: SQLiteConnection
     try {
       connection = await this.extensions.open(() =>
-        this.keyring.openWith(keyed => this.driver.open(this.path, { ...options, ...keyed })),
+        this.keyring.openWith(keyed => this.driver.open(path, { ...options, ...keyed })),
       )
     } catch (err) {
       this.settle()

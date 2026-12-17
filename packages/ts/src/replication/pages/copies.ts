@@ -60,7 +60,11 @@ export class PageCopies {
     this.request = copy
     try {
       if (resume) await this.group.report(peer)
-      else if (!upgrade) await markRepairingBeforeCopy(engine)
+      else if (!upgrade) {
+        await markRepairingBeforeCopy(engine)
+        if (state.repairingNodeIds.includes(engine.nodeId))
+          await PageFile.discardInterruptedCopies(engine.database.path, () => this.request === copy)
+      }
       if (this.request !== copy) return
       this.group.check(peer, state.primaryTerm)
       await transport.requestSync(peer, {

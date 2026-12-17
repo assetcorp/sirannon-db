@@ -1,6 +1,6 @@
 import { createHash, randomUUID } from 'node:crypto'
-import { type FileHandle, open, readFile, rename, rm, stat } from 'node:fs/promises'
-import { dirname } from 'node:path'
+import { type FileHandle, open, readdir, readFile, rename, rm, stat } from 'node:fs/promises'
+import { basename, dirname, join } from 'node:path'
 import * as v from 'valibot'
 import { type PageLayout, type PagePosition, replicationPages } from '../../core/driver/pages.js'
 import type { SQLiteConnection } from '../../core/driver/types.js'
@@ -23,7 +23,12 @@ const manifest = v.object({
   databasePages: v.pipe(v.number(), v.integer(), v.minValue(1), v.maxValue(4294967294)),
 })
 
-async function syncDirectory(path: string) {
+/**
+ * Flushes the directory after a snapshot replaces the database.
+ * @param path - The database or its installation record.
+ * @internal
+ */
+export async function syncDirectory(path: string) {
   if (process.platform === 'win32') return
   const directory = await open(dirname(path), 'r')
   try {
@@ -126,22 +131,36 @@ export class PageFile {
   readonly path: string
   private readonly temp: string
 
-  constructor(db: string, id: string = randomUUID()) {
-    this.path = `${db}.pages-${id}`
-    this.temp = `${this.path}.${randomUUID()}`
+  constructor(
+    db: string,
+    id: string = randomUUID(),
+    private readonly database = false,
+  ) {
+    this.path = database ? `${db}.pages-incoming-${id}` : `${db}.pages-${id}`
+    this.temp = database ? `${this.path}.part` : `${this.path}.${randomUUID()}`
   }
 
-  async write(data: Uint8Array) {
+  static async discardInterruptedCopies(db: string, active: () => boolean) {
+    const prefix = `${basename(db)}.pages-incoming-`
+    const incoming = /^[a-f0-9]{8}-[a-f0-9]{4}-4[a-f0-9]{3}-[89ab][a-f0-9]{3}-[a-f0-9]{12}(?:\.part|-wal|-shm)?$/
+    for (const file of await readdir(dirname(db))) {
+      if (!active()) return
+      if (file.startsWith(prefix) && incoming.test(file.slice(prefix.length)))
+        await rm(join(dirname(db), file), { force: true })
+    }
+  }
+
+  async write(data: Uint8Array, numbered = data) {
     this.file ??= await open(this.temp, 'wx', 0o600)
     await this.file.writeFile(data)
-    this.hash.update(data)
+    this.hash.update(numbered)
   }
 
   async finish(layout: PageLayout & PagePosition, durable: boolean): Promise<StagedImage> {
     if (!this.file) throw new ReplicationError('The page transfer was empty')
     const { commitId, sequence, databasePages, pageSize } = layout
     const hash = this.hash.digest('hex')
-    if (durable) await this.file.sync()
+    if (durable || this.database) await this.file.sync()
     await this.file.close()
     await rename(this.temp, this.path)
     if (durable) {
@@ -175,7 +194,10 @@ export class PageFile {
 
   async remove() {
     await this.discard()
-    await rm(`${this.path}.json`, { force: true })
+    if (this.database) {
+      await rm(`${this.path}-shm`, { force: true })
+      await rm(`${this.path}-wal`, { force: true })
+    } else await rm(`${this.path}.json`, { force: true })
     await rm(this.path, { force: true })
   }
 
@@ -214,16 +236,18 @@ export class IncomingPages {
   readonly file: PageFile
   private tail = Promise.resolve()
   private finished = false
+  private readonly database: boolean
 
   constructor(db: string, header: PageHeader, durable = false) {
     this.decoder = new PageDecoder(header)
-    this.file = new PageFile(db, durable ? header.commitId : undefined)
+    this.database = !!header.requestId && !durable
+    this.file = new PageFile(db, durable ? header.commitId : undefined, this.database)
   }
 
   accept(part: PagePart) {
-    this.decoder.accept(part)
+    const data = this.decoder.accept(part, this.database)
     this.finished = part.last
-    this.tail = this.tail.then(() => this.file.write(part.data))
+    this.tail = this.tail.then(() => this.file.write(data, part.data))
     return this.tail
   }
 

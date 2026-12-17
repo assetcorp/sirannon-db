@@ -679,7 +679,7 @@ export class DatabaseBackups extends DatabaseLifecycle {
     captureBackupChanges(): Promise<BackupRunReport | undefined>;
     checkpoint(): Promise<CheckpointResult>;
     // @internal
-    installReplicationSnapshot(install: () => Promise<void>): Promise<void>;
+    installReplicationSnapshot(install: (writer: SQLiteConnection) => Promise<void>, replace?: () => Promise<void>): Promise<void>;
     scheduleBackup(options: BackupScheduleOptions): void;
     verifyBackup(name: string): Promise<BackupVerifyResult>;
 }
@@ -746,7 +746,7 @@ export class DatabaseEncryption extends DatabaseChangeFeeds {
     // @internal
     openFileConnection(options: OpenOptions): Promise<SQLiteConnection>;
     // @internal
-    openReplicationSnapshot(path: string): Promise<SQLiteConnection>;
+    openReplicationSnapshot(path: string, readonly?: boolean): Promise<SQLiteConnection>;
     // @internal
     registerReplicationEngine(writes?: ReplicatedWrites, pooled?: boolean): () => void;
     // @internal

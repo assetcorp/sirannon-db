@@ -42,7 +42,7 @@ export class DatabaseFileConnections {
    * Opens a connection to the database file, after any file replacement under way has ended.
    *
    * @param options - The open settings, without a key, which this method adds.
-   * @param snapshotPath - The private copy on which the primary erases local records before it sends the snapshot.
+   * @param snapshotPath - A private copy that a primary prepares or a replica verifies.
    * @returns The connection, which the caller closes.
    */
   async open(options: OpenOptions, snapshotPath?: string): Promise<SQLiteConnection> {
@@ -55,12 +55,17 @@ export class DatabaseFileConnections {
         snapshotPath === undefined
           ? this.policy
           : { ...this.policy, pragmas: { ...this.policy?.pragmas, secure_delete: 1 } }
-      connection = await this.extensions.open(() =>
-        this.keyring.openWith(keyed => {
+      connection = await this.extensions.open(() => {
+        if (snapshotPath && options.readonly && this.driver.startWriterHost)
+          return this.driver.startWriterHost(path, options, {
+            policy,
+            encryptionKey: this.keyring.encrypted ? () => this.keyring.freshKeyBytes() : undefined,
+          })
+        return this.keyring.openWith(keyed => {
           const settings = { ...options, ...keyed }
           return policy ? openConfigured(this.driver, path, settings, policy) : this.driver.open(path, settings)
-        }),
-      )
+        })
+      })
     } catch (err) {
       this.settle()
       throw err

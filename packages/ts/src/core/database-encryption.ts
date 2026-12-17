@@ -103,14 +103,15 @@ export class DatabaseEncryption extends DatabaseChangeFeeds {
   }
 
   /**
-   * Opens the private working copy from which the primary prepares the upgrade snapshot.
-   * @param path - The path of the copy under the same key.
-   * @returns The connection that the primary closes before it removes the copy.
+   * Opens a private snapshot under the database key.
+   * @param path - The path of the copy.
+   * @param readonly - Set this to verify the incoming file on a separate worker.
+   * @returns The connection that the caller closes before it moves or removes the copy.
    * @internal
    */
-  openReplicationSnapshot(path: string): Promise<SQLiteConnection> {
+  openReplicationSnapshot(path: string, readonly = false): Promise<SQLiteConnection> {
     this.ensureNotClosed()
-    return this.runtime.fileConnections.open({ walMode: true, synchronous: 'full' }, path)
+    return this.runtime.fileConnections.open({ readonly, walMode: !readonly, synchronous: 'full' }, path)
   }
 
   /**

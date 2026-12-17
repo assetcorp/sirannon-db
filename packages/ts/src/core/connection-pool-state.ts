@@ -6,6 +6,8 @@ import type { FileReplacement } from './file-replacement.js'
 
 function replacementInProgress(replacement: FileReplacement): SirannonError {
   const message = `The database is replacing its file to finish a ${replacement}, so its connections reopen once the replacement ends; retry the call`
+  if (replacement === 'snapshot installation')
+    return new SirannonError('The replica is installing a snapshot', 'REPLICATION_ERROR')
   return replacement === 'compaction'
     ? new CompactionError(message, 'COMPACTION_IN_PROGRESS')
     : new EncryptionError(message, 'ENCRYPTION_CHANGE_IN_PROGRESS')
@@ -30,6 +32,8 @@ export function poolUnavailableError(
   if (closed) return new ConnectionPoolError('Connection pool is closed')
   if (suspendedFor !== null && reopenFailure !== null) {
     if (reopenFailure instanceof SirannonError) return reopenFailure
+    if (suspendedFor === 'snapshot installation')
+      return new ConnectionPoolError('The replica could not reopen the database after installing a snapshot')
     return new ConnectionPoolError(
       suspendedFor === 'compaction'
         ? 'The database could not open its connections again after a compaction replaced its file; close it and open it again'
@@ -64,10 +68,12 @@ export function poolUnavailableRejection(
  *
  * @param drainTimeoutMs - The timeout that the read ran past.
  * @param replacement - The replacement that waited for the read.
- * @returns An `EncryptionError` with `ENCRYPTION_CHANGE_ABORTED`, which a compaction reports as `COMPACTION_ABORTED`.
+ * @returns The error for the operation that could not replace the file.
  * @internal
  */
-export function readHeldPastDrainTimeout(drainTimeoutMs: number, replacement: FileReplacement): EncryptionError {
+export function readHeldPastDrainTimeout(drainTimeoutMs: number, replacement: FileReplacement): SirannonError {
+  if (replacement === 'snapshot installation')
+    return new SirannonError('A read held the replica open during snapshot installation', 'REPLICATION_ERROR')
   return new EncryptionError(
     `A read held a reader connection for longer than ${drainTimeoutMs} ms, so the ${replacement} stopped before it replaced the file`,
     'ENCRYPTION_CHANGE_ABORTED',

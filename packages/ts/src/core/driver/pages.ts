@@ -22,7 +22,7 @@ export type PageRequest =
   | { kind: 'capture'; prefixBytes: number }
   | { kind: 'snapshot'; first: number }
   | ({
-      kind: 'install' | 'verify'
+      kind: 'install' | 'verify' | 'inspect'
       data: Uint8Array | { path: string; hash: string }
       previousId: string
       cancelled: Int32Array

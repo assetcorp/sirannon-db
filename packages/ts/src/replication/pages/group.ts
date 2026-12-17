@@ -24,6 +24,7 @@ import type { ReplicationAck } from '../types.js'
 import { createBase, PAGE_BASE } from './base.js'
 import { PageCopies } from './copies.js'
 import { PageHistory } from './history.js'
+import { installSnapshot } from './install.js'
 import { pageGroups } from './registry.js'
 import { IncomingPages, Installation, PageFile, type StagedImage } from './staging.js'
 import { PageUpgrade } from './upgrade.js'
@@ -42,7 +43,7 @@ export class PageGroup {
   private busy = false
   private scheduled = false
   private installing = Promise.resolve()
-  private readonly installation: Installation
+  readonly installation: Installation
   replaced = false
   private ready = false
   joined = false
@@ -289,33 +290,10 @@ export class PageGroup {
   }
 
   async replace(image: StagedImage, requestId: string, peer?: string, term?: bigint) {
-    const { engine } = this
-    const epoch = this.epoch
-    await engine.database.installReplicationSnapshot(() =>
-      withReplicationLease(engine.writerConn, async conn => {
-        if (peer) this.check(peer, term)
-        await new PageFile(engine.database.path).snapshot(
-          conn,
-          true,
-          this.history.current?.commitId ?? randomBytes(16).toString('hex'),
-        )
-        await this.installation.invalidate()
-        this.replaced = true
-        engine.history.copyRequestId = null
-        if (peer) this.check(peer, term)
-        await replicationPages(conn, {
-          ...image,
-          kind: 'install',
-          previousId: '',
-          cancelled: epoch,
-          stallTimeoutMs: engine.maxSyncDurationMs,
-        })
-        await this.installation.record(requestId, image.commitId)
-        this.replaced = false
-        this.installed(image)
-        engine.history.copyRequestId = requestId
-      }),
-    )
+    await installSnapshot(this, image, requestId, peer, term)
+    this.replaced = false
+    this.installed(image)
+    this.engine.history.copyRequestId = requestId
   }
 
   snapshot(peer: string, part: PagePart) {

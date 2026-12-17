@@ -116,7 +116,7 @@ export class PageDecoder {
     this.lockPage = LOCK_BYTE / header.pageSize + 1
   }
 
-  accept(part: PagePart): void {
+  accept(part: PagePart, unpack = false): Uint8Array {
     if (
       this.ended ||
       part.partIndex !== this.next ||
@@ -127,6 +127,8 @@ export class PageDecoder {
       throw new BatchValidationError('The page transfer changed or skipped a part')
     this.next++
     this.hash.update(part.data)
+    const database = unpack ? Buffer.alloc(part.data.length + part.pageSize) : undefined
+    let written = 0
     const width = part.pageSize + 4
     for (let pos = 0; pos < part.data.length; ) {
       if (this.offset < 4) {
@@ -137,7 +139,10 @@ export class PageDecoder {
         if (this.offset < 4) break
         const page = this.number.readUInt32BE()
         let expected = this.previous + 1
-        if (expected === this.lockPage) expected++
+        if (expected === this.lockPage) {
+          expected++
+          written += part.pageSize
+        }
         if (
           page < expected ||
           page > part.databasePages ||
@@ -148,11 +153,15 @@ export class PageDecoder {
         this.previous = page
       }
       const count = Math.min(width - this.offset, part.data.length - pos)
+      if (database) {
+        database.set(part.data.subarray(pos, pos + count), written)
+        written += count
+      }
       this.offset += count
       pos += count
       if (this.offset === width) this.offset = 0
     }
-    if (!part.last) return
+    if (!part.last) return database?.subarray(0, written) ?? part.data
     this.ended = true
     const end = part.databasePages === this.lockPage ? this.lockPage - 1 : part.databasePages
     if (
@@ -162,5 +171,7 @@ export class PageDecoder {
       !this.hash.digest().equals(part.checksum)
     )
       throw new BatchValidationError('The page transfer is incomplete or its checksum is invalid')
+    if (part.databasePages === this.lockPage) written += part.pageSize
+    return database?.subarray(0, written) ?? part.data
   }
 }

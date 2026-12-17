@@ -1,6 +1,6 @@
 import { spawnSync } from 'node:child_process'
 import { randomBytes, randomUUID } from 'node:crypto'
-import { mkdtemp, rm } from 'node:fs/promises'
+import { mkdtemp, readdir, rm, stat } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { fileURLToPath } from 'node:url'
@@ -100,6 +100,11 @@ async function upload(directory: string, hosts: string[]) {
     for (const engine of engines) expect(await engine.query(sql)).toEqual([{ stock: 12, bytes }])
     for (const id of ids) {
       const file = join(directory, `${id}.db`)
+      if (id !== nodeId) {
+        const files = (await readdir(directory)).filter(name => name.startsWith(`${id}.db`))
+        const sizes = await Promise.all(files.map(async name => (await stat(join(directory, name))).size))
+        expect(sizes.reduce((sum, size) => sum + size, 0)).toBeLessThan(2 * bytes)
+      }
       expect(readWithIndependentAegis(file, key, sql)).toEqual([{ stock: 12, bytes }])
       const [row] = readWithIndependentAegis<{ content: Buffer }>(file, key, 'SELECT content FROM documents')
       expect(row.content.equals(content)).toBe(true)

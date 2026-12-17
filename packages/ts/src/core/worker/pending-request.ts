@@ -169,8 +169,7 @@ export function failedReplyError(entry: PendingRequest, error: SerializedError):
  * @internal
  */
 export function copyStallDeadline(request: WorkerRequestBody): number | undefined {
-  if (request.kind === 'pages' && (request.request.kind === 'install' || request.request.kind === 'verify'))
-    return request.request.stallTimeoutMs
+  if (request.kind === 'pages' && 'stallTimeoutMs' in request.request) return request.request.stallTimeoutMs
   return request.kind === 'copyDatabase' ? request.stallTimeoutMs : undefined
 }
 

@@ -17,6 +17,7 @@ import { selectPageCommit } from '../../core/system-catalog/page-commits-table.j
 const INFO = 0
 const FRAMES = 1
 const READ = 2
+const VERIFY = 3
 const WRITE = 4
 const FINISH = 5
 const REPLACE = 6
@@ -65,6 +66,33 @@ function readPages(call: NativePages, info: ReturnType<typeof pageInfo>, first?:
   for (const [index, page] of pages.entries()) data.writeUInt32BE(page, index * width)
   call(READ, data, databasePages)
   return data
+}
+
+function inspect(
+  call: NativePages,
+  info: ReturnType<typeof pageInfo>,
+  request: Extract<PageRequest, PageLayout>,
+  onStep?: PageProgress,
+) {
+  const { databasePages, pageSize } = info
+  if (request.data instanceof Uint8Array || databasePages !== request.databasePages)
+    fail('The snapshot has the wrong length')
+  const hash = createHash('sha256')
+  let first = 1
+  while (first <= databasePages) {
+    if (Atomics.load(request.cancelled, 0)) fail('The group closed during verification')
+    const chunk = readPages(call, info, first)
+    first = chunk.readUInt32BE(chunk.length - pageSize - 4) + 1
+    if (first === LOCK_BYTE / pageSize + 1) first++
+    hash.update(chunk)
+    try {
+      call(VERIFY, chunk, databasePages)
+    } finally {
+      chunk.fill(0)
+    }
+    onStep?.({ totalPages: databasePages, remainingPages: Math.max(0, databasePages - first + 1) })
+  }
+  if (hash.digest('hex') !== request.data.hash) fail('The staged pages have changed')
 }
 
 async function install(call: NativePages, request: Extract<PageRequest, PageLayout>, onStep?: PageProgress) {
@@ -133,14 +161,17 @@ async function operate(
     let data: Uint8Array = EMPTY
     if (snapshot || request.kind === 'capture') {
       data = snapshot ? readPages(call, info, request.first) : readPages(call, info, undefined, request.prefixBytes)
-    } else if (installing) {
+    } else if (installing || request.kind === 'inspect') {
       if (request.pageSize !== info.pageSize) fail('The databases have different page sizes')
       if (request.previousId) {
         if (request.previousId !== (await selectPageCommit(conn))?.commitId) fail('The previous commit has changed')
         if (await selectPageCommit(conn, request.commitId)) fail('The primary reused a commit ID')
       }
-      await install(call, request, onStep)
-      call(request.previousId ? FINISH : REPLACE, EMPTY, request.databasePages)
+      if (request.kind === 'inspect') inspect(call, info, request, onStep)
+      else {
+        await install(call, request, onStep)
+        call(request.previousId ? FINISH : REPLACE, EMPTY, request.databasePages)
+      }
       const installed = await selectPageCommit(conn)
       if (
         request.commitId !== installed?.commitId ||

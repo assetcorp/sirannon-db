@@ -1,7 +1,8 @@
+import { randomBytes } from 'node:crypto'
 import { type PagePosition, replicationPages } from '../../core/driver/pages.js'
 import { selectMaxAssignedChangeSeq } from '../../core/system-catalog/changes-table.js'
 import { selectMetaValue } from '../../core/system-catalog/meta-table.js'
-import { selectPageCommit } from '../../core/system-catalog/page-commits-table.js'
+import { insertPageCommit, selectPageCommit } from '../../core/system-catalog/page-commits-table.js'
 import type { PagePart } from '../../transport/grpc/generated/replication.js'
 import type { GroupTransport } from '../../transport/grpc/group-transport.js'
 import { PageDecoder } from '../../transport/grpc/page-transfer.js'
@@ -14,7 +15,7 @@ import { removeLaggingReplicas } from '../engine/in-sync-lag.js'
 import { updateInSyncSetFromCurrent } from '../engine/in-sync-updates.js'
 import { applyRegistryMigrations } from '../engine/replicated-migrations.js'
 import { reportEngineError } from '../engine/report-error.js'
-import { checkRestartProof, noteRestartReport } from '../engine/restart-proof.js'
+import { checkRestartProof } from '../engine/restart-proof.js'
 import { recoverHlcFromDurableState } from '../engine/startup.js'
 import { reportFromOutsideInSyncSet } from '../engine/takeover.js'
 import { ReplicationError } from '../errors.js'
@@ -23,7 +24,7 @@ import type { ReplicationAck } from '../types.js'
 import { PageCopies } from './copies.js'
 import { PageHistory } from './history.js'
 import { pageGroups } from './registry.js'
-import { IncomingPages, PageFile, type StagedImage } from './staging.js'
+import { IncomingPages, Installation, PageFile, type StagedImage } from './staging.js'
 
 import { PAGE_BASE, PageUpgrade } from './upgrade.js'
 
@@ -35,10 +36,14 @@ export class PageGroup {
   private observed?: string
   epoch = new Int32Array(new SharedArrayBuffer(4))
   private term?: bigint
+  private store?: string
+  private base?: string
   private pending?: string
   private busy = false
   private scheduled = false
   private installing = Promise.resolve()
+  private readonly installation: Installation
+  replaced = false
   private ready = false
   joined = false
 
@@ -46,6 +51,7 @@ export class PageGroup {
     readonly engine: ReplicationEngine,
     readonly transport: GroupTransport,
   ) {
+    this.installation = new Installation(engine.database.path, engine.nodeId, transport.group)
     this.history = new PageHistory(engine, transport)
     pageGroups.set(engine, this)
   }
@@ -77,11 +83,17 @@ export class PageGroup {
     const state = this.engine.coordinatorState
     if (!state?.pageUpgrade && !this.active() && !this.pending && this.term === undefined) return false
     this.transport.pages = this
-    if (this.term !== state?.primaryTerm || this.observed !== state?.pageUpgrade?.id) {
+    if (
+      this.term !== state?.primaryTerm ||
+      this.store !== state?.storeId ||
+      this.base !== state?.pageSnapshotId ||
+      this.observed !== state?.pageUpgrade?.id
+    ) {
+      this.store = state?.storeId
+      this.base = state?.pageSnapshotId
       this.observed = state?.pageUpgrade?.id
       this.pending = this.observed ?? this.pending
       this.cancel()
-      this.ready = false
       this.engine.syncState.phase = 'pending'
       this.engine.history.termStartTerm = null
       this.term = state?.primaryTerm
@@ -92,6 +104,7 @@ export class PageGroup {
   }
 
   private cancel() {
+    this.ready = false
     Atomics.store(this.epoch, 0, 1)
     this.epoch = new Int32Array(new SharedArrayBuffer(4))
     this.joined = false
@@ -152,9 +165,11 @@ export class PageGroup {
       return
     }
     if (!this.ready) {
+      const epoch = this.epoch
       await engine.senderLoop.stop()
+      if (epoch !== this.epoch) return
       await this.activate(state)
-      if (state.primaryTerm !== engine.coordinatorState?.primaryTerm || !engine.running) return
+      if (this.epoch !== epoch || state.primaryTerm !== engine.coordinatorState?.primaryTerm || !engine.running) return
       this.ready = true
       this.pending = undefined
     }
@@ -168,14 +183,15 @@ export class PageGroup {
       await reconcileInSyncSet(engine)
       await removeLaggingReplicas(engine)
     } else if (transport.admitted(peer) && !this.joined) {
-      if (this.history.current) await this.report(peer)
+      if (this.history.current && !this.replaced) await this.report(peer)
       await this.copies.join(peer)
     }
   }
 
   private async promote(state: ReplicationGroupState) {
     const { engine, history } = this
-    const current = history.current
+    const epoch = this.epoch
+    let current = history.current
     if (
       !current ||
       !state.durabilityCommitId ||
@@ -184,21 +200,44 @@ export class PageGroup {
       state.inSyncSessionLeases?.[engine.nodeId] !== engine.host?.liveLease
     )
       throw new ReplicationError('The primary lacks a verified page position')
+    if (this.replaced) {
+      const commitId = randomBytes(16).toString('hex')
+      const sequence = await withReplicationLease(engine.writerConn, async conn => {
+        await replicationPages(conn, { kind: 'enable' })
+        return conn.transaction(tx => insertPageCommit(tx, commitId))
+      })
+      await this.installation.record(commitId, commitId)
+      this.installed({ commitId, sequence })
+      current = this.history.current
+      if (!current) throw new ReplicationError('The replacement lacks a commit')
+      this.replaced = false
+    }
+    const start = current
     await recoverHlcFromDurableState(engine)
+    if (engine.tracker) {
+      const tables = await engine.log.getTablesInFkOrder(engine.writerConn)
+      for (const table of tables) await engine.tracker.adoptTable(engine.writerConn, table)
+    }
     await updateInSyncSetFromCurrent(engine, {
       purpose: 'the first page commit of the term',
       known: state,
       primaryTerm: state.primaryTerm,
       change: base =>
-        base.durabilityCommitId === current.commitId && base.durabilityPointSeq === current.sequence
+        base.durabilityCommitId === start.commitId && base.durabilityPointSeq === start.sequence
           ? null
           : {
               inSyncNodeIds: base.inSyncNodeIds,
-              durabilityPointSeq: current.sequence,
-              durabilityCommitId: current.commitId,
+              durabilityPointSeq: start.sequence,
+              durabilityCommitId: start.commitId,
             },
     })
-    if (!engine.coordinatorAuthority || state.primaryTerm !== engine.coordinatorState?.primaryTerm) return
+    if (
+      epoch !== this.epoch ||
+      !engine.running ||
+      !engine.coordinatorAuthority ||
+      state.primaryTerm !== engine.coordinatorState?.primaryTerm
+    )
+      return
     engine.history.termStartTerm = engine.history.anchoredTerm = state.primaryTerm
     engine.history.termStartSeq = engine.history.assignedBeforeTerm = current.sequence
     engine.inSync.acknowledgedSeq = current.sequence
@@ -222,6 +261,8 @@ export class PageGroup {
         const position = await selectPageCommit(conn)
         const sequence = await selectMaxAssignedChangeSeq(conn)
         if (!position || position.sequence !== sequence) throw new ReplicationError('Invalid page commit')
+        engine.history.copyRequestId = await this.installation.recover(conn)
+        this.replaced = !engine.history.copyRequestId
         return { ...position, serial }
       })
       this.installed(current, current.serial)
@@ -243,9 +284,15 @@ export class PageGroup {
     await engine.database.installReplicationSnapshot(() =>
       withReplicationLease(engine.writerConn, async conn => {
         if (peer) this.check(peer, term)
-        await new PageFile(engine.database.path).snapshot(conn, true, this.history.current?.commitId ?? image.commitId)
+        await new PageFile(engine.database.path).snapshot(
+          conn,
+          true,
+          this.history.current?.commitId ?? randomBytes(16).toString('hex'),
+        )
         if (peer) this.check(peer, term)
         await replicationPages(conn, { ...image, kind: 'install', previousId: '', cancelled: epoch })
+        await this.installation.record(requestId, image.commitId)
+        this.replaced = false
         this.installed(image)
         engine.history.copyRequestId = requestId
       }),
@@ -261,8 +308,9 @@ export class PageGroup {
   }
 
   async commit(peer: string, part: PagePart) {
-    this.check(peer, part.primaryTerm)
-    if (!this.joined || !this.ready) throw new ReplicationError('The replica has no verified base')
+    const state = this.check(peer, part.primaryTerm)
+    if (part.groupId !== state.groupId || part.requestId || !this.joined || !this.ready)
+      throw new ReplicationError('The replica has no verified base')
     const epoch = this.epoch
     const single = part.last && part.partIndex === 0n && !this.incoming
     if (single) new PageDecoder(part).accept(part)
@@ -271,17 +319,21 @@ export class PageGroup {
     const saved = file?.accept(part)
     if (!part.last) return saved
     this.incoming = undefined
-    const task = this.installing
-      .then(async () => {
-        await saved
-        this.check(peer, part.primaryTerm)
+    const task = Promise.allSettled([this.installing, saved])
+      .then(async ([, stored]) => {
+        if (stored.status === 'rejected') throw stored.reason
         if (epoch !== this.epoch) return
+        this.check(peer, part.primaryTerm)
         const current = this.history.current
-        if (current?.commitId === part.commitId && current.sequence === part.sequence) return this.report(peer, true)
+        if (current?.commitId === part.commitId) {
+          if (current.sequence !== part.sequence) throw new ReplicationError('The retry changed its sequence')
+          return this.report(peer, true)
+        }
         if (!current || part.previousId !== current.commitId) return this.report(peer)
         if (part.sequence < current.sequence) throw new ReplicationError('The primary lowered its sequence')
         const data = file ? (await file.finish(false)).data : part.data
         await withReplicationLease(this.engine.writerConn, async conn => {
+          if (epoch !== this.epoch) return
           this.check(peer, part.primaryTerm)
           await replicationPages(conn, {
             kind: 'install',
@@ -295,11 +347,15 @@ export class PageGroup {
           })
         })
         if (epoch !== this.epoch) return
-        this.installed({ commitId: part.commitId, sequence: part.sequence })
+        this.history.advance(part.commitId, part.sequence)
+        this.engine.lastSentSeq = this.engine.lastLocalSeq = part.sequence
+        this.engine.appliedSeqByPeer.set(peer, part.sequence)
         await this.report(peer, true)
       })
       .finally(() => file?.file.remove())
-    this.installing = task.catch(error => reportEngineError(this.engine, error, 'install-pages', true))
+    this.installing = task.catch(error => {
+      if (epoch === this.epoch) reportEngineError(this.engine, error, 'install-pages', true)
+    })
     return task
   }
 
@@ -319,37 +375,6 @@ export class PageGroup {
   }
 
   ack(peer: string, ack: ReplicationAck) {
-    const state = this.engine.coordinatorState
-    if (
-      !this.ready ||
-      !ack.commitId ||
-      !state ||
-      ack.primaryTerm !== state.primaryTerm ||
-      ack.nodeId !== peer ||
-      ack.groupId !== state.groupId ||
-      !this.transport.admitted(peer)
-    )
-      return
-    const proof = this.engine.inSync.restartProof
-    if (proof && !ack.batchId) {
-      const opening = this.transport.remoteIds.get(peer)
-      const lease = this.engine.host?.peerLease(this.engine, peer)
-      if (!opening || !lease) return
-      void this.history
-        .contains(ack.commitId, ack.ackedSeq)
-        .then(holds => {
-          if (
-            this.engine.inSync.restartProof !== proof ||
-            state.primaryTerm !== this.engine.coordinatorState?.primaryTerm ||
-            this.transport.remoteIds.get(peer) !== opening ||
-            this.engine.host?.peerLease(this.engine, peer) !== lease
-          )
-            return
-          return noteRestartReport(this.engine, peer, holds ? ack.ackedSeq : null)
-        })
-        .catch(error => reportEngineError(this.engine, error, 'page-restart', true))
-      return
-    }
-    this.history.ack(peer, ack)
+    if (this.ready) this.history.receiveAck(peer, ack)
   }
 }

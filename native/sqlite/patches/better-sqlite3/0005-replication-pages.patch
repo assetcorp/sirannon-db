@@ -13,7 +13,7 @@ MIT licence. NOTICE at the repository root contains the licence text.
 @@ -430,6 +431,23 @@
  	return info.Env().Undefined();
  }
- 
+
 +extern "C" int sirannon_replication_pages(sqlite3*, int, unsigned char*, sqlite3_uint64, unsigned int);
 +
 +NODE_METHOD(Database::JS_replicationPages) {

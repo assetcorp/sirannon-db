@@ -7,6 +7,7 @@ export function prepareGroupOverwrite(
   current: ReplicationGroupState | null,
   now: number,
 ): { state: ReplicationGroupState; membersToCheck: string[] } {
+  if (current?.pageUpgrade) throw new RangeError('The group has a pending upgrade snapshot')
   const previous = current?.featureLevel ?? FIRST_FEATURE_LEVEL
   const featureLevel = input.featureLevel ?? previous
   if (featureLevel < previous)

@@ -340,6 +340,7 @@ export function buildReplicationGroupState(
   assertNonNegativeSeq(input.durabilityPointSeq ?? 0n, 'durabilityPointSeq')
   const featureLevel = input.featureLevel ?? FIRST_FEATURE_LEVEL
   assertFeatureLevel(featureLevel)
+  if (featureLevel >= PAGE_FEATURE_LEVEL) throw new RangeError('Page replication requires a verified upgrade snapshot')
   assertVoterCap(votingDataBearingNodeIds.length + pendingVoterNodeIds.length, input.groupId)
   assertPrimaryInGroup(input.currentPrimary ?? null, votingDataBearingNodeIds)
   for (const nodeId of pendingVoterNodeIds) {

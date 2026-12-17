@@ -4,6 +4,7 @@ import type { PagePart } from '../../transport/grpc/generated/replication.js'
 import { PageEncoder } from '../../transport/grpc/page-transfer.js'
 import { markCoordinatorSyncReady } from '../engine/coordinator-membership.js'
 import { markRepairingBeforeCopy } from '../engine/local-membership.js'
+import { reportEngineError } from '../engine/report-error.js'
 import { ReplicationError } from '../errors.js'
 import { withReplicationLease } from '../node/pooled-writer.js'
 import type { SyncAck, SyncComplete, SyncRequest } from '../types.js'
@@ -36,6 +37,10 @@ export class PageCopies {
     if (interrupted && current?.peer === peer && (!id || id === current.id)) {
       this.request = undefined
       void current.incoming?.cancel()
+      if (current.upgrade)
+        void this.group.upgrade
+          .abortUpgrade(current.id)
+          .catch(error => reportEngineError(this.group.engine, error, 'abort-page-upgrade', true))
     }
     const progress = this.progress.get(peer)
     if (progress && (!id || id === progress.id)) progress.finish(new ReplicationError('The snapshot stream closed'))
@@ -46,7 +51,10 @@ export class PageCopies {
     const state = this.group.check(peer)
     const upgrade = state.pageUpgrade
     if (this.request || (upgrade && !upgrade.saved.includes(peer))) return
-    const resume = !upgrade && !full && !state.repairingNodeIds.includes(engine.nodeId) ? history.current : undefined
+    const resume =
+      !upgrade && !full && !this.group.replaced && !state.repairingNodeIds.includes(engine.nodeId)
+        ? history.current
+        : undefined
     const id = upgrade?.id ?? randomUUID()
     const copy = { id, peer, resume, upgrade: !!upgrade }
     this.request = copy
@@ -75,6 +83,7 @@ export class PageCopies {
     const copy = this.request
     if (
       !copy ||
+      part.groupId !== state.groupId ||
       copy.peer !== peer ||
       copy.id !== part.requestId ||
       copy.resume ||
@@ -194,6 +203,7 @@ export class PageCopies {
     const upgrade = state.pageUpgrade
     if (
       !opening ||
+      !requestId ||
       groupId !== state.groupId ||
       primaryTerm !== state.primaryTerm ||
       request.joinerNodeId !== peer ||
@@ -201,7 +211,7 @@ export class PageCopies {
       request.completedTables.length ||
       request.historyTail ||
       (commitId === undefined) !== (sequence === undefined) ||
-      (upgrade && (requestId !== upgrade.id || commitId || !upgrade.inSync.includes(peer))) ||
+      (upgrade && (requestId !== upgrade.id || commitId !== undefined || !upgrade.inSync.includes(peer))) ||
       (!upgrade && (!history.current || engine.inSync.restartProof || engine.history.termStartTerm !== primaryTerm))
     )
       throw new ReplicationError('Invalid request for a page copy')
@@ -253,6 +263,9 @@ export class PageCopies {
         snapshotSeq: position?.sequence ?? 0n,
         commitId: position?.commitId ?? '',
       })
+    } catch (error) {
+      if (upgrade) await this.group.upgrade.abortUpgrade(upgrade.id)
+      throw error
     } finally {
       this.serving.delete(peer)
       if (!upgrade) await file.remove()

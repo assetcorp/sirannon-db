@@ -13,6 +13,7 @@ const FRAMES = 1
 const READ = 2
 const WRITE = 4
 const FINISH = 5
+const REPLACE = 6
 const LOCK_BYTE = 0x40000000
 const EMPTY = Buffer.alloc(0)
 
@@ -124,7 +125,7 @@ async function operate(
         if (await selectPageCommit(conn, request.commitId)) fail('The primary reused a commit ID')
       }
       await install(call, request)
-      call(FINISH, EMPTY, request.databasePages)
+      call(request.previousId ? FINISH : REPLACE, EMPTY, request.databasePages)
       const installed = await selectPageCommit(conn)
       if (
         request.commitId !== installed?.commitId ||

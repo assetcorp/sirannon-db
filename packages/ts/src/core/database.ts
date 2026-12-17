@@ -66,7 +66,7 @@ export class Database extends DatabaseColumnQueries {
   ): Promise<ApplyResult> {
     this.ensureWritable()
     this.ensureWriterCanWait()
-    return this.runtime.sync.applyChanges(batch, resolver)
+    return this.runtime.sync.applyChanges(batch, resolver, this.runtime.replicationEngines.writes?.maintenance)
   }
 
   /**

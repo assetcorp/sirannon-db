@@ -7,7 +7,7 @@ import type { MigrationSteps } from '../../core/migrations/steps.js'
 import type { Migration, MigrationResult, RollbackResult } from '../../core/migrations/types.js'
 import { execute, withoutRowCounts } from '../../core/query-executor.js'
 import type { QueryOptions } from '../../core/query-types.js'
-import type { ReplicatedWrites } from '../../core/replication-engines.js'
+import type { PageMaintenance, ReplicatedWrites } from '../../core/replication-engines.js'
 import { type ExpiryPragma, readExpiryPragma } from '../../core/row-expiry/expiry-pragma.js'
 import { applyExpiryPragma } from '../../core/row-expiry/expiry-rules.js'
 import { assertSqlAllowed } from '../../core/sql-guard.js'
@@ -188,17 +188,17 @@ export function databaseWrites(engine: ReplicationEngine): ReplicatedWrites {
     transaction: engine.transaction.bind(engine),
     stop: () => engine.stop(),
     inTransaction: () => !!activeTransaction(engine),
-    get maintenance() {
+    get maintenance(): PageMaintenance | undefined {
       const state = engine.coordinatorState
       if (!state?.pageSnapshotId && !state?.pageUpgrade) return undefined
-      return async <T>(work: (writer: SQLiteConnection) => Promise<T>) => {
+      return async work => {
         const pages = pageGroups.get(engine)
         if (!pages?.active() || !(await canAcceptLocalWrite(engine))) throwNotCurrentPrimary(engine)
         assertReadyPhase(engine, 'accept operations')
         const write = new PrimarySchemaWrite(engine, new PrimaryTriggerGuards(), randomUUID())
         const result = await engine.writerConn.transaction(async () => {
           pages.history.include(write)
-          return work(engine.writerConn)
+          return work(engine.writerConn, engine)
         })
         await pages.history.wait(write, false)
         return result

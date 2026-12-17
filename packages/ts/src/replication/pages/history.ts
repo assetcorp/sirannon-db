@@ -13,6 +13,7 @@ import { handleCoordinatorAckProgress } from '../engine/coordinator-membership.j
 import type { ReplicationEngine } from '../engine/engine.js'
 import type { PrimarySchemaWrite } from '../engine/primary-schema.js'
 import { reportEngineError } from '../engine/report-error.js'
+import { noteRestartReport } from '../engine/restart-proof.js'
 import { ReplicationError, WriteConcernError } from '../errors.js'
 import { commitHooks } from '../node/pooled-writer.js'
 import type { ReplicationAck } from '../types.js'
@@ -67,6 +68,10 @@ export class PageHistory {
     this.serial = serial
     this.confirmed = 0
     this.engine.peerTracker.restartProgress(position?.sequence ?? 0n)
+  }
+
+  advance(commitId: string, sequence: bigint) {
+    this.current = this.origin = { commitId, sequence, order: 0, time: Date.now() }
   }
 
   bind(term: bigint) {
@@ -191,7 +196,42 @@ export class PageHistory {
     )
   }
 
-  ack(id: string, ack: ReplicationAck) {
+  receiveAck(peer: string, ack: ReplicationAck) {
+    const state = this.engine.coordinatorState
+    if (
+      !ack.commitId ||
+      !/^[0-9a-f]{32}$/.test(ack.commitId) ||
+      ack.ackedSeq < 0n ||
+      !state ||
+      ack.primaryTerm !== state.primaryTerm ||
+      ack.nodeId !== peer ||
+      ack.groupId !== state.groupId ||
+      !this.transport.admitted(peer)
+    )
+      return
+    const proof = this.engine.inSync.restartProof
+    if (proof && !ack.batchId) {
+      const opening = this.transport.remoteIds.get(peer)
+      const lease = this.engine.host?.peerLease(this.engine, peer)
+      if (!opening || !lease) return
+      void this.contains(ack.commitId, ack.ackedSeq)
+        .then(holds => {
+          if (
+            this.engine.inSync.restartProof !== proof ||
+            state.primaryTerm !== this.engine.coordinatorState?.primaryTerm ||
+            this.transport.remoteIds.get(peer) !== opening ||
+            this.engine.host?.peerLease(this.engine, peer) !== lease
+          )
+            return
+          return noteRestartReport(this.engine, peer, holds ? ack.ackedSeq : null)
+        })
+        .catch(error => reportEngineError(this.engine, error, 'page-restart', true))
+      return
+    }
+    this.ack(peer, ack)
+  }
+
+  private ack(id: string, ack: ReplicationAck) {
     const peer = this.peers.get(id)
     const state = this.engine.coordinatorState
     if (

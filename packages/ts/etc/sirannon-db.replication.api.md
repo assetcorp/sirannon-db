@@ -407,6 +407,10 @@ export class ReadConcernError extends ReplicationError {
 // @public
 export interface RecordedHistoryTail {
     hlc?: string;
+    pagePosition?: {
+        commitId: string;
+        sequence: string;
+    };
     primaryTerm: bigint;
     sessionLeaseId: string;
     txId?: string;
@@ -421,6 +425,10 @@ export interface RecordHistoryTailInput {
         txId: string;
     };
     nodeId: string;
+    pagePosition?: {
+        commitId: string;
+        sequence: string;
+    };
     sessionLeaseId: string;
 }
 
@@ -443,6 +451,7 @@ export interface RegisterNodeSessionInput {
 export interface ReplicationAck {
     ackedSeq: bigint;
     batchId: string;
+    commitId?: string;
     copyRequestId?: string;
     groupId?: string;
     historyTerm?: bigint;
@@ -686,6 +695,7 @@ export interface ReplicationGroupState {
     compatibility?: CoordinatorCompatibilityMetadata;
     currentPrimary: CoordinatorPrimary | null;
     drainingNodeIds: string[];
+    durabilityCommitId?: string;
     durabilityPointSeq: bigint;
     faultedNodeIds: string[];
     featureLevel: number;
@@ -695,6 +705,17 @@ export interface ReplicationGroupState {
     inSyncNodeIds: string[];
     inSyncSessionLeases?: Record<string, string>;
     observedRevision?: bigint;
+    pageSnapshotId?: string;
+    pageUpgrade?: {
+        id: string;
+        term: string;
+        primary: string;
+        leases: Record<string, string>;
+        inSync: string[];
+        voters: string[];
+        saved: string[];
+        sequence?: string;
+    };
     pendingVoterNodeIds: string[];
     primaryTerm: bigint;
     repairingNodeIds: string[];
@@ -938,6 +959,7 @@ export interface SyncAck {
     error?: string;
     groupId?: string;
     joinerNodeId: string;
+    partIndex?: bigint;
     primaryTerm?: bigint;
     requestId: string;
     success: boolean;
@@ -960,6 +982,7 @@ export interface SyncBatch {
 
 // @public
 export interface SyncComplete {
+    commitId?: string;
     groupId?: string;
     historyPoint?: SyncHistoryPoint;
     manifests: SyncTableManifest[];
@@ -987,12 +1010,14 @@ export type SyncPhase = 'pending' | 'syncing' | 'catching-up' | 'ready';
 
 // @public
 export interface SyncRequest {
+    commitId?: string;
     completedTables: string[];
     groupId?: string;
     historyTail?: SyncHistoryPoint;
     joinerNodeId: string;
     primaryTerm?: bigint;
     requestId: string;
+    sequence?: bigint;
     supportsStreamVerification?: boolean;
 }
 
@@ -1066,6 +1091,7 @@ export class UnsafeRecoveryRequiredError extends FailoverError {
 // @public
 export interface UpdateInSyncSetInput {
     clusterId: string;
+    durabilityCommitId?: string;
     durabilityPointSeq?: bigint;
     expectedPrimaryNodeId?: string;
     expectedPrimaryTerm?: bigint;

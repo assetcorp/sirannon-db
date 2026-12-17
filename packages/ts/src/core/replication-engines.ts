@@ -4,6 +4,11 @@ import type { SirannonError } from './errors.js'
 import type { ExecutionDeadline } from './execution-deadline.js'
 import type { ExecuteResult } from './query-types.js'
 import { ReplicationError } from './sync/errors.js'
+import type { HLC } from './sync/hlc.js'
+
+export type PageMaintenance = <T>(
+  work: (writer: SQLiteConnection, source: { nodeId: string; hlc: HLC }) => Promise<T>,
+) => Promise<T>
 
 export type ReplicatedWrites = Pick<
   Database,
@@ -11,7 +16,7 @@ export type ReplicatedWrites = Pick<
 > & {
   stop(): Promise<void>
   inTransaction(): boolean
-  maintenance?: <T>(work: (writer: SQLiteConnection) => Promise<T>) => Promise<T>
+  maintenance?: PageMaintenance
   skipPrune?: boolean
   sweep?: (sql: string, params: unknown[]) => Promise<ExecuteResult | null>
   authorizeRead?: (

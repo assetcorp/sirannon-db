@@ -97,7 +97,10 @@ export function nextFeatureLevelState(
     )
   }
   if (input.featureLevel === state.featureLevel) return state
-  if (state.pageUpgrade) return pageUpgradeState(state, input, sessionFor, nowMs)
+  if (state.pageUpgrade) {
+    if (input.featureLevel !== PAGE_FEATURE_LEVEL) throw new RangeError('The group has a pending upgrade snapshot')
+    return pageUpgradeState(state, input, sessionFor, nowMs)
+  }
   assertMemberFeatureLevels(groupMemberIds(state), input.featureLevel, sessionFor)
   if (input.featureLevel === PAGE_FEATURE_LEVEL) return pageUpgradeState(state, input, sessionFor, nowMs)
   if (input.featureLevel > PAGE_FEATURE_LEVEL && state.featureLevel < PAGE_FEATURE_LEVEL)

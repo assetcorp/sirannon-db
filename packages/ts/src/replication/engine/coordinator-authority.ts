@@ -11,6 +11,7 @@ import {
   StalePrimaryError,
   TopologyError,
 } from '../errors.js'
+import { pageGroups } from '../pages/registry.js'
 import type { ConflictResolver, ReplicationStatus, TopologyRole } from '../types.js'
 import { DEFAULT_COORDINATOR_SESSION_TTL_MS } from './constants.js'
 import type { ReplicationEngine } from './engine.js'
@@ -66,6 +67,13 @@ export function applyCoordinatorState(engine: ReplicationEngine, next: Replicati
     void abortTransactionStream(engine)
   engine.coordinatorState = next
   engine.coordinatorAuthority = next ? hasCurrentPrimaryAuthorityFor(engine, next) : false
+  if (
+    next?.primaryTerm !== previous?.primaryTerm ||
+    next?.storeId !== previous?.storeId ||
+    next?.pageUpgrade?.id !== previous?.pageUpgrade?.id ||
+    next?.pageSnapshotId !== previous?.pageSnapshotId
+  )
+    pageGroups.get(engine)?.changed()
   engine.peerTracker.recheckWaiters()
   if (!next || !wasPrimary || engine.coordinatorAuthority) return false
   if (next.primaryTerm <= (previous?.primaryTerm ?? 0n)) return false
@@ -166,6 +174,8 @@ export async function canAcceptLocalWrite(engine: ReplicationEngine): Promise<bo
 
 function assertEligiblePrimary(engine: ReplicationEngine, state: ReplicationGroupState): void {
   if (state.pageUpgrade) throw new AuthorityError('Writes are paused during the page upgrade', 'AUTHORITY_LOST')
+  if (state.pageSnapshotId && engine.history.termStartTerm !== state.primaryTerm)
+    throw new AuthorityError('The primary has not verified its page history', 'AUTHORITY_LOST')
   if (engine.host && (!engine.host.lease || state.inSyncSessionLeases?.[engine.nodeId] !== engine.host.lease))
     throw new AuthorityError('This primary has not proved its session', 'AUTHORITY_LOST')
   assertLocalCompatibility(engine, state)

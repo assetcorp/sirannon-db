@@ -88,7 +88,6 @@ export class PageUpgrade {
   async prepare(state: ReplicationGroupState, pending: NonNullable<ReplicationGroupState['pageUpgrade']>) {
     const { engine } = this.group
     const id = engine.nodeId
-    if (!pending.inSync.includes(id)) return
     if (
       pending.term !== String(state.primaryTerm) ||
       pending.primary !== state.currentPrimary?.nodeId ||
@@ -98,7 +97,7 @@ export class PageUpgrade {
       )
     )
       return this.abortUpgrade(pending.id)
-    if (pending.saved.includes(id)) return
+    if (!pending.inSync.includes(id) || pending.saved.includes(id)) return
     try {
       if (id !== pending.primary) {
         if (pending.saved.includes(pending.primary) && this.group.transport.admitted(pending.primary))

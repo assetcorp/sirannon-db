@@ -9,10 +9,13 @@ import { ensureCdcEpoch, readCdcEpoch } from './cdc/epoch.js'
 import { readAtPosition } from './cdc/read-position.js'
 import { type ChangeDispatchObserver, SubscriptionBuilderImpl, SubscriptionManager } from './cdc/subscription.js'
 import type { SQLiteConnection } from './driver/types.js'
+import { CDCError, ForbiddenSqlError } from './errors.js'
 import type { ExecutionDeadline } from './execution-deadline.js'
+import { isReservedIdentifier } from './internal-tables.js'
 import type { RegisteredReplicationEngines } from './replication-engines.js'
 import type { StampStatement } from './sync/stamper.js'
 import { SyncStamper } from './sync/stamper.js'
+import { selectOrdinaryTableName } from './system-catalog/schema-objects.js'
 import { type StatementMeter, Transaction } from './transaction.js'
 import type { SubscriptionBuilder } from './types.js'
 import { runInSavepoint, runWriterTransaction, type WriterTransactionRunner } from './writer-transaction.js'
@@ -186,6 +189,16 @@ export class DatabaseCdcController {
 
   async watch(table: string): Promise<void> {
     const { tracker } = this.ensure()
+    if (this.deps.replicationEngines.writes?.maintenance) {
+      await this.readChangeLog(async conn => {
+        if (isReservedIdentifier(table)) throw new ForbiddenSqlError(`Table '${table}' is reserved for Sirannon`)
+        const stored = await selectOrdinaryTableName(conn, table)
+        if (!stored) throw new CDCError(`Table '${table}' does not exist or is not an ordinary table`)
+        await tracker.adoptTable(conn, stored)
+      })
+      this.ensurePolling()
+      return
+    }
     await this.runExclusive(async () => {
       await tracker.watch(this.acquireWriter(), table)
       await this.ensureStamper()

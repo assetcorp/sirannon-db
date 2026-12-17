@@ -1,5 +1,5 @@
 import { createHash, randomUUID } from 'node:crypto'
-import { type FileHandle, open, readFile, rename, rm } from 'node:fs/promises'
+import { type FileHandle, open, readFile, rename, rm, stat } from 'node:fs/promises'
 import { dirname } from 'node:path'
 import * as v from 'valibot'
 import { type PageLayout, type PagePosition, replicationPages } from '../../core/driver/pages.js'
@@ -30,6 +30,56 @@ async function syncDirectory(path: string) {
     await directory.sync()
   } finally {
     await directory.close()
+  }
+}
+
+const receipt = v.object({
+  identity: v.string(),
+  node: v.string(),
+  group: v.string(),
+  request: v.pipe(v.string(), v.minLength(1)),
+  commitId: v.pipe(v.string(), v.regex(/^[a-f0-9]{32}$/)),
+})
+
+async function identity(path: string) {
+  const file = await stat(path, { bigint: true })
+  return [file.dev, file.ino, file.birthtimeNs].join('/')
+}
+
+export class Installation {
+  constructor(
+    private readonly db: string,
+    private readonly node: string,
+    private readonly group: string,
+  ) {}
+
+  async recover(conn: SQLiteConnection) {
+    const raw = await readFile(this.db + '.pages-local', 'utf8').catch(error => {
+      if (error.code === 'ENOENT') return null
+      throw error
+    })
+    if (!raw) return null
+    const saved = v.parse(receipt, JSON.parse(raw))
+    if (saved.node !== this.node || saved.group !== this.group || saved.identity !== (await identity(this.db)))
+      return null
+    return (await selectPageCommit(conn, saved.commitId)) ? saved.request : null
+  }
+
+  async record(request: string, commitId: string) {
+    const path = this.db + '.pages-local'
+    const temp = path + '.' + randomUUID()
+    const file = await open(temp, 'wx', 0o600)
+    try {
+      const row = { node: this.node, group: this.group, identity: await identity(this.db), request, commitId }
+      await file.writeFile(JSON.stringify(row))
+      await file.sync()
+      await file.close()
+      await rename(temp, path)
+      await syncDirectory(path)
+    } finally {
+      await file.close()
+      await rm(temp, { force: true })
+    }
   }
 }
 

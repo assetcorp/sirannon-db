@@ -19,16 +19,24 @@ const all = { writeConcern: { level: 'all', timeoutMs: 8000 } } as const
 const clusterId = 'stock'
 const groupId = 'products'
 
-it.skipIf(!binding)('keeps an encrypted transaction and its trigger result when the primary fails', async () => {
+it.skipIf(!binding)('keeps an encrypted transaction and its trigger result when the primary fails', () =>
+  exercise(false),
+)
+
+it.skipIf(!binding)('continues to replicate rows when a different key prevents the upgrade', () => exercise(true))
+
+async function exercise(differentKey: boolean) {
   const directory = await mkdtemp(join(tmpdir(), 'page-replication-'))
   const prefix = failoverRunPrefix()
   const keyPrefix = randomUUID()
   const key = randomBytes(32)
+  const otherKey = randomBytes(32)
   const registries: Sirannon[] = []
   const coordinators: ReturnType<typeof createEtcdCoordinator>[] = []
   const nodes: ReplicationNode[] = []
   const engines: ReplicationEngine[] = []
   const errors = new Set<string>()
+  let operation = 'open the group'
   const external = process.env.SIRANNON_ETCD_ENDPOINT
   async function stop(i: number) {
     await nodes[i]?.stop()
@@ -71,7 +79,7 @@ it.skipIf(!binding)('keeps an encrypted transaction and its trigger result when 
       await node.start()
       const db = await registry.open(groupId, join(directory, nodeId + '.db'), {
         replicated: true,
-        encryption: { key: () => Uint8Array.from(key) },
+        encryption: { key: () => Uint8Array.from(i === 2 && differentKey ? otherKey : key) },
       })
       const engine = await node.attach(db, {
         groupId,
@@ -90,7 +98,18 @@ it.skipIf(!binding)('keeps an encrypted transaction and its trigger result when 
     const survivors = engines.filter(e => e !== writer)
     await writer.execute('CREATE TABLE inventory (id INTEGER PRIMARY KEY, stock INTEGER)', undefined, all)
     await writer.execute('INSERT INTO inventory VALUES (1, 21)', undefined, all)
-    await coordinators[0].raiseFeatureLevel({ clusterId, groupId, featureLevel: 6 })
+    operation = 'switch to page replication'
+    const pending = await coordinators[0].raiseFeatureLevel({ clusterId, groupId, featureLevel: 6 })
+    expect(pending?.pageUpgrade?.id).toBeTruthy()
+    if (differentKey) {
+      await until(async () => {
+        const state = await coordinators[0].getReplicationGroupState(clusterId, groupId)
+        return state?.featureLevel === 5 && !state.pageUpgrade && engines.every(e => e.status().health.canRead)
+      })
+      await writer.execute('UPDATE inventory SET stock = 12 WHERE id = 1', undefined, all)
+      for (const engine of engines) expect(await engine.query('SELECT stock FROM inventory')).toEqual([{ stock: 12 }])
+      return
+    }
     await until(
       async () =>
         (await coordinators[0].getReplicationGroupState(clusterId, groupId))?.featureLevel === 6 &&
@@ -104,22 +123,50 @@ it.skipIf(!binding)('keeps an encrypted transaction and its trigger result when 
     )
     await writer.execute('UPDATE inventory SET stock = stock - 4 WHERE id = 1', undefined, all)
     for (const engine of engines) expect(await engine.query('SELECT stock FROM audit')).toEqual([{ stock: 17 }])
+    await writer.execute('CREATE TABLE labels (id INTEGER PRIMARY KEY, label TEXT)', undefined, all)
+    await writer.execute(
+      'WITH RECURSIVE items(id) AS (SELECT 1 UNION ALL SELECT id+1 FROM items WHERE id<384) INSERT INTO labels SELECT id, hex(zeroblob(720)) FROM items',
+      undefined,
+      all,
+    )
+    for (const engine of engines)
+      expect(await engine.query('SELECT count(*) AS total, sum(length(label)) AS bytes FROM labels')).toEqual([
+        { total: 384, bytes: 384 * 1440 },
+      ])
     const writerIndex = engines.indexOf(writer)
     const offline = engines.indexOf(survivors[0])
+    operation = 'write without ' + ids[offline]
     await stop(offline)
     await writer.execute('UPDATE inventory SET stock = stock + 5 WHERE id = 1', undefined, {
       writeConcern: { level: 'majority', timeoutMs: 8000 },
     })
+    operation = 'readmit ' + ids[offline]
     await openNode(offline)
     survivors[0] = engines[offline]
     await until(() =>
       engines.every(e => e.status().health.canRead && e.status().coordinator?.inSyncNodeIds.length === 3),
     )
     await writer.execute('UPDATE inventory SET stock = stock - 5 WHERE id = 1', undefined, all)
+    operation = 'replace ' + ids[writerIndex]
     await stop(writerIndex)
-    await until(() => survivors.some(e => e.status().health.canWrite))
+    await until(() => {
+      const next = survivors.find(e => e.status().health.canWrite)?.status()
+      return (
+        !!next &&
+        survivors.every(e => {
+          const status = e.status()
+          return (
+            status.health.canRead &&
+            status.coordinator?.currentPrimary?.nodeId === next.nodeId &&
+            status.coordinator.primaryTerm === next.coordinator?.primaryTerm &&
+            status.coordinator.inSyncNodeIds.length === survivors.length
+          )
+        })
+      )
+    })
     const primary = survivors.find(e => e.status().health.canWrite)
     if (!primary) throw new Error('No primary')
+    operation = 'write on ' + primary.status().nodeId
     expect(await primary.query('SELECT stock FROM inventory')).toEqual([{ stock: 17 }])
     await primary.execute('UPDATE inventory SET stock = stock - 3 WHERE id = 1', undefined, {
       writeConcern: { level: 'majority', timeoutMs: 8000 },
@@ -131,6 +178,7 @@ it.skipIf(!binding)('keeps an encrypted transaction and its trigger result when 
         { stock: 17 },
         { stock: 14 },
       ])
+    operation = 'restart all three servers'
     await Promise.all(survivors.map(engine => stop(engines.indexOf(engine))))
     for (const engine of survivors) {
       const path = join(directory, ids[engines.indexOf(engine)] + '.db')
@@ -145,6 +193,7 @@ it.skipIf(!binding)('keeps an encrypted transaction and its trigger result when 
     )
     const restarted = engines.find(e => e.status().health.canWrite)
     if (!restarted) throw new Error('No primary after the restart')
+    operation = 'write on ' + restarted.status().nodeId + ' after the restart'
     await Promise.all(
       Array.from({ length: 8 }, () =>
         restarted.execute('UPDATE inventory SET stock = stock + 1 WHERE id = 1', undefined, all),
@@ -154,12 +203,14 @@ it.skipIf(!binding)('keeps an encrypted transaction and its trigger result when 
     expect([...errors].filter(error => error.includes('page-capture') || error.includes('install-pages'))).toEqual([])
   } catch (error) {
     throw new Error(
-      String(error) +
+      operation +
+        ': ' +
+        String(error) +
         ' ' +
         [...errors].join(', ') +
         ' ' +
         JSON.stringify(
-          engines.map(e => e.status().health),
+          engines.map(e => [e.status().nodeId, e.status().health, e.status().coordinator]),
           (_, v) => (typeof v === 'bigint' ? String(v) : v),
         ),
       { cause: error },
@@ -169,4 +220,4 @@ it.skipIf(!binding)('keeps an encrypted transaction and its trigger result when 
     if (!external) await cleanupRunResources(prefix)
     await rm(directory, { force: true, recursive: true })
   }
-})
+}

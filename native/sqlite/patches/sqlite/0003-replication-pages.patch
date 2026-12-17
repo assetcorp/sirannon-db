@@ -22,11 +22,11 @@ Ulrich Telle, MIT licence. NOTICE at the repository root contains the licence te
        walIndexWriteHdr(pWal);
        pWal->iCallback = iFrame;
      }
-@@ -373435,7 +373441,119 @@
+@@ -373435,7 +373441,122 @@
    sqlite3_mutex_leave(pDest->mutex);
    return rc;
  }
- 
+
 +static sqlite3_file *sirannonRawFile(sqlite3_file *file){
 +  if( file->pMethods==&mcIoMethodsGlobal1 ||
 +      file->pMethods==&mcIoMethodsGlobal2 ||
@@ -45,7 +45,7 @@ Ulrich Telle, MIT licence. NOTICE at the repository root contains the licence te
 +  return sqlite3OsRead(file, dest, pager->pageSize, offset);
 +}
 +
-+static int sirannonInstallPage(Btree *bt, Pgno pgno, u8 *src, Pgno pages, int verify){
++static int sirannonInstallPage(Btree *bt, Pgno pgno, u8 *src, Pgno pages){
 +  Pager *pager = sqlite3BtreePager(bt);
 +  Codec *codec = sqlite3mcGetCodec(bt->db, "main");
 +  int rc;
@@ -65,7 +65,6 @@ Ulrich Telle, MIT licence. NOTICE at the repository root contains the licence te
 +      return SQLITE_NOTADB;
 +    }
 +  }
-+  if( verify ) return SQLITE_OK;
 +  DbPage *page = 0;
 +  rc = sqlite3PagerGet(pager, pgno, &page, 0);
 +  if( rc==SQLITE_OK ){
@@ -94,26 +93,30 @@ Ulrich Telle, MIT licence. NOTICE at the repository root contains the licence te
 +    sqlite3Put4byte(buf+12, wal->sirannonSerial);
 +    return SQLITE_OK;
 +  }
++  if( op==1 && !WAL_SYNC_FLAGS(pager->walSyncFlags) ) return SQLITE_MISUSE;
 +  if( op==1 && count && length==(u64)count*4 ){
 +    int rc = SQLITE_OK;
 +    SEH_TRY {
 +      for(u32 i=0; i<count; i++){
-+        sqlite3Put4byte(buf+i*4, walFramePgno(wal, wal->sirannonFirst+i));
++        sqlite3Put4byte(buf+(u64)i*4, walFramePgno(wal, wal->sirannonFirst+i));
 +      }
 +    }
 +    SEH_EXCEPT( rc = SQLITE_IOERR_IN_PAGE; )
 +    return rc;
 +  }
-+  if( op<2 || op>5 || !pages || pages>pager->mxPgno ) return SQLITE_RANGE;
++  if( op<2 || op==3 || op>6 || !pages || pages>pager->mxPgno ) return SQLITE_RANGE;
 +  if( op==2 && pages!=pager->dbSize ) return SQLITE_BUSY_SNAPSHOT;
 +  if( op>=4 && (bt->inTrans!=TRANS_WRITE || !WAL_SYNC_FLAGS(pager->walSyncFlags)) ){
 +    return SQLITE_MISUSE;
 +  }
-+  if( op==5 ){
++  if( op==5 || op==6 ){
 +    if( pager->eState<PAGER_WRITER_CACHEMOD || pages>pager->dbSize ) return SQLITE_CORRUPT;
 +    if( pages<pager->dbSize ) sqlite3PagerTruncateImage(pager, pages);
 +    bt->pBt->nPage = pages;
-+    sqlite3ResetAllSchemasOfConnection(bt->db);
++    if( op==6 || (bt->pBt->pPage1 && bt->db->aDb[0].pSchema &&
++        sqlite3Get4byte(bt->pBt->pPage1->aData+40)!=bt->db->aDb[0].pSchema->schema_cookie) ){
++      sqlite3ResetAllSchemasOfConnection(bt->db);
++    }
 +    return SQLITE_OK;
 +  }
 +  if( !length || length%width ) return SQLITE_RANGE;
@@ -122,7 +125,7 @@ Ulrich Telle, MIT licence. NOTICE at the repository root contains the licence te
 +    Pgno page = sqlite3Get4byte(buf+i);
 +    if( page<=previous || page>pages || page==PAGER_SJ_PGNO(pager) ) return SQLITE_RANGE;
 +    int rc = op==2 ? sirannonReadPage(pager, page, buf+i+4)
-+                   : sirannonInstallPage(bt, page, buf+i+4, pages, op==3);
++                   : sirannonInstallPage(bt, page, buf+i+4, pages);
 +    if( rc!=SQLITE_OK ) return rc;
 +    previous = page;
 +  }

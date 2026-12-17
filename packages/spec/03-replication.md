@@ -1,6 +1,10 @@
 # Sirannon Replication Specification
 
-Replication distributes writes between Sirannon nodes. A single primary per replication group accepts writes and sends them to replicas as batched change sets, each change carrying a Hybrid Logical Clock timestamp for causal ordering. This document covers server-to-server replication; end-user device sync is a separate feature defined in [08-device-sync.md](08-device-sync.md).
+Each group must accept writes through one primary.
+
+- A hosted group at feature level 6 or higher must use [page replication](#page-replication) for commits and full copies.
+- Other groups must use [batches of changes](#batches-normative-wire-format) and [table snapshots](#first-sync).
+- Servers must continue to exchange row changes with [devices](08-device-sync.md).
 
 Sirannon supports two authority modes:
 
@@ -208,6 +212,27 @@ return merge(merged)
 
 ---
 
+## Page Replication
+
+- Each node must accept changes to the shared database image only from the primary.
+- Each node must keep its identity, peer progress, and rollback history outside that image.
+- The primary must persist a unique ID with each commit, even when the change-log sequence stays the same.
+- For a full copy, the primary must send every page of one committed snapshot with its commit ID.
+- For each subsequent commit, the primary must send the previous ID and the final contents of each changed page in one [page transfer](04-transport.md#page-transfers).
+- The primary must preserve the database's encryption on every page.
+- The replica must verify the page format and any encryption key before it installs a snapshot.
+- The replica must accept pages only from the current primary in the current term.
+- The replica must match each snapshot to its active request.
+- For a new commit, the replica must match `previous_id` to its last installed commit ID.
+- The replica must install the verified pages, final file size, commit ID, and highest assigned change-log sequence atomically.
+- The replica must install pages without replaying SQL, firing triggers, or resolving conflicts.
+- The replica must acknowledge a commit only after the complete transaction is durable and visible to new readers.
+- The replica must repeat its acknowledgement for an exact retry without applying the commit twice.
+- On a gap, the replica must report its last committed position.
+- The primary must resend missing commits or require a [full copy](09-failover.md#page-replication).
+- The primary must apply the [sender limits](#sender-loop) to pending commits and track progress by commit ID.
+- The primary must enforce the existing [write concern](#write-concern) against the commit that contains each write.
+
 ## Batches (Normative Wire Format)
 
 ```text
@@ -239,7 +264,7 @@ ReplicationChange {
   ddlStatement?: string
 }
 
-ReplicationAck { batchId: string, groupId?, primaryTerm?, ackedSeq: number, nodeId: string, copyRequestId?, historyTerm? }
+ReplicationAck { batchId: string, groupId?, primaryTerm?, ackedSeq: number, nodeId: string, copyRequestId?, historyTerm?, commitId? }
 ```
 
 A batch holds at most 1000 changes (normative); a sender splits larger sets. A sender sets `afterSeq` to the sequence from which it read the batch, which is the `lastSentSeq` of the peer at that moment; a node that predates the field leaves it out, and a receiver skips the `afterSeq` check for a batch without it. `groupId` and `primaryTerm` are required in coordinator mode and absent or ignored in static mode; a coordinator-mode receiver rejects a batch or acknowledgement whose term does not match its current view with `STALE_PRIMARY`. In coordinator mode `copyRequestId` names the last full copy that the sender completed, and a node that has completed none, or that predates the field, leaves it out (see [History Reconciliation](09-failover.md#history-reconciliation)). A replica must set `historyTerm` only on a position report that it sends before it reconciles its history (see [History Reconciliation](09-failover.md#history-reconciliation)).

@@ -136,6 +136,22 @@ When Sirannon cannot prove a safe primary, it fails closed; there is no force-pr
 
 Each group records a `featureLevel`, which is 1 in a group state written without one. A node must register in its session the highest feature level that it supports, and must refuse to start when the group's level is higher. The coordinator must raise the level only on an operator's request, only while every member holds a live session that registers that level or a higher one, and must refuse to lower it. At level 1, a primary must also raise the durability point to the sequence of each `majority` write before it acknowledges the write, and a replica may ask the coordinator to admit it once its applied sequence reaches the durability point, in the same write that clears its repairing flag. From level 2, the primary changes the durability point only when it records the start of its term, and only the primary requests admissions. From level 3, a primary replicates triggers, views, renames, and column drops and guards each trigger (see [Triggers During Apply](03-replication.md#triggers-during-apply)), and a node must create a new group at level 3. From level 4, groups share node sessions and streams (see [Shared Node Sessions](#shared-node-sessions)), a batch may continue a transaction (see [Transactions Across Batches](03-replication.md#transactions-across-batches)), and migrations and their history replicate (see [Replicated Migrations](03-replication.md#replicated-migrations)). From level 5, a primary replicates expiry rules (see [Replicated Expiry Rules](03-replication.md#replicated-expiry-rules)). A node whose file records the start of a primary term but no sync at all held primary duty under a release that recorded no completed sync for a primary, so on start it must record that its file holds a completed sync and keep its rows.
 
+### Page Replication
+
+- The coordinator must restrict [page replication](03-replication.md#page-replication) to hosted groups that an operator upgrades to level 6 under the [upgrade rules](#recovery-and-rolling-upgrades).
+- The primary must suspend new writes and finish outstanding writes before it takes the upgrade snapshot.
+- Each in-sync member must verify and durably save the snapshot alongside its current database before it confirms the upgrade.
+- The coordinator must record level 6 and the snapshot's commit ID atomically only after every in-sync member confirms that ID in the current term.
+- Each member must switch to the new image only when the coordinator records the upgrade.
+- After the switch, each member must serve only that snapshot or its successors.
+- After compaction, restore, or a key change, the primary must issue a fresh snapshot with a new commit ID before it sends further commits.
+- Each node must recover its last complete page commit and sequence together after a restart.
+- The primary must verify each reported commit ID and sequence against its history before it counts the report towards restart, admission, or write confirmation.
+- The primary must resume incremental replication only if it can send every commit after the replica's reported commit.
+- On a mismatch or a gap that the primary cannot fill, the replica must preserve [divergent changes](#history-reconciliation) and request a full copy.
+- The replica must retain the snapshot's change log and column versions and record the request ID as `copyRequestId` at installation.
+- The controller must promote only an eligible voter whose verified history includes every write that the primary confirmed at `majority` or `all`.
+
 ## Node Health
 
 ```text

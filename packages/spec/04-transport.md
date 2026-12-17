@@ -250,6 +250,48 @@ message ForwardResponse {
 }
 ```
 
+### Page Transfers
+
+For [page replication](03-replication.md#page-replication), the primary must send `PagePart` as payload field 6 of `ReplicationMessage` for commits and of `SyncMessage` for snapshots.
+
+```text
+PagePart {
+   1 group_id:       string
+   2 primary_term:   int64
+   3 commit_id:      string
+   4 previous_id:    string
+   5 sequence:       int64
+   6 page_size:      uint32
+   7 database_pages: uint32
+   8 request_id:     string
+   9 part_index:     int32
+  10 last:           boolean
+  11 data:           bytes
+  12 checksum:       bytes
+}
+```
+
+- The primary must encode commit IDs as 32 lowercase hexadecimal digits.
+- Both peers must count each pending commit once towards the [shared stream limits](#shared-streams).
+- The primary must set `sequence` to the highest assigned change-log sequence and `database_pages` to the final page count.
+- For a snapshot, the primary must set `request_id` to the sync request ID and leave `previous_id` empty.
+- For a commit, the primary must set `previous_id` to the preceding commit ID and leave `request_id` empty.
+- The primary must send pages in strictly increasing order, each as an unsigned four-byte big-endian page number followed by `page_size` bytes.
+- The primary must split this byte stream into consecutive parts from index zero within the [message size limit](#message-size).
+- The primary must set `last` to true only on the final part.
+- The primary must include `checksum` only on the final part.
+- Both peers must compute `checksum` as SHA-256 over fields 1 to 8 once in field order followed by all `data` bytes in part order.
+- For this digest, both peers must use fixed-width big-endian integers and prefix each UTF-8 string with its four-byte big-endian byte count.
+- The receiver must reject missing or reordered parts, changes to fields 1 to 8, or a missing or incorrect final checksum.
+- The receiver must reject incomplete pages, page numbers outside 1 to `database_pages`, and page numbers that fail to increase.
+- The receiver must verify that a snapshot includes every page.
+- The receiver must discard an incomplete transfer when the stream, group opening, or term changes.
+- For a snapshot, the replica must acknowledge each part with `SyncAck`, an empty `table`, and `batch_index` equal to `part_index`.
+- The primary must finish a snapshot with `SyncComplete` at the same sequence and with no table manifests.
+- The replica must install the snapshot only after it verifies the matching `SyncComplete`.
+- In `AckPayload`, the replica must set string field 8, `commit_id`, to the installed commit ID and `acked_seq` to its sequence.
+- The replica must set `batch_id` to the commit ID for a commit and leave it empty for a position report.
+
 ### Value Encoding on the Wire
 
 A `ColumnValue` carries the native SQLite value with no tagged envelope: null, string, 64-bit integer, double, byte array, or boolean. Any integer decodes back as a 64-bit integer. An absent `group_id` or `primary_term` encodes as the empty string or 0 and decodes back to absent. An absent `historyTail` or `historyPoint` leaves its field unset, an absent `resumed` encodes as false, and an absent `copyRequestId` encodes as the empty string; a receiver that predates these fields ignores them. An absent `multiplexing`, `history_term_reports`, or `tx_continues` encodes as false, an absent `history_term` leaves its field unset, and an empty `change_seqs` states that the batch holds every sequence from `from_seq` to `to_seq`. A `Statement` carries either `named_params` or `positional_params`; when both are populated, the receiver uses `named_params`. An absent write concern encodes as an empty `write_concern_level`, and an absent `timeoutMs` as 0; the receiver rejects any level other than `local`, `majority`, or `all`. A failed `Forward` sets `error` to the message and `error_code` to the error's code, and the forwarding node raises an error with that code, so that its caller receives `STALE_PRIMARY` or `WRITE_CONCERN_ERROR` as the primary raised it.

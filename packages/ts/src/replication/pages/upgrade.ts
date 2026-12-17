@@ -55,7 +55,7 @@ async function clone(conn: SQLiteConnection, path: string) {
 
 async function prepareSnapshot(group: PageGroup, id: string) {
   const { database, writerConn } = group.engine
-  const path = database.path + '.upgrade-' + randomUUID()
+  const path = `${database.path}.upgrade-${randomUUID()}`
   try {
     await withReplicationLease(writerConn, conn => clone(conn, path))
     const copy = await database.openReplicationSnapshot(path)

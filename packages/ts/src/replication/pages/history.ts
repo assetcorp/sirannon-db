@@ -10,6 +10,7 @@ import type { ReplicationGroupState } from '../coordinator/types.js'
 import { DEFAULT_WRITE_CONCERN_TIMEOUT_MS } from '../engine/constants.js'
 import { throwNotCurrentPrimary } from '../engine/coordinator-authority.js'
 import { handleCoordinatorAckProgress } from '../engine/coordinator-membership.js'
+import { creditsAcknowledgement } from '../engine/copy-proof.js'
 import type { ReplicationEngine } from '../engine/engine.js'
 import type { PrimarySchemaWrite } from '../engine/primary-schema.js'
 import { reportEngineError } from '../engine/report-error.js'
@@ -31,7 +32,6 @@ interface Follower {
   opening: string
   credited?: Point
   offered: Point
-  copied?: string
   sending: boolean
   pending: Point[]
   progress: number
@@ -165,7 +165,7 @@ export class PageHistory {
     return point
   }
 
-  offer(id: string, position: PagePosition, requestId?: string) {
+  offer(id: string, position: PagePosition) {
     const opening = this.transport.remoteIds.get(id)
     const offered = this.lookup(position.commitId, position.sequence)
     if (!opening || !offered || !this.transport.admitted(id)) throw new ReplicationError('The copy is out of date')
@@ -173,7 +173,6 @@ export class PageHistory {
     this.peers.set(id, {
       opening,
       offered: positionOf(offered),
-      copied: requestId,
       sending: false,
       pending: [],
       progress: Date.now(),
@@ -257,12 +256,11 @@ export class PageHistory {
       peer.offered.commitId === ack.commitId
         ? peer.offered
         : peer.pending.find(entry => entry.commitId === ack.commitId)
-    if (!position || position.sequence !== ack.ackedSeq || (peer.copied && peer.copied !== ack.copyRequestId)) return
+    if (!position || position.sequence !== ack.ackedSeq || !creditsAcknowledgement(this.engine, ack)) return
     if (!peer.credited && ack.batchId) return
     if (peer.credited && position.order < peer.credited.order) return
     peer.progress = Date.now()
     peer.credited = position
-    peer.copied = undefined
     while (peer.pending[0] && peer.pending[0].order <= position.order) peer.pending.shift()
     this.engine.peerTracker.onAckReceived(id, position.sequence)
     this.engine.peerTracker.recheckWaiters()

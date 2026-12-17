@@ -54,7 +54,7 @@ export class Installation {
   ) {}
 
   async recover(conn: SQLiteConnection) {
-    const raw = await readFile(this.db + '.pages-local', 'utf8').catch(error => {
+    const raw = await readFile(`${this.db}.pages-local`, 'utf8').catch(error => {
       if (error.code === 'ENOENT') return null
       throw error
     })
@@ -66,14 +66,14 @@ export class Installation {
   }
 
   async invalidate() {
-    const path = this.db + '.pages-local'
+    const path = `${this.db}.pages-local`
     await rm(path, { force: true })
     await syncDirectory(path)
   }
 
   async record(request: string, commitId: string) {
-    const path = this.db + '.pages-local'
-    const temp = path + '.' + randomUUID()
+    const path = `${this.db}.pages-local`
+    const temp = `${path}.${randomUUID()}`
     const file = await open(temp, 'wx', 0o600)
     try {
       const row = { node: this.node, group: this.group, identity: await identity(this.db), request, commitId }
@@ -96,8 +96,8 @@ export class PageFile {
   private readonly temp: string
 
   constructor(db: string, id: string = randomUUID()) {
-    this.path = db + '.pages-' + id
-    this.temp = this.path + '.' + randomUUID()
+    this.path = `${db}.pages-${id}`
+    this.temp = `${this.path}.${randomUUID()}`
   }
 
   async write(data: Uint8Array) {
@@ -121,14 +121,14 @@ export class PageFile {
       } finally {
         await file.close()
       }
-      await rename(this.temp, this.path + '.json')
+      await rename(this.temp, `${this.path}.json`)
       await syncDirectory(this.path)
     }
     return { commitId, sequence, databasePages, pageSize, data: { hash, path: this.path } }
   }
 
   async recover(): Promise<StagedImage | null> {
-    const raw = await readFile(this.path + '.json', 'utf8').catch(error => {
+    const raw = await readFile(`${this.path}.json`, 'utf8').catch(error => {
       if (error.code === 'ENOENT') return null
       throw error
     })
@@ -144,7 +144,7 @@ export class PageFile {
 
   async remove() {
     await this.discard()
-    await rm(this.path + '.json', { force: true })
+    await rm(`${this.path}.json`, { force: true })
     await rm(this.path, { force: true })
   }
 

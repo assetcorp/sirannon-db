@@ -9,11 +9,13 @@ import {
   selectSyncMetaRow,
   upsertPrimaryTermStart,
 } from '../../core/system-catalog/index.js'
+import { selectPageCommit } from '../../core/system-catalog/page-commits-table.js'
 import { groupMemberIds, ROW_EXPIRY_FEATURE_LEVEL, SHARED_NODE_FEATURE_LEVEL } from '../coordinator/group-rules.js'
 import type { ReplicationGroupState } from '../coordinator/types.js'
 import type { ReplicationEngine } from '../engine/engine.js'
 import type { CopyProof } from '../engine/in-sync-state.js'
 import { ensurePrimaryTermStart } from '../engine/term-history.js'
+import { pageGroups } from '../pages/registry.js'
 
 async function fileIdentity(path: string): Promise<string | undefined> {
   try {
@@ -42,6 +44,8 @@ export class IdleGroup {
   private readonly acknowledged: bigint
   private readonly assignedBeforeTerm: bigint
   private readonly proofs: Map<string, CopyProof> | undefined
+  private readonly commitId?: string
+  private readonly snapshotId?: string
   private identity?: string
   private recorded?: bigint
   private promotion?: ReplicationGroupState
@@ -53,6 +57,8 @@ export class IdleGroup {
     this.primary = state.currentPrimary?.nodeId === engine.nodeId
     this.path = engine.database.path
     this.acknowledged = engine.lastLocalSeq
+    this.snapshotId = state.pageSnapshotId
+    this.commitId = pageGroups.get(engine)?.history.current?.commitId
     this.assignedBeforeTerm = engine.history.assignedBeforeTerm
     if (engine.inSync.copyProofs.size) this.proofs = new Map(engine.inSync.copyProofs)
   }
@@ -62,7 +68,6 @@ export class IdleGroup {
     const primary = state?.currentPrimary?.nodeId
     if (
       !state ||
-      state.pageSnapshotId ||
       state.pageUpgrade ||
       !primary ||
       !engine.running ||
@@ -79,6 +84,16 @@ export class IdleGroup {
       engine.inSync.pendingAdmissions.size
     )
       return false
+    if (state.pageSnapshotId) {
+      const pages = pageGroups.get(engine)
+      const point = pages?.history.current
+      if (!pages || pages.replaced || !point || point.sequence !== engine.lastLocalSeq) return false
+      if (primary !== engine.nodeId) return !engine.config.transport.peers().has(primary)
+      return (
+        engine.coordinatorAuthority &&
+        groupMemberIds(state).every(id => state.inSyncNodeIds.includes(id) && pages.history.holds(id, point.order))
+      )
+    }
     if (primary !== engine.nodeId) return !engine.config.transport.peers().has(primary)
     return (
       engine.coordinatorAuthority &&
@@ -163,13 +178,31 @@ export class IdleGroup {
       state.inSyncSessionLeases?.[engine.nodeId] !== idle.lease ||
       state.repairingNodeIds.includes(engine.nodeId) ||
       state.faultedNodeIds.includes(engine.nodeId) ||
-      !(await engine.log.isSyncCompleted()) ||
-      (await selectAnchoredTerm(engine.writerConn)) !== idle.term ||
+      state.pageSnapshotId !== idle.snapshotId ||
       engine.host?.liveLease !== idle.lease
     )
       return false
     const primary = state.currentPrimary?.nodeId === engine.nodeId
     if (state.primaryTerm === idle.term && primary !== idle.primary) return false
+    if (state.pageSnapshotId) {
+      if (!idle.commitId || idle.acknowledged !== engine.lastLocalSeq) return false
+      const point = await selectPageCommit(engine.writerConn)
+      if (
+        point?.commitId !== idle.commitId ||
+        point.sequence !== idle.acknowledged ||
+        engine.host?.liveLease !== idle.lease
+      )
+        return false
+      if (primary && state.primaryTerm === idle.term && idle.proofs)
+        for (const [id, proof] of idle.proofs) engine.inSync.copyProofs.set(id, proof)
+      return true
+    }
+    if (
+      !(await engine.log.isSyncCompleted()) ||
+      (await selectAnchoredTerm(engine.writerConn)) !== idle.term ||
+      engine.host?.liveLease !== idle.lease
+    )
+      return false
     if (!primary) return true
     if (idle.term === state.primaryTerm) {
       const assigned = idle.assignedBeforeTerm > idle.acknowledged ? idle.assignedBeforeTerm : idle.acknowledged

@@ -1,0 +1,94 @@
+import { join } from 'node:path'
+import { setTimeout as delay } from 'node:timers/promises'
+import { Sirannon } from '../../core/sirannon.js'
+import { betterSqlite3 } from '../../drivers/better-sqlite3/index.js'
+import { createEtcdCoordinator } from '../../replication/coordinator/etcd.js'
+import type { ReplicationEngine } from '../../replication/engine.js'
+import { ReplicationNode } from '../../replication/node.js'
+import { builtSirannonSqliteBindingPath } from '../helpers/sirannon-sqlite.js'
+
+export const ids = ['warehouse', 'store', 'depot']
+export const clusterId = 'stock'
+
+/**
+ * Opens encrypted copies of a hosted database in the test process.
+ * @param hosts - The coordinator endpoints.
+ * @param keyPrefix - The key prefix for this group.
+ * @param groupId - The database that the nodes share.
+ * @param directory - The directory that holds the three files.
+ * @param key - The key for the encrypted databases.
+ * @param lastKey - The key for the last voter in the failed upgrade test.
+ * @returns The nodes and the connections that the test controls.
+ * @internal
+ */
+export function pageCluster(
+  hosts: string[],
+  keyPrefix: string,
+  groupId: string,
+  directory: string,
+  key: Uint8Array,
+  lastKey = key,
+) {
+  const binding = builtSirannonSqliteBindingPath()
+  if (!binding) throw new Error('The encrypted database needs Sirannon SQLite')
+  const driver = betterSqlite3({ encryption: true, sqliteBindingPath: binding })
+  const registries: Sirannon[] = []
+  const coordinators: ReturnType<typeof createEtcdCoordinator>[] = []
+  const nodes: ReplicationNode[] = []
+  const engines: ReplicationEngine[] = []
+  const errors = new Set<string>()
+  async function stop(i: number) {
+    await nodes[i]?.stop()
+    await registries[i]?.shutdown()
+    await coordinators[i]?.close()
+  }
+  async function until(check: () => boolean | Promise<boolean>) {
+    const end = Date.now() + 15000
+    while (Date.now() < end) {
+      if (await check()) return
+      await delay(50)
+    }
+    const group = await Promise.any(coordinators.flatMap(c => c.getReplicationGroupState(clusterId, groupId)))
+    throw new Error(
+      JSON.stringify({ errors: [...errors], group, health: engines.map(e => e.status().health) }, (_, value) =>
+        typeof value === 'bigint' ? String(value) : value,
+      ),
+    )
+  }
+  async function startNode(i: number) {
+    const nodeId = ids[i]
+    const coordinator = createEtcdCoordinator({ hosts, keyPrefix, allowInsecure: true })
+    coordinators[i] = coordinator
+    const registry = new Sirannon({ driver, writerPoolSize: 1 })
+    registries[i] = registry
+    const node = new ReplicationNode({
+      nodeId,
+      clusterId,
+      coordinator,
+      transport: { host: '127.0.0.1', insecure: true },
+      controller: { tickIntervalMs: 100 },
+      sessionTtlMs: 3500,
+    })
+    nodes[i] = node
+    await node.start()
+    return { node, registry, nodeId }
+  }
+  async function openNode(i: number) {
+    const { node, registry, nodeId } = await startNode(i)
+    const db = await registry.open(groupId, join(directory, `${nodeId}.db`), {
+      replicated: true,
+      encryption: { key: () => Uint8Array.from(i === 2 ? lastKey : key) },
+    })
+    const engine = await node.attach(db, {
+      groupId,
+      role: i ? 'replica' : 'primary',
+      votingDataBearingNodeIds: ids,
+      maxChangeBytes: 4096,
+      maxReplicaLagMs: 3000,
+    })
+    engine.on('replication-error', event => errors.add(`${nodeId} ${event.operation} ${event.error.message}`))
+    engines[i] = engine
+  }
+
+  return { registries, coordinators, nodes, engines, errors, startNode, openNode, stop, until }
+}

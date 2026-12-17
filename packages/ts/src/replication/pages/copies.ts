@@ -3,6 +3,7 @@ import type { PagePosition } from '../../core/driver/pages.js'
 import type { PagePart } from '../../transport/grpc/generated/replication.js'
 import { PageEncoder } from '../../transport/grpc/page-transfer.js'
 import { markCoordinatorSyncReady } from '../engine/coordinator-membership.js'
+import { resetJoinerForCopy } from '../engine/copy-proof.js'
 import { markRepairingBeforeCopy } from '../engine/local-membership.js'
 import { reportEngineError } from '../engine/report-error.js'
 import { ReplicationError } from '../errors.js'
@@ -223,9 +224,10 @@ export class PageCopies {
     this.serving.add(peer)
     const file = new PageFile(engine.database.path, upgrade?.id)
     const check = () => {
-      this.group.check(peer, primaryTerm, true)
+      const current = this.group.check(peer, primaryTerm, true)
       if (transport.remoteIds.get(peer) !== opening || engine.coordinatorState?.pageUpgrade?.id !== upgrade?.id)
         throw new ReplicationError('The group changed during the copy')
+      return current
     }
     try {
       let image: StagedImage | undefined
@@ -238,10 +240,11 @@ export class PageCopies {
           image = (await file.recover()) ?? undefined
           if (!image || image.commitId !== upgrade.id) throw new ReplicationError('The upgrade snapshot is absent')
         } else {
-          await engine.inSync.pendingAdmissions.get(peer)
-          check()
           if (engine.coordinatorState?.inSyncNodeIds.includes(peer))
             throw new ReplicationError('The replica is in sync')
+          history.peers.delete(peer)
+          await resetJoinerForCopy(engine, peer, request)
+          if (check().inSyncNodeIds.includes(peer)) throw new ReplicationError('The replica joined during the copy')
           image = await withReplicationLease(engine.writerConn, conn => file.snapshot(conn, false))
         }
         const { pageSize, databasePages, commitId: id, sequence: seq } = image
@@ -258,7 +261,7 @@ export class PageCopies {
         position = image
       }
       check()
-      if (!upgrade && position) history.offer(peer, position, image ? requestId : undefined)
+      if (!upgrade && position) history.offer(peer, position)
       await transport.sendSyncComplete(peer, {
         groupId,
         primaryTerm,

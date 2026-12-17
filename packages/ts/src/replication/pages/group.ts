@@ -90,6 +90,7 @@ export class PageGroup {
       this.observed !== state?.pageUpgrade?.id
     ) {
       this.store = state?.storeId
+      if (state?.pageSnapshotId && this.observed) this.engine.inSync.copyProofs.clear()
       this.base = state?.pageSnapshotId
       this.observed = state?.pageUpgrade?.id
       this.pending = this.observed ?? this.pending

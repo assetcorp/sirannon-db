@@ -145,7 +145,7 @@ async function operate(
     return { pageSize: info.pageSize, databasePages: info.databasePages, serial: info.serial, data }
   } finally {
     if (begin && db.inTransaction) db.exec('ROLLBACK')
-    if (restoreSync !== undefined) db.pragma('synchronous = ' + restoreSync)
+    if (restoreSync !== undefined) db.pragma(`synchronous = ${restoreSync}`)
   }
 }
 

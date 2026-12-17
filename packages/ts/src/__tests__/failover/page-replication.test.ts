@@ -1,108 +1,124 @@
+import { spawnSync } from 'node:child_process'
 import { randomBytes, randomUUID } from 'node:crypto'
 import { mkdtemp, rm } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
-import { setTimeout as delay } from 'node:timers/promises'
+import { fileURLToPath } from 'node:url'
 import { expect, it } from 'vitest'
-import { Sirannon } from '../../core/sirannon.js'
-import { betterSqlite3 } from '../../drivers/better-sqlite3/index.js'
-import { createEtcdCoordinator } from '../../replication/coordinator/etcd.js'
 import type { ReplicationEngine } from '../../replication/engine.js'
-import { ReplicationNode } from '../../replication/node.js'
+import { ReplicationPool } from '../../replication/replication-pool.js'
 import { authenticateSession, DATABASE_ID, deviceChange, push, wireBatch } from '../e2e/device-sync-server/harness.js'
 import { listenOnLoopback } from '../e2e/lib/listening-server.js'
 import { readWithIndependentAegis } from '../helpers/independent-aegis.js'
 import { builtSirannonSqliteBindingPath } from '../helpers/sirannon-sqlite.js'
 import { cleanupRunResources, failoverRunPrefix, startEtcdCluster } from './docker.js'
+import { clusterId, ids, pageCluster } from './page-cluster.js'
 
 const binding = builtSirannonSqliteBindingPath()
-const ids = ['warehouse', 'store', 'depot']
 const all = { writeConcern: { level: 'all', timeoutMs: 8000 } } as const
-const clusterId = 'stock'
 const groupId = DATABASE_ID
 
-it.skipIf(!binding)('keeps an encrypted transaction and its trigger result when the primary fails', () =>
-  exercise(false),
+it.skipIf(!binding)('keeps confirmed writes after failover and a crash with a voter offline', () => exercise(replicate))
+
+it.skipIf(!binding)('continues to replicate rows when a different key prevents the upgrade', () =>
+  exercise((directory, hosts) => replicate(directory, hosts, true)),
 )
 
-it.skipIf(!binding)('continues to replicate rows when a different key prevents the upgrade', () => exercise(true))
+it.skipIf(!binding)('reopens idle databases at the last confirmed page after a promotion', () => exercise(reopen))
 
-async function exercise(differentKey: boolean) {
+async function exercise(test: (directory: string, hosts: string[]) => Promise<void>) {
   const directory = await mkdtemp(join(tmpdir(), 'page-replication-'))
   const prefix = failoverRunPrefix()
+  const external = process.env.SIRANNON_ETCD_ENDPOINT
+  try {
+    const hosts = external ? [external] : (await startEtcdCluster(prefix)).endpoints
+    await test(directory, hosts)
+  } finally {
+    if (!external) await cleanupRunResources(prefix)
+    await rm(directory, { force: true, recursive: true })
+  }
+}
+
+async function reopen(directory: string, hosts: string[]) {
+  const key = randomBytes(32)
+  const { startNode, stop, nodes, coordinators, until } = pageCluster(hosts, randomUUID(), groupId, directory, key)
+  const pools: ReplicationPool[] = []
+  try {
+    for (let i = 0; i < ids.length; i++) {
+      const { node, registry, nodeId } = await startNode(i)
+      const pool = new ReplicationPool({
+        node,
+        registry,
+        maxOpen: 1,
+        idleTimeoutMs: 200,
+        resolve: async id =>
+          id !== groupId
+            ? undefined
+            : {
+                path: join(directory, `${nodeId}.db`),
+                options: { encryption: { key: () => Uint8Array.from(key) } },
+                replication: { role: i ? 'replica' : 'primary', votingDataBearingNodeIds: ids },
+              },
+      })
+      pools.push(pool)
+      await pool.start()
+    }
+    await pools[0].withDatabase(groupId, async engine => {
+      await until(() => engine.status().health.canWrite && engine.status().coordinator?.inSyncNodeIds.length === 3)
+      await engine.execute('CREATE TABLE inventory (id INTEGER PRIMARY KEY, stock INTEGER)', undefined, all)
+      await coordinators[0].raiseFeatureLevel({ clusterId, groupId, featureLevel: 6 })
+      await until(() => pools[0].groupState(groupId)?.featureLevel === 6 && engine.status().health.canWrite)
+      await engine.execute('INSERT INTO inventory VALUES (1, 21)', undefined, all)
+    })
+    await until(() => pools.every(pool => pool.size === 0))
+    await pools[0].withDatabase(groupId, async engine => {
+      await until(() => engine.status().health.canWrite)
+      await engine.execute('UPDATE inventory SET stock = stock - 4 WHERE id = 1', undefined, all)
+    })
+    await until(() => pools.every(pool => pool.size === 0))
+    await nodes[0].setDraining(true)
+    await until(() => pools[1].groupState(groupId)?.currentPrimary?.nodeId === ids[1])
+    await pools[1].withDatabase(groupId, async engine => {
+      await until(() => engine.status().health.canWrite)
+      expect(await engine.query('SELECT stock FROM inventory')).toEqual([{ stock: 17 }])
+      await engine.execute('UPDATE inventory SET stock = stock + 5 WHERE id = 1', undefined, all)
+    })
+    await nodes[0].setDraining(false)
+    await until(() => pools.every(pool => pool.size === 0))
+    for (const id of ids)
+      expect(readWithIndependentAegis(join(directory, `${id}.db`), key, 'SELECT stock FROM inventory')).toEqual([
+        { stock: 22 },
+      ])
+  } finally {
+    await Promise.allSettled(pools.map(pool => pool.stop()))
+    await Promise.allSettled(nodes.map((_, i) => stop(i)))
+  }
+}
+
+async function replicate(directory: string, hosts: string[], differentKey = false) {
   const keyPrefix = randomUUID()
   const key = randomBytes(32)
   const otherKey = randomBytes(32)
-  const registries: Sirannon[] = []
-  const coordinators: ReturnType<typeof createEtcdCoordinator>[] = []
-  const nodes: ReplicationNode[] = []
-  const engines: ReplicationEngine[] = []
-  const errors = new Set<string>()
+  const { registries, coordinators, nodes, engines, errors, openNode, stop, until } = pageCluster(
+    hosts,
+    keyPrefix,
+    groupId,
+    directory,
+    key,
+    differentKey ? otherKey : key,
+  )
   let operation = 'open the group'
-  const external = process.env.SIRANNON_ETCD_ENDPOINT
   async function pushLabels(node: ReplicationEngine, batch: Record<string, unknown>, applied: number) {
     const registry = registries[engines.indexOf(node)]
     const server = await listenOnLoopback(registry, { acceptDeviceSync: true, authenticate: authenticateSession })
     try {
-      const answer = await push('http://127.0.0.1:' + server.listeningPort, batch, 1)
+      const answer = await push(`http://127.0.0.1:${server.listeningPort}`, batch, 1)
       expect([answer.status, answer.body]).toEqual([200, { applied, skipped: 1 - applied, conflicts: 0 }])
     } finally {
       await server.close()
     }
   }
-  async function stop(i: number) {
-    await nodes[i]?.stop()
-    await registries[i]?.shutdown()
-    await coordinators[i]?.close()
-  }
-  async function until(check: () => boolean | Promise<boolean>) {
-    const end = Date.now() + 15000
-    while (Date.now() < end) {
-      if (await check()) return
-      await delay(50)
-    }
-    const group = await Promise.any(coordinators.map(c => c.getReplicationGroupState(clusterId, groupId)))
-    throw new Error(
-      JSON.stringify({ errors: [...errors], group, health: engines.map(e => e.status().health) }, (_, value) =>
-        typeof value === 'bigint' ? String(value) : value,
-      ),
-    )
-  }
   try {
-    const hosts = external ? [external] : (await startEtcdCluster(prefix)).endpoints
-    async function openNode(i: number) {
-      const nodeId = ids[i]
-      const coordinator = createEtcdCoordinator({ hosts, keyPrefix, allowInsecure: true })
-      coordinators[i] = coordinator
-      const registry = new Sirannon({
-        driver: betterSqlite3({ encryption: true, sqliteBindingPath: binding ?? undefined }),
-        writerPoolSize: 1,
-      })
-      registries[i] = registry
-      const node = new ReplicationNode({
-        nodeId,
-        clusterId,
-        coordinator,
-        transport: { host: '127.0.0.1', insecure: true },
-        controller: { tickIntervalMs: 100 },
-        sessionTtlMs: 3500,
-      })
-      nodes[i] = node
-      await node.start()
-      const db = await registry.open(groupId, join(directory, nodeId + '.db'), {
-        replicated: true,
-        encryption: { key: () => Uint8Array.from(i === 2 && differentKey ? otherKey : key) },
-      })
-      const engine = await node.attach(db, {
-        groupId,
-        role: i ? 'replica' : 'primary',
-        votingDataBearingNodeIds: ids,
-        maxChangeBytes: 4096,
-        maxReplicaLagMs: 3000,
-      })
-      engine.on('replication-error', event => errors.add(nodeId + ' ' + event.operation + ' ' + event.error.message))
-      engines[i] = engine
-    }
     for (let i = 0; i < ids.length; i++) await openNode(i)
     await until(
       () =>
@@ -159,19 +175,19 @@ async function exercise(differentKey: boolean) {
     for (const engine of engines)
       expect(await engine.query('SELECT label FROM labels WHERE id = 385')).toEqual([{ label: 'Fragile' }])
     const offline = engines.indexOf(survivors[0])
-    operation = 'write without ' + ids[offline]
+    operation = `write without ${ids[offline]}`
     await stop(offline)
     await writer.execute('UPDATE inventory SET stock = stock + 5 WHERE id = 1', undefined, {
       writeConcern: { level: 'majority', timeoutMs: 8000 },
     })
-    operation = 'readmit ' + ids[offline]
+    operation = `readmit ${ids[offline]}`
     await openNode(offline)
     survivors[0] = engines[offline]
     await until(() =>
       engines.every(e => e.status().health.canRead && e.status().coordinator?.inSyncNodeIds.length === 3),
     )
     await writer.execute('UPDATE inventory SET stock = stock - 5 WHERE id = 1', undefined, all)
-    operation = 'replace ' + ids[writerIndex]
+    operation = `replace ${ids[writerIndex]}`
     await stop(writerIndex)
     await until(() => {
       const next = survivors.find(e => e.status().health.canWrite)?.status()
@@ -190,7 +206,7 @@ async function exercise(differentKey: boolean) {
     })
     const primary = survivors.find(e => e.status().health.canWrite)
     if (!primary) throw new Error('No primary')
-    operation = 'write on ' + primary.status().nodeId
+    operation = `write on ${primary.status().nodeId}`
     expect(await primary.query('SELECT stock FROM inventory')).toEqual([{ stock: 17 }])
     await pushLabels(primary, batch, 0)
     expect(await primary.query('SELECT label FROM labels WHERE id = 385')).toEqual([{ label: 'Fragile' }])
@@ -204,13 +220,24 @@ async function exercise(differentKey: boolean) {
         { stock: 17 },
         { stock: 14 },
       ])
-    operation = 'restart all three servers'
+    operation = 'crash both surviving voters immediately after a majority write'
     await Promise.all(survivors.map(engine => stop(engines.indexOf(engine))))
-    for (const engine of survivors) {
-      const path = join(directory, ids[engines.indexOf(engine)] + '.db')
+    const child = fileURLToPath(new URL('./killed-page-writer.ts', import.meta.url))
+    const result = spawnSync(process.execPath, ['--import', 'tsx', child, directory, keyPrefix, groupId, ...hosts], {
+      input: key,
+      timeout: 35000,
+      encoding: 'utf8',
+    })
+    expect(result.error).toBeUndefined()
+    expect(result.signal, result.stderr).toBe('SIGKILL')
+    for (const [index, nodeId] of ids.entries()) {
+      const path = join(directory, `${nodeId}.db`)
       expect(readWithIndependentAegis(path, key, 'PRAGMA integrity_check')).toEqual([{ integrity_check: 'ok' }])
-      expect(readWithIndependentAegis(path, key, 'SELECT stock FROM inventory')).toEqual([{ stock: 14 }])
+      expect(readWithIndependentAegis(path, key, 'SELECT stock FROM inventory')).toEqual([
+        { stock: index === 2 ? 14 : 15 },
+      ])
     }
+    operation = 'restart all three servers'
     for (let i = 0; i < ids.length; i++) await openNode(i)
     const restarted = engines[writerIndex]
     await until(() => {
@@ -228,14 +255,14 @@ async function exercise(differentKey: boolean) {
         })
       )
     })
-    for (const engine of engines) expect(await engine.query('SELECT stock FROM inventory')).toEqual([{ stock: 14 }])
-    operation = 'write on ' + restarted.status().nodeId + ' after the restart'
+    for (const engine of engines) expect(await engine.query('SELECT stock FROM inventory')).toEqual([{ stock: 15 }])
+    operation = `write on ${restarted.status().nodeId} after the restart`
     await Promise.all(
       Array.from({ length: 8 }, () =>
         restarted.execute('UPDATE inventory SET stock = stock + 1 WHERE id = 1', undefined, all),
       ),
     )
-    for (const engine of engines) expect(await engine.query('SELECT stock FROM inventory')).toEqual([{ stock: 22 }])
+    for (const engine of engines) expect(await engine.query('SELECT stock FROM inventory')).toEqual([{ stock: 23 }])
     expect([...errors].filter(error => error.includes('page-capture') || error.includes('install-pages'))).toEqual([])
   } catch (error) {
     throw new Error(
@@ -253,7 +280,5 @@ async function exercise(differentKey: boolean) {
     )
   } finally {
     await Promise.allSettled(nodes.map((_, i) => stop(i)))
-    if (!external) await cleanupRunResources(prefix)
-    await rm(directory, { force: true, recursive: true })
   }
 }

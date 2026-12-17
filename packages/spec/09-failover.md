@@ -139,18 +139,38 @@ Each group records a `featureLevel`, which is 1 in a group state written without
 ### Page Replication
 
 - The coordinator must restrict [page replication](03-replication.md#page-replication) to hosted groups that an operator upgrades to level 6 under the [upgrade rules](#recovery-and-rolling-upgrades).
-- The primary must suspend new writes and finish outstanding writes before it takes the upgrade snapshot.
-- Each in-sync member must verify and durably save the snapshot alongside its current database before it confirms the upgrade.
-- The coordinator must record level 6 and the snapshot's commit ID atomically only after every in-sync member confirms that ID in the current term.
-- Each member must switch to the new image only when the coordinator records the upgrade.
-- After the switch, each member must serve only that snapshot or its successors.
-- After compaction, restore, or a key change, the primary must issue a fresh snapshot with a new commit ID before it sends further commits.
-- Each node must recover its last complete page commit and sequence together after a restart.
-- The primary must verify each reported commit ID and sequence against its history before it counts the report towards restart, admission, or write confirmation.
-- The primary must resume incremental replication only if it can send every commit after the replica's reported commit.
-- On a mismatch or a gap that the primary cannot fill, the replica must preserve [divergent changes](#history-reconciliation) and request a full copy.
+- The primary must pause new writes and finish outstanding writes before it takes the upgrade snapshot.
+- The coordinator must accept a pending snapshot ID only while the primary holds authority and the in-sync set holds a majority.
+- Each in-sync replica must request the [upgrade snapshot](04-transport.md#page-transfers) with the pending ID as its `requestId`.
+- Both peers must keep the replica in the in-sync set during this transfer.
+- Each in-sync member must verify and durably save the snapshot alongside its current database before it confirms that ID to the coordinator.
+- The coordinator must commit the pending ID and level 6 atomically only after every in-sync member confirms that ID under its recorded live lease in the current term.
+- The coordinator must abort the pending upgrade if an in-sync member fails to save the snapshot or any group member loses its lease.
+- The coordinator must also abort if the primary, term, membership, or in-sync set changes.
+- Each member must keep writes paused until it verifies the coordinator's decision, including after a restart.
+- Each member must keep the original database on abort and serve only the recorded snapshot or its successors on success.
+- At the switch, each member must discard outstanding row batches and acknowledgements from the previous level.
+
+**Recovery and promotion**
+
+- Each node must recover the last complete commit ID and sequence together.
+- Each voter must include both values in [restart and takeover reports](#replication-group-and-node-identity), even for an empty change log.
+- A candidate must count a report only if its history includes the reported commit at the reported sequence.
+- The primary must record the commit ID with the durability point at the start of each term.
+- The primary must count only acknowledgements from the current group opening that prove the required commit or a verified successor.
+- For admission, the primary must verify both the durability point and the latest commit that it confirmed.
+- The controller must refuse promotion with `NO_SAFE_PRIMARY` when it cannot prove that an eligible voter holds every write confirmed at `majority` or `all`.
+
+**Rejoining a group**
+
+- For [history reconciliation](#history-reconciliation), both peers must use page positions in place of row history to resume replication.
+- A replica with a valid page position must request a [resume](04-transport.md#page-transfers) from that position.
+- The primary must accept a resume only if it verifies the requested position and can resend every later commit.
+- On refusal or without a valid page position, the replica must preserve divergent changes and request a full copy without undoing rows.
 - The replica must retain the snapshot's change log and column versions and record the request ID as `copyRequestId` at installation.
-- The controller must promote only an eligible voter whose verified history includes every write that the primary confirmed at `majority` or `all`.
+- After a file replacement, the node must start a fresh [backup chain](02-core.md#preferred-backup-node).
+- A node must invalidate its page position after compaction, restore, or a key change.
+- A primary that proves its authority after a file replacement must assign a new commit ID to the replacement snapshot.
 
 ## Node Health
 

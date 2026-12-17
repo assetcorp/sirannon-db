@@ -264,31 +264,39 @@ PagePart {
    6 page_size:      uint32
    7 database_pages: uint32
    8 request_id:     string
-   9 part_index:     int32
+   9 part_index:     int64
   10 last:           boolean
   11 data:           bytes
   12 checksum:       bytes
 }
 ```
 
-- The primary must encode commit IDs as 32 lowercase hexadecimal digits.
-- Both peers must count each pending commit once towards the [shared stream limits](#shared-streams).
-- The primary must set `sequence` to the highest assigned change-log sequence and `database_pages` to the final page count.
-- For a snapshot, the primary must set `request_id` to the sync request ID and leave `previous_id` empty.
+- Both peers must encode commit IDs as 32 lowercase hexadecimal digits.
+- Both peers must apply the [shared stream rules](#shared-streams) to each pending commit as one batch.
+- The primary must set `sequence` to the highest change-log sequence that it has assigned through that commit, or zero if it has assigned none.
+- The primary must set `database_pages` to the final page count.
+- The receiver must enforce SQLite's page size and page count limits and the database's [size limit](02-core.md#size-limit).
+- For a snapshot, the primary must set `request_id` to the non-empty sync request ID and leave `previous_id` empty.
 - For a commit, the primary must set `previous_id` to the preceding commit ID and leave `request_id` empty.
-- The primary must send pages in strictly increasing order, each as an unsigned four-byte big-endian page number followed by `page_size` bytes.
-- The primary must split this byte stream into consecutive parts from index zero within the [message size limit](#message-size).
-- The primary must set `last` to true only on the final part.
-- The primary must include `checksum` only on the final part.
+- The primary must encode each page in `data` as its unsigned four-byte big-endian page number followed by `page_size` bytes.
+- The primary must omit SQLite's lock-byte page.
+- The primary must send non-empty parts with consecutive indices from zero within the [message size limit](#message-size).
+- The primary must repeat fields 1 to 8 unchanged in every part.
+- The primary must set `last` to true and include `checksum` on the final part only.
 - Both peers must compute `checksum` as SHA-256 over fields 1 to 8 once in field order followed by all `data` bytes in part order.
 - For this digest, both peers must use fixed-width big-endian integers and prefix each UTF-8 string with its four-byte big-endian byte count.
-- The receiver must reject missing or reordered parts, changes to fields 1 to 8, or a missing or incorrect final checksum.
+- The receiver must reject a transfer that violates the field, ordering, size, or checksum rules.
 - The receiver must reject incomplete pages, page numbers outside 1 to `database_pages`, and page numbers that fail to increase.
-- The receiver must verify that a snapshot includes every page.
+- The receiver must verify that a snapshot includes every page except the lock-byte page.
 - The receiver must discard an incomplete transfer when the stream, group opening, or term changes.
-- For a snapshot, the replica must acknowledge each part with `SyncAck`, an empty `table`, and `batch_index` equal to `part_index`.
-- The primary must finish a snapshot with `SyncComplete` at the same sequence and with no table manifests.
-- The replica must install the snapshot only after it verifies the matching `SyncComplete`.
+- The replica must echo each snapshot part's index in optional `int64` field 9, `SyncAckPayload.part_index`, with an empty `table` and zero `batch_index`.
+- The primary must count a `SyncAck` only towards transfer progress.
+- To resume, the replica must report its installed position in optional `SyncRequestPayload` fields 8 and 9, `commit_id` of type `string` and `sequence` of type `int64`.
+- The primary must treat two absent fields as a full copy request and reject a request with only one field.
+- On success, the primary must return the snapshot or resume position in `SyncCompletePayload` string field 8, `commit_id`, and `snapshot_seq` with no manifests.
+- The primary must set `resumed` to true only for an accepted resume.
+- On a refused resume, the primary must send `SyncComplete` with `resumed` false, an empty `commit_id`, and zero `snapshot_seq`.
+- The replica must match the request ID, commit ID, and sequence in `SyncComplete` before it installs a snapshot or resumes.
 - In `AckPayload`, the replica must set string field 8, `commit_id`, to the installed commit ID and `acked_seq` to its sequence.
 - The replica must set `batch_id` to the commit ID for a commit and leave it empty for a position report.
 

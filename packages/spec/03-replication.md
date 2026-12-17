@@ -3,7 +3,7 @@
 Each group must accept writes through one primary.
 
 - A hosted group at feature level 6 or higher must use [page replication](#page-replication) for commits and full copies.
-- Other groups must use [batches of changes](#batches-normative-wire-format) and [table snapshots](#first-sync).
+- Other groups must use [batches of changes](#batches-normative-wire-format) and [table snapshots](#first-sync) except for the [upgrade snapshot](09-failover.md#page-replication).
 - Servers must continue to exchange row changes with [devices](08-device-sync.md).
 
 Sirannon supports two authority modes:
@@ -214,24 +214,29 @@ return merge(merged)
 
 ## Page Replication
 
-- Each node must accept changes to the shared database image only from the primary.
-- Each node must keep its identity, peer progress, and rollback history outside that image.
+- The primary must perform every write to the shared database, including [device cursor updates and pruning](08-device-sync.md#device-cursors-and-retention).
+- Each node must keep its identity, peer progress, sync state, and rollback history outside the shared image.
+- Each node must protect local copies of row data with the database's encryption.
 - The primary must persist a unique ID with each commit, even when the change-log sequence stays the same.
-- For a full copy, the primary must send every page of one committed snapshot with its commit ID.
+- For a full copy, the primary must send one committed snapshot with its commit ID.
 - For each subsequent commit, the primary must send the previous ID and the final contents of each changed page in one [page transfer](04-transport.md#page-transfers).
 - The primary must preserve the database's encryption on every page.
-- The replica must verify the page format and any encryption key before it installs a snapshot.
-- The replica must accept pages only from the current primary in the current term.
+- The replica must verify the page format, encryption settings, and key before it accepts a snapshot.
+- The replica must accept pages only from the group's current primary under the same term and live connection through installation.
 - The replica must match each snapshot to its active request.
-- For a new commit, the replica must match `previous_id` to its last installed commit ID.
+- For a new commit, the replica must match `previous_id` and `page_size` to its installed database.
+- The replica must reject a new commit that reuses an ID or lowers the change-log sequence.
 - The replica must install the verified pages, final file size, commit ID, and highest assigned change-log sequence atomically.
-- The replica must install pages without replaying SQL, firing triggers, or resolving conflicts.
-- The replica must acknowledge a commit only after the complete transaction is durable and visible to new readers.
-- The replica must repeat its acknowledgement for an exact retry without applying the commit twice.
+- The replica must install pages without replaying SQL, firing triggers, or resolving conflicts, including during first sync.
+- Each node must flush the complete commit to durable storage before it acknowledges the commit.
+- The replica must also make the commit visible to new readers before it acknowledges it.
+- For an exact retry, the replica must report its installed position without applying the commit twice.
 - On a gap, the replica must report its last committed position.
 - The primary must resend missing commits or require a [full copy](09-failover.md#page-replication).
-- The primary must apply the [sender limits](#sender-loop) to pending commits and track progress by commit ID.
-- The primary must enforce the existing [write concern](#write-concern) against the commit that contains each write.
+- The primary must apply the [sender limits](#sender-loop) and [replica lag limit](09-failover.md#in-sync-set-and-promotion) to each commit in order.
+- The primary must enforce each write's [write concern](#write-concern) against the commit that contains it.
+- For `all`, the primary must also meet the `majority` requirement.
+- On promotion, the new primary must advance its [clock](#hybrid-logical-clock-hlc) past the latest timestamp in the installed history before it accepts writes.
 
 ## Batches (Normative Wire Format)
 
@@ -448,17 +453,19 @@ pending -> syncing -> catching-up -> ready
 
 ```text
 SyncRequest { requestId, joinerNodeId, completedTables: List<string>, groupId?, primaryTerm?, supportsStreamVerification?,
-              historyTail?: HistoryPoint }
+              historyTail?: HistoryPoint, commitId?, sequence? }
 SyncBatch   { requestId, table, batchIndex, rows: List<Map>, schema?: List<string>, checksum,
               isLastBatchForTable, totalTables?, groupId?, primaryTerm? }
 SyncComplete { requestId, snapshotSeq, manifests: List<SyncTableManifest>, groupId?, primaryTerm?,
-               historyPoint?: HistoryPoint, resumed? }
+               historyPoint?: HistoryPoint, resumed?, commitId? }
 HistoryPoint { hlc, txId }
 SyncTableManifest { table, rowCount, pkHash?, batchDigest? }
-SyncAck      { requestId, joinerNodeId, table, batchIndex, success, error?, groupId?, primaryTerm? }
+SyncAck      { requestId, joinerNodeId, table, batchIndex, success, error?, groupId?, primaryTerm?, partIndex? }
 ```
 
 ### Flow
+
+For page replication, both peers must follow the [snapshot protocol](04-transport.md#page-transfers) in place of the table transfer and manifest checks below.
 
 1. The joiner sends a `SyncRequest`, listing any tables a resumed sync already finished, and always setting `supportsStreamVerification`.
 2. The source holds a read snapshot, records `snapshotSeq` as its current sequence, sends the schema as a first batch, which holds the tables in foreign-key order and then the indexes, the views, and the triggers, each kind in the order in which SQLite stores it, then streams each table's rows in `SyncBatch` messages ordered by `batchIndex` from 0. The schema batch carries `totalTables`, the full count the joiner will receive; a source that predates the field omits it and the joiner reports a total of 0. From feature level 4, the source must send a joiner whose live session registers level 4 or higher, and no other joiner, a table `__migrations__` between the schema batch and the first table. The source must read that table from the same snapshot, with the `version`, `name`, and `checksum` of each `_sirannon_migrations` row in ascending `version` order, and send it with a manifest. From feature level 5, the source must send a joiner whose live session registers level 5 or higher, and no other joiner, a table `__expiry_rules__` after `__migrations__`, holding every `_sirannon_expiry_rules` row from the same snapshot, with a manifest. In static mode, the source must send that table between the schema batch and the first table whenever the snapshot holds an `_sirannon_expiry_rules` row.

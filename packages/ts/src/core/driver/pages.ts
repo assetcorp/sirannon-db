@@ -1,6 +1,6 @@
 import { SirannonError } from '../errors.js'
 import type { ExecuteResult, Params } from '../types.js'
-import type { SQLiteConnection } from './types.js'
+import type { DatabaseCopyStep, SQLiteConnection } from './types.js'
 
 export interface PagePosition {
   commitId: string
@@ -26,6 +26,7 @@ export type PageRequest =
       data: Uint8Array | { path: string; hash: string }
       previousId: string
       cancelled: Int32Array
+      stallTimeoutMs?: number
     } & PageLayout &
       PagePosition)
 
@@ -45,7 +46,8 @@ export interface PageStatementResult extends ExecuteResult {
 }
 
 type PageWriter = (request: PageStatement) => Promise<PageStatementResult | null>
-type PageAccess = (request: PageRequest) => Promise<PageImage>
+export type PageProgress = (step: DatabaseCopyStep) => void
+type PageAccess = (request: PageRequest, onStep?: PageProgress) => Promise<PageImage>
 const access = Symbol.for('sirannon.replication.pages')
 const writer = Symbol.for('sirannon.replication.page-statement')
 type WithPages = SQLiteConnection & { [access]?: PageAccess; [writer]?: PageWriter }
@@ -79,14 +81,19 @@ export function pageWriter(connection: SQLiteConnection): PageWriter | undefined
 }
 
 /**
- * Asks the driver to copy or install SQLite pages while the caller holds the writer.
+ * Reads pages from a snapshot or installs pages on the writer.
  * @param connection - The leased connection.
  * @param request - The pages and their database position.
+ * @param onStep - Reports each part of a snapshot that the worker installs.
  * @returns The page size, page count, local commit counter, and any requested pages.
  * @internal
  */
-export async function replicationPages(connection: SQLiteConnection, request: PageRequest): Promise<PageImage> {
+export async function replicationPages(
+  connection: SQLiteConnection,
+  request: PageRequest,
+  onStep?: PageProgress,
+): Promise<PageImage> {
   const operation = (connection as WithPages)[access]
   if (!operation) throw new SirannonError('Page replication requires Sirannon SQLite', 'REPLICATION_ERROR')
-  return operation(request)
+  return operation(request, onStep)
 }

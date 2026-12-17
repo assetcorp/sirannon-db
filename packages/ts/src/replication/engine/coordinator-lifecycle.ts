@@ -1,4 +1,4 @@
-import { ROW_EXPIRY_FEATURE_LEVEL, SHARED_NODE_FEATURE_LEVEL } from '../coordinator/group-rules.js'
+import { SHARED_NODE_FEATURE_LEVEL } from '../coordinator/group-rules.js'
 import type { CoordinatorWatchDisposer, ReplicationGroupState } from '../coordinator/types.js'
 import { CoordinatorError } from '../errors.js'
 import { IdleGroup } from '../node/idle-group.js'
@@ -7,9 +7,7 @@ import type { CoordinatorModeConfig } from '../types.js'
 import {
   COORDINATOR_SESSION_RENEWAL_FLOOR_MS,
   DEFAULT_COORDINATOR_SESSION_TTL_MS,
-  FIRST_PRIMARY_TERM,
   REPLICA_LAG_CHECK_INTERVAL_MS,
-  SUPPORTED_FEATURE_LEVEL,
 } from './constants.js'
 import { startControllerLoop, stopControllerLeaseWatch } from './controller-loop.js'
 import {
@@ -30,60 +28,25 @@ import { keepTermHistoryCurrent } from './history-anchor.js'
 import { removeLaggingReplicas } from './in-sync-lag.js'
 import { applyCoordinatorRestartRules } from './local-membership.js'
 import { keepAddressesCurrent } from './member-addresses.js'
+import { openReplicationGroup } from './open-group.js'
 import { registerPrivateSession } from './private-authority.js'
 import { applyRegistryMigrations } from './replicated-migrations.js'
 import { reportEngineError } from './report-error.js'
 import { beginRestartProof, checkRestartProof, observeRestartVoters } from './restart-proof.js'
 import { reportFromOutsideInSyncSet } from './takeover.js'
-import {
-  ensurePrimaryTermStart,
-  forgetUnheldFirstPrimaryTermStart,
-  recordFirstPrimaryTermStart,
-} from './term-history.js'
+import { ensurePrimaryTermStart, forgetUnheldFirstPrimaryTermStart } from './term-history.js'
 import { unrefTimer } from './timers.js'
 
 const IN_SYNC_RECONCILE_INTERVAL_MS = 1_000
 
-function localCoordinatorPrimary(engine: ReplicationEngine): { nodeId: string; endpoint?: string } {
-  const endpoint = engine.config.coordinator?.endpoint
-  return endpoint ? { nodeId: engine.nodeId, endpoint } : { nodeId: engine.nodeId }
-}
-
-async function openReplicationGroup(
-  engine: ReplicationEngine,
-  config: CoordinatorModeConfig,
-): Promise<{ state: ReplicationGroupState; created: boolean } | null> {
-  const coordinator = config.coordinator
-  const existing = await coordinator.getReplicationGroupState(config.clusterId, config.groupId)
-  if (existing) return { state: existing, created: false }
-  if (engine.host && engine.config.topology.role !== 'primary') return null
-  if (config.votingDataBearingNodeIds) {
-    const createsAsPrimary = engine.config.topology.role === 'primary'
-    if (createsAsPrimary) await recordFirstPrimaryTermStart(engine, config.votingDataBearingNodeIds)
-    const opened = await coordinator.createReplicationGroupState({
-      clusterId: config.clusterId,
-      groupId: config.groupId,
-      votingDataBearingNodeIds: config.votingDataBearingNodeIds,
-      currentPrimary: createsAsPrimary ? localCoordinatorPrimary(engine) : null,
-      primaryTerm: FIRST_PRIMARY_TERM,
-      inSyncNodeIds: [engine.nodeId],
-      compatibility: config.compatibility,
-      featureLevel: engine.host ? ROW_EXPIRY_FEATURE_LEVEL : SUPPORTED_FEATURE_LEVEL,
-      ...(engine.host?.lease ? { inSyncSessionLeases: { [engine.nodeId]: engine.host.lease } } : {}),
-    })
-    if (opened.state) return { state: opened.state, created: opened.created }
-  }
-  throw new CoordinatorError(`Replication group '${config.groupId}' is not registered`)
-}
-
-export async function startCoordinatorMode(engine: ReplicationEngine): Promise<void> {
+export async function startCoordinatorMode(engine: ReplicationEngine, installed: boolean): Promise<void> {
   const config = engine.config.coordinator
   if (!config) return
 
   const coordinator = config.coordinator
   engine.coordinatorDemotionHandler = next => demoteFormerPrimary(engine, next)
   if (engine.host) engine.nodeSessionLeaseId = engine.host.lease
-  const opened = await openReplicationGroup(engine, config)
+  const opened = await openReplicationGroup(engine, config, installed)
   if (!opened) {
     if (!engine.host) throw new CoordinatorError('The replication group has no primary')
     engine.coordinatorAuthority = false

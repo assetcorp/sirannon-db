@@ -64,12 +64,11 @@ export async function startEngine(engine: ReplicationEngine): Promise<void> {
 }
 
 async function startEngineSteps(engine: ReplicationEngine): Promise<void> {
-  const installed = engine.host && (await selectTableExists(engine.writerConn, PAGE_COMMITS_TABLE))
+  const installed = !!engine.host && (await selectTableExists(engine.writerConn, PAGE_COMMITS_TABLE))
   if (!installed) {
     if (engine.host) await engine.writerConn.transaction(() => engine.log.ensureReplicationTables())
     else await engine.log.ensureReplicationTables()
-    const tables = await validateExistingRows(engine)
-    if (engine.host) for (const table of tables) await engine.tracker?.watch(engine.writerConn, table)
+    if (!engine.host) await validateExistingRows(engine)
     await recoverHlcFromDurableState(engine)
     await loadAppliedSeqs(engine)
   }
@@ -77,7 +76,7 @@ async function startEngineSteps(engine: ReplicationEngine): Promise<void> {
     ? await selectMaxAssignedChangeSeq(engine.writerConn)
     : await engine.log.getLocalSeq()
   engine.lastLocalSeq = engine.lastSentSeq
-  await startCoordinatorMode(engine)
+  await startCoordinatorMode(engine, installed)
   const pages = pageGroups.get(engine)
   if (!pages?.active()) {
     if (installed) throw new ReplicationError('The installed database requires a group with page replication')

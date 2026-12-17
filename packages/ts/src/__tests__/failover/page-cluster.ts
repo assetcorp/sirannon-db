@@ -73,7 +73,7 @@ export function pageCluster(
     await node.start()
     return { node, registry, nodeId }
   }
-  async function openNode(i: number) {
+  async function openNode(i: number, featureLevel?: 5 | 6) {
     const { node, registry, nodeId } = await startNode(i)
     const db = await registry.open(groupId, join(directory, `${nodeId}.db`), {
       replicated: true,
@@ -83,6 +83,7 @@ export function pageCluster(
       groupId,
       role: i ? 'replica' : 'primary',
       votingDataBearingNodeIds: ids,
+      featureLevel,
       maxChangeBytes: 4096,
       maxReplicaLagMs: 3000,
     })

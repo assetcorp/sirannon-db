@@ -35,6 +35,7 @@ interface Follower {
   opening: string
   credited?: Point
   offered: Point
+  snapshot: boolean
   sending: boolean
   pending: Point[]
   progress: number
@@ -181,7 +182,7 @@ export class PageHistory {
     return point
   }
 
-  offer(id: string, position: PagePosition) {
+  offer(id: string, position: PagePosition, snapshot: boolean) {
     const opening = this.transport.remoteIds.get(id)
     const offered = this.lookup(position.commitId, position.sequence)
     if (!opening || !offered || !this.transport.admitted(id)) throw new ReplicationError('The copy is out of date')
@@ -189,6 +190,7 @@ export class PageHistory {
     this.peers.set(id, {
       opening,
       offered: positionOf(offered),
+      snapshot,
       sending: false,
       pending: [],
       progress: Date.now(),
@@ -352,7 +354,8 @@ export class PageHistory {
   checkProgress() {
     const now = Date.now()
     for (const [id, peer] of this.peers) {
-      if ((!peer.credited || peer.pending.length) && now - peer.progress >= this.engine.ackTimeoutMs) this.reopen(id)
+      const timeout = peer.snapshot && !peer.credited ? this.engine.maxSyncDurationMs : this.engine.ackTimeoutMs
+      if ((!peer.credited || peer.pending.length) && now - peer.progress >= timeout) this.reopen(id)
       else this.send(id)
     }
   }

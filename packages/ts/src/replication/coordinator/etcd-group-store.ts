@@ -2,7 +2,13 @@ import type { Namespace } from 'etcd3'
 import { CoordinatorError, NoSafePrimaryError } from '../errors.js'
 import { parseGroupState, parseNodeSession, serializeGroupState } from './etcd-codec.js'
 import { nodeSessionKey, replicationGroupKey } from './etcd-connection.js'
-import { assertActiveGroup, compareMemberSessions, overwriteGroupRecord, readGroupRecord } from './etcd-group-record.js'
+import {
+  assertActiveGroup,
+  compareMemberSessions,
+  firstPagePosition,
+  overwriteGroupRecord,
+  readGroupRecord,
+} from './etcd-group-record.js'
 import { proveInSyncMajority } from './etcd-majority.js'
 import { assertReadFromWatchedCluster, connectEtcdWatch, type EtcdWatchers, followEtcdCluster } from './etcd-watches.js'
 import { assertRaiseFeatureLevelInput, nextFeatureLevelState } from './feature-level-rules.js'
@@ -89,9 +95,10 @@ export class EtcdGroupStore {
   }
 
   async createReplicationGroupState(input: SetReplicationGroupStateInput): Promise<CreateReplicationGroupStateResult> {
-    const candidate = buildReplicationGroupState(input)
     const key = replicationGroupKey(input.clusterId, input.groupId)
     const tx = this.namespace.if(key, 'Create', '==', 0)
+    const base = await firstPagePosition(this.namespace, input, tx)
+    const candidate = buildReplicationGroupState(input, Date.now(), base)
     const state = await proveInSyncMajority(this.namespace, tx, candidate, input.inSyncMajorityTerm ?? 0n)
     const result = await tx.then(this.namespace.put(key).value(serializeGroupState(state))).commit()
     if (result.succeeded) {

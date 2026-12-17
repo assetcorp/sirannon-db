@@ -1,7 +1,13 @@
 import { createHash } from 'node:crypto'
 import { open } from 'node:fs/promises'
 import type { Database } from 'better-sqlite3'
-import { bindPages, type PageImage, type PageLayout, type PageRequest } from '../../core/driver/pages.js'
+import {
+  bindPages,
+  type PageImage,
+  type PageLayout,
+  type PageProgress,
+  type PageRequest,
+} from '../../core/driver/pages.js'
 import type { SQLiteConnection } from '../../core/driver/types.js'
 import { SirannonError } from '../../core/errors.js'
 import { BATCH_TARGET_BYTES } from '../../core/sync/change-bytes.js'
@@ -61,7 +67,7 @@ function readPages(call: NativePages, info: ReturnType<typeof pageInfo>, first?:
   return data
 }
 
-async function install(call: NativePages, request: Extract<PageRequest, PageLayout>) {
+async function install(call: NativePages, request: Extract<PageRequest, PageLayout>, onStep?: PageProgress) {
   const { databasePages, data, pageSize } = request
   if (data instanceof Uint8Array) {
     const buffer = Buffer.from(data)
@@ -77,9 +83,11 @@ async function install(call: NativePages, request: Extract<PageRequest, PageLayo
   const hash = createHash('sha256')
   const file = await open(data.path, 'r')
   try {
-    let remaining = (await file.stat()).size
+    const size = (await file.stat()).size
+    let remaining = size
     if (!remaining || remaining % width) fail('Incomplete page file')
     while (remaining > 0) {
+      if (Atomics.load(request.cancelled, 0)) fail('The group closed during installation')
       const chunk = buffer.subarray(0, Math.min(remaining, buffer.length))
       let offset = 0
       while (offset < chunk.length) {
@@ -90,6 +98,7 @@ async function install(call: NativePages, request: Extract<PageRequest, PageLayo
       hash.update(chunk)
       call(WRITE, chunk, databasePages)
       remaining -= chunk.length
+      if (!request.previousId) onStep?.({ totalPages: size / width, remainingPages: remaining / width })
     }
     if (hash.digest('hex') !== data.hash) fail('The staged pages have changed')
   } finally {
@@ -103,6 +112,7 @@ async function operate(
   conn: SQLiteConnection,
   call: NativePages,
   request: PageRequest,
+  onStep?: PageProgress,
 ): Promise<PageImage> {
   const installing = request.kind === 'install' || request.kind === 'verify'
   const snapshot = request.kind === 'snapshot'
@@ -129,7 +139,7 @@ async function operate(
         if (request.previousId !== (await selectPageCommit(conn))?.commitId) fail('The previous commit has changed')
         if (await selectPageCommit(conn, request.commitId)) fail('The primary reused a commit ID')
       }
-      await install(call, request)
+      await install(call, request, onStep)
       call(request.previousId ? FINISH : REPLACE, EMPTY, request.databasePages)
       const installed = await selectPageCommit(conn)
       if (
@@ -157,5 +167,5 @@ async function operate(
  */
 export function bindDatabasePages(connection: SQLiteConnection, db: Database): void {
   const native = (db as Database & { replicationPages?: NativePages }).replicationPages
-  if (native) bindPages(connection, request => operate(db, connection, native.bind(db), request))
+  if (native) bindPages(connection, (request, onStep) => operate(db, connection, native.bind(db), request, onStep))
 }

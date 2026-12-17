@@ -5,6 +5,8 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { expect, it } from 'vitest'
+import { Sirannon } from '../../core/sirannon.js'
+import { betterSqlite3 } from '../../drivers/better-sqlite3/index.js'
 import type { ReplicationEngine } from '../../replication/engine.js'
 import { ReplicationPool } from '../../replication/replication-pool.js'
 import { authenticateSession, DATABASE_ID, deviceChange, push, wireBatch } from '../e2e/device-sync-server/harness.js'
@@ -26,6 +28,87 @@ it.skipIf(!binding)('continues to replicate rows when a different key prevents t
 
 it.skipIf(!binding)('reopens idle databases at the last confirmed page after a promotion', () => exercise(reopen))
 
+it.skipIf(!binding)('promotes a replica that opened before the pool created its group at level 6', () =>
+  exercise((directory, hosts) => reopen(directory, hosts, 6)),
+)
+
+it.skipIf(!binding)('copies an uploaded database by page after the first primary restarts', () => exercise(upload))
+
+async function upload(directory: string, hosts: string[]) {
+  const key = randomBytes(32)
+  const { startNode, openNode, stop, nodes, coordinators, engines, until } = pageCluster(
+    hosts,
+    randomUUID(),
+    groupId,
+    directory,
+    key,
+  )
+  const bytes = 2 * 1024 * 1024 + 17
+  const content = randomBytes(bytes)
+  const sql = 'SELECT stock, length(content) AS bytes FROM inventory JOIN documents USING (id)'
+  try {
+    const { registry, node, nodeId } = await startNode(0)
+    const unverified = {
+      clusterId,
+      groupId,
+      featureLevel: 6,
+      currentPrimary: { nodeId },
+      primaryTerm: 1n,
+      votingDataBearingNodeIds: ids,
+      inSyncNodeIds: [nodeId],
+    }
+    await expect(coordinators[0].createReplicationGroupState(unverified)).rejects.toThrow(RangeError)
+    const unsupported = new Sirannon({ driver: betterSqlite3() })
+    try {
+      const file = await unsupported.open(groupId, join(directory, 'stock.db'), { replicated: true })
+      await expect(
+        node.attach(file, { groupId, role: 'primary', featureLevel: 6, votingDataBearingNodeIds: ids }),
+      ).rejects.toMatchObject({ code: 'REPLICATION_ERROR' })
+    } finally {
+      await unsupported.shutdown()
+    }
+    expect(await coordinators[0].getReplicationGroupState(clusterId, groupId)).toBeNull()
+    const source = await registry.open(groupId, join(directory, `${nodeId}.db`), {
+      encryption: { key: () => Uint8Array.from(key) },
+    })
+    await source.execute('CREATE TABLE documents (id INTEGER PRIMARY KEY, content BLOB)')
+    await source.execute('INSERT INTO documents VALUES (1, ?)', [content])
+    await source.execute('CREATE TABLE inventory (id INTEGER PRIMARY KEY, stock INTEGER)')
+    await source.watch('inventory')
+    await source.execute('INSERT INTO inventory VALUES (1, 21)')
+    await stop(0)
+
+    await openNode(0, 6)
+    const first = await coordinators[0].getReplicationGroupState(clusterId, groupId)
+    expect(first?.featureLevel).toBe(6)
+    expect(first?.inSyncNodeIds).toEqual([nodeId])
+    expect(first?.pageUpgrade).toBeUndefined()
+    expect(first?.pageSnapshotId).toMatch(/^[a-f0-9]{32}$/)
+    expect(first?.durabilityCommitId).toBe(first?.pageSnapshotId)
+    expect(first?.durabilityPointSeq).toBe(1n)
+    await stop(0)
+    await openNode(0)
+    await openNode(1)
+    await openNode(2)
+    await until(
+      () =>
+        engines[0].status().health.canWrite && engines.every(e => e.status().coordinator?.inSyncNodeIds.length === 3),
+    )
+    const current = await coordinators[0].getReplicationGroupState(clusterId, groupId)
+    expect(current?.pageSnapshotId).toBe(first?.pageSnapshotId)
+    await engines[0].execute('UPDATE inventory SET stock = 12 WHERE id = 1', undefined, all)
+    for (const engine of engines) expect(await engine.query(sql)).toEqual([{ stock: 12, bytes }])
+    for (const id of ids) {
+      const file = join(directory, `${id}.db`)
+      expect(readWithIndependentAegis(file, key, sql)).toEqual([{ stock: 12, bytes }])
+      const [row] = readWithIndependentAegis<{ content: Buffer }>(file, key, 'SELECT content FROM documents')
+      expect(row.content.equals(content)).toBe(true)
+    }
+  } finally {
+    await Promise.allSettled(nodes.map((_, i) => stop(i)))
+  }
+}
+
 async function exercise(test: (directory: string, hosts: string[]) => Promise<void>) {
   const directory = await mkdtemp(join(tmpdir(), 'page-replication-'))
   const prefix = failoverRunPrefix()
@@ -39,7 +122,7 @@ async function exercise(test: (directory: string, hosts: string[]) => Promise<vo
   }
 }
 
-async function reopen(directory: string, hosts: string[]) {
+async function reopen(directory: string, hosts: string[], featureLevel?: 6) {
   const key = randomBytes(32)
   const { startNode, stop, nodes, coordinators, until } = pageCluster(hosts, randomUUID(), groupId, directory, key)
   const pools: ReplicationPool[] = []
@@ -60,16 +143,17 @@ async function reopen(directory: string, hosts: string[]) {
                   encryption: { key: () => Uint8Array.from(key) },
                   connectionSettings: { secureDelete: 'fast' },
                 },
-                replication: { role: i ? 'replica' : 'primary', votingDataBearingNodeIds: ids },
+                replication: { role: i ? 'replica' : 'primary', votingDataBearingNodeIds: ids, featureLevel },
               },
       })
       pools.push(pool)
       await pool.start()
     }
+    if (featureLevel === 6) await pools[1].withDatabase(groupId, async () => {})
     await pools[0].withDatabase(groupId, async engine => {
       await until(() => engine.status().health.canWrite && engine.status().coordinator?.inSyncNodeIds.length === 3)
       await engine.execute('CREATE TABLE inventory (id INTEGER PRIMARY KEY, stock INTEGER)', undefined, all)
-      await coordinators[0].raiseFeatureLevel({ clusterId, groupId, featureLevel: 6 })
+      if (!featureLevel) await coordinators[0].raiseFeatureLevel({ clusterId, groupId, featureLevel: 6 })
       await until(() => pools[0].groupState(groupId)?.featureLevel === 6 && engine.status().health.canWrite)
       expect(await engine.database.query('PRAGMA secure_delete')).toEqual([{ secure_delete: 2 }])
       await engine.execute('INSERT INTO inventory VALUES (1, 21)', undefined, all)
@@ -123,7 +207,10 @@ async function replicate(directory: string, hosts: string[], differentKey = fals
     }
   }
   try {
-    for (let i = 0; i < ids.length; i++) await openNode(i)
+    await openNode(0)
+    await openNode(1, 6)
+    await openNode(2)
+    expect((await coordinators[0].getReplicationGroupState(clusterId, groupId))?.featureLevel).toBe(5)
     await until(
       () =>
         engines[0].status().health.canWrite && engines.every(e => e.status().coordinator?.inSyncNodeIds.length === 3),

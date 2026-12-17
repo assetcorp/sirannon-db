@@ -249,7 +249,7 @@ export class ReplicationNode {
       session,
     )
     const { PageGroup } = await import('./pages/group.js')
-    new PageGroup(engine, transport)
+    new PageGroup(engine, transport, group.featureLevel)
     await engine.start()
     if (db.closed || this.closed) {
       await engine.stop()

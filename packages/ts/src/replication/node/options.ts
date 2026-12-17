@@ -80,6 +80,13 @@ export interface ReplicationGroupConfig
    */
   role: TopologyRole
   /**
+   * Selects the feature level when the primary creates the group. Level 5 copies rows by default.
+   * Set this to 6 to copy pages from the first snapshot with Sirannon SQLite. Existing groups keep their level.
+   *
+   * @public
+   */
+  featureLevel?: 5 | 6
+  /**
    * Lists the data-bearing nodes that vote when the group chooses a primary.
    *
    * @public

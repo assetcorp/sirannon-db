@@ -222,6 +222,8 @@ return merge(merged)
 - For each subsequent commit, the primary must send the previous ID and the final contents of each changed page in one [page transfer](04-transport.md#page-transfers).
 - The primary must preserve the database's encryption on every page.
 - The replica must verify the page format, encryption settings, and key before it accepts a snapshot.
+- The primary must allow the replica `maxSyncDurationMs` to confirm installation after the last part of a full copy.
+- A node must restart the `maxSyncDurationMs` deadline after each block of pages that it installs or verifies for a full copy.
 - The replica must accept pages only from the group's current primary under the same term and live connection through installation.
 - The replica must match each snapshot to its active request.
 - For a new commit, the replica must match `previous_id` and `page_size` to its installed database.
@@ -330,7 +332,7 @@ A replication engine must register with its database when it starts and unregist
 | `coordinator.controller.leaseTtlMs` | 10,000 | Yes |
 | `coordinator.controller.tickIntervalMs` | 1,000 | No |
 
-`maxChangeBytes` caps the encoded size of one change and must be a whole number from 1 to 2,147,418,111, or the engine fails with `REPLICATION_ERROR`. A primary must roll back a write that produces a larger change with `REPLICATION_ERROR`, and a node must refuse with the same code to start a group whose file holds a row over the cap. A group's cap must not exceed its host node's cap.
+`maxChangeBytes` caps the encoded size of one change and must be a whole number from 1 to 2,147,418,111, or the engine fails with `REPLICATION_ERROR`. A primary must roll back a write that produces a larger change with `REPLICATION_ERROR`. A node must refuse with the same code to start a group that copies rows if the file holds a row over the cap. A node that copies pages must apply the cap only to new changes. A group's cap must not exceed its host node's cap.
 
 Static mode generates a `nodeId` when none is given; coordinator mode requires a stable persisted `nodeId` and rejects a configuration without one. The `snapshotThreshold` field is reserved and has no run-time effect.
 

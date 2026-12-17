@@ -6,7 +6,7 @@ import { insertPageCommit, selectPageCommit } from '../../core/system-catalog/pa
 import type { PagePart } from '../../transport/grpc/generated/replication.js'
 import type { GroupTransport } from '../../transport/grpc/group-transport.js'
 import { PageDecoder } from '../../transport/grpc/page-transfer.js'
-import { PAGE_FEATURE_LEVEL } from '../coordinator/group-rules.js'
+import { PAGE_FEATURE_LEVEL, ROW_EXPIRY_FEATURE_LEVEL } from '../coordinator/group-rules.js'
 import { awaitsTakeover } from '../coordinator/takeover-rules.js'
 import type { ReplicationGroupState } from '../coordinator/types.js'
 import { reconcileInSyncSet } from '../engine/coordinator-membership.js'
@@ -21,12 +21,12 @@ import { reportFromOutsideInSyncSet } from '../engine/takeover.js'
 import { ReplicationError } from '../errors.js'
 import { commitHooks, withReplicationLease } from '../node/pooled-writer.js'
 import type { ReplicationAck } from '../types.js'
+import { createBase, PAGE_BASE } from './base.js'
 import { PageCopies } from './copies.js'
 import { PageHistory } from './history.js'
 import { pageGroups } from './registry.js'
 import { IncomingPages, Installation, PageFile, type StagedImage } from './staging.js'
-
-import { PAGE_BASE, PageUpgrade } from './upgrade.js'
+import { PageUpgrade } from './upgrade.js'
 
 export class PageGroup {
   readonly history: PageHistory
@@ -50,10 +50,19 @@ export class PageGroup {
   constructor(
     readonly engine: ReplicationEngine,
     readonly transport: GroupTransport,
+    readonly creationLevel: 5 | 6 = ROW_EXPIRY_FEATURE_LEVEL,
   ) {
+    if (creationLevel !== ROW_EXPIRY_FEATURE_LEVEL && creationLevel !== PAGE_FEATURE_LEVEL)
+      throw new RangeError('A hosted group must start at feature level 5 or 6')
     this.installation = new Installation(engine.database.path, engine.nodeId, transport.group)
     this.history = new PageHistory(engine, transport)
     pageGroups.set(engine, this)
+  }
+
+  async createBase() {
+    const position = await createBase(this.engine)
+    await this.installation.record(position.commitId, position.commitId)
+    return position
   }
 
   active() {
@@ -294,7 +303,13 @@ export class PageGroup {
         this.replaced = true
         engine.history.copyRequestId = null
         if (peer) this.check(peer, term)
-        await replicationPages(conn, { ...image, kind: 'install', previousId: '', cancelled: epoch })
+        await replicationPages(conn, {
+          ...image,
+          kind: 'install',
+          previousId: '',
+          cancelled: epoch,
+          stallTimeoutMs: engine.maxSyncDurationMs,
+        })
         await this.installation.record(requestId, image.commitId)
         this.replaced = false
         this.installed(image)

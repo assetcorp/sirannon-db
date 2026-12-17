@@ -1,25 +1,15 @@
 import { randomUUID } from 'node:crypto'
 import { open, rm } from 'node:fs/promises'
-import { ensureCdcEpoch } from '../../core/cdc/epoch.js'
 import { replicationPages } from '../../core/driver/pages.js'
 import type { SQLiteConnection } from '../../core/driver/types.js'
-import { STAGED_CHANGES_TABLE } from '../../core/internal-tables.js'
-import { NODE_ID_META_KEY } from '../../core/sync/stamper.js'
-import { deletePeerStates, deleteRolledBackChanges, selectTableExists } from '../../core/system-catalog/index.js'
-import { deleteMetaValue, upsertMetaValue } from '../../core/system-catalog/meta-table.js'
-import { ensurePageCommits, insertPageCommit } from '../../core/system-catalog/page-commits-table.js'
-import { deleteLocalHistory } from '../../core/system-catalog/replication-history-meta.js'
-import { deleteAllStagedChanges } from '../../core/system-catalog/staged-changes-table.js'
-import { deleteSyncState } from '../../core/system-catalog/sync-state-table.js'
 import { PAGE_FEATURE_LEVEL } from '../coordinator/group-rules.js'
 import { matchesPageUpgrade, pageVote } from '../coordinator/page-upgrade.js'
 import type { ReplicationGroupState } from '../coordinator/types.js'
 import { ReplicationError } from '../errors.js'
 import { withReplicationLease } from '../node/pooled-writer.js'
+import { commitBase } from './base.js'
 import type { PageGroup } from './group.js'
 import { PageFile, type StagedImage } from './staging.js'
-
-export const PAGE_BASE = 'page_snapshot'
 
 async function clone(conn: SQLiteConnection, path: string) {
   const file = await open(path, 'wx', 0o600)
@@ -60,18 +50,7 @@ async function prepareSnapshot(group: PageGroup, id: string) {
     await withReplicationLease(writerConn, conn => clone(conn, path))
     const copy = await database.openReplicationSnapshot(path)
     try {
-      await copy.transaction(async tx => {
-        await deletePeerStates(tx)
-        await deleteSyncState(tx)
-        await deleteLocalHistory(tx)
-        await deleteMetaValue(tx, NODE_ID_META_KEY)
-        await deleteRolledBackChanges(tx)
-        if (await selectTableExists(tx, STAGED_CHANGES_TABLE)) await deleteAllStagedChanges(tx)
-        await ensureCdcEpoch(tx)
-        await upsertMetaValue(tx, PAGE_BASE, id)
-        await ensurePageCommits(tx)
-        await insertPageCommit(tx, id)
-      })
+      await copy.transaction(tx => commitBase(tx, id))
       return await new PageFile(database.path, id).snapshot(copy, true)
     } finally {
       await copy.close()
@@ -116,6 +95,7 @@ export class PageUpgrade {
       replicationPages(conn, {
         ...image,
         kind: 'verify',
+        stallTimeoutMs: this.group.engine.maxSyncDurationMs,
         previousId: '',
         cancelled: epoch,
       }),

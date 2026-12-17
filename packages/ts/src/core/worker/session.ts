@@ -320,7 +320,9 @@ export function serveWriter(port: MessagePort): void {
     try {
       if (req.begin === true) await begin()
       if (req.kind === 'pages') {
-        const value = await replicationPages(requireConnection(), req.request)
+        const value = await replicationPages(requireConnection(), req.request, step => {
+          port.postMessage({ id: req.id, kind: 'copyStep', step })
+        })
         const { buffer, byteOffset, byteLength } = value.data
         const prefix = req.request.kind === 'capture' ? req.request.prefixBytes : 0
         const transfer =

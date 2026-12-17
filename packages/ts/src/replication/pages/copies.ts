@@ -1,5 +1,5 @@
 import { randomUUID } from 'node:crypto'
-import type { PagePosition } from '../../core/driver/pages.js'
+import type { PageLayout, PagePosition } from '../../core/driver/pages.js'
 import type { PagePart } from '../../transport/grpc/generated/replication.js'
 import { PageEncoder } from '../../transport/grpc/page-transfer.js'
 import { markCoordinatorSyncReady } from '../engine/coordinator-membership.js'
@@ -7,10 +7,9 @@ import { resetJoinerForCopy } from '../engine/copy-proof.js'
 import { markRepairingBeforeCopy } from '../engine/local-membership.js'
 import { reportEngineError } from '../engine/report-error.js'
 import { ReplicationError } from '../errors.js'
-import { withReplicationLease } from '../node/pooled-writer.js'
 import type { SyncAck, SyncComplete, SyncRequest } from '../types.js'
 import type { PageGroup } from './group.js'
-import { IncomingPages, PageFile, type StagedImage } from './staging.js'
+import { IncomingPages, PageFile, readSnapshot } from './staging.js'
 
 interface Copy {
   id: string
@@ -145,7 +144,6 @@ export class PageCopies {
         }
         await this.group.replace(image, copy.id, peer, state.primaryTerm)
         engine.rejoin.copiedTerm = state.primaryTerm
-        await copy.incoming.file.remove()
       }
       if (this.request !== copy) return
       this.group.check(peer, state.primaryTerm)
@@ -163,7 +161,8 @@ export class PageCopies {
       throw error
     } finally {
       if (this.request === copy) this.request = undefined
-      await copy.incoming?.cancel()
+      if (copy.upgrade) await copy.incoming?.cancel()
+      else await copy.incoming?.file.remove()
     }
   }
 
@@ -222,7 +221,6 @@ export class PageCopies {
     )
       throw new ReplicationError('Invalid request for a page copy')
     this.serving.add(peer)
-    const file = new PageFile(engine.database.path, upgrade?.id)
     const check = () => {
       const current = this.group.check(peer, primaryTerm, true)
       if (transport.remoteIds.get(peer) !== opening || engine.coordinatorState?.pageUpgrade?.id !== upgrade?.id)
@@ -230,53 +228,61 @@ export class PageCopies {
       return current
     }
     try {
-      let image: StagedImage | undefined
       let position: PagePosition | undefined
       if (commitId !== undefined && sequence !== undefined) {
         if (!/^[0-9a-f]{32}$/.test(commitId) || sequence < 0n) throw new ReplicationError('Invalid resume position')
         position = history.lookup(commitId, sequence)
       } else {
+        let encoder: PageEncoder | undefined
+        const send = async (snapshot: PageLayout & PagePosition, chunk: Uint8Array, last: boolean) => {
+          const { pageSize, databasePages, commitId, sequence } = snapshot
+          encoder ??= new PageEncoder(
+            { pageSize, databasePages, commitId, sequence, requestId, previousId: '', primaryTerm, groupId },
+            transport.sizeLimit,
+          )
+          for (const part of encoder.parts(chunk, last)) {
+            check()
+            await this.send(peer, part)
+          }
+        }
         if (upgrade) {
-          image = (await file.recover()) ?? undefined
+          const file = new PageFile(engine.database.path, upgrade.id)
+          const image = await file.recover()
           if (!image || image.commitId !== upgrade.id) throw new ReplicationError('The upgrade snapshot is absent')
+          for await (const { chunk, last } of file.chunks(image)) await send(image, chunk, last)
+          position = image
         } else {
           if (engine.coordinatorState?.inSyncNodeIds.includes(peer))
             throw new ReplicationError('The replica is in sync')
           history.peers.delete(peer)
           await resetJoinerForCopy(engine, peer, request)
           if (check().inSyncNodeIds.includes(peer)) throw new ReplicationError('The replica joined during the copy')
-          image = await withReplicationLease(engine.writerConn, conn => file.snapshot(conn, false))
-        }
-        const { pageSize, databasePages, commitId: id, sequence: seq } = image
-        const encoder = new PageEncoder(
-          { pageSize, databasePages, commitId: id, sequence: seq, requestId, previousId: '', primaryTerm, groupId },
-          transport.sizeLimit,
-        )
-        for await (const { chunk, last } of file.chunks(image)) {
-          for (const part of encoder.parts(chunk, last)) {
-            check()
-            await this.send(peer, part)
+          const reader = await engine.snapshotConnectionFactory?.()
+          if (!reader) throw new ReplicationError('A page copy requires a snapshot connection')
+          try {
+            position = await reader.transaction(tx => readSnapshot(tx, send))
+          } finally {
+            await reader.close()
           }
         }
-        position = image
       }
       check()
-      if (!upgrade && position) history.offer(peer, position)
+      if (!upgrade && position) history.offer(peer, position, commitId === undefined)
       await transport.sendSyncComplete(peer, {
         groupId,
         primaryTerm,
         requestId,
         manifests: [],
-        resumed: !!position && !image,
+        resumed: !!position && commitId !== undefined,
         snapshotSeq: position?.sequence ?? 0n,
         commitId: position?.commitId ?? '',
       })
     } catch (error) {
+      reportEngineError(engine, error, 'serve-page-snapshot', true)
       if (upgrade) await this.group.upgrade.abortUpgrade(upgrade.id)
       throw error
     } finally {
       this.serving.delete(peer)
-      if (!upgrade) await file.remove()
     }
   }
 }

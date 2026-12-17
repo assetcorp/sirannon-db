@@ -683,6 +683,7 @@ export interface ReplicationErrorEvent {
 
 // @public
 export interface ReplicationGroupConfig extends Omit<ReplicationConfig, 'nodeId' | 'coordinator' | 'topology' | 'transport' | 'transportConfig' | 'maxConcurrentSyncs'> {
+    featureLevel?: 5 | 6;
     groupId: string;
     maxReplicaLagMs?: number;
     role: TopologyRole;

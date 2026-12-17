@@ -89,6 +89,37 @@ export class Installation {
   }
 }
 
+type Snapshot = PageLayout & PagePosition
+
+/**
+ * Reads one committed image in page order while the caller holds a read transaction.
+ * @param tx - The connection that pins the snapshot.
+ * @param consume - Receives each part before the reader fetches the next one.
+ * @param originalId - Identifies the local copy that a replica keeps before it replaces its database.
+ * @returns The layout and position of the snapshot.
+ * @internal
+ */
+export async function readSnapshot(
+  tx: SQLiteConnection,
+  consume: (snapshot: Snapshot, data: Uint8Array, last: boolean) => Promise<void>,
+  originalId?: string,
+): Promise<Snapshot> {
+  const sequence = await selectMaxAssignedChangeSeq(tx)
+  const position = originalId ? { commitId: originalId, sequence } : await selectPageCommit(tx)
+  if (!position || position.sequence !== sequence)
+    throw new ReplicationError('The database lacks a matching page commit')
+  let first = 1
+  for (;;) {
+    const { pageSize, databasePages, data } = await replicationPages(tx, { kind: 'snapshot', first })
+    const snapshot = { ...position, pageSize, databasePages }
+    first = new DataView(data.buffer, data.byteOffset, data.length).getUint32(data.length - pageSize - 4) + 1
+    if (first === 0x40000000 / pageSize + 1) first++
+    const last = first > databasePages
+    await consume(snapshot, data, last)
+    if (last) return snapshot
+  }
+}
+
 export class PageFile {
   private file?: FileHandle
   private readonly hash = createHash('sha256')
@@ -150,24 +181,8 @@ export class PageFile {
 
   async snapshot(conn: SQLiteConnection, durable: boolean, originalId?: string): Promise<StagedImage> {
     try {
-      return await conn.transaction(async tx => {
-        const commitId = originalId ?? (await selectPageCommit(tx))?.commitId
-        if (!commitId) throw new ReplicationError('The database has no page commit')
-        const sequence = await selectMaxAssignedChangeSeq(tx)
-        let first = 1
-        for (;;) {
-          const image = await replicationPages(tx, { kind: 'snapshot', first })
-          await this.write(image.data)
-          const lock = 0x40000000 / image.pageSize + 1
-          const width = image.pageSize + 4
-          first =
-            new DataView(image.data.buffer, image.data.byteOffset, image.data.length).getUint32(
-              image.data.length - width,
-            ) + 1
-          if (first === lock) first++
-          if (first > image.databasePages) return this.finish({ ...image, commitId, sequence }, durable)
-        }
-      })
+      const snapshot = await conn.transaction(tx => readSnapshot(tx, (_, data) => this.write(data), originalId))
+      return await this.finish(snapshot, durable)
     } finally {
       await this.discard()
     }

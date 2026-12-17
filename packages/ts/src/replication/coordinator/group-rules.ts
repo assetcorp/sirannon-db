@@ -1,3 +1,4 @@
+import type { PagePosition } from '../../core/driver/pages.js'
 import { compatibilityAllowsPromotion } from './compatibility.js'
 import {
   assertNoInSyncAdditions,
@@ -327,6 +328,7 @@ function assertNodeInGroup(state: ReplicationGroupState, nodeId: string): void {
 export function buildReplicationGroupState(
   input: SetReplicationGroupStateInput,
   nowMs: number = Date.now(),
+  base?: PagePosition,
 ): ReplicationGroupState {
   assertNonEmpty(input.clusterId, 'clusterId')
   assertNonEmpty(input.groupId, 'groupId')
@@ -340,7 +342,8 @@ export function buildReplicationGroupState(
   assertNonNegativeSeq(input.durabilityPointSeq ?? 0n, 'durabilityPointSeq')
   const featureLevel = input.featureLevel ?? FIRST_FEATURE_LEVEL
   assertFeatureLevel(featureLevel)
-  if (featureLevel >= PAGE_FEATURE_LEVEL) throw new RangeError('Page replication requires a verified upgrade snapshot')
+  if (featureLevel >= PAGE_FEATURE_LEVEL && (featureLevel !== PAGE_FEATURE_LEVEL || !base))
+    throw new RangeError('Page replication requires a verified snapshot')
   assertVoterCap(votingDataBearingNodeIds.length + pendingVoterNodeIds.length, input.groupId)
   assertPrimaryInGroup(input.currentPrimary ?? null, votingDataBearingNodeIds)
   for (const nodeId of pendingVoterNodeIds) {
@@ -360,7 +363,8 @@ export function buildReplicationGroupState(
     votingDataBearingNodeIds,
     currentPrimary: input.currentPrimary ? { ...input.currentPrimary } : null,
     primaryTerm: input.primaryTerm ?? 0n,
-    durabilityPointSeq: input.durabilityPointSeq ?? 0n,
+    durabilityPointSeq: base?.sequence ?? input.durabilityPointSeq ?? 0n,
+    ...(base ? { pageSnapshotId: base.commitId, durabilityCommitId: base.commitId } : {}),
     inSyncNodeIds,
     drainingNodeIds,
     repairingNodeIds,

@@ -1,5 +1,5 @@
 import type { ColumnRead } from '../driver/column-reads.js'
-import { bindPages, type PageImage } from '../driver/pages.js'
+import { bindPages, type PageImage, type PageStatementResult } from '../driver/pages.js'
 import type {
   BatchSummary,
   Counted,
@@ -140,6 +140,10 @@ export function workerHostConnection(
     },
     ...ownCalls,
   }
-  bindPages(connection, operation => request({ kind: 'pages', request: operation }) as Promise<PageImage>)
+  bindPages(
+    connection,
+    operation => request({ kind: 'pages', request: operation }) as Promise<PageImage>,
+    statement => request({ kind: 'pageStatement', statement }) as Promise<PageStatementResult | null>,
+  )
   return connection
 }

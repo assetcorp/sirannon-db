@@ -161,9 +161,23 @@ export class LocalExecutor {
     let newSeq = 0n
 
     const undo = write.savepoint()
+    const groupable = limit === undefined && statements.length > 0 && canGroupTransaction(statements)
     const run = async (tx: SQLiteConnection) => {
       undo()
       meter.outcomes.length = 0
+      if (groupable && statements.length === 1 && engine.coordinatorState?.pageSnapshotId) {
+        const { sql, params } = statements[0]
+        const written = await write.tryPageStatement(tx, sql, params).catch(error => {
+          meter.outcomes.push(failedStatementOutcome(error))
+          throw error
+        })
+        if (written) {
+          meter.outcomes.push(writeOutcome(written.result))
+          newSeq = written.through
+          await write.end(tx)
+          return [written.result]
+        }
+      }
       const results: ExecuteResult[] = []
       const deadline = await deadlineFor(tx, limit)
 
@@ -186,7 +200,7 @@ export class LocalExecutor {
       return results
     }
     const results = await this.committing(write, () =>
-      limit === undefined && statements.length > 0 && canGroupTransaction(statements)
+      groupable
         ? commitReplicatedWrite(engine.writerConn, statements.length, run)
         : runWriterTransaction(engine.writerConn, run),
     )

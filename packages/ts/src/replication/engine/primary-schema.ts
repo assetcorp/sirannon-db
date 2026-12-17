@@ -1,8 +1,10 @@
 import { decidedTriggerSql, reconcileTriggerGuards, selectWatchedTableSet } from '../../core/cdc/trigger-guards.js'
 import { dropCaptureCountTriggers, refreshMissedCaptureTriggers } from '../../core/cdc/trigger-sql.js'
+import { pageWriter } from '../../core/driver/pages.js'
 import type { SQLiteConnection } from '../../core/driver/types.js'
 import { CHANGES_TABLE, isReservedIdentifier } from '../../core/internal-tables.js'
 import { assertSqlAllowed } from '../../core/sql-guard.js'
+import { maxChangeBytes } from '../../core/sync/change-bytes.js'
 import {
   runSchemaChange,
   type SchemaChangeEffects,
@@ -14,6 +16,7 @@ import {
   disarmMissedCapture,
   selectCaptureCounts,
 } from '../../core/system-catalog/missed-capture-table.js'
+import type { Params } from '../../core/types.js'
 import { runInSavepoint } from '../../core/writer-transaction.js'
 import { pageGroups } from '../pages/registry.js'
 import { throwNotCurrentPrimary } from './coordinator-authority.js'
@@ -127,6 +130,33 @@ export class PrimarySchemaWrite {
       : null
   }
 
+  private checkPrimary() {
+    if (this.engine.host && (this.engine.history.termStartTerm !== this.term || !this.currentPrimaryState))
+      throwNotCurrentPrimary(this.engine)
+  }
+
+  async tryPageStatement(tx: SQLiteConnection, sql: string, params?: Params) {
+    const schemaVersion = this.guards.reconciledSchemaVersion
+    if (this.checkCapture || schemaVersion === null || !pageGroups.get(this.engine)?.active()) return
+    const execute = pageWriter(tx)
+    if (!execute) return
+    this.checkPrimary()
+    const response = await execute({
+      schemaVersion,
+      sql,
+      params,
+      nodeId: this.engine.nodeId,
+      txId: this.txId,
+      timestamp: this.engine.hlc.now(),
+      maxChangeBytes: maxChangeBytes(this.engine.config.maxChangeBytes),
+    })
+    if (!response) return
+    const { through, wideThrough, ...result } = response
+    if (wideThrough) this.engine.log.noteWideChange(wideThrough)
+    this.cursor = through
+    return { result, through }
+  }
+
   /**
    * Brings every trigger's guard in line with the watched tables when the schema changed since the last check, and
    * logs each statement that it ran.
@@ -137,8 +167,7 @@ export class PrimarySchemaWrite {
    * this engine.
    */
   async begin(tx: SQLiteConnection): Promise<void> {
-    if (this.engine.host && (this.engine.history.termStartTerm !== this.term || !this.currentPrimaryState))
-      throwNotCurrentPrimary(this.engine)
+    this.checkPrimary()
     this.cursor = await this.engine.log.getLocalSeq()
     if (!groupReplaysSchemaObjects(this.engine) && !this.checkCapture) return
     this.schemaVersion = await selectSchemaVersion(tx)

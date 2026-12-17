@@ -1,5 +1,5 @@
 import type { SQLiteConnection } from '../driver/types.js'
-import { selectChangePageSql, selectMaxWideChangeSeq, WIDE_CHANGE_TEXT_BYTES } from '../system-catalog/changes-table.js'
+import { selectChangePageSql, selectMaxWideChangeSeq } from '../system-catalog/changes-table.js'
 import { selectOutboundChangesSql, selectOutboundHistoryChangesSql } from '../system-catalog/index.js'
 import { changeBytes, changeSizeBound } from './change-bytes.js'
 import { computeChecksum } from './checksum.js'
@@ -24,11 +24,8 @@ export class BatchReader {
     this.wideThrough = await selectMaxWideChangeSeq(this.conn, this.changesTable)
   }
 
-  noteLogged(row: ChangeRow): void {
-    if (3 * ((row.old_data?.length ?? 0) + (row.new_data?.length ?? 0)) > WIDE_CHANGE_TEXT_BYTES) {
-      const seq = BigInt(row.seq)
-      if (seq > this.wideThrough) this.wideThrough = seq
-    }
+  noteWideChange(seq: bigint): void {
+    if (seq > this.wideThrough) this.wideThrough = seq
   }
 
   async readBatch(

@@ -1,13 +1,60 @@
+import { BinaryWriter, WireType } from '@bufbuild/protobuf/wire'
 import { makeGenericClientConstructor } from '@grpc/grpc-js'
 import { BATCH_ENVELOPE_BYTES, changeBytes, checkChangeBytes } from '../../core/sync/change-bytes.js'
 import { ReplicationError } from '../../replication/errors.js'
 import { fromProtoChange } from './codec.js'
-import { type ReplicationClient, ReplicationMessage, ReplicationService, SyncMessage } from './generated/replication.js'
+import {
+  PagePart,
+  type ReplicationClient,
+  ReplicationMessage,
+  ReplicationService,
+  SyncMessage,
+} from './generated/replication.js'
 
 const sizes = new WeakMap<ReplicationMessage | SyncMessage, number>()
 const encoded = new WeakMap<ReplicationMessage, Buffer>()
+const commits = new WeakMap<PagePart, Buffer>()
+const PAGE_PART_FIELD = 6
+const PAGE_DATA_FIELD = 11
+const EMPTY = Buffer.alloc(0)
+
+/**
+ * Reserves space before the pages for the group ID and the remaining fields of a single commit.
+ * @param group - The replication group ID.
+ * @returns The maximum header length in bytes.
+ * @internal
+ */
+export function pagePrefixBytes(group: string): number {
+  return 152 + Buffer.byteLength(group)
+}
+
+/**
+ * Writes the protobuf header into the space that the writer reserved before a complete commit.
+ * @param part - The single part that every replica receives for this commit.
+ * @internal
+ */
+export function framePageCommit(part: PagePart): void {
+  const { data } = part
+  if (data.byteOffset !== pagePrefixBytes(part.groupId) || data.byteOffset + data.length !== data.buffer.byteLength)
+    return
+  const fields = PagePart.encode({ ...part, data: EMPTY })
+    .tag(PAGE_DATA_FIELD, WireType.LengthDelimited)
+    .uint32(data.length)
+    .finish()
+  const header = new BinaryWriter()
+    .tag(PAGE_PART_FIELD, WireType.LengthDelimited)
+    .uint32(fields.length + data.length)
+    .raw(fields)
+    .finish()
+  if (header.length > data.byteOffset) return
+  const bytes = Buffer.from(data.buffer, data.byteOffset - header.length, header.length + data.length)
+  bytes.set(header)
+  commits.set(part, bytes)
+}
 
 function encode(message: ReplicationMessage): Buffer {
+  const commit = message.pagePart && commits.get(message.pagePart)
+  if (commit) return commit
   const cached = encoded.get(message)
   if (cached) {
     encoded.delete(message)

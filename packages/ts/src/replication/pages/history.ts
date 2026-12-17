@@ -4,6 +4,7 @@ import type { SQLiteConnection } from '../../core/driver/types.js'
 import { DEFAULT_MAX_CHANGE_BYTES } from '../../core/sync/change-bytes.js'
 import { insertPageCommit, selectPageCommit } from '../../core/system-catalog/page-commits-table.js'
 import type { PagePart } from '../../transport/grpc/generated/replication.js'
+import { framePageCommit, pagePrefixBytes } from '../../transport/grpc/group-message-size.js'
 import type { GroupTransport } from '../../transport/grpc/group-transport.js'
 import { PageEncoder } from '../../transport/grpc/page-transfer.js'
 import { groupMemberIds, majorityOf } from '../coordinator/group-rules.js'
@@ -113,13 +114,16 @@ export class PageHistory {
         })
         const point = { commitId, sequence, order: previous.order + 1, time: Date.now() }
         try {
-          const image = await replicationPages(conn, { kind: 'capture' })
+          const image = await replicationPages(conn, {
+            kind: 'capture',
+            prefixBytes: pagePrefixBytes(this.transport.group),
+          })
           if (check() !== previous) throwNotCurrentPrimary(engine)
           if (this.serial !== undefined && image.serial !== (this.serial + 1) >>> 0)
             throw new ReplicationError('SQLite committed outside the replication writer')
           this.serial = image.serial
           this.commits.push({ ...point, previousId: previous.commitId, image })
-          this.retained += image.data.byteLength
+          this.retained += image.data.buffer.byteLength
           this.trim()
         } catch (error) {
           if (check() !== previous) throwNotCurrentPrimary(engine)
@@ -160,7 +164,7 @@ export class PageHistory {
       if (this.commits[0].order > through && (!overLimit || this.commits.length === 1)) break
       const removed = this.commits.shift()
       if (!removed) break
-      this.retained -= removed.image.data.byteLength
+      this.retained -= removed.image.data.buffer.byteLength
       this.origin = positionOf(removed)
     }
   }
@@ -324,7 +328,10 @@ export class PageHistory {
       for (const part of parts) {
         if (!this.live(id, peer) || term !== this.engine.coordinatorState?.primaryTerm) return
         if (part.last) {
-          if (part.partIndex === 0n) next.part = part
+          if (part.partIndex === 0n && !next.part) {
+            framePageCommit(part)
+            next.part = part
+          }
           if (!peer.pending.length) peer.progress = Date.now()
           peer.pending.push(positionOf(next))
         }

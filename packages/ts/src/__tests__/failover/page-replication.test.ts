@@ -156,7 +156,26 @@ async function replicate(directory: string, hosts: string[], differentKey = fals
       all,
     )
     await writer.execute('UPDATE inventory SET stock = stock - 4 WHERE id = 1', undefined, all)
-    for (const engine of engines) expect(await engine.query('SELECT stock FROM audit')).toEqual([{ stock: 17 }])
+    operation = 'reject writes that would damage the history'
+    await expect(writer.execute('DELETE FROM _sirannon_page_commits', undefined, all)).rejects.toMatchObject({
+      code: 'FORBIDDEN_SQL',
+    })
+    const duplicate = 'INSERT INTO inventory VALUES (1, 0)'
+    await expect(writer.execute(duplicate, undefined, all)).rejects.toMatchObject({
+      code: 'QUERY_ERROR',
+      sql: duplicate,
+    })
+    await expect(
+      writer.execute('UPDATE inventory SET stock = ? WHERE id = 1', ['x'.repeat(5000)], all),
+    ).rejects.toMatchObject({
+      code: 'REPLICATION_ERROR',
+    })
+    const unchanged = await writer.execute('UPDATE inventory SET stock = 0 WHERE id = 2', undefined, all)
+    expect(unchanged.changes).toBe(0)
+    for (const engine of engines) {
+      expect(await engine.query('SELECT stock FROM inventory')).toEqual([{ stock: 17 }])
+      expect(await engine.query('SELECT stock FROM audit')).toEqual([{ stock: 17 }])
+    }
     operation = 'migrate the catalogue'
     const catalogue = registries[engines.indexOf(writer)].get(groupId)
     if (!catalogue) throw new Error('The catalogue is closed')

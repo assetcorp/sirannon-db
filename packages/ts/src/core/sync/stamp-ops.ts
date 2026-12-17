@@ -1,5 +1,6 @@
 import { decodeTaggedValues } from '../cdc/encoding.js'
 import type { SQLiteConnection } from '../driver/types.js'
+import { trustedStatement } from '../prepared-statements.js'
 import { selectChangePageSql } from '../system-catalog/changes-table.js'
 import {
   prepareDeleteRowColumnVersions,
@@ -26,7 +27,7 @@ export async function recordLocalColumnVersions(
   const select = selectNodeChangesAfterSeqSql(changesTable)
   const bounded = !!check && (through === undefined || through - afterSeq > 1n)
   const chunkSize = 256
-  const stmt = await tx.prepare(bounded ? selectChangePageSql(changesTable, select + ' LIMIT ?') : select)
+  const stmt = await trustedStatement(tx, bounded ? selectChangePageSql(changesTable, select + ' LIMIT ?') : select)
   const upsert = prepareUpsertColumnVersions(tx, 'newer')
   const keys = new Map<string, RowKey>()
   let cursor = afterSeq
@@ -86,13 +87,13 @@ export async function recordLocalColumnVersions(
 export class StampOps {
   constructor(
     private readonly localNodeId: string,
-    private readonly hlc: HLC,
+    private readonly hlc: Pick<HLC, 'now'>,
     private readonly changesTable: string,
     private readonly check?: (row: ChangeRow) => Promise<void> | void,
   ) {}
 
   async stampChanges(tx: SQLiteConnection, afterSeq: bigint, txId: string, hlcValue = this.hlc.now()): Promise<void> {
-    const stmt = await tx.prepare(updateChangeStampsAfterSeqSql(this.changesTable))
+    const stmt = await trustedStatement(tx, updateChangeStampsAfterSeqSql(this.changesTable))
     await stmt.run(this.localNodeId, txId, hlcValue, afterSeq.toString())
     await upsertMetaValue(tx, HLC_CLOCK_META_KEY, hlcValue)
   }

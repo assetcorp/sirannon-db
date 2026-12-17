@@ -34,7 +34,7 @@ function pageInfo(call: NativePages) {
   }
 }
 
-function readPages(call: NativePages, info: ReturnType<typeof pageInfo>, first?: number): Buffer {
+function readPages(call: NativePages, info: ReturnType<typeof pageInfo>, first?: number, prefixBytes = 0): Buffer {
   const { pageSize, databasePages, frameCount } = info
   const width = pageSize + 4
   const lock = LOCK_BYTE / pageSize + 1
@@ -55,7 +55,7 @@ function readPages(call: NativePages, info: ReturnType<typeof pageInfo>, first?:
     for (let page = first; page <= end; page++) if (page !== lock) pages.push(page)
   }
   if (!pages.length) fail('SQLite returned no pages')
-  const data = Buffer.alloc(pages.length * width)
+  const data = Buffer.alloc(prefixBytes + pages.length * width).subarray(prefixBytes)
   for (const [index, page] of pages.entries()) data.writeUInt32BE(page, index * width)
   call(READ, data, databasePages)
   return data
@@ -122,7 +122,7 @@ async function operate(
     const info = pageInfo(call)
     let data: Uint8Array = EMPTY
     if (snapshot || request.kind === 'capture') {
-      data = readPages(call, info, snapshot ? request.first : undefined)
+      data = snapshot ? readPages(call, info, request.first) : readPages(call, info, undefined, request.prefixBytes)
     } else if (installing) {
       if (request.pageSize !== info.pageSize) fail('The databases have different page sizes')
       if (request.previousId) {

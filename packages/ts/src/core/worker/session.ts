@@ -13,6 +13,7 @@ import { SirannonError } from '../errors.js'
 import { timeLimitedBatches, timeLimitedStatement } from '../execution-deadline.js'
 import { executeGroup } from '../group-executor.js'
 import { setBusyTimeout } from '../system-catalog/busy-timeout.js'
+import { executePageStatement } from './page-statement.js'
 import {
   serializeError,
   WORKER_BEGIN_FAILED_CODE,
@@ -186,6 +187,8 @@ export function serveWriter(port: MessagePort): void {
         return undefined
       case 'run':
         return (await limitedStatementFor(req.sql, req.timeLimitMs)).run(...req.params)
+      case 'pageStatement':
+        return executePageStatement(requireConnection(), req.statement)
       case 'get':
         return (await limitedStatementFor(req.sql, req.timeLimitMs)).get(...req.params)
       case 'all':
@@ -318,8 +321,13 @@ export function serveWriter(port: MessagePort): void {
       if (req.begin === true) await begin()
       if (req.kind === 'pages') {
         const value = await replicationPages(requireConnection(), req.request)
-        const { buffer, byteLength } = value.data
-        const transfer = byteLength && buffer instanceof ArrayBuffer && buffer.byteLength === byteLength
+        const { buffer, byteOffset, byteLength } = value.data
+        const prefix = req.request.kind === 'capture' ? req.request.prefixBytes : 0
+        const transfer =
+          byteLength &&
+          byteOffset === prefix &&
+          buffer instanceof ArrayBuffer &&
+          buffer.byteLength === prefix + byteLength
         port.postMessage({ id: req.id, ok: true, value }, transfer ? [buffer] : [])
         return
       }

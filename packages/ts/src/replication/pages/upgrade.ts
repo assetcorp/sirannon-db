@@ -82,17 +82,20 @@ async function prepareSnapshot(group: PageGroup, id: string) {
 }
 
 export class PageUpgrade {
+  private savedId?: string
+
   constructor(private readonly group: PageGroup) {}
 
   async prepare(state: ReplicationGroupState, pending: NonNullable<ReplicationGroupState['pageUpgrade']>) {
     const { engine } = this.group
     const id = engine.nodeId
+    if (engine.coordinatorState?.pageUpgrade?.id !== pending.id) return
     if (
       pending.leases[id] !== engine.host?.liveLease ||
       !matchesPageUpgrade(state, pending, node => engine.host?.records?.sessions.get(node) ?? null)
     )
       return this.abortUpgrade(pending.id)
-    if (!pending.inSync.includes(id) || pending.saved.includes(id)) return
+    if (!pending.inSync.includes(id) || pending.saved.includes(id) || this.savedId === pending.id) return
     try {
       if (id !== pending.primary) {
         if (pending.saved.includes(pending.primary) && this.group.transport.admitted(pending.primary))
@@ -137,6 +140,11 @@ export class PageUpgrade {
       featureLevel: PAGE_FEATURE_LEVEL,
       [pageVote]: { id, nodeId: engine.nodeId, lease, sequence },
     }
-    await config.coordinator.raiseFeatureLevel(input)
+    const state = await config.coordinator.raiseFeatureLevel(input)
+    if (
+      state?.pageSnapshotId === id ||
+      (state?.pageUpgrade?.id === id && state.pageUpgrade.saved.includes(engine.nodeId))
+    )
+      this.savedId = id
   }
 }

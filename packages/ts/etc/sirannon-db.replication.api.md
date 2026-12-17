@@ -772,6 +772,8 @@ export class ReplicationLog {
     // (undocumented)
     isSyncCompleted(): Promise<boolean>;
     // (undocumented)
+    noteWideChange(seq: bigint): void;
+    // (undocumented)
     readBatch(afterSeq: bigint, batchSize: number, origins?: readonly string[], describeTransactions?: boolean): Promise<ReplicationBatch | null>;
     // (undocumented)
     recoverMaxObservedHlc(): Promise<string | null>;

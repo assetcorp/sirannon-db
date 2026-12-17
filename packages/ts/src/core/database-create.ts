@@ -93,12 +93,12 @@ function encryptionKeyringFor(driver: SQLiteDriver, options: DatabaseOptions | u
 export async function createDatabaseRuntime(
   id: string,
   path: string,
-  driver: SQLiteDriver,
+  baseDriver: SQLiteDriver,
   options?: DatabaseOptions,
   internals?: DatabaseInternals,
 ): Promise<DatabaseRuntime> {
   const policy = connectionPolicy(options)
-  if (policy) driver = configuredDriver(driver, policy)
+  const driver = policy ? configuredDriver(baseDriver, policy) : baseDriver
   const writerWorker = resolveWriterWorkerConfig(options?.writerWorker ?? internals?.writerPool !== undefined)
   writerWorker.host.policy = policy
   writerWorker.host.pool = internals?.writerPool
@@ -185,7 +185,7 @@ export async function createDatabaseRuntime(
       driver.capabilities.rowCounts === true,
     )
     const canOpenSnapshotConnection = driver.capabilities.multipleConnections && path !== ':memory:'
-    const fileConnections = new DatabaseFileConnections(driver, path, keyring, extensions)
+    const fileConnections = new DatabaseFileConnections(baseDriver, path, keyring, extensions, policy)
     const openSnapshotConnection = () => fileConnections.open({ readonly: true, walMode: false })
     const watchFile = driver.watchDatabaseFile
     const changeSignal = new DatabaseChangeSignal(

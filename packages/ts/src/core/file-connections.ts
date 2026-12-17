@@ -1,3 +1,4 @@
+import { type ConnectionPolicy, openConfigured } from './connection-settings.js'
 import type { OpenOptions, SQLiteConnection, SQLiteDriver } from './driver/types.js'
 import { EncryptionError } from './encryption/errors.js'
 import type { EncryptionKeyring } from './encryption/keyring.js'
@@ -34,21 +35,31 @@ export class DatabaseFileConnections {
     private readonly path: string,
     private readonly keyring: EncryptionKeyring,
     private readonly extensions: LoadedExtensions,
+    private readonly policy?: ConnectionPolicy,
   ) {}
 
   /**
    * Opens a connection to the database file, after any file replacement under way has ended.
    *
    * @param options - The open settings, without a key, which this method adds.
+   * @param snapshotPath - The private copy on which the primary erases local records before it sends the snapshot.
    * @returns The connection, which the caller closes.
    */
-  async open(options: OpenOptions, path = this.path): Promise<SQLiteConnection> {
+  async open(options: OpenOptions, snapshotPath?: string): Promise<SQLiteConnection> {
     while (this.replacement !== null) await this.replacement.done
     this.active++
     let connection: SQLiteConnection
     try {
+      const path = snapshotPath ?? this.path
+      const policy =
+        snapshotPath === undefined
+          ? this.policy
+          : { ...this.policy, pragmas: { ...this.policy?.pragmas, secure_delete: 1 } }
       connection = await this.extensions.open(() =>
-        this.keyring.openWith(keyed => this.driver.open(path, { ...options, ...keyed })),
+        this.keyring.openWith(keyed => {
+          const settings = { ...options, ...keyed }
+          return policy ? openConfigured(this.driver, path, settings, policy) : this.driver.open(path, settings)
+        }),
       )
     } catch (err) {
       this.settle()

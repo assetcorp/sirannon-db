@@ -56,7 +56,10 @@ async function reopen(directory: string, hosts: string[]) {
             ? undefined
             : {
                 path: join(directory, `${nodeId}.db`),
-                options: { encryption: { key: () => Uint8Array.from(key) } },
+                options: {
+                  encryption: { key: () => Uint8Array.from(key) },
+                  connectionSettings: { secureDelete: 'fast' },
+                },
                 replication: { role: i ? 'replica' : 'primary', votingDataBearingNodeIds: ids },
               },
       })
@@ -68,6 +71,7 @@ async function reopen(directory: string, hosts: string[]) {
       await engine.execute('CREATE TABLE inventory (id INTEGER PRIMARY KEY, stock INTEGER)', undefined, all)
       await coordinators[0].raiseFeatureLevel({ clusterId, groupId, featureLevel: 6 })
       await until(() => pools[0].groupState(groupId)?.featureLevel === 6 && engine.status().health.canWrite)
+      expect(await engine.database.query('PRAGMA secure_delete')).toEqual([{ secure_delete: 2 }])
       await engine.execute('INSERT INTO inventory VALUES (1, 21)', undefined, all)
     })
     await until(() => pools.every(pool => pool.size === 0))

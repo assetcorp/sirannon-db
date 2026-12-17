@@ -60,7 +60,6 @@ async function prepareSnapshot(group: PageGroup, id: string) {
     await withReplicationLease(writerConn, conn => clone(conn, path))
     const copy = await database.openReplicationSnapshot(path)
     try {
-      await copy.exec('PRAGMA secure_delete = ON')
       await copy.transaction(async tx => {
         await deletePeerStates(tx)
         await deleteSyncState(tx)

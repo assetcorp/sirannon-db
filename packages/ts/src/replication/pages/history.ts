@@ -3,9 +3,10 @@ import { type PageImage, type PagePosition, replicationPages } from '../../core/
 import type { SQLiteConnection } from '../../core/driver/types.js'
 import { DEFAULT_MAX_CHANGE_BYTES } from '../../core/sync/change-bytes.js'
 import { insertPageCommit, selectPageCommit } from '../../core/system-catalog/page-commits-table.js'
+import type { PagePart } from '../../transport/grpc/generated/replication.js'
 import type { GroupTransport } from '../../transport/grpc/group-transport.js'
 import { PageEncoder } from '../../transport/grpc/page-transfer.js'
-import { majorityOf } from '../coordinator/group-rules.js'
+import { groupMemberIds, majorityOf } from '../coordinator/group-rules.js'
 import type { ReplicationGroupState } from '../coordinator/types.js'
 import { DEFAULT_WRITE_CONCERN_TIMEOUT_MS } from '../engine/constants.js'
 import { throwNotCurrentPrimary } from '../engine/coordinator-authority.js'
@@ -26,6 +27,7 @@ interface Point extends PagePosition {
 interface Commit extends Point {
   previousId: string
   image: PageImage
+  part?: PagePart
 }
 
 interface Follower {
@@ -118,15 +120,7 @@ export class PageHistory {
           this.serial = image.serial
           this.commits.push({ ...point, previousId: previous.commitId, image })
           this.retained += image.data.byteLength
-          while (
-            this.commits.length > 1 &&
-            (this.commits.length > engine.maxPendingBatches || this.retained > DEFAULT_MAX_CHANGE_BYTES)
-          ) {
-            const removed = this.commits.shift()
-            if (!removed) break
-            this.retained -= removed.image.data.byteLength
-            this.origin = positionOf(removed)
-          }
+          this.trim()
         } catch (error) {
           if (check() !== previous) throwNotCurrentPrimary(engine)
           this.commits.length = 0
@@ -151,6 +145,24 @@ export class PageHistory {
   include(write: PrimarySchemaWrite) {
     if (!this.writes) throw new ReplicationError('The primary has no open page transaction')
     this.writes.push(write)
+  }
+
+  private trim(state?: ReplicationGroupState) {
+    let through = 0
+    if (state && this.current) {
+      through = this.current.order
+      for (const id of groupMemberIds(state)) {
+        if (id !== this.engine.nodeId) through = Math.min(through, this.peers.get(id)?.credited?.order ?? 0)
+      }
+    }
+    while (this.commits.length) {
+      const overLimit = this.commits.length > this.engine.maxPendingBatches || this.retained > DEFAULT_MAX_CHANGE_BYTES
+      if (this.commits[0].order > through && (!overLimit || this.commits.length === 1)) break
+      const removed = this.commits.shift()
+      if (!removed) break
+      this.retained -= removed.image.data.byteLength
+      this.origin = positionOf(removed)
+    }
   }
 
   async contains(id: string, sequence: bigint) {
@@ -262,6 +274,7 @@ export class PageHistory {
     peer.progress = Date.now()
     peer.credited = position
     while (peer.pending[0] && peer.pending[0].order <= position.order) peer.pending.shift()
+    this.trim(state)
     this.engine.peerTracker.onAckReceived(id, position.sequence)
     this.engine.peerTracker.recheckWaiters()
     if (position === this.current || position.order >= this.confirmed)
@@ -273,7 +286,8 @@ export class PageHistory {
 
   send(id: string) {
     const peer = this.peers.get(id)
-    if (!peer?.credited || peer.sending || !this.live(id, peer)) return
+    if (!peer?.credited || peer.sending || (peer.pending.at(-1) ?? peer.credited).order === this.current?.order) return
+    if (!this.live(id, peer)) return
     peer.sending = true
     void this.pump(id, peer)
       .catch(error => {
@@ -303,9 +317,14 @@ export class PageHistory {
         previousId: after.commitId,
         requestId: '',
       }
-      for (const part of new PageEncoder(header, this.transport.sizeLimit).parts(data, true)) {
+      const parts =
+        next.part?.primaryTerm === term
+          ? [next.part]
+          : new PageEncoder(header, this.transport.sizeLimit).parts(data, true)
+      for (const part of parts) {
         if (!this.live(id, peer) || term !== this.engine.coordinatorState?.primaryTerm) return
         if (part.last) {
+          if (part.partIndex === 0n) next.part = part
           if (!peer.pending.length) peer.progress = Date.now()
           peer.pending.push(positionOf(next))
         }

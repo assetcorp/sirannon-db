@@ -273,8 +273,6 @@ export function serveWriter(port: MessagePort): void {
           runningCopies.delete(req.id)
         }
       }
-      case 'pages':
-        return replicationPages(requireConnection(), req.request)
       case 'startChangeCapture':
         await captureCall('startChangeCapture')()
         return undefined
@@ -318,6 +316,13 @@ export function serveWriter(port: MessagePort): void {
     }
     try {
       if (req.begin === true) await begin()
+      if (req.kind === 'pages') {
+        const value = await replicationPages(requireConnection(), req.request)
+        const { buffer, byteLength } = value.data
+        const transfer = byteLength && buffer instanceof ArrayBuffer && buffer.byteLength === byteLength
+        port.postMessage({ id: req.id, ok: true, value }, transfer ? [buffer] : [])
+        return
+      }
       const value = await dispatch(req)
       port.postMessage({ id: req.id, ok: true, value })
     } catch (err) {

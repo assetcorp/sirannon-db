@@ -177,13 +177,13 @@ export class PageGroup {
     if (awaitsTakeover(state)) return reportFromOutsideInSyncSet(engine)
     if (!peer) return
     if (peer === engine.nodeId) {
+      if (state.repairingNodeIds.includes(peer) || state.faultedNodeIds.includes(peer)) return
       if (engine.history.termStartTerm !== state.primaryTerm) await this.promote(state)
       this.history.checkProgress()
       await applyRegistryMigrations(engine)
       await reconcileInSyncSet(engine)
       await removeLaggingReplicas(engine)
     } else if (transport.admitted(peer) && !this.joined) {
-      if (this.history.current && !this.replaced) await this.report(peer)
       await this.copies.join(peer)
     }
   }
@@ -289,6 +289,9 @@ export class PageGroup {
           true,
           this.history.current?.commitId ?? randomBytes(16).toString('hex'),
         )
+        await this.installation.invalidate()
+        this.replaced = true
+        engine.history.copyRequestId = null
         if (peer) this.check(peer, term)
         await replicationPages(conn, { ...image, kind: 'install', previousId: '', cancelled: epoch })
         await this.installation.record(requestId, image.commitId)

@@ -22,6 +22,7 @@ jobs:
     timeout-minutes: 5
     outputs:
       skip_full_suites: ${{ steps.scope.outputs.release_only == 'true' || steps.pr.outputs.full_suites == 'false' }}
+      native_cache: ${{ steps.cache.outputs.allowed }}
 
     steps:
       - name: Checkout
@@ -45,6 +46,11 @@ jobs:
           BASE: ${{ github.event.pull_request.base.sha }}
           HEAD: ${{ github.event.pull_request.head.sha }}
         run: node .github/scripts/ci-scope.js --pr-suites
+
+      - name: Check whether pnpm hooks require a source build
+        if: steps.pr.outputs.full_suites != 'false' && steps.scope.outputs.release_only != 'true'
+        id: cache
+        uses: ./.github/actions/native-cache-policy
 
   failover:
     name: Coordinator failover (Node 24), part ${{ matrix.part }} of 2
@@ -72,6 +78,17 @@ jobs:
 
       - name: Install dependencies
         run: pnpm install --frozen-lockfile --ignore-scripts
+
+      - name: Setup Zig
+        uses: mlugg/setup-zig@d1434d08867e3ee9daa34448df10607b98908d29
+        with:
+          version: 0.16.0
+
+      - name: Restore or build Sirannon's SQLite for page replication
+        uses: ./.github/actions/native-binary
+        with:
+          binary: sqlite
+          from-source: ${{ needs.changes.outputs.native_cache != 'true' }}
 
       - name: Failover scenarios
         run: >-

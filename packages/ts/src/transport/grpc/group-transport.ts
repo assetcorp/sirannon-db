@@ -158,7 +158,7 @@ export class GroupTransport extends GrpcReplicationTransport {
       (!this.localEncrypted || info.encrypted)
     )
   }
-  receive(peer: string, message: ReplicationMessage): void {
+  receive(peer: string, message: ReplicationMessage): Promise<void> | void {
     if (!this.admitted(peer)) return
     const active = this.pages?.active() ?? false
     if (message.pagePart) {
@@ -173,8 +173,7 @@ export class GroupTransport extends GrpcReplicationTransport {
         message.pagePart.requestId
       )
         return void this.refusePeer(peer, new ReplicationError('Unexpected page transfer'))
-      this.receivePart(peer, message, message.pagePart)
-      return
+      return this.receivePart(peer, message, message.pagePart)
     }
     if (message.ack) {
       if (active !== (message.ack.commitId !== undefined)) return
@@ -212,7 +211,7 @@ export class GroupTransport extends GrpcReplicationTransport {
       })
       .catch(() => undefined)
   }
-  private receivePart(peer: string, message: ReplicationMessage, part: PagePart): void {
+  private receivePart(peer: string, message: ReplicationMessage, part: PagePart): Promise<void> | void {
     const opening = this.remoteIds.get(peer)
     const pages = this.pages
     if (!opening || !pages) return
@@ -224,7 +223,7 @@ export class GroupTransport extends GrpcReplicationTransport {
         pending.count++
         this.pending.set(peer, pending)
       }
-      void pages
+      const saved = pages
         .commit(peer, part)
         .then(() => {
           if (part.last && --pending.count === 0 && this.pending.get(peer) === pending) this.pending.delete(peer)
@@ -233,6 +232,7 @@ export class GroupTransport extends GrpcReplicationTransport {
           if (opening === this.remoteIds.get(peer))
             void this.refusePeer(peer, new ReplicationError('Page transfer failed'))
         })
+      if (!part.last) return saved
     } catch (error) {
       void this.refusePeer(
         peer,

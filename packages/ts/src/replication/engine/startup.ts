@@ -1,7 +1,9 @@
+import { PAGE_COMMITS_TABLE } from '../../core/internal-tables.js'
 import { loadPersistedHlc } from '../../core/sync/hlc-store.js'
 import {
   selectMaxAppliedSourceSeqByNode,
   selectMaxAssignedChangeSeq,
+  selectTableExists,
   setForeignKeysEnabled,
 } from '../../core/system-catalog/index.js'
 import { ReplicationError, SyncError } from '../errors.js'
@@ -62,19 +64,23 @@ export async function startEngine(engine: ReplicationEngine): Promise<void> {
 }
 
 async function startEngineSteps(engine: ReplicationEngine): Promise<void> {
-  if (engine.host) await engine.writerConn.transaction(() => engine.log.ensureReplicationTables())
-  else await engine.log.ensureReplicationTables()
-  const tables = await validateExistingRows(engine)
-  if (engine.host) for (const table of tables) await engine.tracker?.watch(engine.writerConn, table)
-  await recoverHlcFromDurableState(engine)
+  const installed = engine.host && (await selectTableExists(engine.writerConn, PAGE_COMMITS_TABLE))
+  if (!installed) {
+    if (engine.host) await engine.writerConn.transaction(() => engine.log.ensureReplicationTables())
+    else await engine.log.ensureReplicationTables()
+    const tables = await validateExistingRows(engine)
+    if (engine.host) for (const table of tables) await engine.tracker?.watch(engine.writerConn, table)
+    await recoverHlcFromDurableState(engine)
+    await loadAppliedSeqs(engine)
+  }
   engine.lastSentSeq = engine.host
     ? await selectMaxAssignedChangeSeq(engine.writerConn)
     : await engine.log.getLocalSeq()
   engine.lastLocalSeq = engine.lastSentSeq
-  await loadAppliedSeqs(engine)
   await startCoordinatorMode(engine)
   const pages = pageGroups.get(engine)
   if (!pages?.active()) {
+    if (installed) throw new ReplicationError('The installed database requires a group with page replication')
     await loadTermHistory(engine)
     await prepareCoordinatorRejoinIfNeeded(engine)
   }

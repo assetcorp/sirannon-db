@@ -19,7 +19,15 @@ type Vote = {
 type Upgrade = NonNullable<ReplicationGroupState['pageUpgrade']>
 type Session = (node: string) => CoordinatorNodeSession | null
 
-function matches(state: ReplicationGroupState, pending: Upgrade, session: Session): boolean {
+/**
+ * Checks that the same primary and members hold the leases that authorised the snapshot.
+ * @param state - The latest group record.
+ * @param pending - The snapshot that the group is preparing.
+ * @param session - The current session of each member.
+ * @returns True while every member can complete the upgrade under the recorded leases.
+ * @internal
+ */
+export function matchesPageUpgrade(state: ReplicationGroupState, pending: Upgrade, session: Session): boolean {
   const members = groupMemberIds(state)
   return (
     pending.primary === state.currentPrimary?.nodeId &&
@@ -72,10 +80,10 @@ export function pageUpgradeState(
       leases: Object.fromEntries(groupMemberIds(state).map(id => [id, session(id)?.lease.id ?? ''])),
       saved: [],
     }
-    if (!matches(state, pending, session)) throw new RangeError('The in-sync sessions have changed')
+    if (!matchesPageUpgrade(state, pending, session)) throw new RangeError('The in-sync sessions have changed')
     return { ...rest, pageUpgrade: pending, updatedAtMs }
   }
-  if (!matches(state, pageUpgrade, session)) return { ...rest, updatedAtMs }
+  if (!matchesPageUpgrade(state, pageUpgrade, session)) return { ...rest, updatedAtMs }
   if (!vote || !pageUpgrade.inSync.includes(vote.nodeId) || pageUpgrade.leases[vote.nodeId] !== vote.lease) return state
   const { sequence, nodeId } = vote
   if (

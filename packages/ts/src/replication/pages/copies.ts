@@ -59,7 +59,8 @@ export class PageCopies {
     const copy = { id, peer, resume, upgrade: !!upgrade }
     this.request = copy
     try {
-      if (!upgrade && !resume) await markRepairingBeforeCopy(engine)
+      if (resume) await this.group.report(peer)
+      else if (!upgrade) await markRepairingBeforeCopy(engine)
       if (this.request !== copy) return
       this.group.check(peer, state.primaryTerm)
       await transport.requestSync(peer, {
@@ -111,8 +112,8 @@ export class PageCopies {
     const { engine, history } = this.group
     const copy = this.request
     if (!copy || copy.peer !== peer || copy.id !== result.requestId) return
-    const state = this.group.check(peer, result.primaryTerm)
     try {
+      const state = this.group.check(peer, result.primaryTerm)
       if (
         result.groupId !== state.groupId ||
         result.manifests.length ||
@@ -145,14 +146,18 @@ export class PageCopies {
         engine.rejoin.copiedTerm = state.primaryTerm
         await copy.incoming.file.remove()
       }
+      if (this.request !== copy) return
       this.group.check(peer, state.primaryTerm)
       engine.history.anchoredTerm = state.primaryTerm
       engine.syncState.sourcePeerId = peer
       engine.syncState.phase = 'ready'
-      this.group.joined = true
       await markCoordinatorSyncReady(engine)
+      if (this.request !== copy) return
+      this.group.check(peer, state.primaryTerm)
+      this.group.joined = true
       await this.group.report(peer)
     } catch (error) {
+      if (this.request === copy) this.group.joined = false
       if (copy.upgrade) await this.group.upgrade.abortUpgrade(copy.id)
       throw error
     } finally {

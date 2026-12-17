@@ -12,7 +12,7 @@ import { deleteLocalHistory } from '../../core/system-catalog/replication-histor
 import { deleteAllStagedChanges } from '../../core/system-catalog/staged-changes-table.js'
 import { deleteSyncState } from '../../core/system-catalog/sync-state-table.js'
 import { PAGE_FEATURE_LEVEL } from '../coordinator/group-rules.js'
-import { pageVote } from '../coordinator/page-upgrade.js'
+import { matchesPageUpgrade, pageVote } from '../coordinator/page-upgrade.js'
 import type { ReplicationGroupState } from '../coordinator/types.js'
 import { ReplicationError } from '../errors.js'
 import { withReplicationLease } from '../node/pooled-writer.js'
@@ -89,12 +89,8 @@ export class PageUpgrade {
     const { engine } = this.group
     const id = engine.nodeId
     if (
-      pending.term !== String(state.primaryTerm) ||
-      pending.primary !== state.currentPrimary?.nodeId ||
       pending.leases[id] !== engine.host?.liveLease ||
-      Object.entries(pending.leases).some(
-        ([node, lease]) => engine.host?.records?.sessions.get(node)?.lease.id !== lease,
-      )
+      !matchesPageUpgrade(state, pending, node => engine.host?.records?.sessions.get(node) ?? null)
     )
       return this.abortUpgrade(pending.id)
     if (!pending.inSync.includes(id) || pending.saved.includes(id)) return

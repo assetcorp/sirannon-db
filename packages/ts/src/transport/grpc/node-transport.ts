@@ -249,7 +249,14 @@ export class NodeTransport {
     stream.on('data', (msg: ReplicationMessage) => {
       if (p.link !== link || this.peers.get(id) !== p) return
       try {
-        this.receive(id, msg)
+        const saving = this.receive(id, msg)
+        if (saving) {
+          stream.pause()
+          void saving.then(
+            () => stream.resume(),
+            () => stream.end(),
+          )
+        }
       } catch {
         stream.end()
       }
@@ -268,7 +275,7 @@ export class NodeTransport {
     stream.once('close', close)
     for (const group of this.groups.values()) group.offer(id)
   }
-  private receive(peer: string, msg: ReplicationMessage): void {
+  private receive(peer: string, msg: ReplicationMessage): Promise<void> | void {
     const frame = msg.groupOpen ?? msg.groupClose ?? msg.batch ?? msg.ack ?? msg.pagePart
     if (!frame) return
     const group = this.groups.get(frame.groupId)
@@ -289,7 +296,7 @@ export class NodeTransport {
         this.peers.get(peer)?.link?.cancel(group.group)
         group.forget(peer)
       }
-    } else group.receive(peer, msg)
+    } else return group.receive(peer, msg)
   }
   send(peer: string, id: string, msg: ReplicationMessage): Promise<void> {
     if (this.legacyPeer(peer)) {

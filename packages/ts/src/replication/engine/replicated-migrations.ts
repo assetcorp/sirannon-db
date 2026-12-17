@@ -75,13 +75,14 @@ function validatedStatements(engine: ReplicationEngine, sql: string): MigrationS
 async function apply<T>(
   engine: ReplicationEngine,
   run: (conn: SQLiteConnection, steps: MigrationSteps) => Promise<T>,
-): Promise<T> {
+): Promise<{ value: T; last?: PrimarySchemaWrite }> {
   if (activeTransaction(engine)) throw new ReplicationError('Migrations require a separate transaction on the primary')
   if (!engine.running || !(await canAcceptLocalWrite(engine))) throwNotCurrentPrimary(engine)
   if (engine.isCoordinatorMode() && (engine.coordinatorState?.featureLevel ?? 0) < 4)
     throw new ReplicationError('Replication of migration history requires group feature level 4')
   const term = engine.coordinatorState?.primaryTerm
   const writer = engine.writerConn
+  let last: PrimarySchemaWrite | undefined
   let seq = 0n
   const rowExpiry = engine.database.rowExpiryEnabled
   const steps: MigrationSteps = {
@@ -150,6 +151,7 @@ async function apply<T>(
             seq = await engine.log.getLocalSeq()
             await engine.log.updateColumnVersions(tx, before, seq)
             await schema.end(tx)
+            if (engine.coordinatorState?.pageSnapshotId) last = schema
             if (
               !engine.running ||
               !(await canAcceptLocalWrite(engine)) ||
@@ -170,16 +172,23 @@ async function apply<T>(
       }
     },
   }
-  return run(conn, steps)
+  const value = await run(conn, steps)
+  return { value, last }
 }
 
 export function databaseWrites(engine: ReplicationEngine): ReplicatedWrites {
-  const exclusive = async <T>(fn: () => Promise<T>) => {
+  const exclusive = async <T>(fn: () => Promise<{ value: T; last?: PrimarySchemaWrite }>) => {
     if (activeTransaction(engine))
       throw new ReplicationError('Migrations require a separate transaction on the primary')
     if (engine.host && engine.history.termStartTerm !== engine.coordinatorState?.primaryTerm)
       await ensurePrimaryTermStart(engine)
-    return withReplicationLease(engine.writerConn, fn)
+    const { value, last } = await withReplicationLease(engine.writerConn, fn)
+    if (last) {
+      const pages = pageGroups.get(engine)
+      if (!pages?.active()) throwNotCurrentPrimary(engine)
+      await pages.history.wait(last, false)
+    }
+    return value
   }
   return {
     execute: engine.execute.bind(engine),

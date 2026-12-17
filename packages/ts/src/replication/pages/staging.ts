@@ -65,6 +65,12 @@ export class Installation {
     return (await selectPageCommit(conn, saved.commitId)) ? saved.request : null
   }
 
+  async invalidate() {
+    const path = this.db + '.pages-local'
+    await rm(path, { force: true })
+    await syncDirectory(path)
+  }
+
   async record(request: string, commitId: string) {
     const path = this.db + '.pages-local'
     const temp = path + '.' + randomUUID()
@@ -192,7 +198,6 @@ export class IncomingPages {
   readonly decoder: PageDecoder
   readonly file: PageFile
   private tail = Promise.resolve()
-  private queued = 0
   private finished = false
 
   constructor(db: string, header: PageHeader, durable = false) {
@@ -202,13 +207,8 @@ export class IncomingPages {
 
   accept(part: PagePart) {
     this.decoder.accept(part)
-    if (this.queued > BATCH_TARGET_BYTES) throw new ReplicationError('The peer exceeded the page receive buffer')
-    this.queued += part.data.length
     this.finished = part.last
-    this.tail = this.tail.then(async () => {
-      await this.file.write(part.data)
-      this.queued -= part.data.length
-    })
+    this.tail = this.tail.then(() => this.file.write(part.data))
     return this.tail
   }
 

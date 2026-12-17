@@ -106,13 +106,18 @@ async function operate(
 ): Promise<PageImage> {
   const installing = request.kind === 'install' || request.kind === 'verify'
   const snapshot = request.kind === 'snapshot'
+  let restoreSync: number | undefined
   if (request.kind === 'enable' || installing) {
     if (db.inTransaction) fail('A page transfer needs the database writer')
-    if (Number(db.pragma('synchronous', { simple: true })) < 2) db.pragma('synchronous = FULL')
+    const synchronous = Number(db.pragma('synchronous', { simple: true }))
+    if (synchronous < 2) {
+      db.pragma('synchronous = FULL')
+      if (request.kind === 'verify') restoreSync = synchronous
+    }
   }
   const begin = !db.inTransaction
-  if (begin) db.exec(installing ? 'BEGIN IMMEDIATE' : 'BEGIN')
   try {
+    if (begin) db.exec(installing ? 'BEGIN IMMEDIATE' : 'BEGIN')
     db.pragma('page_count', { simple: true })
     const info = pageInfo(call)
     let data: Uint8Array = EMPTY
@@ -140,6 +145,7 @@ async function operate(
     return { pageSize: info.pageSize, databasePages: info.databasePages, serial: info.serial, data }
   } finally {
     if (begin && db.inTransaction) db.exec('ROLLBACK')
+    if (restoreSync !== undefined) db.pragma('synchronous = ' + restoreSync)
   }
 }
 

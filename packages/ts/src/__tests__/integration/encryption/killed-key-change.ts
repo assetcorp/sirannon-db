@@ -4,6 +4,11 @@ import { defineDriver } from '../../../core/driver/define.js'
 import type { DatabaseFileSystem } from '../../../core/driver/file-system.js'
 import type { SQLiteConnection, SQLiteDriver } from '../../../core/driver/types.js'
 import { Sirannon } from '../../../core/sirannon.js'
+import {
+  ensureLocalRolledBackChangesTable,
+  localRolledBackChangesPath,
+  prepareUpsertLocalRolledBackChange,
+} from '../../../core/system-catalog/local-rolled-back-changes-table.js'
 import { betterSqlite3 } from '../../../drivers/better-sqlite3/index.js'
 import { directoryDestination } from '../backups/harness.js'
 
@@ -31,6 +36,39 @@ export const KILL_POINTS = [
 export type KillPoint = (typeof KILL_POINTS)[number]
 
 const EXPORT_CALL = /^SELECT (sirannon|sqlcipher)_export\('/
+
+export const KEPT_ROLLED_BACK_CHANGES = [
+  { seq: 7, tx_id: 'tx-kept-on-the-old-primary-1', new_data: '{"id":50,"secret":"rolled-back-confidential-50"}' },
+  { seq: 8, tx_id: 'tx-kept-on-the-old-primary-2', new_data: '{"id":51,"secret":"rolled-back-confidential-51"}' },
+]
+
+async function seedRolledBackChanges(dbPath: string, binding: string, key: Uint8Array): Promise<void> {
+  const driver = betterSqlite3({ encryption: true, sqliteBindingPath: binding })
+  const store = await driver.open(localRolledBackChangesPath(dbPath), {
+    walMode: true,
+    synchronous: 'full',
+    encryption: { key: Uint8Array.from(key) },
+  })
+  try {
+    await ensureLocalRolledBackChangesTable(store)
+    const keep = await prepareUpsertLocalRolledBackChange(store)
+    for (const change of KEPT_ROLLED_BACK_CHANGES)
+      await keep({
+        ...change,
+        rolled_back_at: 1_700_000_000,
+        rolled_back_in_term: '2',
+        table_name: 'ledger',
+        operation: 'INSERT',
+        row_id: String(JSON.parse(change.new_data).id),
+        old_data: null,
+        node_id: 'old-primary',
+        hlc: `0000000000001-000${change.seq}-old-primary`,
+        compared_with_primary: 1,
+      })
+  } finally {
+    await store.close()
+  }
+}
 
 export function secretOf(id: number): string {
   return `ledger-entry-${id.toString().padStart(6, '0')}-confidential`
@@ -134,6 +172,7 @@ async function writeThenDie(
     appendFileSync(log, `${id}\n`)
   }
   for (let n = 0; n < SEEDED_ENTRIES; n++) await write()
+  await seedRolledBackChanges(dbPath, binding, oldKey)
   if (backupsDir !== undefined) await db.captureBackupChanges()
   if (point === 'writes') {
     for (let n = 0; ; n++) {

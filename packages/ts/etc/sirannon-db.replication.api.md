@@ -839,6 +839,7 @@ export class ReplicationNode {
 // @public
 export interface ReplicationNodeOptions extends Pick<CoordinatorModeConfig, 'clusterId' | 'sessionTtlMs' | 'endpoint' | 'replicationEndpoint' | 'compatibility' | 'controller'> {
     coordinator: EtcdClusterCoordinator;
+    driver?: SQLiteDriver;
     maxChangeBytes?: number;
     maxConcurrentBackups?: number;
     maxConcurrentSyncs?: number;

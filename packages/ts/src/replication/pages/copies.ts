@@ -254,6 +254,7 @@ export class PageCopies {
             check()
             const point = history.lookup(position.commitId, position.sequence)
             if (!point) throw new ReplicationError('The copy is out of date')
+            this.group.retention.noteInstall(peer, position.commitId)
             history.copies.readers.set(peer, { ...position, order: point.order, time: point.time })
             const key = `${primaryTerm}/${position.commitId}/${position.sequence}`
             const shared = this.blocks.get(key) ?? { readers: 0, blocks: new SnapshotBlocks() }

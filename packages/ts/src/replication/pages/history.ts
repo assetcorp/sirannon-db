@@ -30,7 +30,7 @@ export class PageHistory {
   private readonly commits: Commit[] = []
   private readonly targets = new WeakMap<PrimarySchemaWrite, Point>()
   private writes?: PrimarySchemaWrite[]
-  private origin?: Point
+  origin?: Point
   private resumeFloor = 0
   private confirmed = 0
   private serial?: number

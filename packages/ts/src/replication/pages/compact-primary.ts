@@ -245,6 +245,7 @@ export class PrimaryCompaction implements PageCompaction {
     this.published = true
     if (this.epoch !== this.group.epoch) throw new ReplicationError('The primary changed after replacement')
     this.group.history.compact(this.previous, this.id, this.final, this.peers)
+    for (const id of [this.group.engine.nodeId, ...this.peers.keys()]) this.group.retention.noteInstall(id, this.id)
     await this.group.installation.record(this.id, this.id)
   }
 

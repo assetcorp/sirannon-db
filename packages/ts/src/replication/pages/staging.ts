@@ -10,6 +10,7 @@ import { selectPageCommit } from '../../core/system-catalog/page-commits-table.j
 import type { PagePart } from '../../transport/grpc/generated/replication.js'
 import { PageDecoder, type PageHeader } from '../../transport/grpc/page-transfer.js'
 import { ReplicationError } from '../errors.js'
+import { noteSavedPages } from './leftovers.js'
 
 export interface StagedImage extends PagePosition, PageLayout {
   data: { path: string; hash: string; prefix?: Uint8Array }
@@ -163,8 +164,8 @@ export class PageFile {
   private readonly temp: string
 
   constructor(
-    db: string,
-    id: string = randomUUID(),
+    private readonly db: string,
+    private readonly id: string = randomUUID(),
     private readonly database = false,
   ) {
     this.path = database ? `${db}.pages-incoming-${id}` : `${db}.pages-${id}`
@@ -224,6 +225,7 @@ export class PageFile {
       }
       await rename(this.temp, `${this.path}.json`)
       await syncDirectory(this.path)
+      noteSavedPages(this.db, this.id)
     }
     return { commitId, sequence, databasePages, pageSize, data: { hash, path: this.path, prefix: checksum?.prefix } }
   }

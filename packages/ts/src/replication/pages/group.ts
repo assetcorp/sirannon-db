@@ -23,10 +23,12 @@ import { commitHooks, withReplicationLease } from '../node/pooled-writer.js'
 import type { ReplicationAck } from '../types.js'
 import { createBase, PAGE_BASE } from './base.js'
 import { countBufferMemoryInGlobalHeapLimit } from './buffer-memory-accounting.js'
+import { CommitRetention } from './commit-retention.js'
 import { LiveCompaction } from './compaction.js'
 import { PageCopies } from './copies.js'
 import { PageHistory } from './history.js'
 import { installSnapshot } from './install.js'
+import { removePageLeftovers } from './leftovers.js'
 import { groupPageSnapshot } from './lost-snapshot.js'
 import { PageInstalls } from './page-installs.js'
 import { pageGroups } from './registry.js'
@@ -35,6 +37,7 @@ import { PageUpgrade } from './upgrade.js'
 
 export class PageGroup {
   readonly history: PageHistory
+  readonly retention = new CommitRetention(this)
   readonly compaction = new LiveCompaction(this)
   private compactCommit = false
   readonly copies = new PageCopies(this)
@@ -52,6 +55,7 @@ export class PageGroup {
   readonly installation: Installation
   replaced = false
   private ready = false
+  private swept = false
   joined = false
 
   constructor(
@@ -99,7 +103,10 @@ export class PageGroup {
 
   changed() {
     const state = this.engine.coordinatorState
-    if (!state?.pageUpgrade && !this.active() && !this.pending && this.term === undefined) return false
+    if (!state?.pageUpgrade && !this.active() && !this.pending && this.term === undefined) {
+      if (state && !this.swept && this.engine.history.active) this.tick()
+      return false
+    }
     this.transport.pages = this
     if (
       this.term !== state?.primaryTerm ||
@@ -127,6 +134,7 @@ export class PageGroup {
     Atomics.store(this.epoch, 0, 1)
     this.epoch = new Int32Array(new SharedArrayBuffer(4))
     this.compaction.close()
+    this.retention.clear()
     this.joined = false
     this.history.copies.clear()
     this.history.peers.clear()
@@ -189,7 +197,14 @@ export class PageGroup {
     const { engine, transport } = this
     const state = engine.coordinatorState
     const peer = state?.currentPrimary?.nodeId
-    if (!state || !engine.host?.liveLease) return
+    if (!state) return
+    if (!this.swept) {
+      this.swept = true
+      await removePageLeftovers(engine.database.path, [state.pageUpgrade?.id, state.pageSnapshotId]).catch(error =>
+        reportEngineError(engine, error, 'remove-page-leftovers', true),
+      )
+    }
+    if (!engine.host?.liveLease) return
     if (state.pageUpgrade) {
       this.pending = state.pageUpgrade.id
       await engine.senderLoop.stop()
@@ -222,6 +237,7 @@ export class PageGroup {
       if (state.repairingNodeIds.includes(peer) || state.faultedNodeIds.includes(peer)) return
       if (engine.history.termStartTerm !== state.primaryTerm) await this.promote(state)
       this.history.checkProgress()
+      this.retention.schedule()
       await applyRegistryMigrations(engine)
       await reconcileInSyncSet(engine)
       await removeLaggingReplicas(engine)
@@ -251,6 +267,7 @@ export class PageGroup {
         return conn.transaction(tx => insertPageCommit(tx, commitId))
       })
       await this.installation.record(commitId, commitId)
+      this.retention.noteInstall(engine.nodeId, commitId)
       this.installed({ commitId, sequence })
       current = this.history.current
       if (!current) throw new ReplicationError('The replacement lacks a commit')

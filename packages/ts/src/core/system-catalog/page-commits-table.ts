@@ -47,3 +47,47 @@ export async function selectPageCommit(conn: SQLiteConnection, id?: string): Pro
   const row = await statement.get<{ commitId: string; seq: number | bigint }>(...(id === undefined ? [] : [id]))
   return row ? { commitId: row.commitId, sequence: BigInt(row.seq) } : null
 }
+
+/**
+ * Finds where each listed commit is in the installed history, so that a trim can keep the commits around it.
+ * @param conn - The primary's transaction.
+ * @param ids - The commit IDs in hexadecimal.
+ * @returns The row ID of each listed commit that the history holds, keyed by its ID.
+ * @internal
+ */
+export async function selectPageCommitRowids(
+  conn: SQLiteConnection,
+  ids: readonly string[],
+): Promise<Map<string, bigint>> {
+  const statement = await trustedStatement(
+    conn,
+    `SELECT lower(hex(id)) AS commitId, rowid AS position FROM "${PAGE_COMMITS_TABLE}"
+    WHERE id IN (SELECT unhex(value) FROM json_each(?))`,
+  )
+  const rows = await statement.all<{ commitId: string; position: number | bigint }>(JSON.stringify(ids))
+  return new Map(rows.map(row => [row.commitId, BigInt(row.position)]))
+}
+
+/**
+ * Deletes the oldest commits in one stretch of the installed history.
+ * @param conn - The primary's transaction.
+ * @param from - The first row ID in the stretch.
+ * @param before - The row ID after the stretch.
+ * @param limit - The most commits to delete.
+ * @returns The number of commits deleted.
+ * @internal
+ */
+export async function deletePageCommits(
+  conn: SQLiteConnection,
+  from: bigint,
+  before: bigint,
+  limit: number,
+): Promise<number> {
+  const statement = await trustedStatement(
+    conn,
+    `DELETE FROM "${PAGE_COMMITS_TABLE}" WHERE rowid IN
+    (SELECT rowid FROM "${PAGE_COMMITS_TABLE}" WHERE rowid >= ? AND rowid < ? ORDER BY rowid LIMIT ?)`,
+  )
+  const result = await statement.run(from, before, limit)
+  return result.changes
+}

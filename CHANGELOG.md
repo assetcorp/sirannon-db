@@ -1,3 +1,51 @@
+## 0.5.3 (2026-12-18)
+
+### 🚀 Features
+
+- **replication:** copy committed SQLite pages across hosted groups ([435c03c7](https://github.com/assetcorp/sirannon-db/commit/435c03c7))
+- **replication:** let hosted groups copy pages from the first snapshot ([402441b6](https://github.com/assetcorp/sirannon-db/commit/402441b6))
+- **replication:** compact a live level 6 primary while replicas keep confirming writes ([f7367ecc](https://github.com/assetcorp/sirannon-db/commit/f7367ecc))
+- **replication:** limit the copy and compaction speed so writes keep their speed ([6e7e9996](https://github.com/assetcorp/sirannon-db/commit/6e7e9996))
+
+### 🩹 Fixes
+
+- **encryption:** keep rows with a NULL key through a compaction or key change ([6a742383](https://github.com/assetcorp/sirannon-db/commit/6a742383))
+- **encryption:** re-key the store of rolled-back changes with the database in a key change ([5ab3e9bf](https://github.com/assetcorp/sirannon-db/commit/5ab3e9bf))
+- **encryption:** hash session rowids with their type so live compaction applies its captured writes ([3224c8ea](https://github.com/assetcorp/sirannon-db/commit/3224c8ea))
+- **replication:** verify page history before serving writes after failover ([0701a932](https://github.com/assetcorp/sirannon-db/commit/0701a932))
+- **replication:** preserve page history across migrations and device retries ([05e6244e](https://github.com/assetcorp/sirannon-db/commit/05e6244e))
+- **replication:** preserve page acknowledgements when idle groups reopen ([ac72b3c0](https://github.com/assetcorp/sirannon-db/commit/ac72b3c0))
+- **replication:** release idle groups after the coordinator records the last voter ([0098d6a3](https://github.com/assetcorp/sirannon-db/commit/0098d6a3))
+- **replication:** apply secure deletion when opening the upgrade snapshot ([1a7555b5](https://github.com/assetcorp/sirannon-db/commit/1a7555b5))
+- **replication:** skip a snapshot once the coordinator records the vote ([8b2687f8](https://github.com/assetcorp/sirannon-db/commit/8b2687f8))
+- **replication:** install a full page copy as the replica database ([805a6145](https://github.com/assetcorp/sirannon-db/commit/805a6145))
+- **replication:** keep writes moving during live compaction ([bf5c6ecb](https://github.com/assetcorp/sirannon-db/commit/bf5c6ecb))
+- **replication:** restart an unfinished row copy after an aborted page upgrade ([1d684d08](https://github.com/assetcorp/sirannon-db/commit/1d684d08))
+- **replication:** leave the term start unrecorded once a page upgrade begins ([ec8ba3bc](https://github.com/assetcorp/sirannon-db/commit/ec8ba3bc))
+- **replication:** free the receive slot before removing the staged commit file ([be3ddc08](https://github.com/assetcorp/sirannon-db/commit/be3ddc08))
+- **replication:** hold page replication back while a shared node of an earlier release is live ([bb5ea91a](https://github.com/assetcorp/sirannon-db/commit/bb5ea91a))
+- **replication:** register level 6 only when the node's driver loads Sirannon SQLite ([97c85161](https://github.com/assetcorp/sirannon-db/commit/97c85161))
+- **replication:** restart stopped page groups and apply the restart rules at level 6 ([169af50e](https://github.com/assetcorp/sirannon-db/commit/169af50e))
+- **replication:** keep a level 6 node's rolled-back changes in a local store instead of a database image ([0efa1397](https://github.com/assetcorp/sirannon-db/commit/0efa1397))
+- **replication:** finish snapshot installs behind a due backup and rewind change feeds to the installed log ([c9a365a0](https://github.com/assetcorp/sirannon-db/commit/c9a365a0))
+- **replication:** send devices to the primary of a page group and refuse nested change-log maintenance ([1c83b534](https://github.com/assetcorp/sirannon-db/commit/1c83b534))
+- **replication:** restore a level 6 group record that an earlier release rewrote without its page fields ([5ab45801](https://github.com/assetcorp/sirannon-db/commit/5ab45801))
+- **replication:** bound the page commit history and remove leftover page files ([49f112ca](https://github.com/assetcorp/sirannon-db/commit/49f112ca))
+- **skills:** read the version in use from the lock file ([c1e658c4](https://github.com/assetcorp/sirannon-db/commit/c1e658c4))
+- **skills:** declare the encryption key loader in the example ([6bd1771a](https://github.com/assetcorp/sirannon-db/commit/6bd1771a))
+- **sync:** mark the device push tables ready only after the transaction that creates them commits ([5f603053](https://github.com/assetcorp/sirannon-db/commit/5f603053))
+
+### 🔥 Performance
+
+- **replication:** share page checksums and release commits once every member has them ([28dc47c9](https://github.com/assetcorp/sirannon-db/commit/28dc47c9))
+- **replication:** record a page write in one worker call and frame it once for all replicas ([0ca9cc22](https://github.com/assetcorp/sirannon-db/commit/0ca9cc22))
+- **replication:** stream page copies while the primary serves writes ([127c5d36](https://github.com/assetcorp/sirannon-db/commit/127c5d36))
+- **replication:** count buffer memory in the engine's whole-heap limit to stop constant full cleanups ([e17aa0bd](https://github.com/assetcorp/sirannon-db/commit/e17aa0bd))
+
+### ❤️ Thank You
+
+- assetcorp @assetcorp
+
 ## 0.5.2 (2026-12-16)
 
 ### 🚀 Features

@@ -174,7 +174,7 @@ Each group records a `featureLevel`, which is 1 in a group state written without
 - For [history reconciliation](#history-reconciliation), both peers must use page positions in place of row history to resume replication.
 - A replica with a valid page position must request a [resume](04-transport.md#page-transfers) from that position.
 - The primary must accept a resume only if it verifies the requested position and can resend every later commit.
-- On refusal or without a valid page position, the replica must request a full copy and carry into the installed database's `_sirannon_rolled_back_changes` both the rows that table holds and a copy of each write that only the replica held.
+- On refusal or without a valid page position, the replica must request a full copy and, before installation, keep a copy of each write that only it held with its [rolled-back changes](03-replication.md#replication-tables).
 - The replica must retain the snapshot's change log and column versions and record the request ID as `copyRequestId` at installation.
 - The replica must include that ID in each acknowledgement until it installs another snapshot.
 - Until the next full copy or term, the primary must count only acknowledgements from that replica that match the request ID.

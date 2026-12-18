@@ -34,6 +34,22 @@ export class DatabaseChangeFeeds extends DatabaseBackups {
   }
 
   /**
+   * Checks that this node can run {@link DatabaseChangeFeeds.runCdcMaintenance} now, so that the server confirms a
+   * device subscription only where the device's acknowledgements can move its cursor.
+   *
+   * Only the primary of a replication group that copies pages writes to the change log, so on any other node of such
+   * a group this throws the error that a write to that node raises. On every other database it returns at once.
+   *
+   * @throws `STALE_PRIMARY` with the current primary in its details on a node that is not that group's primary, and
+   * `AUTHORITY_LOST` while the primary has yet to prove its authority or the group upgrades to page replication.
+   * @internal
+   */
+  async authorizeCdcMaintenance(): Promise<void> {
+    this.ensureNotClosed()
+    await this.runtime.replicationEngines.writes?.authorizeMaintenance?.()
+  }
+
+  /**
    * Registers a change feed that reads this database's change log through a separate tracker, so that a full copy
    * from the replication group stops the feed while it replaces the log, and moves the feed's cursor back to the last
    * change of the log that it installs when the cursor lies past that change.

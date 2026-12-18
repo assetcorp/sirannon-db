@@ -32,6 +32,7 @@ export type ReplicatedWrites = Pick<
   inTransaction(): boolean
   readonly compaction?: PageCompaction
   maintenance?: PageMaintenance
+  authorizeMaintenance?: () => Promise<void>
   skipPrune?: boolean
   sweep?: (sql: string, params: unknown[]) => Promise<ExecuteResult | null>
   authorizeRead?: (

@@ -176,6 +176,20 @@ async function apply<T>(
   return { value, last }
 }
 
+function copiesPages(engine: ReplicationEngine): boolean {
+  const state = engine.coordinatorState
+  return !!state?.pageSnapshotId || !!state?.pageUpgrade
+}
+
+async function maintenanceGroup(engine: ReplicationEngine) {
+  if (activeTransaction(engine))
+    throw new ReplicationError('Change-log maintenance requires a separate transaction on the primary')
+  const pages = pageGroups.get(engine)
+  if (!pages?.active() || !(await canAcceptLocalWrite(engine))) throwNotCurrentPrimary(engine)
+  assertReadyPhase(engine, 'accept operations')
+  return pages
+}
+
 export function databaseWrites(engine: ReplicationEngine): ReplicatedWrites {
   const exclusive = async <T>(fn: () => Promise<{ value: T; last?: PrimarySchemaWrite }>) => {
     if (activeTransaction(engine))
@@ -209,12 +223,9 @@ export function databaseWrites(engine: ReplicationEngine): ReplicatedWrites {
       return group.compaction.begin()
     },
     get maintenance(): PageMaintenance | undefined {
-      const state = engine.coordinatorState
-      if (!state?.pageSnapshotId && !state?.pageUpgrade) return undefined
+      if (!copiesPages(engine)) return undefined
       return async work => {
-        const pages = pageGroups.get(engine)
-        if (!pages?.active() || !(await canAcceptLocalWrite(engine))) throwNotCurrentPrimary(engine)
-        assertReadyPhase(engine, 'accept operations')
+        const pages = await maintenanceGroup(engine)
         const write = new PrimarySchemaWrite(engine, new PrimaryTriggerGuards(), randomUUID())
         const result = await engine.writerConn.transaction(async () => {
           pages.history.include(write)
@@ -223,6 +234,9 @@ export function databaseWrites(engine: ReplicationEngine): ReplicatedWrites {
         await pages.history.wait(write, false)
         return result
       }
+    },
+    authorizeMaintenance: async () => {
+      if (copiesPages(engine)) await maintenanceGroup(engine)
     },
     get skipPrune() {
       return (

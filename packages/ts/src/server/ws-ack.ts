@@ -1,3 +1,4 @@
+import { SirannonError } from '../core/errors.js'
 import { SEQ_STRING_RE } from '../core/sync/validators.js'
 import { DEVICE_CURSOR_DROPPED_REASON, WS_CLOSE_DEVICE_CURSOR_DROPPED } from './device-cursors.js'
 import { DEVICE_SYNC_NOT_ACCEPTED_MESSAGE } from './http-common.js'
@@ -61,5 +62,6 @@ export async function handleAckMessage(
     }
   } catch (err) {
     deps.sendSirannonError(conn, id, err)
+    if (err instanceof SirannonError && err.code === 'STALE_PRIMARY') deps.closeFaulted(conn)
   }
 }

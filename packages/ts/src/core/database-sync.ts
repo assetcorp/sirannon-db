@@ -73,21 +73,7 @@ export class DatabaseSyncController {
     resolver?: ConflictResolver | ((table: string) => ConflictResolver),
     maintenance?: PageMaintenance,
   ): Promise<ApplyResult> {
-    if (maintenance)
-      return maintenance(async (writer, source) => {
-        await this.ensureSyncTables(writer)
-        const tracker = this.cdc.changeTracker ?? undefined
-        const applier = new BatchApplier(
-          writer,
-          source.nodeId,
-          source.hlc,
-          id => selectMaxAppliedSourceSeq(writer, id),
-          { tracker, beforeApply: tx => this.catchUpLocalColumnVersions(tx, source.nodeId) },
-        )
-        const result = await applier.applyBatch(batch, resolver ?? this.defaultResolver)
-        if (result.droppedTables.length) await tracker?.pruneDroppedTables(writer, result.droppedTables)
-        return result
-      })
+    if (maintenance) return this.applyThroughMaintenance(batch, maintenance, resolver)
     return this.runExclusive(async () => {
       const applier = await this.ensureApplier()
       const result = await applier.applyBatch(batch, resolver ?? this.defaultResolver)
@@ -96,6 +82,27 @@ export class DatabaseSyncController {
       }
       return result
     })
+  }
+
+  private async applyThroughMaintenance(
+    batch: ReplicationBatch,
+    maintenance: PageMaintenance,
+    resolver?: ConflictResolver | ((table: string) => ConflictResolver),
+  ): Promise<ApplyResult> {
+    const tablesCommitted = this.tablesReady
+    const result = await maintenance(async (writer, source) => {
+      if (!tablesCommitted) await createSyncTables(writer)
+      const tracker = this.cdc.changeTracker ?? undefined
+      const applier = new BatchApplier(writer, source.nodeId, source.hlc, id => selectMaxAppliedSourceSeq(writer, id), {
+        tracker,
+        beforeApply: tx => this.catchUpLocalColumnVersions(tx, source.nodeId),
+      })
+      const result = await applier.applyBatch(batch, resolver ?? this.defaultResolver)
+      if (result.droppedTables.length) await tracker?.pruneDroppedTables(writer, result.droppedTables)
+      return result
+    })
+    this.tablesReady = true
+    return result
   }
 
   devicePort(): DeviceSyncPort {
@@ -327,9 +334,7 @@ export class DatabaseSyncController {
 
   private async ensureSyncTables(writer: SQLiteConnection): Promise<void> {
     if (!this.tablesReady) {
-      await ensureChangesTable(writer, CHANGES_TABLE)
-      await ensureBatchApplyTables(writer)
-      await ensureStagedPushChangesTable(writer)
+      await createSyncTables(writer)
       this.tablesReady = true
     }
   }
@@ -376,4 +381,10 @@ export class DatabaseSyncController {
   private lastAppliedSeq(fromNodeId: string): Promise<bigint> {
     return selectMaxAppliedSourceSeq(this.acquireWriter(), fromNodeId)
   }
+}
+
+async function createSyncTables(writer: SQLiteConnection): Promise<void> {
+  await ensureChangesTable(writer, CHANGES_TABLE)
+  await ensureBatchApplyTables(writer)
+  await ensureStagedPushChangesTable(writer)
 }

@@ -4,7 +4,7 @@ import { Sirannon } from '../../core/sirannon.js'
 import { betterSqlite3 } from '../../drivers/better-sqlite3/index.js'
 import { createEtcdCoordinator } from '../../replication/coordinator/etcd.js'
 import type { ReplicationEngine } from '../../replication/engine.js'
-import { ReplicationNode } from '../../replication/node.js'
+import { type ReplicationGroupConfig, ReplicationNode } from '../../replication/node.js'
 import { builtSirannonSqliteBindingPath } from '../helpers/sirannon-sqlite.js'
 
 export const ids = ['warehouse', 'store', 'depot']
@@ -73,7 +73,14 @@ export function pageCluster(
     await node.start()
     return { node, registry, nodeId }
   }
-  async function openNode(i: number, featureLevel?: 5 | 6, maxPendingBatches?: number) {
+  async function openNode(
+    i: number,
+    featureLevel?: 5 | 6,
+    limits: Pick<
+      ReplicationGroupConfig,
+      'maxPendingBatches' | 'maxCopyBytesPerSecond' | 'maxCompactionBytesPerSecond'
+    > = {},
+  ) {
     const { node, registry, nodeId } = await startNode(i)
     const fileKey = i === 2 ? lastKey : key
     const db = await registry.open(groupId, join(directory, `${nodeId}.db`), {
@@ -85,7 +92,7 @@ export function pageCluster(
       role: i ? 'replica' : 'primary',
       votingDataBearingNodeIds: ids,
       featureLevel,
-      maxPendingBatches,
+      ...limits,
       maxChangeBytes: 4096,
       maxReplicaLagMs: 3000,
     })

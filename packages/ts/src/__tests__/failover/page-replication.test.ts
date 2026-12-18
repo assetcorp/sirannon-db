@@ -19,6 +19,7 @@ import { clusterId, ids, pageCluster } from './page-cluster.js'
 const binding = builtSirannonSqliteBindingPath()
 const all = { writeConcern: { level: 'all', timeoutMs: 8000 } } as const
 const groupId = DATABASE_ID
+const slowCopyBytesPerSecond = 4 * 1024 * 1024
 
 it.skipIf(!binding)('keeps confirmed writes after failover and a crash with a voter offline', () => exercise(replicate))
 
@@ -89,7 +90,10 @@ async function compact(directory: string, hosts: string[], interrupt?: 'stop' | 
     await source.watch('inventory')
     await source.execute('INSERT INTO inventory VALUES (1, 0)')
     await stop(0)
-    await openNode(0, 6, plaintext ? 1 : undefined)
+    await openNode(0, 6, {
+      maxPendingBatches: plaintext ? 1 : undefined,
+      maxCompactionBytesPerSecond: slowCopyBytesPerSecond,
+    })
     await openNode(1)
     await openNode(2)
     await until(() =>
@@ -212,7 +216,7 @@ async function copyUnderLoad(directory: string, hosts: string[]) {
     await db.watch('inventory')
     await db.execute('INSERT INTO inventory VALUES (1, 0)')
     await stop(0)
-    await openNode(0, 6)
+    await openNode(0, 6, { maxCopyBytesPerSecond: slowCopyBytesPerSecond })
     await openNode(1)
     await until(() => engines[0].status().coordinator?.inSyncNodeIds.length === 2)
     await openNode(2)
@@ -222,8 +226,8 @@ async function copyUnderLoad(directory: string, hosts: string[]) {
         name => name.startsWith(`${ids[2]}.db.pages-incoming-`) && name.endsWith('.part'),
       )
       if (!path) return false
-      incoming = (await stat(join(directory, path), { bigint: true })).ino
-      return true
+      incoming = (await stat(join(directory, path), { bigint: true }).catch(() => undefined))?.ino
+      return incoming !== undefined
     })
     expect(engines[2].status().health.canRead).toBe(false)
     for (let stock = 1; stock <= 24; stock++) {

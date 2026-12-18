@@ -38,6 +38,10 @@ export function pageCluster(
   const nodes: ReplicationNode[] = []
   const engines: ReplicationEngine[] = []
   const errors = new Set<string>()
+  const routes = new Map<number, { port: number; replicationEndpoint: string }>()
+  function route(i: number, port: number, replicationEndpoint: string) {
+    routes.set(i, { port, replicationEndpoint })
+  }
   async function stop(i: number) {
     await nodes[i]?.stop()
     await registries[i]?.shutdown()
@@ -63,12 +67,14 @@ export function pageCluster(
     const driver = drivers[i]
     const registry = new Sirannon({ driver, writerPoolSize: 1 })
     registries[i] = registry
+    const route = routes.get(i)
     const node = new ReplicationNode({
       nodeId,
       clusterId,
       coordinator,
       driver,
-      transport: { host: '127.0.0.1', insecure: true },
+      replicationEndpoint: route?.replicationEndpoint,
+      transport: { host: '127.0.0.1', port: route?.port, insecure: true },
       controller: { tickIntervalMs: 100 },
       sessionTtlMs: 3500,
     })
@@ -103,5 +109,5 @@ export function pageCluster(
     engines[i] = engine
   }
 
-  return { registries, coordinators, nodes, engines, errors, drivers, startNode, openNode, stop, until }
+  return { registries, coordinators, nodes, engines, errors, drivers, startNode, openNode, stop, until, route }
 }

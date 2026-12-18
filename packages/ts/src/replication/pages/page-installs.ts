@@ -52,13 +52,16 @@ export class PageInstalls {
       }
     }
     const following: PageDelta[] = []
-    const saved = Promise.allSettled([this.installing, stored])
-      .then(async ([, result]) => {
-        if (this.pending?.following === following) this.pending = undefined
-        if (result.status === 'rejected') throw result.reason
-        await this.install(peer, epoch, part, following, compact, file)
-      })
-      .finally(() => file?.file.remove())
+    const saved = Promise.allSettled([this.installing, stored]).then(async ([, result]) => {
+      if (this.pending?.following === following) this.pending = undefined
+      if (result.status === 'rejected') throw result.reason
+      await this.install(peer, epoch, part, following, compact, file)
+    })
+    if (file) {
+      const remove = () =>
+        file.file.remove().catch(error => reportEngineError(this.group.engine, error, 'remove-staged-pages', true))
+      void saved.then(remove, remove)
+    }
     this.pending = single ? { peer, epoch, first: part, following, bytes: part.data.byteLength, saved } : undefined
     this.installing = saved.catch(error => {
       if (epoch === this.group.epoch) reportEngineError(this.group.engine, error, 'install-pages', true)

@@ -255,6 +255,7 @@ async function recordPrimaryTermStart(engine: ReplicationEngine, state: Replicat
   engine.history.heldPrimaryInAnchoredTerm = true
   engine.history.termStartSeq = seq
   await engine.log.recoverReadBounds()
+  if (engine.coordinatorState?.pageSnapshotId || engine.coordinatorState?.pageUpgrade) return
   if (engine.lastLocalSeq < engine.history.assignedBeforeTerm) engine.lastLocalSeq = engine.history.assignedBeforeTerm
   if (engine.lastLocalSeq < seq) engine.lastLocalSeq = seq
   engine.lastLocalSeq = engine.history.replicatedPosition(engine.lastLocalSeq)

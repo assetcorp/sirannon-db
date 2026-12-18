@@ -1,3 +1,4 @@
+import { type ConnectionPolicy, openConfigured } from './connection-settings.js'
 import type { OpenOptions, SQLiteConnection, SQLiteDriver } from './driver/types.js'
 import { EncryptionError } from './encryption/errors.js'
 import type { EncryptionKeyring } from './encryption/keyring.js'
@@ -34,22 +35,39 @@ export class DatabaseFileConnections {
     private readonly path: string,
     private readonly keyring: EncryptionKeyring,
     private readonly extensions: LoadedExtensions,
+    private readonly policy?: ConnectionPolicy,
   ) {}
 
   /**
    * Opens a connection to the database file, after any file replacement under way has ended.
    *
    * @param options - The open settings, without a key, which this method adds.
+   * @param background - Use a worker for a long copy so that writes can continue.
+   * @param snapshotPath - A private copy that a primary prepares or a replica verifies.
    * @returns The connection, which the caller closes.
    */
-  async open(options: OpenOptions): Promise<SQLiteConnection> {
+  async open(options: OpenOptions, snapshotPath?: string, background = false): Promise<SQLiteConnection> {
     while (this.replacement !== null) await this.replacement.done
     this.active++
     let connection: SQLiteConnection
     try {
-      connection = await this.extensions.open(() =>
-        this.keyring.openWith(keyed => this.driver.open(this.path, { ...options, ...keyed })),
-      )
+      const path = snapshotPath ?? this.path
+      const policy =
+        snapshotPath === undefined
+          ? this.policy
+          : { ...this.policy, pragmas: { ...this.policy?.pragmas, secure_delete: 1 } }
+      connection = await this.extensions.open(() => {
+        if ((background || (snapshotPath && options.readonly)) && this.driver.startWriterHost)
+          return this.driver.startWriterHost(path, options, {
+            policy,
+            ...(background && { writeTimeoutMs: 0, maxRestarts: 0 }),
+            encryptionKey: this.keyring.encrypted ? () => this.keyring.freshKeyBytes() : undefined,
+          })
+        return this.keyring.openWith(keyed => {
+          const settings = { ...options, ...keyed }
+          return policy ? openConfigured(this.driver, path, settings, policy) : this.driver.open(path, settings)
+        })
+      })
     } catch (err) {
       this.settle()
       throw err

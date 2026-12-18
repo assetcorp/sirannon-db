@@ -1,3 +1,4 @@
+import { bindPages } from './driver/pages.js'
 import type { SQLiteConnection, SQLiteDriver } from './driver/types.js'
 import { ExtensionError } from './errors.js'
 import { loadExtension } from './extension-loader.js'
@@ -23,6 +24,7 @@ function forwardingConnection(connection: SQLiteConnection, onClose: () => void)
   }
   if (runGroup) forwarding.runGroup = (units, opening) => runGroup.call(connection, units, opening)
   if (withTimeLimit) forwarding.withTimeLimit = timeLimitMs => withTimeLimit.call(connection, timeLimitMs)
+  bindPages(forwarding, connection)
   return forwarding
 }
 

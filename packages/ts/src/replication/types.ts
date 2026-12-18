@@ -264,6 +264,10 @@ export interface ReplicationConfig {
   syncAckTimeoutMs?: number
   /** Sets how many milliseconds a joining node spends catching up before it marks itself ready anyway. */
   catchUpDeadlineMs?: number
+  /** Limits the bytes per second that a primary sends to each replica in a full page copy. A full copy has no limit by default, so that a replica regains its redundancy as fast as the disks allow. */
+  maxCopyBytesPerSecond?: number
+  /** Limits the bytes per second that a compaction writes to the primary's new file and sends to each replica, so that writes keep their speed during the compaction. The default is 64 MiB. */
+  maxCompactionBytesPerSecond?: number
   /** Sets the change-log position to start from, for a node that you seed by copying the database file. The engine uses it only when `initialSync` is false. */
   resumeFromSeq?: bigint
   /** Opens the read-only connection that this node streams first-sync data from, so that writes continue while the node serves a joiner. */

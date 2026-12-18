@@ -8,6 +8,7 @@ import {
   takeoverWitnesses,
 } from '../coordinator/takeover-rules.js'
 import type { ReplicationGroupState } from '../coordinator/types.js'
+import { pageGroups } from '../pages/registry.js'
 import { reportPositionForAdmission } from './admission-report.js'
 import { applyCoordinatorState } from './coordinator-authority.js'
 import type { ReplicationEngine } from './engine.js'
@@ -21,6 +22,11 @@ function versionKey(state: ReplicationGroupState): string {
 }
 
 async function holdsHistoryTail(engine: ReplicationEngine, tail: RecordedHistoryTail): Promise<boolean> {
+  const pages = pageGroups.get(engine)
+  if (pages?.active()) {
+    const position = tail.pagePosition
+    return !!position && pages.history.contains(position.commitId, BigInt(position.sequence))
+  }
   if (tail.txId === undefined) return true
   if ((await selectHistoryTransaction(engine.writerConn, CHANGES_TABLE, tail.txId)) !== null) return true
   return (await selectHistoryBase(engine.writerConn))?.txId === tail.txId
@@ -41,14 +47,35 @@ async function pursueTakeover(engine: ReplicationEngine, state: ReplicationGroup
   const coordinator = config?.coordinator
   const lease = engine.host ? engine.host.liveLease : engine.nodeSessionLeaseId
   if (!config || !coordinator?.recordHistoryTail || !coordinator.admitTakeoverCandidate || !lease) return
-  if (!engine.running || !servesItsData(engine.syncState.phase) || !reportsHistoryTail(state, engine.nodeId)) return
-  if (attemptedVersions.get(engine) === versionKey(state) || !(await engine.log.isSyncCompleted())) return
+  if (!engine.running || !reportsHistoryTail(state, engine.nodeId)) return
+  if (attemptedVersions.get(engine) === versionKey(state)) return
+  const pages = pageGroups.get(engine)
+  const point = pages?.active() ? pages.history.current : undefined
+  if (pages?.active()) {
+    if (
+      !point ||
+      !state.durabilityCommitId ||
+      !(await pages.history.contains(state.durabilityCommitId, state.durabilityPointSeq))
+    )
+      return
+  } else if (!servesItsData(engine.syncState.phase) || !(await engine.log.isSyncCompleted())) return
   attemptedVersions.set(engine, versionKey(state))
-  const tail = await selectHistoryTail(engine)
+  const tail = point ? undefined : await selectHistoryTail(engine)
+  const position = point && { commitId: point.commitId, sequence: String(point.sequence) }
   const recorded = currentHistoryTail(state, engine.nodeId)
   const target = { clusterId: config.clusterId, groupId: config.groupId, nodeId: engine.nodeId, sessionLeaseId: lease }
-  if (recorded?.sessionLeaseId !== lease || recorded.hlc !== tail?.hlc || recorded.txId !== tail?.txId) {
-    const updated = await coordinator.recordHistoryTail({ ...target, ...(tail ? { historyTail: tail } : {}) })
+  if (
+    recorded?.sessionLeaseId !== lease ||
+    recorded.hlc !== tail?.hlc ||
+    recorded.txId !== tail?.txId ||
+    recorded.pagePosition?.commitId !== position?.commitId ||
+    recorded.pagePosition?.sequence !== position?.sequence
+  ) {
+    const updated = await coordinator.recordHistoryTail({
+      ...target,
+      ...(tail ? { historyTail: tail } : {}),
+      ...(position ? { pagePosition: position } : {}),
+    })
     if (updated && engine.running) applyCoordinatorState(engine, updated)
     return
   }

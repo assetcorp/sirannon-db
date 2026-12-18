@@ -407,6 +407,10 @@ export class ReadConcernError extends ReplicationError {
 // @public
 export interface RecordedHistoryTail {
     hlc?: string;
+    pagePosition?: {
+        commitId: string;
+        sequence: string;
+    };
     primaryTerm: bigint;
     sessionLeaseId: string;
     txId?: string;
@@ -421,6 +425,10 @@ export interface RecordHistoryTailInput {
         txId: string;
     };
     nodeId: string;
+    pagePosition?: {
+        commitId: string;
+        sequence: string;
+    };
     sessionLeaseId: string;
 }
 
@@ -443,6 +451,7 @@ export interface RegisterNodeSessionInput {
 export interface ReplicationAck {
     ackedSeq: bigint;
     batchId: string;
+    commitId?: string;
     copyRequestId?: string;
     groupId?: string;
     historyTerm?: bigint;
@@ -501,7 +510,9 @@ export interface ReplicationConfig {
     maxBatchChanges?: number;
     maxChangeBytes?: number;
     maxClockDriftMs?: number;
+    maxCompactionBytesPerSecond?: number;
     maxConcurrentSyncs?: number;
+    maxCopyBytesPerSecond?: number;
     maxPendingBatches?: number;
     maxSyncDurationMs?: number;
     maxSyncLagBeforeReady?: number;
@@ -552,6 +563,11 @@ export class ReplicationEngine extends ReplicationProgress {
     coordinatorState: ReplicationGroupState | null;
     // @internal (undocumented)
     coordinatorWatchDisposer: CoordinatorWatchDisposer | null;
+    // @internal (undocumented)
+    readonly copyRates: {
+        fullCopy: number | undefined;
+        compaction: number;
+    };
     // @internal (undocumented)
     readonly database: Database;
     // @internal
@@ -674,6 +690,7 @@ export interface ReplicationErrorEvent {
 
 // @public
 export interface ReplicationGroupConfig extends Omit<ReplicationConfig, 'nodeId' | 'coordinator' | 'topology' | 'transport' | 'transportConfig' | 'maxConcurrentSyncs'> {
+    featureLevel?: 5 | 6;
     groupId: string;
     maxReplicaLagMs?: number;
     role: TopologyRole;
@@ -686,6 +703,7 @@ export interface ReplicationGroupState {
     compatibility?: CoordinatorCompatibilityMetadata;
     currentPrimary: CoordinatorPrimary | null;
     drainingNodeIds: string[];
+    durabilityCommitId?: string;
     durabilityPointSeq: bigint;
     faultedNodeIds: string[];
     featureLevel: number;
@@ -695,6 +713,17 @@ export interface ReplicationGroupState {
     inSyncNodeIds: string[];
     inSyncSessionLeases?: Record<string, string>;
     observedRevision?: bigint;
+    pageSnapshotId?: string;
+    pageUpgrade?: {
+        id: string;
+        term: string;
+        primary: string;
+        leases: Record<string, string>;
+        inSync: string[];
+        voters: string[];
+        saved: string[];
+        sequence?: string;
+    };
     pendingVoterNodeIds: string[];
     primaryTerm: bigint;
     repairingNodeIds: string[];
@@ -750,6 +779,8 @@ export class ReplicationLog {
     getTablesInFkOrder(conn: SQLiteConnection): Promise<string[]>;
     // (undocumented)
     isSyncCompleted(): Promise<boolean>;
+    // (undocumented)
+    noteWideChange(seq: bigint): void;
     // (undocumented)
     readBatch(afterSeq: bigint, batchSize: number, origins?: readonly string[], describeTransactions?: boolean): Promise<ReplicationBatch | null>;
     // (undocumented)
@@ -808,6 +839,7 @@ export class ReplicationNode {
 // @public
 export interface ReplicationNodeOptions extends Pick<CoordinatorModeConfig, 'clusterId' | 'sessionTtlMs' | 'endpoint' | 'replicationEndpoint' | 'compatibility' | 'controller'> {
     coordinator: EtcdClusterCoordinator;
+    driver?: SQLiteDriver;
     maxChangeBytes?: number;
     maxConcurrentBackups?: number;
     maxConcurrentSyncs?: number;
@@ -938,6 +970,7 @@ export interface SyncAck {
     error?: string;
     groupId?: string;
     joinerNodeId: string;
+    partIndex?: bigint;
     primaryTerm?: bigint;
     requestId: string;
     success: boolean;
@@ -960,6 +993,7 @@ export interface SyncBatch {
 
 // @public
 export interface SyncComplete {
+    commitId?: string;
     groupId?: string;
     historyPoint?: SyncHistoryPoint;
     manifests: SyncTableManifest[];
@@ -987,12 +1021,14 @@ export type SyncPhase = 'pending' | 'syncing' | 'catching-up' | 'ready';
 
 // @public
 export interface SyncRequest {
+    commitId?: string;
     completedTables: string[];
     groupId?: string;
     historyTail?: SyncHistoryPoint;
     joinerNodeId: string;
     primaryTerm?: bigint;
     requestId: string;
+    sequence?: bigint;
     supportsStreamVerification?: boolean;
 }
 
@@ -1066,11 +1102,13 @@ export class UnsafeRecoveryRequiredError extends FailoverError {
 // @public
 export interface UpdateInSyncSetInput {
     clusterId: string;
+    durabilityCommitId?: string;
     durabilityPointSeq?: bigint;
     expectedPrimaryNodeId?: string;
     expectedPrimaryTerm?: bigint;
     groupId: string;
     inSyncNodeIds: string[];
+    pageSnapshotId?: string;
 }
 
 // @public

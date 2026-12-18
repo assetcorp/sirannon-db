@@ -1,5 +1,6 @@
 import type { ConnectionPolicy } from '../connection-settings.js'
 import type { ColumnReadLimits } from '../driver/column-reads.js'
+import type { PageRequest, PageStatement } from '../driver/pages.js'
 import { rowCountsOf, withRowCounts } from '../driver/row-counts.js'
 import type {
   BatchSummary,
@@ -10,7 +11,7 @@ import type {
   OpenOptions,
   RunResult,
 } from '../driver/types.js'
-import { SirannonError } from '../errors.js'
+import { QueryError, SirannonError } from '../errors.js'
 
 export interface WorkerGroupStatement {
   sql: string
@@ -69,6 +70,8 @@ type WorkerRequestKinds =
   | { id: number; kind: 'loadExtension'; path: string }
   | { id: number; kind: 'copyDatabase'; destPath: string; pagesPerStep: number; stallTimeoutMs?: number }
   | { id: number; kind: 'startChangeCapture' }
+  | { id: number; kind: 'pages'; request: PageRequest }
+  | { id: number; kind: 'pageStatement'; statement: PageStatement }
   | { id: number; kind: 'takeCapturedChanges' }
   | { id: number; kind: 'stopChangeCapture' }
   | { id: number; kind: 'close' }
@@ -83,6 +86,7 @@ export const WORKER_CANCELLED_CODE = 'WRITER_WORKER_CANCELLED'
 export const WORKER_BEGIN_FAILED_CODE = 'WRITER_WORKER_BEGIN_FAILED'
 
 const KINDS_THAT_CARRY_BEGIN = new Set<WorkerRequestKinds['kind']>([
+  'pageStatement',
   'exec',
   'run',
   'get',
@@ -163,6 +167,8 @@ export function serializeError(err: unknown): SerializedError {
 }
 
 export function deserializeError(error: SerializedError): Error {
+  if (error.sirannonError && error.code === 'QUERY_ERROR' && error.sql !== undefined)
+    return withRowCounts(new QueryError(error.message, error.sql), rowCountsOf(error))
   const err =
     error.sirannonError === true && error.code !== undefined
       ? new SirannonError(error.message, error.code)

@@ -190,7 +190,17 @@ Change one node at a time, so that the rest of the group keeps serving while tha
 
 ## Compact a node
 
-[`compact()`](core.md#compaction) replaces the database file as a key change does, so it fails with `REPLICATION_ACTIVE` while an engine is active. In the same way, an engine that starts during a compaction fails with `COMPACTION_IN_PROGRESS`. Compact one node at a time, so that the rest of the group goes on serving, with the `startReplication` function from the section above:
+At feature level 6, call [`compact()`](core.md#compaction) once on the current primary. Keep replication active on every node. Each node needs space for a second file and the writes that arrive during the copy.
+
+```ts
+const { bytesBefore, bytesAfter } = await db.compact()
+```
+
+The primary keeps accepting writes while the replicas copy the smaller file. Each replica reads from its current file and confirms writes there. The primary sends the pages that changed during the copy before the replicas switch files. Writes wait for the final changes and the file switch. The write concern stays the same.
+
+The call waits for the participating replicas to confirm the switch and returns the sizes of the primary's file. If a replica misses the switch, the primary keeps the smaller file even if the call fails. The replica takes a full copy when it rejoins. Upgrade every in-sync node before you compact the group.
+
+At feature level 5, compact one node at a time. Use the `startReplication` function from the section above.
 
 ```ts
 await node.engine.stop()
@@ -200,7 +210,7 @@ await db.compact()
 node = await startReplication(loadKey)
 ```
 
-Compact the replicas first, then fail over to one of them, and compact the former primary last.
+At level 5, compact the replicas first, then fail over to one of them, and compact the former primary last.
 
 ## Write concerns
 
@@ -419,7 +429,7 @@ await server.listen()
 
 The server answers only a caller that sends the operator token in its `Authorization` header, and `authorizeClusterStatus` lets that caller read `GET /db/{id}/cluster`, which returns the address of every node. `endpoint` is the address that clients use to reach this server, such as a TLS proxy in front of port 9876.
 
-`node.attach(db, config)` takes `groupId`, `role`, `votingDataBearingNodeIds`, `maxReplicaLagMs`, and the settings of `ReplicationConfig` apart from `nodeId`, `coordinator`, `topology`, `transport`, `transportConfig`, and `maxConcurrentSyncs`, which come from the node. It returns the group's engine, and `node.database(id)` returns the same engine later, so send each write through it, as in `node.database('tenant-lagos')?.execute(sql, params)`. A node creates every new group at feature level 5. From level 4, each node watches every table that the group creates, including the tables of a migration, and from level 5, the primary replicates the [expiry rules](core.md#row-expiry) that a migration declares. For a group that an earlier release created at level 4, start every node on 0.4.22 or later, then call `raiseFeatureLevel({ clusterId, groupId, featureLevel: 5 })` on the coordinator, because until then the primary refuses a migration that contains a Sirannon pragma with `REPLICATION_ERROR`. With `replicated: true`, Sirannon applies the registry's migrations only on the group's primary, once in each primary term, while the replicas receive the result through replication.
+`node.attach(db, config)` takes `groupId`, `role`, `votingDataBearingNodeIds`, `maxReplicaLagMs`, and the settings of `ReplicationConfig` apart from `nodeId`, `coordinator`, `topology`, `transport`, `transportConfig`, and `maxConcurrentSyncs`, which come from the node. It returns the group's engine, and `node.database(id)` returns the same engine later, so send each write through it, as in `node.database('tenant-lagos')?.execute(sql, params)`. A node creates every new group at feature level 5. A node joins groups at feature level 6 only when you pass the registry's driver as `driver` and that driver loads Sirannon SQLite, because only that build reads and installs database pages. Without such a driver, the node registers level 5, so the coordinator refuses to raise any of the node's groups to level 6. A node that registers level 6 refuses to attach a database whose driver lacks Sirannon SQLite with `REPLICATION_ERROR`. From level 4, each node watches every table that the group creates, including the tables of a migration, and from level 5, the primary replicates the [expiry rules](core.md#row-expiry) that a migration declares. For a group that an earlier release created at level 4, start every node on 0.4.22 or later, then call `raiseFeatureLevel({ clusterId, groupId, featureLevel: 5 })` on the coordinator, because until then the primary refuses a migration that contains a Sirannon pragma with `REPLICATION_ERROR`. With `replicated: true`, Sirannon applies the registry's migrations only on the group's primary, once in each primary term, while the replicas receive the result through replication.
 
 A new group starts only once one copy requests `role: 'primary'`, which is why only `shop-node-a` requests it. After that, the controller gives each group a preferred voter, which a hash of the group ID selects. While the primary is fit and every voter is eligible, the controller moves primary duty to that voter, so the primaries of the groups spread across the machines. The controller acts only on a group with at least three voters, so a group with fewer voters gets no placement, no failover, and no move off a draining machine. `attach` refuses a read-only database, and a group ID or a database ID that is in use on the node, with `TOPOLOGY_ERROR`. A group's `maxChangeBytes` can be at most the node's, which is 64 MiB by default. The node performs at most `maxConcurrentSyncs` first copies and `maxConcurrentBackups` backup copies at once across all of its groups, and both default to 2.
 
@@ -469,7 +479,7 @@ The WebSocket connection is for applications, which send queries, writes, and CD
 
 One primary per replication group serialises the ordinary writes before replication. When a receiving node applies a batch that changes a row that already exists, it calls the resolver that you configured. The built-in choices are last-writer-wins by HLC, `PrimaryWins`, and `FieldMerge` with per-column HLCs.
 
-In coordinator mode, a former primary that returns with writes that no other node received undoes those writes and rejoins the group without an operator, as MongoDB's rollback does. The node keeps a copy of each write that it undid, including before it rebuilds itself through a full copy, and `rolledBackChanges(engine)` returns them so that you can review them and apply again the ones that matter. Once you have reviewed them, `clearRolledBackChanges(engine)` deletes them. Sirannon never acknowledged a `majority` write that a former primary undoes this way, because that write never reached a majority of the voters.
+In coordinator mode, a former primary that returns with writes that no other node received undoes those writes and rejoins the group without an operator, as MongoDB's rollback does. The node keeps a copy of each write that it undid, including before it rebuilds itself through a full copy, and `rolledBackChanges(engine)` returns them so that you can review them and apply again the ones that matter. Once you have reviewed them, `clearRolledBackChanges(engine)` deletes them. From feature level 6, each node keeps these changes in a file next to its database, `<db>.rolled-back-changes`, and backups don't include that file. Sirannon never acknowledged a `majority` write that a former primary undoes this way, because that write never reached a majority of the voters.
 
 ### What happens under a network partition?
 

@@ -27,7 +27,8 @@ export class GroupScheduler {
   send(group: string, message: ReplicationMessage): Promise<void> {
     if (this.closed) return Promise.reject(new TransportError('The replication stream is closed'))
     return new Promise((resolve, reject) => {
-      const channel = message.batch ? 'data' : 'control'
+      const channel =
+        message.batch || message.pagePart || message.compactPart || message.compactCommit ? 'data' : 'control'
       const bytes = this.writing ? Math.max(MINIMUM_ENTRY_BYTES, queueMessage(message)) : 0
       if (bytes > this.budget[channel]) {
         reject(new TransportError('The node has no space for another queued replication message'))

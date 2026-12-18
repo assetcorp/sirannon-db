@@ -1,5 +1,6 @@
 import type { NodeHealth, NodeHealthReason } from '../../core/types.js'
 import { isGroupMember } from '../coordinator/group-rules.js'
+import { replicatesPages } from '../coordinator/page-record.js'
 import type { ReplicationGroupState } from '../coordinator/types.js'
 import type { ReplicationStatus, SyncPhase } from '../types.js'
 import { effectiveTopologyRole, getCoordinatorRuntimeStatus, isCoordinatorConnected } from './coordinator-authority.js'
@@ -53,7 +54,8 @@ export function computeNodeHealth(engine: ReplicationEngine): NodeHealth {
   const canRead = phase === 'ready' && !isSidelined(state, nodeId)
   const session = engine.host?.liveLease
   const provedSession = !engine.host || (!!session && state.inSyncSessionLeases?.[nodeId] === session)
-  const canWrite = canRead && engine.coordinatorAuthority && provedSession && !engine.inSync.restartProof
+  const ready = !state.pageUpgrade && (!replicatesPages(state) || engine.history.termStartTerm === state.primaryTerm)
+  const canWrite = canRead && ready && engine.coordinatorAuthority && provedSession && !engine.inSync.restartProof
 
   if (state.repairingNodeIds.includes(nodeId)) {
     return { state: 'repairing', reason: 'repairing', canRead, canWrite }

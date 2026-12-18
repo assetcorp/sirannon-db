@@ -44,7 +44,9 @@ On a database opened with the `backups` option, `checkpoint()` takes a turn of t
 const { bytesBefore, bytesAfter } = await db.compact()
 ```
 
-Sirannon copies the database to a new file under its current key, with the same steps that [`changeEncryption`](encryption.md#encrypt-change-the-key-of-or-decrypt-a-database-that-is-open) takes, and then replaces the original file. It pauses writes only while it applies the last of the writes that committed during the copy. Because Sirannon writes a second copy of the database before it removes the original, keep enough free disk space for that copy. Each row has the same rowid in the new file as in the original. When you back the database up with a backup cycle, Sirannon begins a new chain with a full copy at the next capture.
+Sirannon copies the database to a new file under its current key, with the same steps that [`changeEncryption`](encryption.md#encrypt-change-the-key-of-or-decrypt-a-database-that-is-open) takes, and then replaces the original file. Writes wait for the last changes and the file switch. Because Sirannon writes a second copy of the database before it removes the original, keep enough free disk space for that copy. Each row has the same rowid in the new file as in the original. When you back the database up with a backup cycle, Sirannon begins a new chain with a full copy at the next capture.
+
+At feature level 6, [compact the primary](replication.md#compact-a-node) once. The replicas keep confirming writes while they copy the smaller file. The call returns the sizes on the primary after the participating replicas confirm the switch. If the call fails after the switch, the primary keeps the new file.
 
 When Sirannon watches a table without a primary key, the change log records each change to that table under the row's SQLite rowid. Because SQLite's `VACUUM` can give those rows new rowids, Sirannon refuses a `VACUUM` without `INTO` with `FORBIDDEN_SQL` while it watches such a table, so call `compact()` in its place.
 
@@ -54,9 +56,9 @@ Sirannon can compact a database file on disk that the better-sqlite3 or Expo dri
 | --- | --- |
 | `COMPACTION_IN_PROGRESS` | Another compaction on the same database has not finished |
 | `ENCRYPTION_CHANGE_IN_PROGRESS` | A key change on the same database has not finished |
-| `COMPACTION_ABORTED` | The schema changes during the copy, or a write arrives that the compaction cannot apply exactly; Sirannon deletes the new file |
+| `COMPACTION_ABORTED` | The schema changes during the copy, Sirannon cannot apply a write exactly, or an in-sync replica lacks support for live compaction |
 | `READ_ONLY` | The database is open read-only |
-| `REPLICATION_ACTIVE` | A replication engine writes to the database; the [replication guide](replication.md#compact-a-node) shows how to compact a node |
+| `REPLICATION_ACTIVE` | The database has an active replication engine and is a replica or belongs to a group below feature level 6 |
 
 ## Column details and capped reads
 

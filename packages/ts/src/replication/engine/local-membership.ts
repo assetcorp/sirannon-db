@@ -1,7 +1,9 @@
 import { selectMaxAssignedChangeSeq, selectPrimaryTermStart } from '../../core/system-catalog/index.js'
 import { isGroupMember } from '../coordinator/group-rules.js'
+import { replicatesPages } from '../coordinator/page-record.js'
 import type { ReplicationGroupState } from '../coordinator/types.js'
 import { CoordinatorError, TopologyError } from '../errors.js'
+import { pageGroups } from '../pages/registry.js'
 import { applyCoordinatorState, errorDetails, hasCurrentPrimaryAuthorityFor } from './coordinator-authority.js'
 import type { ReplicationEngine } from './engine.js'
 import { acceptsGroupState, assertSupportedFeatureLevel } from './group-state-version.js'
@@ -123,7 +125,13 @@ async function writeLocalRepairing(
   return updated
 }
 
+async function holdsCompleteCopy(engine: ReplicationEngine, state: ReplicationGroupState): Promise<boolean> {
+  if (!replicatesPages(state)) return engine.log.isSyncCompleted()
+  return (await pageGroups.get(engine)?.holdsCopy(state)) ?? false
+}
+
 async function fileReachesDurabilityPoint(engine: ReplicationEngine, state: ReplicationGroupState): Promise<boolean> {
+  if (replicatesPages(state)) return (await pageGroups.get(engine)?.holdsDurabilityPoint(state)) ?? false
   const termStart = await selectPrimaryTermStart(engine.writerConn)
   if (termStart === null || termStart.term !== state.primaryTerm) return false
   return (await selectMaxAssignedChangeSeq(engine.writerConn)) >= state.durabilityPointSeq
@@ -133,7 +141,9 @@ async function fileReachesDurabilityPoint(engine: ReplicationEngine, state: Repl
  * Returns the group state after a restarted node applies the rules that make it prove its copy again. The primary
  * keeps its duty only while its file records the start of the current term and holds the group's durability point,
  * and marks itself repairing otherwise. A replica without a complete copy marks itself repairing, and every other
- * replica leaves the in-sync set until it proves that it holds every acknowledged write.
+ * replica leaves the in-sync set until it proves that it holds every acknowledged write. From feature level 6, the
+ * primary keeps its duty only while its file holds the page commit at the durability point, and a replica's copy is
+ * complete while its file holds the group's page snapshot or the upgrade snapshot that it saved.
  *
  * @param engine - The restarted node's engine.
  * @param state - The group state that the node read at startup.
@@ -152,7 +162,7 @@ export async function applyCoordinatorRestartRules(
   if (!isGroupMember(state, nodeId)) return state
   if (state.currentPrimary?.nodeId !== nodeId) {
     const outOfService = state.repairingNodeIds.includes(nodeId) || state.faultedNodeIds.includes(nodeId)
-    if (!outOfService && engine.initialSync && !(await engine.log.isSyncCompleted())) {
+    if (!outOfService && engine.initialSync && !(await holdsCompleteCopy(engine, state))) {
       return markLocalNodeRepairing(engine, state)
     }
     state = await removeLocalNodeFromInSyncSet(

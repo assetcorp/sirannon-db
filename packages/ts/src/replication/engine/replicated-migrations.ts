@@ -7,18 +7,20 @@ import type { MigrationSteps } from '../../core/migrations/steps.js'
 import type { Migration, MigrationResult, RollbackResult } from '../../core/migrations/types.js'
 import { execute, withoutRowCounts } from '../../core/query-executor.js'
 import type { QueryOptions } from '../../core/query-types.js'
-import type { ReplicatedWrites } from '../../core/replication-engines.js'
+import type { PageMaintenance, ReplicatedWrites } from '../../core/replication-engines.js'
 import { type ExpiryPragma, readExpiryPragma } from '../../core/row-expiry/expiry-pragma.js'
 import { applyExpiryPragma } from '../../core/row-expiry/expiry-rules.js'
 import { assertSqlAllowed } from '../../core/sql-guard.js'
 import { insertExpiryChange, insertMigrationChange } from '../../core/system-catalog/changes-table.js'
 import { selectUserTableNames } from '../../core/system-catalog/sqlite-catalog.js'
 import { ROW_EXPIRY_FEATURE_LEVEL } from '../coordinator/group-rules.js'
+import { replicatesPages } from '../coordinator/page-record.js'
 import { ReplicationError } from '../errors.js'
 
 const SWEEP_OPTIONS: QueryOptions = { writeConcern: { level: 'majority' } }
 
 import { withReplicationLease } from '../node/pooled-writer.js'
+import { pageGroups } from '../pages/registry.js'
 import { assertReadConcern, canAcceptLocalWrite, throwNotCurrentPrimary } from './coordinator-authority.js'
 import { assertReadyPhase } from './data-api.js'
 import type { ReplicationEngine } from './engine.js'
@@ -74,13 +76,14 @@ function validatedStatements(engine: ReplicationEngine, sql: string): MigrationS
 async function apply<T>(
   engine: ReplicationEngine,
   run: (conn: SQLiteConnection, steps: MigrationSteps) => Promise<T>,
-): Promise<T> {
+): Promise<{ value: T; last?: PrimarySchemaWrite }> {
   if (activeTransaction(engine)) throw new ReplicationError('Migrations require a separate transaction on the primary')
   if (!engine.running || !(await canAcceptLocalWrite(engine))) throwNotCurrentPrimary(engine)
   if (engine.isCoordinatorMode() && (engine.coordinatorState?.featureLevel ?? 0) < 4)
     throw new ReplicationError('Replication of migration history requires group feature level 4')
   const term = engine.coordinatorState?.primaryTerm
   const writer = engine.writerConn
+  let last: PrimarySchemaWrite | undefined
   let seq = 0n
   const rowExpiry = engine.database.rowExpiryEnabled
   const steps: MigrationSteps = {
@@ -149,6 +152,7 @@ async function apply<T>(
             seq = await engine.log.getLocalSeq()
             await engine.log.updateColumnVersions(tx, before, seq)
             await schema.end(tx)
+            if (replicatesPages(engine.coordinatorState)) last = schema
             if (
               !engine.running ||
               !(await canAcceptLocalWrite(engine)) ||
@@ -160,7 +164,7 @@ async function apply<T>(
         })
         schema.committed()
         if (seq) noteAssignedSeq(engine, seq)
-        if (schema.effects.droppedTables.length)
+        if (schema.effects.droppedTables.length && !replicatesPages(engine.coordinatorState))
           await engine.tracker?.pruneDroppedTables(writer, schema.effects.droppedTables)
         return result
       } catch (error) {
@@ -169,16 +173,37 @@ async function apply<T>(
       }
     },
   }
-  return run(conn, steps)
+  const value = await run(conn, steps)
+  return { value, last }
+}
+
+function copiesPages(engine: ReplicationEngine): boolean {
+  const state = engine.coordinatorState
+  return replicatesPages(state) || !!state?.pageUpgrade
+}
+
+async function maintenanceGroup(engine: ReplicationEngine) {
+  if (activeTransaction(engine))
+    throw new ReplicationError('Change-log maintenance requires a separate transaction on the primary')
+  const pages = pageGroups.get(engine)
+  if (!pages?.active() || !(await canAcceptLocalWrite(engine))) throwNotCurrentPrimary(engine)
+  assertReadyPhase(engine, 'accept operations')
+  return pages
 }
 
 export function databaseWrites(engine: ReplicationEngine): ReplicatedWrites {
-  const exclusive = async <T>(fn: () => Promise<T>) => {
+  const exclusive = async <T>(fn: () => Promise<{ value: T; last?: PrimarySchemaWrite }>) => {
     if (activeTransaction(engine))
       throw new ReplicationError('Migrations require a separate transaction on the primary')
     if (engine.host && engine.history.termStartTerm !== engine.coordinatorState?.primaryTerm)
       await ensurePrimaryTermStart(engine)
-    return withReplicationLease(engine.writerConn, fn)
+    const { value, last } = await withReplicationLease(engine.writerConn, fn)
+    if (last) {
+      const pages = pageGroups.get(engine)
+      if (!pages?.active()) throwNotCurrentPrimary(engine)
+      await pages.history.wait(last, false)
+    }
+    return value
   }
   return {
     execute: engine.execute.bind(engine),
@@ -187,6 +212,39 @@ export function databaseWrites(engine: ReplicationEngine): ReplicatedWrites {
     transaction: engine.transaction.bind(engine),
     stop: () => engine.stop(),
     inTransaction: () => !!activeTransaction(engine),
+    get compaction() {
+      const group = pageGroups.get(engine)
+      if (
+        !group?.active() ||
+        activeTransaction(engine) ||
+        engine.coordinatorState?.currentPrimary?.nodeId !== engine.nodeId
+      )
+        return undefined
+      assertReadyPhase(engine, 'accept operations')
+      return group.compaction.begin()
+    },
+    get maintenance(): PageMaintenance | undefined {
+      if (!copiesPages(engine)) return undefined
+      return async work => {
+        const pages = await maintenanceGroup(engine)
+        const write = new PrimarySchemaWrite(engine, new PrimaryTriggerGuards(), randomUUID())
+        const result = await engine.writerConn.transaction(async () => {
+          pages.history.include(write)
+          return work(engine.writerConn, engine)
+        })
+        await pages.history.wait(write, false)
+        return result
+      }
+    },
+    authorizeMaintenance: async () => {
+      if (copiesPages(engine)) await maintenanceGroup(engine)
+    },
+    get skipPrune() {
+      return (
+        !!engine.coordinatorState?.pageUpgrade ||
+        (replicatesPages(engine.coordinatorState) && !engine.coordinatorAuthority)
+      )
+    },
     sweep: async (sql, params) => {
       if (!engine.running || activeTransaction(engine)) return null
       try {

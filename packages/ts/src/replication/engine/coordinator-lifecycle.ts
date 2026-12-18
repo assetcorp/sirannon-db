@@ -1,14 +1,14 @@
-import { ROW_EXPIRY_FEATURE_LEVEL, SHARED_NODE_FEATURE_LEVEL } from '../coordinator/group-rules.js'
+import { SHARED_NODE_FEATURE_LEVEL } from '../coordinator/group-rules.js'
+import { replicatesPages } from '../coordinator/page-record.js'
 import type { CoordinatorWatchDisposer, ReplicationGroupState } from '../coordinator/types.js'
 import { CoordinatorError } from '../errors.js'
 import { IdleGroup } from '../node/idle-group.js'
+import { pageGroups } from '../pages/registry.js'
 import type { CoordinatorModeConfig } from '../types.js'
 import {
   COORDINATOR_SESSION_RENEWAL_FLOOR_MS,
   DEFAULT_COORDINATOR_SESSION_TTL_MS,
-  FIRST_PRIMARY_TERM,
   REPLICA_LAG_CHECK_INTERVAL_MS,
-  SUPPORTED_FEATURE_LEVEL,
 } from './constants.js'
 import { startControllerLoop, stopControllerLeaseWatch } from './controller-loop.js'
 import {
@@ -28,62 +28,26 @@ import { acceptsGroupState, assertSupportedFeatureLevel } from './group-state-ve
 import { keepTermHistoryCurrent } from './history-anchor.js'
 import { removeLaggingReplicas } from './in-sync-lag.js'
 import { applyCoordinatorRestartRules } from './local-membership.js'
-import { refreshMemberAddresses } from './member-addresses.js'
+import { keepAddressesCurrent } from './member-addresses.js'
+import { openReplicationGroup } from './open-group.js'
 import { registerPrivateSession } from './private-authority.js'
 import { applyRegistryMigrations } from './replicated-migrations.js'
 import { reportEngineError } from './report-error.js'
 import { beginRestartProof, checkRestartProof, observeRestartVoters } from './restart-proof.js'
 import { reportFromOutsideInSyncSet } from './takeover.js'
-import {
-  ensurePrimaryTermStart,
-  forgetUnheldFirstPrimaryTermStart,
-  recordFirstPrimaryTermStart,
-} from './term-history.js'
+import { ensurePrimaryTermStart, forgetUnheldFirstPrimaryTermStart } from './term-history.js'
 import { unrefTimer } from './timers.js'
 
 const IN_SYNC_RECONCILE_INTERVAL_MS = 1_000
-const MEMBER_ADDRESS_REFRESH_INTERVAL_MS = 5_000
 
-function localCoordinatorPrimary(engine: ReplicationEngine): { nodeId: string; endpoint?: string } {
-  const endpoint = engine.config.coordinator?.endpoint
-  return endpoint ? { nodeId: engine.nodeId, endpoint } : { nodeId: engine.nodeId }
-}
-
-async function openReplicationGroup(
-  engine: ReplicationEngine,
-  config: CoordinatorModeConfig,
-): Promise<{ state: ReplicationGroupState; created: boolean } | null> {
-  const coordinator = config.coordinator
-  const existing = await coordinator.getReplicationGroupState(config.clusterId, config.groupId)
-  if (existing) return { state: existing, created: false }
-  if (engine.host && engine.config.topology.role !== 'primary') return null
-  if (config.votingDataBearingNodeIds) {
-    const createsAsPrimary = engine.config.topology.role === 'primary'
-    if (createsAsPrimary) await recordFirstPrimaryTermStart(engine, config.votingDataBearingNodeIds)
-    const opened = await coordinator.createReplicationGroupState({
-      clusterId: config.clusterId,
-      groupId: config.groupId,
-      votingDataBearingNodeIds: config.votingDataBearingNodeIds,
-      currentPrimary: createsAsPrimary ? localCoordinatorPrimary(engine) : null,
-      primaryTerm: FIRST_PRIMARY_TERM,
-      inSyncNodeIds: [engine.nodeId],
-      compatibility: config.compatibility,
-      featureLevel: engine.host ? ROW_EXPIRY_FEATURE_LEVEL : SUPPORTED_FEATURE_LEVEL,
-      ...(engine.host?.lease ? { inSyncSessionLeases: { [engine.nodeId]: engine.host.lease } } : {}),
-    })
-    if (opened.state) return { state: opened.state, created: opened.created }
-  }
-  throw new CoordinatorError(`Replication group '${config.groupId}' is not registered`)
-}
-
-export async function startCoordinatorMode(engine: ReplicationEngine): Promise<void> {
+export async function startCoordinatorMode(engine: ReplicationEngine, installed: boolean): Promise<void> {
   const config = engine.config.coordinator
   if (!config) return
 
   const coordinator = config.coordinator
   engine.coordinatorDemotionHandler = next => demoteFormerPrimary(engine, next)
   if (engine.host) engine.nodeSessionLeaseId = engine.host.lease
-  const opened = await openReplicationGroup(engine, config)
+  const opened = await openReplicationGroup(engine, config, installed)
   if (!opened) {
     if (!engine.host) throw new CoordinatorError('The replication group has no primary')
     engine.coordinatorAuthority = false
@@ -93,7 +57,7 @@ export async function startCoordinatorMode(engine: ReplicationEngine): Promise<v
   }
   if (engine.host) opened.state = engine.host.project(opened.state)
   if (!acceptsGroupState(engine, opened.state) && engine.coordinatorState) opened.state = engine.coordinatorState
-  if (!opened.created) await forgetUnheldFirstPrimaryTermStart(engine, opened.state)
+  if (!opened.created && !replicatesPages(opened.state)) await forgetUnheldFirstPrimaryTermStart(engine, opened.state)
   noteCoordinatorContact(engine)
   if (engine.host && opened.state.featureLevel < SHARED_NODE_FEATURE_LEVEL)
     throw new CoordinatorError(`A shared node requires a group at feature level ${SHARED_NODE_FEATURE_LEVEL} or higher`)
@@ -143,6 +107,8 @@ function sessionTtlMs(config: CoordinatorModeConfig): number {
 function startInSyncReconcileLoop(engine: ReplicationEngine): void {
   let reporting = false
   const reconcile = () => {
+    keepAddressesCurrent(engine)
+    if (pageGroups.get(engine)?.changed()) return
     if (engine.host) {
       engine.senderLoop.checkProgress()
       checkLag(engine)
@@ -191,20 +157,7 @@ function keepMemberSessionsCurrent(engine: ReplicationEngine): void {
   const config = engine.config.coordinator
   const state = engine.coordinatorState
   if (!config || !state || !engine.running) return
-  const addresses = engine.memberAddresses
-  if (engine.host) {
-    if (addresses.stale)
-      void refreshMemberAddresses(engine).catch(err =>
-        reportEngineError(engine, err, 'coordinator-member-addresses', true),
-      )
-    return
-  }
-  const refreshDue = Date.now() - addresses.refreshedAtMs >= MEMBER_ADDRESS_REFRESH_INTERVAL_MS
-  if (addresses.stale || refreshDue || !config.coordinator.watchNodeSessions) {
-    refreshMemberAddresses(engine).catch((err: unknown) =>
-      reportEngineError(engine, err, 'coordinator-member-addresses', true),
-    )
-  }
+  if (engine.host) return
   const sessionVoting = engine.nodeSessionVoting
   const voting = state.votingDataBearingNodeIds.includes(engine.nodeId)
   if (sessionVoting === null || sessionVoting === voting || engine.coordinatorSessionRestoring) return
@@ -222,6 +175,10 @@ function handleCoordinatorStateUpdate(engine: ReplicationEngine, next: Replicati
   const accepted = engine.coordinatorState
   if (!accepted) return
   observeRestartVoters(engine)
+  if (pageGroups.get(engine)?.changed()) {
+    engine.memberAddresses.noteGroupState(accepted)
+    return
+  }
   recordQuarantine(engine, accepted)
   engine.memberAddresses.noteGroupState(accepted)
   if (demoted) return
@@ -247,6 +204,7 @@ function keepRejoinCurrent(engine: ReplicationEngine): void {
 }
 
 function demoteFormerPrimary(engine: ReplicationEngine, next: ReplicationGroupState): void {
+  if (replicatesPages(next)) return
   if (!engine.running) return
   handleFormerPrimaryDemotion(engine, next).catch((err: unknown) =>
     reportEngineError(engine, err, 'coordinator-former-primary-demotion', false),

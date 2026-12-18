@@ -7,6 +7,9 @@ import { ReplicationGroupCommitter } from './group-commit.js'
 
 type WithConnection = <T>(work: (conn: SQLiteConnection) => Promise<T>) => Promise<T>
 type Admission = <T>(work: (lease: WithConnection) => Promise<T>) => Promise<T>
+type TransactionHook = <T>(conn: SQLiteConnection, transaction: WithTransaction<T>) => Promise<T>
+type WithTransaction<T> = (beforeCommit: (tx: SQLiteConnection) => Promise<void>) => Promise<T>
+export const commitHooks = new WeakMap<SQLiteConnection, TransactionHook>()
 const groups = new WeakMap<
   SQLiteConnection,
   <T>(size: number, work: (tx: SQLiteConnection) => Promise<T>) => Promise<T>
@@ -82,6 +85,18 @@ function leasedWriter(
     }
   }
   let group: ReplicationGroupCommitter | undefined
+  function commit<T>(conn: SQLiteConnection, work: (tx: SQLiteConnection) => Promise<T>, grouped = false) {
+    const hook = commitHooks.get(writer)
+    const transaction = (finish?: (tx: SQLiteConnection) => Promise<void>) => {
+      const run = async (tx: SQLiteConnection) => {
+        const result = await scoped(tx, true, work)
+        if (finish) await finish(tx)
+        return result
+      }
+      return grouped ? runWriterTransaction(conn, run) : conn.transaction(run)
+    }
+    return hook ? hook<T>(conn, transaction) : transaction()
+  }
   function borrow<T>(op: (conn: SQLiteConnection) => Promise<T>): Promise<T> {
     const held = context.getStore()
     return held?.active ? op(held.conn) : lease(op)
@@ -113,7 +128,7 @@ function leasedWriter(
       const held = context.getStore()
       if (held?.active && held.transaction) return runInSavepoint(held.conn, fn)
       group?.seal()
-      const run = (conn: SQLiteConnection) => conn.transaction(tx => scoped(tx, true, fn))
+      const run = (conn: SQLiteConnection) => commit(conn, fn)
       return held?.active ? run(held.conn) : admit(lock => lock(run))
     },
     close,
@@ -121,9 +136,7 @@ function leasedWriter(
   leases.set(writer, work => admit(lock => lock(conn => scoped(conn, false, work))))
   groups.set(writer, (size, work) =>
     admit(lease => {
-      group ??= new ReplicationGroupCommitter(run =>
-        lease(conn => run(fn => runWriterTransaction(conn, tx => scoped(tx, true, fn)))),
-      )
+      group ??= new ReplicationGroupCommitter(run => lease(conn => run(fn => commit(conn, fn, true))))
       return group.submit(size, work)
     }),
   )

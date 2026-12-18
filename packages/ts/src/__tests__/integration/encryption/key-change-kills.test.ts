@@ -13,6 +13,7 @@ import { readWithIndependentAegis } from '../../helpers/independent-aegis.js'
 import { filesHoldingText, readWithStockSqlite } from '../../helpers/independent-sqlcipher.js'
 import { builtSirannonSqliteBindingPath } from '../../helpers/sirannon-sqlite.js'
 import {
+  KEPT_ROLLED_BACK_CHANGES,
   KILL_POINTS,
   KILLED_KEY_CHANGE_ENV,
   type KillPoint,
@@ -154,6 +155,11 @@ describe.skipIf(binding === null)('a key change killed part way on the better-sq
     expect(() => readWithStockSqlite(path, 'SELECT count(*) FROM ledger')).toThrow()
     const independent = readWithIndependentAegis<LedgerRow>(path, expectedKey, 'SELECT id, secret FROM ledger')
     expectEveryCommittedEntry(independent, committed)
+
+    const store = `${path}.rolled-back-changes`
+    const keptChanges = 'SELECT seq, tx_id, new_data FROM _sirannon_local_rolled_back_changes ORDER BY id'
+    expect(readWithIndependentAegis(store, expectedKey, keptChanges)).toEqual(KEPT_ROLLED_BACK_CHANGES)
+    expect(() => readWithIndependentAegis(store, otherKey, keptChanges)).toThrow()
   }, 90_000)
 
   it.each([

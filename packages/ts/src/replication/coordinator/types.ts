@@ -216,6 +216,21 @@ export interface ReplicationGroupState {
   primaryTerm: bigint
   /** Holds the position in the current primary's change log up to which a majority of voting nodes stores the data durably. Each promotion sets it to 0, because the new primary numbers its change log independently, and the new primary then records its position. */
   durabilityPointSeq: bigint
+  /** Identifies the page commit at the durability point. */
+  durabilityCommitId?: string
+  /** Identifies the snapshot that switched this group to page replication. */
+  pageSnapshotId?: string
+  /** Records the sessions and the members that have saved the pending snapshot. */
+  pageUpgrade?: {
+    id: string
+    term: string
+    primary: string
+    leases: Record<string, string>
+    inSync: string[]
+    voters: string[]
+    saved: string[]
+    sequence?: string
+  }
   /** Lists the nodes that are in sync with the primary. */
   inSyncNodeIds: string[]
   /**
@@ -321,7 +336,12 @@ export interface ClusterCoordinator {
     clusterId: string,
     watcher: NodeSessionWatcher,
   ): CoordinatorWatchDisposer | Promise<CoordinatorWatchDisposer>
-  /** Writes the group's state, which creates a new group or replaces an existing one. */
+  /**
+   * Writes the group's state, which creates a new group or replaces an existing one. For a group at feature level 6,
+   * the coordinator accepts the write only while the group's record lacks its page snapshot ID, which a release before
+   * level 6 drops when it rewrites the record. The primary that the write names then restores that ID and the
+   * durability point from its file, once it holds the session lease that the write records for it in the in-sync set.
+   */
   setReplicationGroupState(input: SetReplicationGroupStateInput): Promise<ReplicationGroupState>
   /** Writes the group's state only when the coordinator holds none for the group, so that of two nodes that create the same group together, only one creates its record. Returns whether this call created it, along with the state that the coordinator holds. */
   createReplicationGroupState(input: SetReplicationGroupStateInput): Promise<CreateReplicationGroupStateResult>

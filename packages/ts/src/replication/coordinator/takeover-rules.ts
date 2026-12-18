@@ -1,4 +1,4 @@
-import { majorityOf, SHARED_NODE_FEATURE_LEVEL } from './group-rules.js'
+import { majorityOf, PAGE_FEATURE_LEVEL, SHARED_NODE_FEATURE_LEVEL } from './group-rules.js'
 import type { AdmitTakeoverCandidateInput, RecordedHistoryTail, RecordHistoryTailInput } from './takeover-inputs.js'
 import type { ReplicationGroupState } from './types.js'
 
@@ -106,9 +106,22 @@ export function nextHistoryTailState(
 ): ReplicationGroupState {
   if (!awaitsTakeover(state, liveLease) || !reportsHistoryTail(state, input.nodeId)) return state
   if (liveLease(input.nodeId) !== input.sessionLeaseId) return state
+  const position = input.pagePosition
+  if (state.featureLevel >= PAGE_FEATURE_LEVEL) {
+    if (
+      !position ||
+      input.historyTail ||
+      !/^[0-9a-f]{32}$/.test(position.commitId) ||
+      !/^(0|[1-9][0-9]{0,18})$/.test(position.sequence) ||
+      BigInt(position.sequence) > 9223372036854775807n
+    )
+      return state
+  } else if (position) return state
   const current = currentHistoryTail(state, input.nodeId)
   if (
     current?.sessionLeaseId === input.sessionLeaseId &&
+    current.pagePosition?.commitId === position?.commitId &&
+    current.pagePosition?.sequence === position?.sequence &&
     current.hlc === input.historyTail?.hlc &&
     current.txId === input.historyTail?.txId
   )
@@ -116,6 +129,7 @@ export function nextHistoryTailState(
   const recorded: RecordedHistoryTail = {
     sessionLeaseId: input.sessionLeaseId,
     primaryTerm: state.primaryTerm,
+    ...(position ? { pagePosition: position } : {}),
     ...(input.historyTail ? { hlc: input.historyTail.hlc, txId: input.historyTail.txId } : {}),
   }
   return { ...state, historyTails: { ...state.historyTails, [input.nodeId]: recorded }, updatedAtMs: nowMs }
@@ -140,7 +154,12 @@ export function countedTakeoverWitnesses(
   const { witnesses } = takeoverWitnesses(state, input.nodeId)
   return [...new Set(input.confirmedNodeIds)].filter(nodeId => {
     const tail = currentHistoryTail(state, nodeId)
-    return witnesses.includes(nodeId) && tail !== undefined && liveLease(nodeId) === tail.sessionLeaseId
+    return (
+      witnesses.includes(nodeId) &&
+      tail !== undefined &&
+      liveLease(nodeId) === tail.sessionLeaseId &&
+      (state.featureLevel < PAGE_FEATURE_LEVEL || !!tail.pagePosition)
+    )
   })
 }
 
@@ -165,6 +184,15 @@ export function nextTakeoverAdmissionState(
 ): ReplicationGroupState {
   if (state.version !== input.expectedVersion || !awaitsTakeover(state, liveLease)) return state
   if (!reportsHistoryTail(state, input.nodeId) || state.drainingNodeIds.includes(input.nodeId)) return state
+  if (state.featureLevel >= PAGE_FEATURE_LEVEL) {
+    const tail = currentHistoryTail(state, input.nodeId)
+    if (
+      !tail?.pagePosition ||
+      tail.sessionLeaseId !== input.sessionLeaseId ||
+      BigInt(tail.pagePosition.sequence) < state.durabilityPointSeq
+    )
+      return state
+  }
   if (liveLease(input.nodeId) !== input.sessionLeaseId) return state
   if (countedTakeoverWitnesses(state, input, liveLease).length < takeoverWitnesses(state, input.nodeId).required)
     return state

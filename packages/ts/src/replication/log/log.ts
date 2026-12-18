@@ -4,16 +4,10 @@ import { CHANGES_TABLE } from '../../core/internal-tables.js'
 import { type ApplyStagedGroupOptions, BatchApplier } from '../../core/sync/batch-applier.js'
 import type { BatchApplierOptions } from '../../core/sync/batch-applier-options.js'
 import { BatchReader } from '../../core/sync/batch-reader.js'
-import {
-  BATCH_TARGET_BYTES,
-  changeBytes,
-  changeSizeBound,
-  checkChangeBytes,
-  DEFAULT_MAX_CHANGE_BYTES,
-} from '../../core/sync/change-bytes.js'
+import { BATCH_TARGET_BYTES, DEFAULT_MAX_CHANGE_BYTES } from '../../core/sync/change-bytes.js'
 import { DumpOps } from '../../core/sync/dump.js'
 import type { HLC } from '../../core/sync/hlc.js'
-import { loggedChange } from '../../core/sync/logged-change.js'
+import { checkLoggedChange } from '../../core/sync/logged-change.js'
 import { PkResolver } from '../../core/sync/pk.js'
 import { StampOps } from '../../core/sync/stamp-ops.js'
 import type { ApplyResult, ConflictResolver, ReplicationBatch, SyncPhase, SyncTableManifest } from '../types.js'
@@ -64,13 +58,10 @@ export class ReplicationLog {
       fromNodeId => this.state.getLastAppliedSeq(fromNodeId),
       { ...options, changesTable },
     )
-    this.stampOps = new StampOps(localNodeId, hlc, changesTable, row => {
-      this.batchReader.noteLogged(row)
-      if (changeSizeBound(row) <= this.maxChangeBytes) return
-      return loggedChange(row, this.pkResolver).then(change =>
-        checkChangeBytes(changeBytes(change), this.maxChangeBytes, row.table_name),
-      )
-    })
+    const noteWide = (seq: bigint) => this.noteWideChange(seq)
+    this.stampOps = new StampOps(localNodeId, hlc, changesTable, row =>
+      checkLoggedChange(row, this.pkResolver, this.maxChangeBytes, noteWide),
+    )
     this.dump = new DumpOps(conn, this.pkResolver)
   }
 
@@ -80,6 +71,10 @@ export class ReplicationLog {
   }
   recoverReadBounds(): Promise<void> {
     return this.batchReader.recoverReadBounds()
+  }
+
+  noteWideChange(seq: bigint): void {
+    this.batchReader.noteWideChange(seq)
   }
 
   readBatch(

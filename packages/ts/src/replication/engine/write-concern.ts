@@ -1,6 +1,7 @@
 import { IN_SYNC_ACKNOWLEDGEMENT_FEATURE_LEVEL, majorityOf } from '../coordinator/group-rules.js'
 import type { ReplicationGroupState } from '../coordinator/types.js'
 import { StalePrimaryError, WriteConcernError } from '../errors.js'
+import { pageGroups } from '../pages/registry.js'
 import { DEFAULT_WRITE_CONCERN_TIMEOUT_MS } from './constants.js'
 import { errorDetails, throwNotCurrentPrimary } from './coordinator-authority.js'
 import type { ReplicationEngine } from './engine.js'
@@ -101,6 +102,12 @@ export async function waitForWriteConcern(
   write: PrimarySchemaWrite,
 ): Promise<void> {
   const timeoutMs = wc.timeoutMs ?? DEFAULT_WRITE_CONCERN_TIMEOUT_MS
+  const pages = pageGroups.get(engine)
+  if (pages?.active()) {
+    if (!write.currentPrimaryState) throwNotCurrentPrimary(engine)
+    if (wc.level !== 'local') await pages.history.wait(write, wc.level === 'all', timeoutMs)
+    return
+  }
   if (wc.level !== 'local' && write.missedCapture)
     throw new WriteConcernError('Change capture did not record every row change in this transaction')
 

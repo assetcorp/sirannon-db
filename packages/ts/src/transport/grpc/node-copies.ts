@@ -2,6 +2,7 @@ import type { ServerDuplexStream } from '@grpc/grpc-js'
 import { TransportError } from '../../replication/errors.js'
 import { fromSyncAckPayload, fromSyncBatchPayload, fromSyncCompletePayload, fromSyncRequestPayload } from './codec.js'
 import type { SyncMessage, SyncRequestPayload } from './generated/replication.js'
+import { checkPageSize } from './group-message-size.js'
 import type { Duplex } from './group-scheduler.js'
 import type { GroupTransport } from './group-transport.js'
 import { localHello } from './hello.js'
@@ -58,6 +59,8 @@ export class NodeCopies {
     }
     const existing = this.legacy.get(key(group.group, peer, ''))
     if (existing) {
+      if (group.pages || request.commitId !== undefined || request.sequence !== undefined)
+        throw new TransportError('Page replication requires a shared stream')
       this.register(group, peer, request.requestId, existing.stream, true, true)
       await writeWithBackpressure(existing.stream, { syncRequest: request })
       return
@@ -68,6 +71,7 @@ export class NodeCopies {
     stream.on('data', (msg: SyncMessage) => {
       if (!welcomed) {
         welcomed =
+          !msg.pagePart &&
           msg.hello?.nodeId === peer &&
           msg.hello?.groupId === group.group &&
           (msg.hello.multiplexing === true || this.host.legacyPeer(peer)) &&
@@ -110,7 +114,7 @@ export class NodeCopies {
     call.on('data', (msg: SyncMessage) => {
       if (!group) {
         const hello = msg.hello
-        if (!hello || !this.host.authenticates(call, hello.nodeId)) {
+        if (!hello || msg.pagePart || !this.host.authenticates(call, hello.nodeId)) {
           call.end()
           return
         }
@@ -137,6 +141,8 @@ export class NodeCopies {
         if (
           !group.admitted(peer) ||
           !request ||
+          msg.pagePart ||
+          (!group.pages && (request.commitId !== undefined || request.sequence !== undefined)) ||
           request.groupId !== group.group ||
           request.joinerNodeId !== peer ||
           !request.requestId ||
@@ -199,6 +205,10 @@ export class NodeCopies {
   ): Promise<void> {
     const frame = msg.syncRequest ?? msg.syncBatch ?? msg.syncAck ?? msg.syncComplete
     if (
+      group.pages ||
+      msg.pagePart ||
+      msg.syncRequest?.commitId !== undefined ||
+      msg.syncRequest?.sequence !== undefined ||
       !group.admitted(peer) ||
       !frame ||
       frame.groupId !== group.group ||
@@ -252,7 +262,7 @@ export class NodeCopies {
   private async receive(copy: Copy, msg: SyncMessage): Promise<void> {
     if (copy.ended) return
     const { group, peer, id } = copy
-    const frame = msg.syncAck ?? msg.syncBatch ?? msg.syncComplete
+    const frame = msg.syncAck ?? msg.syncBatch ?? msg.syncComplete ?? msg.pagePart
     if (!group.admitted(peer) || !frame || frame.groupId !== group.group || frame.requestId !== id) {
       this.close(copy)
       return
@@ -262,7 +272,19 @@ export class NodeCopies {
       this.close(copy)
       return
     }
-    if (copy.client && msg.syncBatch) {
+    if (msg.pagePart) {
+      if (!copy.client || !group.pages || copy.persistent || msg.hello || msg.syncRequest || frame !== msg.pagePart)
+        return this.close(copy)
+      checkPageSize(msg, group.sizeLimit)
+      copy.receiving = true
+      copy.stream.pause()
+      try {
+        await group.pages.snapshot(peer, msg.pagePart)
+      } finally {
+        copy.receiving = false
+      }
+      if (!copy.ended) copy.stream.resume()
+    } else if (copy.client && msg.syncBatch && !group.pages?.active()) {
       copy.receiving = true
       try {
         await group.syncBatchHandler?.(fromSyncBatchPayload(msg.syncBatch), peer)
@@ -270,6 +292,7 @@ export class NodeCopies {
         copy.receiving = false
       }
     } else if (copy.client && msg.syncComplete) {
+      if (!group.pages && msg.syncComplete.commitId !== undefined) return this.close(copy)
       copy.ended = true
       try {
         await group.syncCompleteHandler?.(fromSyncCompletePayload(msg.syncComplete), peer)
@@ -277,6 +300,7 @@ export class NodeCopies {
         this.close(copy)
       }
     } else if (msg.syncAck && (!copy.client || !msg.syncAck.success)) {
+      if (!group.pages && msg.syncAck.partIndex !== undefined) return this.close(copy)
       group.syncAckHandler?.(fromSyncAckPayload(msg.syncAck), peer)
       if (!msg.syncAck.success) this.close(copy)
     } else this.close(copy)
@@ -295,6 +319,7 @@ export class NodeCopies {
     clearTimeout(copy.timer)
     const interrupted = copy.client && !copy.ended
     copy.ended = true
+    copy.group.pages?.closed(copy.peer, copy.id, interrupted)
     if (!copy.persistent) copy.stream.end()
     if (interrupted)
       copy.group.syncAckHandler?.(

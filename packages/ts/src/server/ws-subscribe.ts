@@ -168,6 +168,7 @@ export async function handleSubscribeMessage(
   if (deviceId !== undefined) {
     let refusal: ReturnType<typeof schemaVersionGateRefusal>
     try {
+      await state.database.authorizeCdcMaintenance()
       const serverVersion = highestMigrationVersion(await state.database.appliedMigrations())
       refusal = schemaVersionGateRefusal(schemaVersion, serverVersion)
     } catch (err) {

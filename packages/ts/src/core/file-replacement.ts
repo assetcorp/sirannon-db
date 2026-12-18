@@ -3,4 +3,4 @@
  *
  * @internal
  */
-export type FileReplacement = 'key change' | 'compaction'
+export type FileReplacement = 'key change' | 'compaction' | 'snapshot installation'

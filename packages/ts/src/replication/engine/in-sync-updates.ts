@@ -21,6 +21,10 @@ export interface InSyncChange {
   inSyncNodeIds: string[]
   /** Holds the durability point that the update raises the group's to, when it raises one. */
   durabilityPointSeq?: bigint
+  /** Identifies the page commit at the durability point that a level 6 primary records at the start of its term. */
+  durabilityCommitId?: string
+  /** Identifies the group's page snapshot, which a level 6 primary reads from its file and records with its commit. */
+  pageSnapshotId?: string
 }
 
 /**

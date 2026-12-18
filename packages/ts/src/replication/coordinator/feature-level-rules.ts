@@ -3,8 +3,10 @@ import {
   assertNonEmpty,
   FIRST_FEATURE_LEVEL,
   groupMemberIds,
+  PAGE_FEATURE_LEVEL,
   REPLICATED_SCHEMA_OBJECTS_FEATURE_LEVEL,
 } from './group-rules.js'
+import { olderHostedSession, pageUpgradeState } from './page-upgrade.js'
 import type { CoordinatorNodeSession, RaiseFeatureLevelInput, ReplicationGroupState } from './types.js'
 
 /**
@@ -72,14 +74,18 @@ export function assertMemberFeatureLevels(
 /**
  * Returns the group state after a raise of its feature level, which needs a live session from every member that
  * supports the new level. The raise also records the current term as one in which the in-sync set held a majority,
- * because a record that a lower level wrote can lack that fact.
+ * because a record that a lower level wrote can lack that fact. A raise to level 6 also needs every shared node in
+ * the cluster to support level 6, because any of them can hold the controller lease and rewrite the group's record.
  *
  * @param state - The group state that the coordinator holds.
  * @param input - The level to raise the group to.
  * @param sessionFor - Returns a member's live session, or null when the member holds none.
+ * @param clusterSessions - Every live session in the group's cluster, which a raise to level 6 reads.
  * @param nowMs - The time to record as the state's last change.
- * @returns The new state, or `state` itself when the group is already at that level.
- * @throws RangeError for a level lower than the group's, and for a member without a live session that supports it.
+ * @returns The new state, or `state` itself when the group is already at that level. While a shared node of an
+ * earlier release holds a live session, a pending upgrade to level 6 returns a state without that upgrade.
+ * @throws RangeError for a level lower than the group's, for a member without a live session that supports it, and
+ * for an upgrade to level 6 that would start while a shared node of an earlier release holds a live session.
  *
  * @internal
  */
@@ -87,6 +93,7 @@ export function nextFeatureLevelState(
   state: ReplicationGroupState,
   input: RaiseFeatureLevelInput,
   sessionFor: (nodeId: string) => CoordinatorNodeSession | null,
+  clusterSessions: Iterable<CoordinatorNodeSession>,
   nowMs: number,
 ): ReplicationGroupState {
   if (input.featureLevel < state.featureLevel) {
@@ -95,7 +102,15 @@ export function nextFeatureLevelState(
     )
   }
   if (input.featureLevel === state.featureLevel) return state
+  const older = input.featureLevel === PAGE_FEATURE_LEVEL ? olderHostedSession(clusterSessions) : undefined
+  if (state.pageUpgrade) {
+    if (input.featureLevel !== PAGE_FEATURE_LEVEL) throw new RangeError('The group has a pending upgrade snapshot')
+    return pageUpgradeState(state, input, sessionFor, nowMs, older)
+  }
   assertMemberFeatureLevels(groupMemberIds(state), input.featureLevel, sessionFor)
+  if (input.featureLevel === PAGE_FEATURE_LEVEL) return pageUpgradeState(state, input, sessionFor, nowMs, older)
+  if (input.featureLevel > PAGE_FEATURE_LEVEL && state.featureLevel < PAGE_FEATURE_LEVEL)
+    throw new RangeError('A group must switch to page replication at level 6 first')
   const inSyncMajorityTerm = state.inSyncMajorityTerm > state.primaryTerm ? state.inSyncMajorityTerm : state.primaryTerm
   return { ...state, featureLevel: input.featureLevel, inSyncMajorityTerm, updatedAtMs: nowMs }
 }

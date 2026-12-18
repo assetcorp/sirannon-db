@@ -5,7 +5,7 @@ import { DEFAULT_MAX_PENDING_WRITES, DEFAULT_RETRY_AFTER_MS } from '../core/work
 import { WriteGate } from '../core/worker/gate.js'
 import type { NodeTransport } from '../transport/grpc/node-transport.js'
 import { toClusterStatusInfo } from './cluster-status.js'
-import { isGroupMember, ROW_EXPIRY_FEATURE_LEVEL } from './coordinator/group-rules.js'
+import { isGroupMember } from './coordinator/group-rules.js'
 import {
   DEFAULT_COORDINATOR_SESSION_TTL_MS,
   DEFAULT_MAX_CONCURRENT_SYNCS,
@@ -15,9 +15,11 @@ import { ReplicationEngine } from './engine/engine.js'
 import { activeTransaction } from './engine/transaction-context.js'
 import { TopologyError } from './errors.js'
 import { BackupLimit } from './node/backup-limit.js'
+import { controllerIsIncompatible } from './node/controller-compatibility.js'
 import { NodeSession } from './node/node-session.js'
 import type { ReplicationGroupConfig, ReplicationNodeOptions } from './node/options.js'
 import { pooledWriter } from './node/pooled-writer.js'
+import { assertHostsPages, nodeRegistration } from './node/registration.js'
 import { PrimaryReplicaTopology } from './topology/primary-replica.js'
 
 export type { ReplicationGroupConfig, ReplicationNodeOptions } from './node/options.js'
@@ -25,12 +27,12 @@ export type { ReplicationGroupConfig, ReplicationNodeOptions } from './node/opti
 const GROUPS_PER_SHUTDOWN_BATCH = 64
 
 function positive(value: number, label: string): number {
-  if (!Number.isSafeInteger(value) || value < 1) throw new RangeError(label + ' must be a positive integer')
+  if (!Number.isSafeInteger(value) || value < 1) throw new RangeError(`${label} must be a positive integer`)
   return value
 }
 function boundedId(id: string, label: string): void {
   if (typeof id !== 'string' || !id.trim() || Buffer.byteLength(id) > 1024)
-    throw new TopologyError(label + ' must contain between 1 and 1024 bytes')
+    throw new TopologyError(`${label} must contain between 1 and 1024 bytes`)
 }
 
 /**
@@ -102,22 +104,10 @@ export class ReplicationNode {
     const store = await config.coordinator.clusterStore(config.clusterId)
     const controller =
       typeof config.controller === 'boolean' ? { enabled: config.controller } : (config.controller ?? {})
-    const registration = {
-      nodeId: config.nodeId,
-      clusterId: config.clusterId,
-      endpoint: config.endpoint,
-      replicationEndpoint: config.replicationEndpoint ?? `${config.transport.host ?? '127.0.0.1'}:${network.port}`,
-      ttlMs: config.sessionTtlMs ?? DEFAULT_COORDINATOR_SESSION_TTL_MS,
-      groupIds: [],
-      voting: true,
-      dataBearing: true,
-      featureLevel: ROW_EXPIRY_FEATURE_LEVEL,
-      compatibility: config.compatibility,
-    }
     const session = new NodeSession(
       store,
       config.coordinator,
-      registration,
+      await nodeRegistration(config, network.port),
       controller,
       error => config.onError?.(error instanceof Error ? error : new Error(String(error))),
       records => network.update(records),
@@ -182,6 +172,8 @@ export class ReplicationNode {
    * @param db - The writable database to replicate.
    * @param config - The group's identity, role, and replication settings.
    * @returns The engine for this database.
+   * @throws ReplicationError with `REPLICATION_ERROR` when the node's driver supports page replication and the
+   * database's driver lacks Sirannon SQLite.
    * @public
    */
   attach(db: Database, config: ReplicationGroupConfig): Promise<ReplicationEngine> {
@@ -211,6 +203,7 @@ export class ReplicationNode {
     if (this.closed || !session || !network)
       throw new TopologyError('The replication node closed while attaching its database')
     const config = this.options
+    await assertHostsPages(db, config)
     const size = maxChangeBytes(group.maxChangeBytes ?? config.maxChangeBytes)
     if (size > maxChangeBytes(config.maxChangeBytes)) throw new RangeError('The group exceeds the node maxChangeBytes')
     const { GroupTransport } = await import('../transport/grpc/group-transport.js')
@@ -248,6 +241,8 @@ export class ReplicationNode {
       },
       session,
     )
+    const { PageGroup } = await import('./pages/group.js')
+    new PageGroup(engine, transport, group.featureLevel, group.snapshotConnectionFactory)
     await engine.start()
     if (db.closed || this.closed) {
       await engine.stop()
@@ -319,10 +314,7 @@ export class ReplicationNode {
       syncing: 0,
     }
     for (const engine of this.groups.values()) groups[engine.status().health.state]++
-    const records = this.session?.records
-    const node = records?.controller?.metadata?.nodeId
-    const holder = typeof node === 'string' ? node : records?.controller?.holderId
-    const incompatibleController = !!holder && (records?.sessions.get(holder)?.featureLevel ?? 0) < 4
+    const incompatibleController = controllerIsIncompatible(this.session?.records, this.groups.values())
     return {
       nodeId: this.options.nodeId,
       connected: !!this.session?.liveLease,

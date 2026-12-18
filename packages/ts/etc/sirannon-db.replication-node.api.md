@@ -11,6 +11,7 @@ import { Watcher } from 'etcd3';
 
 // @public
 export interface ReplicationGroupConfig extends Omit<ReplicationConfig, 'nodeId' | 'coordinator' | 'topology' | 'transport' | 'transportConfig' | 'maxConcurrentSyncs'> {
+    featureLevel?: 5 | 6;
     groupId: string;
     maxReplicaLagMs?: number;
     role: TopologyRole;
@@ -49,6 +50,7 @@ export class ReplicationNode {
 // @public
 export interface ReplicationNodeOptions extends Pick<CoordinatorModeConfig, 'clusterId' | 'sessionTtlMs' | 'endpoint' | 'replicationEndpoint' | 'compatibility' | 'controller'> {
     coordinator: EtcdClusterCoordinator;
+    driver?: SQLiteDriver;
     maxChangeBytes?: number;
     maxConcurrentBackups?: number;
     maxConcurrentSyncs?: number;

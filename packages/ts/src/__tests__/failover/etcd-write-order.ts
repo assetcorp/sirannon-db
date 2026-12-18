@@ -1,15 +1,15 @@
 import { InterceptingCall, type Interceptor, status } from '@grpc/grpc-js'
-import type { ITxnRequest, IWatchResponse } from 'etcd3'
+import type { ITxnRequest, ITxnResponse, IWatchResponse } from 'etcd3'
 
-export class SessionRegistrationOrder {
-  private previousLease: string | undefined
+export class EtcdWriteOrder {
+  private held?: { previousLease?: string }
   private deliver: (() => void) | undefined
   private observed = false
 
-  constructor(private readonly sessionKey: string) {}
+  constructor(private readonly key: string) {}
 
-  hold(previousLease: string): void {
-    this.previousLease = previousLease
+  hold(previousLease?: string): void {
+    this.held = { previousLease }
     this.observed = false
   }
 
@@ -18,7 +18,7 @@ export class SessionRegistrationOrder {
   }
 
   release(): void {
-    this.previousLease = undefined
+    this.held = undefined
     this.deliver?.()
     this.deliver = undefined
   }
@@ -30,17 +30,19 @@ export class SessionRegistrationOrder {
         start: (metadata, _listener, next) => {
           next(metadata, {
             onReceiveMessage: (response: IWatchResponse, forward) => {
-              const lease = this.previousLease
-              const replaced =
-                lease !== undefined &&
+              const held = this.held
+              const changed =
+                held &&
                 response.events.some(
                   event =>
-                    event.type === 'Put' && event.kv.key.toString() === this.sessionKey && event.kv.lease !== lease,
+                    event.type === 'Put' &&
+                    event.kv.key.toString() === this.key &&
+                    event.kv.lease !== held.previousLease,
                 )
               forward(response)
-              if (replaced)
+              if (changed)
                 setImmediate(() => {
-                  if (this.previousLease === lease) this.observed = true
+                  if (this.held === held) this.observed = true
                 })
             },
           })
@@ -48,16 +50,20 @@ export class SessionRegistrationOrder {
       })
     }
     if (!options.method_definition.path.endsWith('/Txn')) return new InterceptingCall(call)
-    let registration = false
+    let writing = false
     return new InterceptingCall(call, {
       sendMessage: (request: ITxnRequest, forward) => {
-        registration = request.success?.some(op => op.request_put?.key?.toString() === this.sessionKey) === true
+        writing = !!this.held && request.success?.some(op => op.request_put?.key?.toString() === this.key) === true
         forward(request)
       },
       start: (metadata, _listener, next) => {
         next(metadata, {
+          onReceiveMessage: (response: ITxnResponse, forward) => {
+            writing = writing && response.succeeded
+            forward(response)
+          },
           onReceiveStatus: (result, forward) => {
-            if (registration && this.previousLease !== undefined && result.code === status.OK) {
+            if (writing && this.held && !this.deliver && result.code === status.OK) {
               this.deliver = () => forward(result)
             } else forward(result)
           },

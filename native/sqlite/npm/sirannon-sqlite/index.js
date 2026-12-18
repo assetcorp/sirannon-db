@@ -61,6 +61,10 @@ Database.prototype.readFileHeader = function readFileHeader() {
   return this[cppdb].readFileHeader()
 }
 
+Database.prototype.replicationPages = function replicationPages(operation, data, pages) {
+  this[cppdb].replicationPages(operation, data, pages)
+}
+
 Database.prototype.key = function key(rawKey) {
   this[cppdb].key(rawKey)
   return this

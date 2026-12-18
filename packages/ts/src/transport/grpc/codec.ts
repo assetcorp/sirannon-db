@@ -169,6 +169,7 @@ export function toAckPayload(ack: ReplicationAck): AckPayload {
     primaryTerm: ack.primaryTerm ?? 0n,
     copyRequestId: ack.copyRequestId ?? '',
     historyTerm: ack.historyTerm,
+    commitId: ack.commitId,
   }
 }
 
@@ -181,6 +182,7 @@ export function fromAckPayload(payload: AckPayload): ReplicationAck {
     primaryTerm: payload.primaryTerm === 0n ? undefined : payload.primaryTerm,
     copyRequestId: payload.copyRequestId || undefined,
     ...(payload.historyTerm === undefined ? {} : { historyTerm: payload.historyTerm }),
+    ...(payload.commitId === undefined ? {} : { commitId: payload.commitId }),
   }
 }
 
@@ -193,6 +195,8 @@ export function toSyncRequestPayload(req: SyncRequest): SyncRequestPayload {
     primaryTerm: req.primaryTerm ?? 0n,
     supportsStreamVerification: req.supportsStreamVerification === true,
     historyTail: req.historyTail ? { hlc: req.historyTail.hlc, txId: req.historyTail.txId } : undefined,
+    commitId: req.commitId,
+    sequence: req.sequence,
   }
 }
 
@@ -205,6 +209,8 @@ export function fromSyncRequestPayload(p: SyncRequestPayload): SyncRequest {
     groupId: p.groupId || undefined,
     primaryTerm: p.primaryTerm === 0n ? undefined : p.primaryTerm,
     historyTail: p.historyTail ? { hlc: p.historyTail.hlc, txId: p.historyTail.txId } : undefined,
+    ...(p.commitId === undefined ? {} : { commitId: p.commitId }),
+    ...(p.sequence === undefined ? {} : { sequence: p.sequence }),
   }
 }
 
@@ -254,6 +260,7 @@ export function toSyncCompletePayload(complete: SyncComplete): SyncCompletePaylo
       ? { hlc: complete.historyPoint.hlc, txId: complete.historyPoint.txId }
       : undefined,
     resumed: complete.resumed === true,
+    commitId: complete.commitId,
   }
 }
 
@@ -273,6 +280,7 @@ export function fromSyncCompletePayload(p: SyncCompletePayload): SyncComplete {
     primaryTerm: p.primaryTerm === 0n ? undefined : p.primaryTerm,
     historyPoint: p.historyPoint ? { hlc: p.historyPoint.hlc, txId: p.historyPoint.txId } : undefined,
     resumed: p.resumed === true ? true : undefined,
+    ...(p.commitId === undefined ? {} : { commitId: p.commitId }),
   }
 }
 
@@ -282,6 +290,7 @@ export function toSyncAckPayload(ack: SyncAck): SyncAckPayload {
     joinerNodeId: ack.joinerNodeId,
     table: ack.table,
     batchIndex: ack.batchIndex,
+    partIndex: ack.partIndex,
     success: ack.success,
     error: ack.error ?? '',
     groupId: ack.groupId ?? '',
@@ -291,6 +300,7 @@ export function toSyncAckPayload(ack: SyncAck): SyncAckPayload {
 
 export function fromSyncAckPayload(p: SyncAckPayload): SyncAck {
   return {
+    ...(p.partIndex === undefined ? {} : { partIndex: p.partIndex }),
     requestId: p.requestId,
     joinerNodeId: p.joinerNodeId,
     table: p.table,

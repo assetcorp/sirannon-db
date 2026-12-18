@@ -1191,7 +1191,7 @@ CompactionResult {
 A compaction must follow every rule of [Key Changes](#key-changes), with the database's current key as the target key, or with no key for a plaintext database, and these rules replace the key change's rules on its status, its errors, and its outcome:
 
 - `compact` must fail with `READ_ONLY` on a read-only database.
-- `compact` must fail with `REPLICATION_ACTIVE` before it touches any file while a running replication engine is registered with the database.
+- `compact` must fail with `REPLICATION_ACTIVE` before it touches any file while a replication engine is active, except on the [current primary at feature level 6 or higher](09-failover.md#live-compaction).
 - `compact` must fail with `COMPACTION_UNSUPPORTED` on an in-memory database, on a database opened by a URI path, and on a driver that cannot replace the database file.
 - `compact` must fail with `COMPACTION_IN_PROGRESS` while a compaction runs, and with `ENCRYPTION_CHANGE_IN_PROGRESS` while a key change runs.
 - `changeEncryption` must fail with `COMPACTION_IN_PROGRESS` while a compaction runs.

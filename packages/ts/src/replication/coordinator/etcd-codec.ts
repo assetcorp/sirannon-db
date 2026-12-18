@@ -131,6 +131,7 @@ export function serializeGroupState(state: ReplicationGroupState): string {
 
 const NODE_IDS_SCHEMA = v.array(v.string())
 const SEQUENCE_SCHEMA = v.pipe(v.string(), v.regex(/^\d+$/))
+const PAGE_ID = v.pipe(v.string(), v.regex(/^[0-9a-f]{32}$/))
 
 const SERIALIZED_GROUP_STATE_SCHEMA = v.object({
   clusterId: v.string(),
@@ -139,6 +140,20 @@ const SERIALIZED_GROUP_STATE_SCHEMA = v.object({
   currentPrimary: v.nullable(v.object({ nodeId: v.string(), endpoint: v.optional(v.string()) })),
   primaryTerm: SEQUENCE_SCHEMA,
   durabilityPointSeq: v.optional(SEQUENCE_SCHEMA),
+  durabilityCommitId: v.optional(PAGE_ID),
+  pageSnapshotId: v.optional(PAGE_ID),
+  pageUpgrade: v.optional(
+    v.object({
+      id: PAGE_ID,
+      term: SEQUENCE_SCHEMA,
+      primary: v.string(),
+      leases: v.record(v.string(), v.string()),
+      inSync: NODE_IDS_SCHEMA,
+      voters: NODE_IDS_SCHEMA,
+      saved: NODE_IDS_SCHEMA,
+      sequence: v.optional(SEQUENCE_SCHEMA),
+    }),
+  ),
   inSyncNodeIds: NODE_IDS_SCHEMA,
   inSyncSessionLeases: v.optional(v.record(v.string(), v.string())),
   retiredToClusterId: v.optional(v.pipe(v.string(), v.minLength(1))),
@@ -163,6 +178,7 @@ const SERIALIZED_GROUP_STATE_SCHEMA = v.object({
         primaryTerm: SEQUENCE_SCHEMA,
         hlc: v.optional(v.string()),
         txId: v.optional(v.string()),
+        pagePosition: v.optional(v.object({ commitId: PAGE_ID, sequence: SEQUENCE_SCHEMA })),
       }),
     ),
   ),

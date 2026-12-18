@@ -117,11 +117,11 @@ async function advanceOwnTerm(
 function proofOutcome(engine: ReplicationEngine, state: ReplicationGroupState, proof: RestartProof): boolean | null {
   const reportsAtOrBelow = (nodeId: string) => {
     const seq = proof.reports.get(nodeId)
-    return seq !== undefined && seq <= proof.highestAssignedSeq
+    return seq !== undefined && seq !== null && seq <= proof.highestAssignedSeq
   }
   const reportsHigher = (nodeId: string) => {
     const seq = proof.reports.get(nodeId)
-    return seq !== undefined && seq > proof.highestAssignedSeq
+    return seq === null || (seq !== undefined && seq > proof.highestAssignedSeq)
   }
   const voterIds = otherVoterIds(engine, state)
   const inSyncVoterIds = voterIds.filter(nodeId => state.inSyncNodeIds.includes(nodeId))
@@ -213,12 +213,16 @@ export async function beginRestartProof(engine: ReplicationEngine, state: Replic
  *
  * @param engine - The restarted primary's engine.
  * @param nodeId - The voter that sent the report.
- * @param appliedSeq - The highest sequence of this node's log that the voter reports as applied.
+ * @param appliedSeq - The reported sequence, or null when the history lacks the reported page commit.
  * @returns A promise that settles once the report is recorded, and once any outcome that it decides is recorded.
  *
  * @internal
  */
-export async function noteRestartReport(engine: ReplicationEngine, nodeId: string, appliedSeq: bigint): Promise<void> {
+export async function noteRestartReport(
+  engine: ReplicationEngine,
+  nodeId: string,
+  appliedSeq: bigint | null,
+): Promise<void> {
   const proof = engine.inSync.restartProof
   const state = engine.coordinatorState
   if (!proof || !state || nodeId === engine.nodeId || !state.votingDataBearingNodeIds.includes(nodeId)) return

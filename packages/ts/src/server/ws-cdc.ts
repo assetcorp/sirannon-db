@@ -2,7 +2,6 @@ import { type ChangeFeed, startChangeFeed } from '../core/cdc/change-feed.js'
 import { pruneChangeLog } from '../core/cdc/change-log-prune.js'
 import { ChangeTracker, DEFAULT_CHANGE_LOG_RETENTION_MS } from '../core/cdc/change-tracker.js'
 import { type ChangeRetentionOptions, resolveDeviceRetentionPolicy } from '../core/cdc/device-retention.js'
-import { ensureCdcEpoch } from '../core/cdc/epoch.js'
 import { SubscriptionManager } from '../core/cdc/subscription.js'
 import type { Database } from '../core/database.js'
 import type { SQLiteConnection } from '../core/driver/types.js'
@@ -121,11 +120,8 @@ export class CdcContextRegistry {
     const tracker = new ChangeTracker({ retention: retentionMs })
     const manager = new SubscriptionManager(this.sirannon.metrics?.observeDispatch(database.id))
     const read = <T>(fn: (conn: SQLiteConnection) => Promise<T>): Promise<T> => database.readChangeLog(fn)
-    let epoch = ''
-    await read(conn => tracker.advanceToLatest(conn))
-    await database.runCdcMaintenance(async writer => {
-      epoch = await ensureCdcEpoch(writer)
-    })
+    await read(conn => tracker.seekToLatest(conn))
+    const epoch = await database.changeLogEpoch()
     this.assertOpen(database)
 
     const feed: ChangeFeed = startChangeFeed({
@@ -139,7 +135,7 @@ export class CdcContextRegistry {
         await database
           .runCdcMaintenance(async writer => {
             next = await pruneChangeLog(writer, tracker, deviceRetention, retentionMs)
-          })
+          }, true)
           .catch(() => {
             feed.requestPrune()
           })
@@ -153,6 +149,11 @@ export class CdcContextRegistry {
         feed.resume()
       },
     })
+    const stopFollowing = database.followChangeLog({
+      tracker,
+      pause: () => feed.pause(),
+      resume: () => feed.resume(),
+    })
     entry.context = {
       read,
       tracker,
@@ -162,6 +163,7 @@ export class CdcContextRegistry {
       close: () => {
         feed.stop()
         releaseHold()
+        stopFollowing()
       },
       epoch,
     }

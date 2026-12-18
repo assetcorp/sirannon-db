@@ -14,6 +14,7 @@ import {
   upsertAnchoredTerm,
   upsertPrimaryTermStart,
 } from '../../core/system-catalog/index.js'
+import { replicatesPages } from '../coordinator/page-record.js'
 import type { ReplicationGroupState } from '../coordinator/types.js'
 import { StalePrimaryError } from '../errors.js'
 import type { SyncHistoryPoint, SyncRequest } from '../types.js'
@@ -210,6 +211,7 @@ export async function loadTermHistory(engine: ReplicationEngine): Promise<void> 
  */
 export function ensurePrimaryTermStart(engine: ReplicationEngine): Promise<void> {
   const state = engine.coordinatorState
+  if (replicatesPages(state) || state?.pageUpgrade) return Promise.resolve()
   const history = engine.history
   if (!state || !hasCurrentPrimaryAuthorityFor(engine, state) || engine.inSync.restartProof) return Promise.resolve()
   if (state.repairingNodeIds.includes(engine.nodeId) || state.faultedNodeIds.includes(engine.nodeId)) {
@@ -254,6 +256,7 @@ async function recordPrimaryTermStart(engine: ReplicationEngine, state: Replicat
   engine.history.heldPrimaryInAnchoredTerm = true
   engine.history.termStartSeq = seq
   await engine.log.recoverReadBounds()
+  if (replicatesPages(engine.coordinatorState) || engine.coordinatorState?.pageUpgrade) return
   if (engine.lastLocalSeq < engine.history.assignedBeforeTerm) engine.lastLocalSeq = engine.history.assignedBeforeTerm
   if (engine.lastLocalSeq < seq) engine.lastLocalSeq = seq
   engine.lastLocalSeq = engine.history.replicatedPosition(engine.lastLocalSeq)

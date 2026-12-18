@@ -117,6 +117,8 @@ export class ReplicationEngine extends ReplicationProgress {
   /** @internal */
   readonly catchUpDeadlineMs: number
   /** @internal */
+  readonly copyRates: { fullCopy: number | undefined; compaction: number }
+  /** @internal */
   readonly resumeFromSeq: bigint | undefined
 
   /** @internal */
@@ -221,6 +223,7 @@ export class ReplicationEngine extends ReplicationProgress {
     this.maxSyncLagBeforeReady = settings.maxSyncLagBeforeReady
     this.syncAckTimeoutMs = settings.syncAckTimeoutMs
     this.catchUpDeadlineMs = settings.catchUpDeadlineMs
+    this.copyRates = { fullCopy: settings.maxCopyBytesPerSecond, compaction: settings.maxCompactionBytesPerSecond }
     this.resumeFromSeq = config.resumeFromSeq
     this.snapshotConnectionFactory = config.snapshotConnectionFactory
 

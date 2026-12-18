@@ -5,6 +5,7 @@ import {
   isEligiblePromotionSession,
   removeDisplacedPrimaryFromInSyncSet,
 } from './group-rules.js'
+import { replicatesPages } from './page-record.js'
 import type {
   CoordinatorLease,
   CoordinatorNodeSession,
@@ -195,7 +196,8 @@ export function findPromotablePrimary(
 export function movePrimary(state: ReplicationGroupState, nextPrimary: { nodeId: string; endpoint?: string }): void {
   const displacedPrimaryId = state.currentPrimary?.nodeId
   state.primaryTerm += 1n
-  state.durabilityPointSeq = 0n
+  if (!replicatesPages(state)) state.durabilityPointSeq = 0n
+  delete state.pageUpgrade
   state.currentPrimary = { ...nextPrimary }
   removeDisplacedPrimaryFromInSyncSet(state, displacedPrimaryId, nextPrimary.nodeId)
 }

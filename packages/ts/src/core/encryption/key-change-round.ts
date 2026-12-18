@@ -35,6 +35,20 @@ export function keyChangeAborted(message: string, cause?: unknown): EncryptionEr
 }
 
 /**
+ * Returns a part of a running key change, and stops the change when the part is gone.
+ *
+ * @param part - The part, or `null` once the change has released it.
+ * @param message - What the change lost, for the error that stops it.
+ * @returns The part.
+ * @throws An `EncryptionError` with `ENCRYPTION_CHANGE_ABORTED` when the part is `null`.
+ * @internal
+ */
+export function requireKeyChangePart<T>(part: T | null, message: string): T {
+  if (part === null) throw keyChangeAborted(message)
+  return part
+}
+
+/**
  * Throws when the pool's writer is no longer the connection on which the capture started, because the capture lives
  * on that connection, and writes through any other connection go unrecorded.
  *

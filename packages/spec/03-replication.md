@@ -1,6 +1,10 @@
 # Sirannon Replication Specification
 
-Replication distributes writes between Sirannon nodes. A single primary per replication group accepts writes and sends them to replicas as batched change sets, each change carrying a Hybrid Logical Clock timestamp for causal ordering. This document covers server-to-server replication; end-user device sync is a separate feature defined in [08-device-sync.md](08-device-sync.md).
+Each group must accept writes through one primary.
+
+- A hosted group at feature level 6 or higher must use [page replication](#page-replication) for commits and full copies.
+- Other groups must use [batches of changes](#batches-normative-wire-format) and [table snapshots](#first-sync) except for the [upgrade snapshot](09-failover.md#page-replication).
+- Servers must continue to exchange row changes with [devices](08-device-sync.md).
 
 Sirannon supports two authority modes:
 
@@ -116,7 +120,7 @@ CREATE TABLE _sirannon_trigger_silence (   -- holds its row only inside an apply
 );
 ```
 
-`_sirannon_rolled_back_changes` keeps a copy of each history change that the node undid or replaced when it reconciled its history in coordinator mode (see [History Reconciliation](09-failover.md#history-reconciliation)). Each row copies the change's `seq`, `table_name`, `operation`, `row_id`, `old_data`, `new_data`, `node_id`, `tx_id`, and `hlc` from `_sirannon_changes`, together with the time and the primary term of the reconciliation. `compared_with_primary` is 1 when the node compared its history with the primary's and found that the primary lacked the change, and 0 when the primary no longer kept the history to compare against, so that the primary can also hold the change. A node keeps one row for each `seq`, raises `compared_with_primary` to 1 when a later comparison finds the same change, and keeps the rows until an operator deletes them.
+`_sirannon_rolled_back_changes` keeps a copy of each history change that the node undid or replaced when it reconciled its history in coordinator mode (see [History Reconciliation](09-failover.md#history-reconciliation)). Each row copies the change's `seq`, `table_name`, `operation`, `row_id`, `old_data`, `new_data`, `node_id`, `tx_id`, and `hlc` from `_sirannon_changes`, together with the time and the primary term of the reconciliation. `compared_with_primary` is 1 when the node compared its history with the primary's and found that the primary lacked the change, and 0 when the primary no longer kept the history to compare against, so that the primary can also hold the change. A node keeps one row for each `seq`, raises `compared_with_primary` to 1 when a later comparison finds the same change, and keeps the rows until an operator deletes them. From feature level 6, a node must keep these rows in a store local to the node and outside the replicated database, and must move the rows of `_sirannon_rolled_back_changes` into that store before it installs the level 6 snapshot.
 
 A node reads its outgoing batch from `_sirannon_changes` where `seq > afterSeq` and `node_id = localNodeId`. In coordinator mode it reads every stamped change whose `node_id` is `localNodeId` or the ID of a voting data-bearing node of its group, so that the history which earlier primaries wrote reaches every replica. It records applied remote changes in `_sirannon_applied_changes` for deduplication and merges each remote HLC into its clock through `receive`. In coordinator mode a node also records in `_sirannon_changes` each replicated schema change that it applies, stamped with the sending node's ID and the change's `txId` and HLC, so that its history holds every schema change that it can later send as primary.
 
@@ -208,6 +212,34 @@ return merge(merged)
 
 ---
 
+## Page Replication
+
+- The primary must perform every write to the shared database, including [device cursor updates and pruning](08-device-sync.md#device-cursors-and-retention).
+- Each node must keep its identity, peer progress, sync state, and rollback history outside the shared image.
+- Each node must protect local copies of row data with the database's encryption.
+- The primary must persist a unique ID with each commit, even when the change-log sequence stays the same.
+- For a full copy, the primary must send one committed snapshot with its commit ID.
+- For each subsequent commit, the primary must send the previous ID and the final contents of each changed page in one [page transfer](04-transport.md#page-transfers).
+- The primary must preserve the database's encryption on every page.
+- The replica must verify the page format, encryption settings, and key before it accepts a snapshot.
+- The primary must allow the replica `maxSyncDurationMs` to confirm installation after the last part of a full copy.
+- A node must restart the `maxSyncDurationMs` deadline after each block of pages that it installs or verifies for a full copy.
+- The replica must accept pages only from the group's current primary under the same term and live connection through installation.
+- The replica must match each snapshot to its active request or [live compaction](09-failover.md#live-compaction).
+- For a new commit, the replica must match `previous_id` and `page_size` to its installed database.
+- The replica must reject a new commit that reuses an ID or lowers the change-log sequence.
+- The replica must install the verified pages, final file size, commit ID, and highest assigned change-log sequence atomically.
+- The replica must install pages without replaying SQL, firing triggers, or resolving conflicts, including during first sync.
+- Each node must flush the complete commit to durable storage before it acknowledges the commit.
+- The replica must also make the commit visible to new readers before it acknowledges it.
+- For an exact retry, the replica must report its installed position without applying the commit twice.
+- On a gap, the replica must report its last committed position.
+- The primary must resend missing commits or require a [full copy](09-failover.md#page-replication).
+- The primary must apply the [sender limits](#sender-loop) and [replica lag limit](09-failover.md#in-sync-set-and-promotion) to each commit in order.
+- The primary must enforce each write's [write concern](#write-concern) against the commit that contains it.
+- For `all`, the primary must also meet the `majority` requirement.
+- On promotion, the new primary must advance its [clock](#hybrid-logical-clock-hlc) past the latest timestamp in the installed history before it accepts writes.
+
 ## Batches (Normative Wire Format)
 
 ```text
@@ -239,7 +271,7 @@ ReplicationChange {
   ddlStatement?: string
 }
 
-ReplicationAck { batchId: string, groupId?, primaryTerm?, ackedSeq: number, nodeId: string, copyRequestId?, historyTerm? }
+ReplicationAck { batchId: string, groupId?, primaryTerm?, ackedSeq: number, nodeId: string, copyRequestId?, historyTerm?, commitId? }
 ```
 
 A batch holds at most 1000 changes (normative); a sender splits larger sets. A sender sets `afterSeq` to the sequence from which it read the batch, which is the `lastSentSeq` of the peer at that moment; a node that predates the field leaves it out, and a receiver skips the `afterSeq` check for a batch without it. `groupId` and `primaryTerm` are required in coordinator mode and absent or ignored in static mode; a coordinator-mode receiver rejects a batch or acknowledgement whose term does not match its current view with `STALE_PRIMARY`. In coordinator mode `copyRequestId` names the last full copy that the sender completed, and a node that has completed none, or that predates the field, leaves it out (see [History Reconciliation](09-failover.md#history-reconciliation)). A replica must set `historyTerm` only on a position report that it sends before it reconciles its history (see [History Reconciliation](09-failover.md#history-reconciliation)).
@@ -294,13 +326,17 @@ A replication engine must register with its database when it starts and unregist
 | `maxSyncLagBeforeReady` | 100 | No |
 | `syncAckTimeoutMs` | 30,000 | No |
 | `catchUpDeadlineMs` | 600,000 | No |
+| `maxCopyBytesPerSecond` | No limit | Yes |
+| `maxCompactionBytesPerSecond` | 67,108,864 | Yes |
 | `coordinator.sessionTtlMs` | 10,000 | Yes |
 | `coordinator.maxReplicaLagMs` | 1,000 | Yes |
 | `coordinator.controller` (enabled) | true | Yes |
 | `coordinator.controller.leaseTtlMs` | 10,000 | Yes |
 | `coordinator.controller.tickIntervalMs` | 1,000 | No |
 
-`maxChangeBytes` caps the encoded size of one change and must be a whole number from 1 to 2,147,418,111, or the engine fails with `REPLICATION_ERROR`. A primary must roll back a write that produces a larger change with `REPLICATION_ERROR`, and a node must refuse with the same code to start a group whose file holds a row over the cap. A group's cap must not exceed its host node's cap.
+`maxChangeBytes` caps the encoded size of one change and must be a whole number from 1 to 2,147,418,111, or the engine fails with `REPLICATION_ERROR`. A primary must roll back a write that produces a larger change with `REPLICATION_ERROR`. A node must refuse with the same code to start a group that copies rows if the file holds a row over the cap. A node that copies pages must apply the cap only to new changes. A group's cap must not exceed its host node's cap.
+
+`maxCopyBytesPerSecond` and `maxCompactionBytesPerSecond` must each be a whole number from 1. A primary must send no more than `maxCopyBytesPerSecond` bytes per second to each replica in a full page copy, and a [live compaction](09-failover.md#live-compaction) must write no more than `maxCompactionBytesPerSecond` bytes per second to the primary's new file and send no more than that rate to each replica.
 
 Static mode generates a `nodeId` when none is given; coordinator mode requires a stable persisted `nodeId` and rejects a configuration without one. The `snapshotThreshold` field is reserved and has no run-time effect.
 
@@ -423,17 +459,19 @@ pending -> syncing -> catching-up -> ready
 
 ```text
 SyncRequest { requestId, joinerNodeId, completedTables: List<string>, groupId?, primaryTerm?, supportsStreamVerification?,
-              historyTail?: HistoryPoint }
+              historyTail?: HistoryPoint, commitId?, sequence? }
 SyncBatch   { requestId, table, batchIndex, rows: List<Map>, schema?: List<string>, checksum,
               isLastBatchForTable, totalTables?, groupId?, primaryTerm? }
 SyncComplete { requestId, snapshotSeq, manifests: List<SyncTableManifest>, groupId?, primaryTerm?,
-               historyPoint?: HistoryPoint, resumed? }
+               historyPoint?: HistoryPoint, resumed?, commitId? }
 HistoryPoint { hlc, txId }
 SyncTableManifest { table, rowCount, pkHash?, batchDigest? }
-SyncAck      { requestId, joinerNodeId, table, batchIndex, success, error?, groupId?, primaryTerm? }
+SyncAck      { requestId, joinerNodeId, table, batchIndex, success, error?, groupId?, primaryTerm?, partIndex? }
 ```
 
 ### Flow
+
+For page replication, both peers must follow the [snapshot protocol](04-transport.md#page-transfers) in place of the table transfer and manifest checks below.
 
 1. The joiner sends a `SyncRequest`, listing any tables a resumed sync already finished, and always setting `supportsStreamVerification`.
 2. The source holds a read snapshot, records `snapshotSeq` as its current sequence, sends the schema as a first batch, which holds the tables in foreign-key order and then the indexes, the views, and the triggers, each kind in the order in which SQLite stores it, then streams each table's rows in `SyncBatch` messages ordered by `batchIndex` from 0. The schema batch carries `totalTables`, the full count the joiner will receive; a source that predates the field omits it and the joiner reports a total of 0. From feature level 4, the source must send a joiner whose live session registers level 4 or higher, and no other joiner, a table `__migrations__` between the schema batch and the first table. The source must read that table from the same snapshot, with the `version`, `name`, and `checksum` of each `_sirannon_migrations` row in ascending `version` order, and send it with a manifest. From feature level 5, the source must send a joiner whose live session registers level 5 or higher, and no other joiner, a table `__expiry_rules__` after `__migrations__`, holding every `_sirannon_expiry_rules` row from the same snapshot, with a manifest. In static mode, the source must send that table between the schema batch and the first table whenever the snapshot holds an `_sirannon_expiry_rules` row.

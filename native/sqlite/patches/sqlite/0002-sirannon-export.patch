@@ -1,8 +1,10 @@
 Do not delete: this patch changes source from SQLite3 Multiple Ciphers
 (https://github.com/utelle/SQLite3MultipleCiphers), Copyright (c) 2019-2026
 Ulrich Telle, MIT licence. NOTICE at the repository root contains the licence
-text. The patch adds the SQL function sirannon_export(schema), which copies the
-main database into an attached database inside the caller's open transaction.
+text. The patch adds the SQL function sirannon_export(schema[, bytesPerSecond]),
+which copies the main database into an attached database inside the caller's
+open transaction, and holds the attached file's writes to bytesPerSecond when
+the caller passes a positive limit.
 It runs the copy steps of SQLite's VACUUM INTO, marked as VACUUM INTO so that
 the transfer keeps every rowid of the source, and the codec of the attached
 database encrypts each page that it writes, so a key change copies a snapshot
@@ -12,10 +14,13 @@ inside SQLite3 Multiple Ciphers.
 
 --- a/sqlite3.c
 +++ b/sqlite3.c
-@@ -162815,6 +162815,80 @@
+@@ -162815,6 +162815,94 @@
    return rc;
  }
 
++SQLITE_PRIVATE int sirannonBeginPacedWrites(sqlite3 *db, const char *zDbName, sqlite3_int64 bytesPerSecond);
++SQLITE_PRIVATE void sirannonEndPacedWrites(void);
++
 +static void sirannonExportFunc(
 +  sqlite3_context *context,
 +  int argc,
@@ -30,13 +35,16 @@ inside SQLite3 Multiple Ciphers.
 +  i64 saved_nTotalChange = db->nTotalChange;
 +  u8 saved_mTrace = db->mTrace;
 +  char *zErrMsg = 0;
++  int paced = 0;
 +  int rc;
 +
-+  UNUSED_PARAMETER(argc);
 +  if( iTarget<2 ){
 +    sqlite3_result_error(context,
 +        "sirannon_export copies main into an attached database, and its argument names none", -1);
 +    return;
++  }
++  if( argc>1 ){
++    paced = sirannonBeginPacedWrites(db, zTarget, sqlite3_value_int64(argv[1]));
 +  }
 +  db->flags |= SQLITE_WriteSchema | SQLITE_IgnoreChecks | SQLITE_Comments;
 +  db->mDbFlags |= DBFLAG_PreferBuiltin | DBFLAG_Vacuum | DBFLAG_VacuumInto;
@@ -71,6 +79,9 @@ inside SQLite3 Multiple Ciphers.
 +        " OR(type='table'AND rootpage=0)",
 +        zTarget);
 +  }
++  if( paced ){
++    sirannonEndPacedWrites();
++  }
 +
 +  db->init.iDb = 0;
 +  db->flags = saved_flags;
@@ -86,17 +97,86 @@ inside SQLite3 Multiple Ciphers.
 +}
 +
 +SQLITE_PRIVATE int sirannonRegisterExport(sqlite3 *db){
-+  return sqlite3_create_function(db, "sirannon_export", 1,
++  int rc = sqlite3_create_function(db, "sirannon_export", 1,
 +      SQLITE_UTF8 | SQLITE_DIRECTONLY, 0, sirannonExportFunc, 0, 0);
++  if( rc==SQLITE_OK ){
++    rc = sqlite3_create_function(db, "sirannon_export", 2,
++        SQLITE_UTF8 | SQLITE_DIRECTONLY, 0, sirannonExportFunc, 0, 0);
++  }
++  return rc;
 +}
 +
  #endif  /* SQLITE_OMIT_VACUUM && SQLITE_OMIT_ATTACH */
 
  /************** End of vacuum.c **********************************************/
-@@ -373376,6 +373450,63 @@
+@@ -373376,6 +373464,127 @@
  }
  /*** End of #include "sqlite3mc_vfs.c" ***/
 
++#define SIRANNON_PACED_WRITE_MAX_WAIT_MS 1000
++
++typedef struct SirannonPacedWrites SirannonPacedWrites;
++struct SirannonPacedWrites
++{
++  sqlite3_file* pFile;
++  const sqlite3_io_methods* pOriginal;
++  sqlite3_io_methods paced;
++  sqlite3_vfs* pVfs;
++  sqlite3_int64 bytesPerSecond;
++  sqlite3_int64 startMs;
++  sqlite3_int64 written;
++};
++
++static _Thread_local SirannonPacedWrites sirannonPaced;
++
++static int
++sirannonPacedWrite(sqlite3_file* pFile, const void* buffer, int count, sqlite3_int64 offset)
++{
++  sqlite3_int64 nowMs = 0;
++  sqlite3_int64 dueMs = sirannonPaced.startMs + sirannonPaced.written * 1000 / sirannonPaced.bytesPerSecond;
++  sqlite3OsCurrentTimeInt64(sirannonPaced.pVfs, &nowMs);
++  if (dueMs > nowMs)
++  {
++    sqlite3_int64 waitMs = dueMs - nowMs;
++    if (waitMs > SIRANNON_PACED_WRITE_MAX_WAIT_MS) waitMs = SIRANNON_PACED_WRITE_MAX_WAIT_MS;
++    sqlite3OsSleep(sirannonPaced.pVfs, (int)(waitMs * 1000));
++  }
++  sirannonPaced.written += count;
++  return sirannonPaced.pOriginal->xWrite(pFile, buffer, count, offset);
++}
++
++SQLITE_PRIVATE int
++sirannonBeginPacedWrites(sqlite3* db, const char* zDbName, sqlite3_int64 bytesPerSecond)
++{
++  sqlite3_file* pFile = 0;
++  sqlite3_file* pReal;
++  if (bytesPerSecond <= 0 || sirannonPaced.pFile != 0) return 0;
++  if (sqlite3_file_control(db, zDbName, SQLITE_FCNTL_FILE_POINTER, &pFile) != SQLITE_OK || pFile == 0) return 0;
++  if (pFile->pMethods != &mcIoMethodsGlobal1 &&
++      pFile->pMethods != &mcIoMethodsGlobal2 &&
++      pFile->pMethods != &mcIoMethodsGlobal3) return 0;
++  pReal = REALFILE(pFile);
++  if (pReal == 0 || pReal->pMethods == 0) return 0;
++  sirannonPaced.pFile = pReal;
++  sirannonPaced.pOriginal = pReal->pMethods;
++  sirannonPaced.paced = *pReal->pMethods;
++  sirannonPaced.paced.xWrite = sirannonPacedWrite;
++  sirannonPaced.pVfs = db->pVfs;
++  sirannonPaced.bytesPerSecond = bytesPerSecond;
++  sirannonPaced.written = 0;
++  sqlite3OsCurrentTimeInt64(db->pVfs, &sirannonPaced.startMs);
++  pReal->pMethods = &sirannonPaced.paced;
++  return 1;
++}
++
++SQLITE_PRIVATE void
++sirannonEndPacedWrites(void)
++{
++  if (sirannonPaced.pFile == 0) return;
++  sirannonPaced.pFile->pMethods = sirannonPaced.pOriginal;
++  sirannonPaced.pFile = 0;
++}
++
 +SQLITE_API int
 +sirannon_copy_codec(sqlite3* pDest, sqlite3* pSrc, const char* zSrcDb)
 +{
@@ -157,7 +237,7 @@ inside SQLite3 Multiple Ciphers.
 
  static int
  mcRegisterCodecExtensions(sqlite3* db, char** pzErrMsg, const sqlite3_api_routines* pApi)
-@@ -373434,6 +373565,10 @@
+@@ -373434,6 +373643,10 @@
      rc = sqlite3_create_function(db, "sqlite3mc_version", 0, SQLITE_UTF8 | SQLITE_DETERMINISTIC,
                                   NULL, sqlite3mcVersion, 0, 0);
    }

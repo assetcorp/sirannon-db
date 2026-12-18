@@ -8,6 +8,7 @@ import type { SQLiteConnection, SQLiteDriver } from '../driver/types.js'
 import { SirannonError } from '../errors.js'
 import type { DatabaseFileConnections } from '../file-connections.js'
 import type { FileReplacement } from '../file-replacement.js'
+import type { PageCompaction } from '../replication-engines.js'
 import type { WriterLock } from '../writer-lock.js'
 import { type EncryptionKeySource, resolveEncryptionKey, wipeEncryptionKey } from './key.js'
 import { startKeyChangeCapture } from './key-change-capture.js'
@@ -25,9 +26,9 @@ import {
   readSchemaVersion,
   selectExportFunction,
 } from './key-change-copy.js'
-import { FILE_IDENTITY_BYTES, keyChangeFilePath, removeKeyChangeFile } from './key-change-files.js'
+import { FILE_IDENTITY_BYTES, keyChangeFilePath, removeKeyChangeFiles } from './key-change-files.js'
 import { createKeyChangeMarker, type KeyChangeMarker, removeKeyChangeMarker } from './key-change-marker.js'
-import { type KeyChangeCapture, keyChangeAborted } from './key-change-round.js'
+import { type KeyChangeCapture, keyChangeAborted, requireKeyChangePart } from './key-change-round.js'
 import { copyRowsThroughSql, createTablesThroughSql, finishSchemaThroughSql } from './key-change-sql-copy.js'
 import {
   assertSchemaUnchanged,
@@ -36,6 +37,7 @@ import {
   requireFiles,
   schemaChangedDuringCopy,
 } from './key-change-steps.js'
+import { copyLocalStoreUnderTargetKey, moveLocalStoreCopy } from './key-change-store.js'
 import { writeKeyChange } from './key-metadata.js'
 import { EncryptionKeyring } from './keyring.js'
 import type { EncryptionChangeStatus } from './types.js'
@@ -114,6 +116,7 @@ export class KeyChangeRun {
    * @param deps - The parts of the open database.
    * @param target - The key function of the target key, or `null` for a plaintext file.
    * @param progress - Receives the progress, and reports a close of the database.
+   * @param pages - Copies the compacted file to the replicas while the primary keeps writing.
    * @param replacement - `compaction` for a run that keeps the database's current key and records no key change.
    * @throws An `EncryptionError` with `ENCRYPTION_UNSUPPORTED` when the driver or the path cannot hold a key change.
    */
@@ -122,6 +125,7 @@ export class KeyChangeRun {
     private readonly target: EncryptionKeySource | null,
     private readonly progress: KeyChangeProgress,
     private readonly replacement: FileReplacement = 'key change',
+    private readonly pages?: PageCompaction,
   ) {
     this.files = requireFiles(deps.driver, deps.path)
     this.newPath = keyChangeFilePath(deps.path)
@@ -138,12 +142,16 @@ export class KeyChangeRun {
    */
   async run(): Promise<KeyChangeReopenFailure | null> {
     try {
+      await this.pages?.verify()
       await this.copySnapshot()
       await this.markNewFile()
+      await this.pages?.stage(this.newPath, this.requireTarget())
       await this.catchUp()
       await this.replaceFile()
+      await this.pages?.wait()
       return null
     } catch (err) {
+      this.pages?.cancel()
       await this.cleanUp()
       if (this.replaced) return { cause: err }
       if (err instanceof SirannonError) throw err
@@ -164,26 +172,22 @@ export class KeyChangeRun {
   }
 
   private requireCapture(): KeyChangeCapture {
-    if (this.capture === null)
-      throw keyChangeAborted('The key change lost its record of the writes made since the copy')
-    return this.capture
+    return requireKeyChangePart(this.capture, 'The key change lost its record of the writes made since the copy')
   }
 
   private requireTarget(): SQLiteConnection {
-    if (this.targetConn === null) throw keyChangeAborted('The key change lost its connection to the new file')
-    return this.targetConn
+    return requireKeyChangePart(this.targetConn, 'The key change lost its connection to the new file')
   }
 
   private requireMarker(): KeyChangeMarker {
-    if (this.marker === null) throw keyChangeAborted('The key change lost its marker')
-    return this.marker
+    return requireKeyChangePart(this.marker, 'The key change lost its marker')
   }
 
   private async copySnapshot(): Promise<void> {
     const { pool, writerLock, fileConnections, path } = this.deps
     await removeKeyChangeMarker(this.files, path)
-    await removeKeyChangeFile(this.files, path)
-    const snapshot = await fileConnections.open({ walMode: false, walAutoCheckpoint: 0 })
+    await removeKeyChangeFiles(this.files, path)
+    const snapshot = await fileConnections.open({ walMode: false, walAutoCheckpoint: 0 }, undefined, !!this.pages)
     this.snapshot = snapshot
     this.nativePath = await readMainDatabasePath(snapshot)
     if (this.nativePath === '') throw keyChangeAborted('SQLite returned no path for the database file')
@@ -191,6 +195,7 @@ export class KeyChangeRun {
     if (exportFunction === null && this.target !== null) throw exportFunctionMissing()
     const openNewFile = () => this.deps.driver.open(this.newPath, { walMode: false, synchronous: 'full' })
     const plan = exportFunction === null ? await createTablesThroughSql(snapshot, openNewFile) : null
+    if (!plan) await this.pages?.beginExport(keyChangeFilePath(this.nativePath))
     const targetKey = this.target === null ? undefined : await resolveEncryptionKey(this.target)
     try {
       await attachNewFile(snapshot, keyChangeFilePath(this.nativePath), targetKey?.bytes)
@@ -206,12 +211,13 @@ export class KeyChangeRun {
     })
     if (plan !== null && plan.schemaVersion !== this.schemaVersion) throw schemaChangedDuringCopy()
     if (exportFunction === null) await copyRowsThroughSql(snapshot, KEY_CHANGE_SCHEMA)
-    else await exportSnapshot(snapshot, exportFunction)
+    else await exportSnapshot(snapshot, exportFunction, this.pages?.exportBytesPerSecond)
     const rowsCopied = await finishSnapshotCopy(snapshot)
     await snapshot.exec('COMMIT')
     await detachNewFile(snapshot)
     this.snapshot = null
     await snapshot.close()
+    await this.pages?.endExport()
     if (plan !== null) await finishSchemaThroughSql(plan, openNewFile)
     this.progress.update({ rowsCopied })
     this.checkOpen()
@@ -225,7 +231,7 @@ export class KeyChangeRun {
     }
     this.marker = await createKeyChangeMarker(driver, path, identity)
     this.targetConn = await this.targetRing.openWith(keyed =>
-      driver.open(this.newPath, { walMode: false, synchronous: 'full', ...keyed }),
+      driver.open(this.newPath, { walMode: !!this.pages, synchronous: 'full', ...keyed }),
     )
     await this.targetConn.permitSchemaWrites?.()
     await this.targetConn.exec('PRAGMA foreign_keys = OFF')
@@ -250,6 +256,7 @@ export class KeyChangeRun {
         return this.requireCapture().drain(writer)
       })
       await drained.apply(this.requireTarget())
+      await this.pages?.catchUp(this.requireTarget())
       this.rounds++
       this.progress.update({ rounds: this.rounds })
       if (drained.small) return
@@ -278,16 +285,21 @@ export class KeyChangeRun {
     const target = this.requireTarget()
     const capture = this.requireCapture()
     await assertSchemaUnchanged(writer, this.schemaVersion)
-    await (await capture.drain(writer)).apply(target)
+    const last = await capture.drain(writer)
+    if (!this.pages) await last.apply(target)
     this.rounds++
     this.progress.update({ rounds: this.rounds })
     await target.transaction(async conn => {
+      if (this.pages) await last.apply(conn)
       await capture.finish(conn)
       await copyUncapturedTables(conn)
       await createMainSchemaTriggers(conn, this.triggers)
+      await this.pages?.prepare(conn)
       if (this.replacement === 'key change') await writeKeyChange(conn, this.targetRing.keyId, Date.now())
     })
+    await this.pages?.capture(target)
     await detachOriginal(target)
+    if (this.pages) await checkpointTruncate(target)
     this.targetConn = null
     await target.close()
     await capture.stop()
@@ -295,7 +307,7 @@ export class KeyChangeRun {
   }
 
   private async finishWithWritesHeld(): Promise<void> {
-    const { pool, path, keyring, cdc } = this.deps
+    const { pool, path, keyring, cdc, driver } = this.deps
     const writer = pool.acquireWriter()
     await this.finishNewFile(writer)
     const marker = this.requireMarker()
@@ -304,15 +316,23 @@ export class KeyChangeRun {
       await this.deps.backups.forgetPausedChain()
       this.chainForgotten = true
     }
+    if (this.replacement === 'key change')
+      await copyLocalStoreUnderTargetKey(driver, this.files, path, keyring, this.targetRing)
     await marker.recordReplacementBegun()
     try {
       await checkpointTruncate(writer)
       await pool.closeWriter()
       await this.files.remove(`${path}-wal`)
       await this.files.remove(`${path}-shm`)
+      await this.pages?.verify()
       await this.files.rename(this.newPath, path)
       this.replaced = true
-      await marker.flushDirectory()
+      await moveLocalStoreCopy(this.files, path)
+      try {
+        await marker.flushDirectory()
+      } finally {
+        await this.pages?.installed()
+      }
     } catch (err) {
       await this.recoverFromFailedSwap()
       throw err
@@ -348,6 +368,7 @@ export class KeyChangeRun {
       await detachNewFile(snapshot).catch(() => undefined)
       await snapshot.close().catch(() => undefined)
     }
+    await this.pages?.endExport().catch(() => undefined)
     await this.targetConn?.close().catch(() => undefined)
     const capture = this.capture
     if (capture !== null) await writerLock.run(() => capture.stop()).catch(() => undefined)
@@ -366,7 +387,7 @@ export class KeyChangeRun {
       .catch(() => undefined)
     if (!this.replaced) {
       await removeKeyChangeMarker(this.files, path)
-        .then(() => removeKeyChangeFile(this.files, path))
+        .then(() => removeKeyChangeFiles(this.files, path))
         .catch(() => undefined)
     }
     if (this.connectionsClosed) await fileConnections.reopenAfterReplacement()

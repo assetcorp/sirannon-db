@@ -280,7 +280,7 @@ export class ChangeTracker {
   }
 
   /**
-   * Returns the sequence number of the last change that the tracker polled or skipped with `advanceToLatest`, so live subscribers receive only later changes.
+   * Returns the sequence number of the last change that the tracker polled or skipped with `seekToLatest`, so live subscribers receive only later changes.
    *
    * @internal
    */
@@ -319,11 +319,11 @@ export class ChangeTracker {
   }
 
   /** @internal */
-  async advanceToLatest(conn: SQLiteConnection): Promise<void> {
-    if (!(await this.changeLogReady(conn))) return
-
-    const latestSeq = await selectMaxAssignedChangeSeq(conn, this.changesTable)
-    if (latestSeq > this.lastSeq) this.lastSeq = latestSeq
+  async seekToLatest(conn: SQLiteConnection): Promise<void> {
+    this.changesTableReady = false
+    const ready = await this.changeLogReady(conn)
+    this.lastSeq = ready ? await selectMaxAssignedChangeSeq(conn, this.changesTable) : 0n
+    this.lastPollAtTxBoundary = true
   }
 
   /** @internal */

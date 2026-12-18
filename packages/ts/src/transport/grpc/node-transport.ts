@@ -249,7 +249,14 @@ export class NodeTransport {
     stream.on('data', (msg: ReplicationMessage) => {
       if (p.link !== link || this.peers.get(id) !== p) return
       try {
-        this.receive(id, msg)
+        const saving = this.receive(id, msg)
+        if (saving) {
+          stream.pause()
+          void saving.then(
+            () => stream.resume(),
+            () => stream.end(),
+          )
+        }
       } catch {
         stream.end()
       }
@@ -268,8 +275,10 @@ export class NodeTransport {
     stream.once('close', close)
     for (const group of this.groups.values()) group.offer(id)
   }
-  private receive(peer: string, msg: ReplicationMessage): void {
-    const frame = msg.groupOpen ?? msg.groupClose ?? msg.batch ?? msg.ack
+  private receive(peer: string, msg: ReplicationMessage): Promise<void> | void {
+    const compact = msg.compactPart ?? msg.compactCommit ?? msg.compactAck ?? msg.compactCancel
+    const page = msg.pagePart ?? compact
+    const frame = msg.groupOpen ?? msg.groupClose ?? msg.batch ?? msg.ack ?? page
     if (!frame) return
     const group = this.groups.get(frame.groupId)
     if (!group) {
@@ -279,19 +288,34 @@ export class NodeTransport {
       }
       return
     }
+    if (
+      page &&
+      (frame !== page ||
+        msg.hello ||
+        (compact &&
+          (msg.pagePart ||
+            [msg.compactPart, msg.compactCommit, msg.compactAck, msg.compactCancel].filter(Boolean).length !== 1)))
+    ) {
+      group.forget(peer)
+      return
+    }
     if (msg.groupOpen) group.opened(peer, msg.groupOpen)
     else if (msg.groupClose) {
       if (group.offers.get(peer) === msg.groupClose.openId) {
         this.peers.get(peer)?.link?.cancel(group.group)
         group.forget(peer)
       }
-    } else group.receive(peer, msg)
+    } else return group.receive(peer, msg)
   }
   send(peer: string, id: string, msg: ReplicationMessage): Promise<void> {
-    if (this.legacyPeer(peer)) return this.legacy.send(peer, id, msg)
+    const page = msg.pagePart ?? msg.compactPart ?? msg.compactCommit ?? msg.compactAck ?? msg.compactCancel
+    if (this.legacyPeer(peer)) {
+      if (page || msg.ack?.commitId) return Promise.reject(new TransportError('Pages require a shared stream'))
+      return this.legacy.send(peer, id, msg)
+    }
     const link = this.peers.get(peer)?.link
     if (!link) return Promise.reject(new TransportError('The peer stream is closed'))
-    if ((msg.batch || msg.ack) && !this.groups.get(id)?.admitted(peer))
+    if ((msg.batch || msg.ack || page) && !this.groups.get(id)?.admitted(peer))
       return Promise.reject(new TransportError('The peer has not opened this group'))
     return link.send(id, msg)
   }

@@ -1,10 +1,13 @@
+import { PAGE_COMMITS_TABLE } from '../../core/internal-tables.js'
 import { loadPersistedHlc } from '../../core/sync/hlc-store.js'
 import {
   selectMaxAppliedSourceSeqByNode,
   selectMaxAssignedChangeSeq,
+  selectTableExists,
   setForeignKeysEnabled,
 } from '../../core/system-catalog/index.js'
 import { ReplicationError, SyncError } from '../errors.js'
+import { pageGroups } from '../pages/registry.js'
 import { startCoordinatorMode, stopCoordinatorMode, stopCoordinatorTimers } from './coordinator-lifecycle.js'
 import { prepareCoordinatorRejoinIfNeeded } from './coordinator-membership.js'
 import { validateExistingRows } from './copy-snapshot.js'
@@ -45,6 +48,50 @@ export async function recoverHlcFromDurableState(engine: ReplicationEngine): Pro
   engine.hlc.receive(maxObserved)
 }
 
+function isLocalPrimary(engine: ReplicationEngine): boolean {
+  return engine.isCoordinatorMode() ? engine.coordinatorAuthority : engine.config.topology.role === 'primary'
+}
+
+/**
+ * Starts the first copy again on a replica whose saved sync status shows that the copy never finished, so that the
+ * replica serves reads and joins the in-sync set only once a complete copy is in place. When the saved status shows a
+ * copy that was still loading rows, the replica first empties its tables, because they hold part of that copy.
+ *
+ * A node starts nothing when it is the primary, when it trusts its file without a first copy, or when its saved
+ * status shows a finished copy.
+ *
+ * @param engine - The node's engine.
+ * @returns True when the node started a new first copy, and false when its file already holds a complete copy.
+ * @throws {@link SyncError} when the replica must copy and its configuration has no change tracker.
+ * @internal
+ */
+export async function restartUnfinishedFirstCopy(engine: ReplicationEngine): Promise<boolean> {
+  if (!engine.initialSync || isLocalPrimary(engine) || (await engine.log.isSyncCompleted())) return false
+  const savedState = await engine.log.getSyncState()
+  if (savedState.phase === 'syncing') {
+    if (!engine.tracker) {
+      throw new SyncError('Initial sync requires a ChangeTracker in ReplicationConfig')
+    }
+    await engine.log.wipeTables(
+      engine.writerConn,
+      await engine.log.getTablesInFkOrder(engine.writerConn),
+      engine.tracker,
+    )
+  }
+  engine.syncState = {
+    phase: 'pending',
+    sourcePeerId: null,
+    snapshotSeq: null,
+    completedTables: [],
+    totalTables: 0,
+    startedAt: null,
+    error: null,
+  }
+  await engine.log.setSyncMeta('pending')
+  await engine.syncJoiner.initiateSync()
+  return true
+}
+
 const databaseRegistrations = new WeakMap<ReplicationEngine, () => void>()
 
 export async function startEngine(engine: ReplicationEngine): Promise<void> {
@@ -55,24 +102,31 @@ export async function startEngine(engine: ReplicationEngine): Promise<void> {
   engine.history.active = false
   await startEngineSteps(engine)
   engine.history.active = true
+  if (pageGroups.get(engine)?.changed()) return
   if (engine.host) ensureAnchoredToCurrentTerm(engine)
   await applyRegistryMigrations(engine)
 }
 
 async function startEngineSteps(engine: ReplicationEngine): Promise<void> {
-  if (engine.host) await engine.writerConn.transaction(() => engine.log.ensureReplicationTables())
-  else await engine.log.ensureReplicationTables()
-  const tables = await validateExistingRows(engine)
-  if (engine.host) for (const table of tables) await engine.tracker?.watch(engine.writerConn, table)
-  await recoverHlcFromDurableState(engine)
+  const installed = !!engine.host && (await selectTableExists(engine.writerConn, PAGE_COMMITS_TABLE))
+  if (!installed) {
+    if (engine.host) await engine.writerConn.transaction(() => engine.log.ensureReplicationTables())
+    else await engine.log.ensureReplicationTables()
+    if (!engine.host) await validateExistingRows(engine)
+    await recoverHlcFromDurableState(engine)
+    await loadAppliedSeqs(engine)
+  }
   engine.lastSentSeq = engine.host
     ? await selectMaxAssignedChangeSeq(engine.writerConn)
     : await engine.log.getLocalSeq()
   engine.lastLocalSeq = engine.lastSentSeq
-  await loadAppliedSeqs(engine)
-  await startCoordinatorMode(engine)
-  await loadTermHistory(engine)
-  await prepareCoordinatorRejoinIfNeeded(engine)
+  await startCoordinatorMode(engine, installed)
+  const pages = pageGroups.get(engine)
+  if (!pages?.active()) {
+    if (installed) throw new ReplicationError('The installed database requires a group with page replication')
+    await loadTermHistory(engine)
+    await prepareCoordinatorRejoinIfNeeded(engine)
+  }
 
   wireTransportHandlers(engine)
   const transportConfig = {
@@ -90,34 +144,10 @@ async function startEngineSteps(engine: ReplicationEngine): Promise<void> {
     reportEngineError(engine, err, 'coordinator-member-addresses', true),
   )
 
-  const isPrimary = engine.isCoordinatorMode() ? engine.coordinatorAuthority : engine.config.topology.role === 'primary'
+  if (pages?.changed()) return
+  if (await restartUnfinishedFirstCopy(engine)) return
+  const isPrimary = isLocalPrimary(engine)
   const syncCompleted = await engine.log.isSyncCompleted()
-
-  if (engine.initialSync && !isPrimary && !syncCompleted) {
-    const savedState = await engine.log.getSyncState()
-    if (savedState.phase === 'syncing') {
-      if (!engine.tracker) {
-        throw new SyncError('Initial sync requires a ChangeTracker in ReplicationConfig')
-      }
-      await engine.log.wipeTables(
-        engine.writerConn,
-        await engine.log.getTablesInFkOrder(engine.writerConn),
-        engine.tracker,
-      )
-    }
-    engine.syncState = {
-      phase: 'pending',
-      sourcePeerId: null,
-      snapshotSeq: null,
-      completedTables: [],
-      totalTables: 0,
-      startedAt: null,
-      error: null,
-    }
-    await engine.log.setSyncMeta('pending')
-    await engine.syncJoiner.initiateSync()
-    return
-  }
 
   if (engine.initialSync && !isPrimary && syncCompleted) {
     const savedState = await engine.log.getSyncState()
@@ -184,6 +214,7 @@ async function stopRegisteredEngine(engine: ReplicationEngine): Promise<void> {
 }
 
 async function stopEngineSteps(engine: ReplicationEngine): Promise<void> {
+  pageGroups.get(engine)?.stop()
   await abortTransactionStream(engine)
   stopCoordinatorTimers(engine)
 

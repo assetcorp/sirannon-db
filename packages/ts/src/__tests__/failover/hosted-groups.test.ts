@@ -28,12 +28,12 @@ import {
   waitForEtcdHealthy,
 } from './docker.js'
 import { EtcdOracle } from './etcd-oracle.js'
-import { SessionRegistrationOrder } from './session-registration-order.js'
+import { EtcdWriteOrder } from './etcd-write-order.js'
 
 const ids = ['storage-east', 'storage-north', 'storage-west']
 const tenants = ['orders', 'catalogue', 'inventory', 'shipments', 'accounts', 'schedules']
 const namespace = 'hosted-groups-' + randomUUID()
-const registrationOrder = new SessionRegistrationOrder(namespace + '/clusters/warehouse/nodes/' + ids[2])
+const registrationOrder = new EtcdWriteOrder(`${namespace}/clusters/warehouse/nodes/${ids[2]}`)
 const dockerPrefix = failoverRunPrefix()
 let directory = ''
 let endpoints: string[] = []

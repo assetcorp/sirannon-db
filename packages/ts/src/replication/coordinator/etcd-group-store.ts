@@ -1,9 +1,16 @@
-import type { Namespace } from 'etcd3'
+import type { ICompare, Namespace } from 'etcd3'
 import { CoordinatorError, NoSafePrimaryError } from '../errors.js'
 import { parseGroupState, parseNodeSession, serializeGroupState } from './etcd-codec.js'
 import { nodeSessionKey, replicationGroupKey } from './etcd-connection.js'
-import { assertActiveGroup, compareMemberSessions, overwriteGroupRecord, readGroupRecord } from './etcd-group-record.js'
+import {
+  assertActiveGroup,
+  compareMemberSessions,
+  firstPagePosition,
+  overwriteGroupRecord,
+  readGroupRecord,
+} from './etcd-group-record.js'
 import { proveInSyncMajority } from './etcd-majority.js'
+import { commitGroupPut, readFencedClusterSessions, storedAt } from './etcd-session-fence.js'
 import { assertReadFromWatchedCluster, connectEtcdWatch, type EtcdWatchers, followEtcdCluster } from './etcd-watches.js'
 import { assertRaiseFeatureLevelInput, nextFeatureLevelState } from './feature-level-rules.js'
 import {
@@ -20,6 +27,7 @@ import {
   nextInSyncSetState,
   nextMaintenanceState,
   normaliseNodeIds,
+  PAGE_FEATURE_LEVEL,
   removeDisplacedPrimaryFromInSyncSet,
   SHARED_NODE_FEATURE_LEVEL,
 } from './group-rules.js'
@@ -51,18 +59,6 @@ interface GroupTransitionResult {
   state: ReplicationGroupState | null
 }
 
-interface EtcdResponse {
-  header: { revision: string; cluster_id: string }
-}
-
-function storedAt(state: ReplicationGroupState, response: EtcdResponse): ReplicationGroupState {
-  return {
-    ...cloneReplicationGroupState(state),
-    version: BigInt(response.header.revision),
-    storeId: response.header.cluster_id,
-  }
-}
-
 /**
  * Stores the replication group state in etcd for the etcd coordinator.
  * {@link EtcdGroupStore.setReplicationGroupState} overwrites the stored value.
@@ -89,15 +85,20 @@ export class EtcdGroupStore {
   }
 
   async createReplicationGroupState(input: SetReplicationGroupStateInput): Promise<CreateReplicationGroupStateResult> {
-    const candidate = buildReplicationGroupState(input)
     const key = replicationGroupKey(input.clusterId, input.groupId)
     const tx = this.namespace.if(key, 'Create', '==', 0)
+    const fences: ICompare[] = []
+    const base = await firstPagePosition(this.namespace, input, tx, fences)
+    const candidate = buildReplicationGroupState(input, Date.now(), base)
     const state = await proveInSyncMajority(this.namespace, tx, candidate, input.inSyncMajorityTerm ?? 0n)
-    const result = await tx.then(this.namespace.put(key).value(serializeGroupState(state))).commit()
-    if (result.succeeded) {
+    const result = await commitGroupPut(this.namespace, tx, key, serializeGroupState(state), fences)
+    if (result) {
       return { created: true, state: storedAt(state, result) }
     }
-    return { created: false, state: await this.getReplicationGroupState(input.clusterId, input.groupId) }
+    const existing = await this.getReplicationGroupState(input.clusterId, input.groupId)
+    if (!existing && fences.length)
+      throw new CoordinatorError(`A node session registered while the coordinator created group '${input.groupId}'`)
+    return { created: false, state: existing }
   }
 
   async addVoter(input: AddVoterInput): Promise<VoterChangeResult> {
@@ -117,10 +118,14 @@ export class EtcdGroupStore {
   async raiseFeatureLevel(input: RaiseFeatureLevelInput): Promise<ReplicationGroupState | null> {
     assertRaiseFeatureLevelInput(input)
     return (
-      await this.transitionGroupState(input.clusterId, input.groupId, async (state, compare) => {
+      await this.transitionGroupState(input.clusterId, input.groupId, async (state, compare, fences) => {
         if (state.featureLevel === input.featureLevel) return state
         const sessions = await compareMemberSessions(this.namespace, input.clusterId, groupMemberIds(state), compare)
-        return nextFeatureLevelState(state, input, id => sessions.get(id) ?? null, Date.now())
+        const cluster =
+          input.featureLevel === PAGE_FEATURE_LEVEL
+            ? await readFencedClusterSessions(this.namespace, input.clusterId, fences)
+            : []
+        return nextFeatureLevelState(state, input, id => sessions.get(id) ?? null, cluster, Date.now())
       })
     ).state
   }
@@ -198,9 +203,10 @@ export class EtcdGroupStore {
       ...current,
       currentPrimary: { ...input.nextPrimary },
       primaryTerm: current.primaryTerm + 1n,
-      durabilityPointSeq: 0n,
+      durabilityPointSeq: current.featureLevel >= PAGE_FEATURE_LEVEL ? current.durabilityPointSeq : 0n,
       updatedAtMs: Date.now(),
     }
+    delete next.pageUpgrade
     removeDisplacedPrimaryFromInSyncSet(next, current.currentPrimary?.nodeId, input.nextPrimary.nodeId)
     if (input.sessionLeaseId && current.currentPrimary?.nodeId === input.nextPrimary.nodeId) {
       next.inSyncSessionLeases = { ...current.inSyncSessionLeases, [input.nextPrimary.nodeId]: input.sessionLeaseId }
@@ -353,6 +359,7 @@ export class EtcdGroupStore {
     mutate: (
       state: ReplicationGroupState,
       compare: ReturnType<Namespace['if']>,
+      fences: ICompare[],
     ) => ReplicationGroupState | Promise<ReplicationGroupState>,
     admission?: AdmitNodeToInSyncSetInput,
   ): Promise<GroupTransitionResult> {
@@ -365,7 +372,8 @@ export class EtcdGroupStore {
       const { state } = stored
       assertActiveGroup(state)
       const compare = this.namespace.if(key, 'Mod', '==', state.version.toString())
-      const changed = await mutate(state, compare)
+      const fences: ICompare[] = []
+      const changed = await mutate(state, compare, fences)
       const next =
         changed.featureLevel > state.featureLevel
           ? changed
@@ -377,8 +385,8 @@ export class EtcdGroupStore {
         compare.and(nodeSessionKey(clusterId, admission.nodeId), 'Lease', '==', admission.sessionLeaseId)
       if (admission?.sourceSessionLeaseId)
         compare.and(nodeSessionKey(clusterId, admission.sourceNodeId), 'Lease', '==', admission.sourceSessionLeaseId)
-      const result = await compare.then(this.namespace.put(key).value(serializeGroupState(next))).commit()
-      if (result.succeeded) {
+      const result = await commitGroupPut(this.namespace, compare, key, serializeGroupState(next), fences)
+      if (result) {
         return { changed: true, state: storedAt(next, result) }
       }
     }

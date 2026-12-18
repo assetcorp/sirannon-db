@@ -1,12 +1,13 @@
 import type { BackupCapabilities } from './backup/capabilities.js'
 import type { BackupChain, BackupChainRecord } from './backup/chain.js'
 import type { BackupRestorePlan, BackupSafeToDeleteOptions } from './backup/chain-queries.js'
-import type { CheckpointResult } from './backup/checkpoint.js'
+import { type CheckpointResult, checkpointLog } from './backup/checkpoint.js'
 import type { BackupCycleStatus } from './backup/cycle-status.js'
 import type { BackupFileReport, BackupRunReport, BackupToDestinationOptions } from './backup/report.js'
 import type { BackupVerifyResult } from './backup/verify.js'
 import type { BackupChainLocation } from './database-backup.js'
 import { DatabaseLifecycle } from './database-lifecycle.js'
+import type { SQLiteConnection } from './driver/types.js'
 import { SirannonError } from './errors.js'
 import type { BackupScheduleOptions } from './types.js'
 
@@ -29,6 +30,57 @@ export class DatabaseBackups extends DatabaseLifecycle {
    */
   async backupSettled(): Promise<boolean> {
     return this.runtime.backups.canReleaseWriter()
+  }
+
+  /**
+   * Starts a fresh backup chain when a full copy replaces the database.
+   * @param install - Installs the pages or preserves the old history before a file replacement.
+   * @param replace - Replaces the database once all connections have closed.
+   * @internal
+   */
+  async installReplicationSnapshot(
+    install: (writer: SQLiteConnection) => Promise<void>,
+    replace?: () => Promise<void>,
+  ): Promise<void> {
+    await this.runtime.encryption.waitForReplacement()
+    const { backups, cdc, pool, writerLock, fileConnections } = this.runtime
+    const drainTimeoutMs = 30_000
+    let cyclePaused = false
+    let copiesPaused = false
+    try {
+      await cdc.pauseForInstall()
+      cyclePaused = await backups.pauseCycle()
+      if (cyclePaused) await backups.forgetPausedChain()
+      copiesPaused = true
+      await backups.pauseCopies()
+      try {
+        if (replace) await fileConnections.closeForReplacement(drainTimeoutMs)
+        await writerLock.runWithoutChangeSignal(async () => {
+          const writer = pool.acquireWriter()
+          await install(writer)
+          if (replace) {
+            await pool.closeReaders(drainTimeoutMs, 'snapshot installation')
+            try {
+              if (!(await checkpointLog(writer)).emptied)
+                throw new SirannonError('The replica could not empty its write log', 'REPLICATION_ERROR')
+              await pool.closeWriter()
+              await replace()
+            } finally {
+              await pool.reopen()
+              cdc.resumeOnReopenedPool()
+            }
+          }
+          await cdc.rewindToInstalledLog(pool.acquireWriter())
+          cdc.resetEpoch()
+        })
+      } finally {
+        if (replace) await fileConnections.reopenAfterReplacement()
+      }
+    } finally {
+      if (copiesPaused) backups.resumeCopies()
+      cdc.resumeAfterInstall()
+      if (cyclePaused) await backups.resumeCycle({ newChain: false })
+    }
   }
   /**
    * Copies this database to a file while it stays open for reads and writes.

@@ -1,0 +1,44 @@
+Do not delete: this patch changes source from better-sqlite3
+(https://github.com/WiseLibs/better-sqlite3), Copyright (c) 2017 Joshua Wise,
+MIT licence. NOTICE at the repository root contains the licence text.
+
+--- a/src/objects/database.cpp
++++ b/src/objects/database.cpp
+@@ -138,4 +138,5 @@
+ 		PrototypeMethod<Database, &Database::JS_unsafeMode>("unsafeMode", addon),
++		PrototypeMethod<Database, &Database::JS_replicationPages>("replicationPages", addon),
+ 		PrototypeMethod<Database, &Database::JS_readFileHeader>("readFileHeader", addon),
+ 		PrototypeMethod<Database, &Database::JS_key>("key", addon),
+ 		PrototypeMethod<Database, &Database::JS_startChangeCapture>("startChangeCapture", addon),
+@@ -430,6 +431,23 @@
+ 	return info.Env().Undefined();
+ }
+
++extern "C" int sirannon_replication_pages(sqlite3*, int, unsigned char*, sqlite3_uint64, unsigned int);
++
++NODE_METHOD(Database::JS_replicationPages) {
++	UNWRAP_OR_RETURN(Database, db, info.This());
++	REQUIRE_DATABASE_OPEN(db);
++	REQUIRE_DATABASE_NOT_BUSY(db);
++	REQUIRE_DATABASE_NO_ITERATORS(db);
++	if (info.Length() != 3 || !info[0].IsNumber() || !info[1].IsBuffer() || !info[2].IsNumber()) {
++		return ThrowTypeError(info.Env(), "Expected an operation, a buffer, and a page count");
++	}
++	auto data = info[1].As<Napi::Buffer<unsigned char>>();
++	int status = sirannon_replication_pages(db->db_handle, info[0].As<Napi::Number>().Int32Value(),
++		data.Data(), data.Length(), info[2].As<Napi::Number>().Uint32Value());
++	if (status != SQLITE_OK) ThrowSqliteError(info.Env(), db->addon, sqlite3_errstr(status), status);
++	return info.Env().Undefined();
++}
++
+ NODE_METHOD(Database::JS_readFileHeader) {
+ 	UNWRAP_OR_RETURN(Database, db, info.This());
+ 	REQUIRE_DATABASE_OPEN(db);
+--- a/src/objects/database.hpp
++++ b/src/objects/database.hpp
+@@ -106,4 +106,5 @@
+ 	static NODE_METHOD(JS_unsafeMode);
++	static NODE_METHOD(JS_replicationPages);
+ 	static NODE_METHOD(JS_readFileHeader);
+ 	static NODE_METHOD(JS_key);
+ 	static NODE_METHOD(JS_startChangeCapture);

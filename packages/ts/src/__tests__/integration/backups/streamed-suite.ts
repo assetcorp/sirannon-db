@@ -24,6 +24,7 @@ const SEEDED_ORDERS = 4_000
 const COPIES_IN_ONE_PROCESS = 60
 const SLOWEST_ACCEPTABLE_COPY_MS = 15_000
 const REPEATED_COPIES_TIMEOUT_MS = 120_000
+const BACKPRESSURE_ORDER_PADDING = 800
 const SLOW_STORE_MS = 15
 const HELD_STORE_MS = 400
 const COARSE_TIMER_TICK_MS = 1
@@ -236,7 +237,7 @@ export function describeStreamedBackpressure(label: string, build: DriverBuilder
   describe(`streaming a copy to a slow destination with ${label}`, () => {
     it.skipIf(!streams)('holds the copy back while the destination is still storing a piece', async () => {
       const db = await workspace.open('backpressure', {}, driver)
-      const labels = await seedOrders(db, 'order', SEEDED_ORDERS, ORDER_PADDING)
+      const labels = await seedOrders(db, 'order', SEEDED_ORDERS, BACKPRESSURE_ORDER_PADDING)
       const destination = workspace.destination()
       let storesStarted = 0
       destination.faults.holdWrite = () => {
@@ -245,10 +246,21 @@ export function describeStreamedBackpressure(label: string, build: DriverBuilder
         return new Promise<void>(settle => setTimeout(settle, storeMs))
       }
 
-      const report = await db.backupTo({ destination, name: 'slow.db', pieceBytes: PIECE_BYTES, pagesPerStep: 8 })
+      let storedBeforeCompletion = 0
+      const report = await db.backupTo({
+        destination,
+        name: 'slow.db',
+        pieceBytes: PIECE_BYTES,
+        pagesPerStep: 8,
+        onProgress: progress => {
+          if (progress.phase === 'copy' && progress.remainingPages === 0)
+            storedBeforeCompletion = progress.piecesWritten
+        },
+      })
 
       const copyPath = workspace.path('slow-joined.db')
       writeFileSync(copyPath, joinPieces(destination, 'slow.db', PIECE_BYTES))
+      expect(storedBeforeCompletion).toBeGreaterThan(0)
       expect(report.pieceCount).toBeGreaterThan(4)
       expect(report.transferMs).toBeGreaterThanOrEqual(
         HELD_STORE_MS + (report.pieceCount - 1) * SLOW_STORE_MS - report.pieceCount * COARSE_TIMER_TICK_MS,

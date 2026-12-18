@@ -6,6 +6,7 @@ import {
   DEFAULT_CATCH_UP_DEADLINE_MS,
   DEFAULT_MAX_BATCH_CHANGES,
   DEFAULT_MAX_CLOCK_DRIFT_MS,
+  DEFAULT_MAX_COMPACTION_BYTES_PER_SECOND,
   DEFAULT_MAX_CONCURRENT_SYNCS,
   DEFAULT_MAX_PENDING_BATCHES,
   DEFAULT_MAX_SYNC_DURATION_MS,
@@ -33,6 +34,15 @@ export interface EngineSettings {
   maxSyncLagBeforeReady: number
   syncAckTimeoutMs: number
   catchUpDeadlineMs: number
+  maxCopyBytesPerSecond: number | undefined
+  maxCompactionBytesPerSecond: number
+}
+
+function bytesPerSecond(name: string, value: number | undefined): number | undefined {
+  if (value === undefined) return undefined
+  if (typeof value !== 'number' || !Number.isSafeInteger(value) || value < 1)
+    throw new RangeError(`${name} must be a whole number of bytes per second from 1`)
+  return value
 }
 
 /**
@@ -64,5 +74,11 @@ export function engineSettings(config: ReplicationConfig): EngineSettings {
     if (typeof value !== 'number' || !Number.isSafeInteger(value) || value < minimum || value > 2_147_483_647)
       throw new RangeError(`${key} must be a whole number between ${minimum} and 2147483647`)
   }
-  return settings
+  return {
+    ...settings,
+    maxCopyBytesPerSecond: bytesPerSecond('maxCopyBytesPerSecond', config.maxCopyBytesPerSecond),
+    maxCompactionBytesPerSecond:
+      bytesPerSecond('maxCompactionBytesPerSecond', config.maxCompactionBytesPerSecond) ??
+      DEFAULT_MAX_COMPACTION_BYTES_PER_SECOND,
+  }
 }

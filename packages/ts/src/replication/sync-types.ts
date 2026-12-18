@@ -59,6 +59,10 @@ export interface SyncRequest {
   supportsStreamVerification?: boolean
   /** Identifies the newest transaction in the joiner's history, which a coordinator-mode source looks for in its history before it streams a full copy. */
   historyTail?: SyncHistoryPoint
+  /** Identifies the installed page commit from which the replica requests a resume. */
+  commitId?: string
+  /** Holds the highest change-log sequence that the installed commit includes. */
+  sequence?: bigint
   /** Identifies the joiner's replication group. */
   groupId?: string
   /** Holds the primary term that the joiner reports as current. */
@@ -109,6 +113,8 @@ export interface SyncComplete {
   historyPoint?: SyncHistoryPoint
   /** Is true when the source streamed no copy, so that the joiner discards its history after `historyPoint` and resumes replication from `snapshotSeq`. */
   resumed?: boolean
+  /** Identifies the snapshot or the page commit at which replication resumes. */
+  commitId?: string
   /** Identifies the source's replication group. */
   groupId?: string
   /** Holds the source's primary term. */
@@ -121,6 +127,8 @@ export interface SyncComplete {
  * @public
  */
 export interface SyncAck {
+  /** Identifies one part of a snapshot, counting from zero. */
+  partIndex?: bigint
   /** Identifies the sync that this acknowledgement is part of. */
   requestId: string
   /** Identifies the joining node. */

@@ -180,7 +180,7 @@ Sirannon raises each of these codes as an `EncryptionError`. The key and the key
 | `NodeDrainingError` | `NODE_DRAINING` | The node is in maintenance drain mode |
 | `ProtocolVersionMismatchError` | `PROTOCOL_VERSION_MISMATCH` | Node compatibility metadata is incompatible with the cluster |
 | `UnsafeRecoveryRequiredError` | `UNSAFE_RECOVERY_REQUIRED` | Automatic recovery needs explicit operator action |
-| `ReplicationError` | `REPLICATION_ACTIVE` | A caller starts a key change or a restore on a database that a started replication engine writes to |
+| `ReplicationError` | `REPLICATION_ACTIVE` | A caller requests a key change or a restore during replication, or tries to [compact](replication.md#compact-a-node) a live replica or a live primary below feature level 6 |
 
 `@delali/sirannon-db/replication` exports every class above. `FailoverError` is the shared base of `NoSafePrimaryError` and `UnsafeRecoveryRequiredError`.
 

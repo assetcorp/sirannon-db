@@ -62,16 +62,19 @@ export class DatabaseEncryption extends DatabaseChangeFeeds {
    *
    * Sirannon copies the database the way {@link DatabaseEncryption.changeEncryption} does, under the current key, and
    * then replaces the file. When the database captures backups, the next capture starts a new chain. Compaction needs
-   * the better-sqlite3 or Expo driver and a database file on disk. In a replication group, stop the engine on one node,
-   * compact that node, start the engine again, and then move to the next node.
+   * the better-sqlite3 or Expo driver and a database file on disk.
+   *
+   * At feature level 6, call this once on the live primary. Replicas keep confirming writes while they copy the
+   * smaller file. The call waits for them to switch files. At feature level 5, stop the engine on each node in turn
+   * before compacting it.
    *
    * @returns The database size in bytes before the copy and after the replacement.
    * @throws A `CompactionError` with `COMPACTION_UNSUPPORTED` for an in-memory database, a URI path, or a driver that
    * cannot replace the file, with `COMPACTION_IN_PROGRESS` while another compaction runs, or with
    * `COMPACTION_ABORTED` when a schema change or a write that the compaction cannot apply exactly stops it, which
    * leaves the file unchanged, an `EncryptionError` with `ENCRYPTION_CHANGE_IN_PROGRESS` while a key change runs,
-   * `READ_ONLY` on a read-only database, and a `ReplicationError` with `REPLICATION_ACTIVE` while a replication engine
-   * writes to the database.
+   * `READ_ONLY` on a read-only database, and a `ReplicationError` with `REPLICATION_ACTIVE` on a live replica or
+   * a live primary below feature level 6.
    */
   async compact(): Promise<CompactionResult> {
     this.ensureOpen()
@@ -103,6 +106,18 @@ export class DatabaseEncryption extends DatabaseChangeFeeds {
   }
 
   /**
+   * Opens a private snapshot under the database key.
+   * @param path - The path of the copy.
+   * @param readonly - Set this to verify the incoming file on a separate worker.
+   * @returns The connection that the caller closes before it moves or removes the copy.
+   * @internal
+   */
+  openReplicationSnapshot(path: string, readonly = false): Promise<SQLiteConnection> {
+    this.ensureNotClosed()
+    return this.runtime.fileConnections.open({ readonly, walMode: !readonly, synchronous: 'full' }, path)
+  }
+
+  /**
    * Registers a part of the server that keeps a connection from {@link DatabaseEncryption.openFileConnection} open
    * between calls, so that a key change or a compaction can close it before it replaces the file and reopen it
    * afterwards.
@@ -127,8 +142,7 @@ export class DatabaseEncryption extends DatabaseChangeFeeds {
   }
 
   /**
-   * Records a replication engine that writes to this database through a separate writer connection, so that a key
-   * change, a compaction, or a restore refuses to replace the file under that connection while the engine runs.
+   * Registers the engine so that the database can coordinate live compaction and refuse unsafe file replacements.
    *
    * @param writes - The operations that the group handles for the database.
    * @param pooled - Whether the group borrows the registry writer.

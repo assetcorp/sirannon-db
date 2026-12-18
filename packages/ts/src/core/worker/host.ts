@@ -318,6 +318,8 @@ export class WriterWorker {
   }
 
   private request(request: WorkerRequestBody, onStep?: (step: DatabaseCopyStep) => void): Promise<unknown> {
+    if (request.kind === 'pages' && request.request.kind === 'enable')
+      this.openRequest.options = { ...this.openRequest.options, synchronous: 'full' }
     if (this.fatal) return Promise.reject(this.fatal)
     if (this.lostTransaction) return Promise.reject(this.lostTransaction)
     if (this.closed) return Promise.reject(new SirannonError('Writer worker is closed', 'WRITER_WORKER_CLOSED'))

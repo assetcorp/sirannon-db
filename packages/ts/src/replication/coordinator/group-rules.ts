@@ -1,3 +1,4 @@
+import type { PagePosition } from '../../core/driver/pages.js'
 import { compatibilityAllowsPromotion } from './compatibility.js'
 import {
   assertNoInSyncAdditions,
@@ -8,6 +9,7 @@ import {
   assertSubset,
   normaliseNodeIds,
 } from './group-validation.js'
+import { nextPageDurabilityState } from './page-term-start.js'
 import type {
   AdmitNodeToInSyncSetInput,
   CoordinatorCompatibilityMetadata,
@@ -25,6 +27,7 @@ export const FIRST_FEATURE_LEVEL = 1
 export const IN_SYNC_ACKNOWLEDGEMENT_FEATURE_LEVEL = 2
 export const REPLICATED_SCHEMA_OBJECTS_FEATURE_LEVEL = 3
 export const ROW_EXPIRY_FEATURE_LEVEL = 5
+export const PAGE_FEATURE_LEVEL = 6
 const UNSTORED_GROUP_STATE_STAMP = { version: 0n, storeId: '' }
 
 /**
@@ -189,6 +192,15 @@ export function nextInSyncSetState(
   const inSyncNodeIds = normaliseNodeIds(input.inSyncNodeIds, 'inSyncNodeIds')
   assertSubset(inSyncNodeIds, state.votingDataBearingNodeIds, 'inSyncNodeIds')
   assertNoInSyncAdditions(state.inSyncNodeIds, inSyncNodeIds)
+  if (state.featureLevel >= PAGE_FEATURE_LEVEL && input.durabilityCommitId !== undefined)
+    return nextPageDurabilityState(state, input, nowMs)
+  if (input.pageSnapshotId !== undefined) throw new RangeError('A page snapshot ID requires a page durability point')
+  if (
+    state.featureLevel >= PAGE_FEATURE_LEVEL &&
+    input.durabilityPointSeq !== undefined &&
+    state.durabilityPointSeq !== input.durabilityPointSeq
+  )
+    throw new RangeError('A page durability point requires a commit ID')
   const durabilityPointSeq =
     input.durabilityPointSeq !== undefined && input.durabilityPointSeq > state.durabilityPointSeq
       ? input.durabilityPointSeq
@@ -304,6 +316,7 @@ function assertNodeInGroup(state: ReplicationGroupState, nodeId: string): void {
 export function buildReplicationGroupState(
   input: SetReplicationGroupStateInput,
   nowMs: number = Date.now(),
+  base?: PagePosition | null,
 ): ReplicationGroupState {
   assertNonEmpty(input.clusterId, 'clusterId')
   assertNonEmpty(input.groupId, 'groupId')
@@ -317,6 +330,8 @@ export function buildReplicationGroupState(
   assertNonNegativeSeq(input.durabilityPointSeq ?? 0n, 'durabilityPointSeq')
   const featureLevel = input.featureLevel ?? FIRST_FEATURE_LEVEL
   assertFeatureLevel(featureLevel)
+  if (featureLevel >= PAGE_FEATURE_LEVEL && (featureLevel !== PAGE_FEATURE_LEVEL || base === undefined))
+    throw new RangeError('Page replication requires a verified snapshot')
   assertVoterCap(votingDataBearingNodeIds.length + pendingVoterNodeIds.length, input.groupId)
   assertPrimaryInGroup(input.currentPrimary ?? null, votingDataBearingNodeIds)
   for (const nodeId of pendingVoterNodeIds) {
@@ -336,7 +351,8 @@ export function buildReplicationGroupState(
     votingDataBearingNodeIds,
     currentPrimary: input.currentPrimary ? { ...input.currentPrimary } : null,
     primaryTerm: input.primaryTerm ?? 0n,
-    durabilityPointSeq: input.durabilityPointSeq ?? 0n,
+    durabilityPointSeq: base?.sequence ?? input.durabilityPointSeq ?? 0n,
+    ...(base ? { pageSnapshotId: base.commitId, durabilityCommitId: base.commitId } : {}),
     inSyncNodeIds,
     drainingNodeIds,
     repairingNodeIds,
@@ -354,10 +370,9 @@ export function buildReplicationGroupState(
 export function cloneReplicationGroupState(state: ReplicationGroupState): ReplicationGroupState {
   return {
     ...state,
+    ...(state.pageUpgrade ? { pageUpgrade: structuredClone(state.pageUpgrade) } : {}),
     ...(state.inSyncSessionLeases ? { inSyncSessionLeases: { ...state.inSyncSessionLeases } } : {}),
-    ...(state.historyTails
-      ? { historyTails: Object.fromEntries(Object.entries(state.historyTails).map(([id, tail]) => [id, { ...tail }])) }
-      : {}),
+    ...(state.historyTails ? { historyTails: structuredClone(state.historyTails) } : {}),
     currentPrimary: state.currentPrimary ? { ...state.currentPrimary } : null,
     votingDataBearingNodeIds: [...state.votingDataBearingNodeIds],
     durabilityPointSeq: state.durabilityPointSeq,

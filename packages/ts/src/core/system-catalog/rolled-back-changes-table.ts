@@ -37,7 +37,12 @@ export interface RolledBackChange {
   comparedWithPrimary: boolean
 }
 
-interface RolledBackChangeRow {
+/**
+ * Holds one rolled-back change as SQLite stores it.
+ *
+ * @internal
+ */
+export interface RolledBackChangeRow {
   seq: number | bigint
   rolled_back_at: number
   rolled_back_in_term: string
@@ -52,14 +57,65 @@ interface RolledBackChangeRow {
   compared_with_primary: number | bigint
 }
 
-const INSERT_ROLLED_BACK_COLUMNS =
+/**
+ * Names the history changes that the current primary can lack: those stamped later than the last transaction that the
+ * node shares with the primary, or, when the node finds no such transaction, every one that the primary did not write.
+ *
+ * @internal
+ */
+export type UnsharedChanges = { afterHlc: string | null } | { notFromPrimary: string }
+
+/**
+ * Holds the columns of a rolled-back change in the order that SQLite stores them.
+ *
+ * @internal
+ */
+export const ROLLED_BACK_CHANGE_COLUMNS =
   'seq, rolled_back_at, rolled_back_in_term, table_name, operation, row_id, old_data, new_data, node_id, tx_id, hlc, compared_with_primary'
+
+const COPIED_CHANGE_COLUMNS =
+  'seq, ? AS rolled_back_at, ? AS rolled_back_in_term, table_name, operation, row_id, old_data, new_data, node_id, tx_id, hlc'
 
 const KEEP_STRONGER_COMPARISON =
   'ON CONFLICT(seq) DO UPDATE SET compared_with_primary = MAX(compared_with_primary, excluded.compared_with_primary)'
 
 function originPlaceholders(originCount: number): string {
   return Array.from({ length: originCount }, () => '?').join(', ')
+}
+
+function unsharedFilter(unshared: UnsharedChanges, origins: readonly string[]) {
+  const members = `node_id IN (${originPlaceholders(origins.length)})`
+  if ('notFromPrimary' in unshared)
+    return {
+      where: `hlc != '' AND ${members} AND node_id != ?`,
+      params: [...origins, unshared.notFromPrimary],
+      compared: 0,
+    }
+  return { where: `hlc != '' AND hlc > ? AND ${members}`, params: [unshared.afterHlc ?? '', ...origins], compared: 1 }
+}
+
+/**
+ * Converts a stored rolled-back change into the shape that the public API returns.
+ *
+ * @param row - The change as SQLite stores it.
+ * @returns The change with its sequence and term as `bigint` values.
+ * @internal
+ */
+export function rolledBackChangeFromRow(row: RolledBackChangeRow): RolledBackChange {
+  return {
+    seq: BigInt(row.seq),
+    rolledBackAt: Number(row.rolled_back_at),
+    rolledBackInTerm: BigInt(row.rolled_back_in_term),
+    tableName: row.table_name,
+    operation: row.operation,
+    rowId: row.row_id,
+    oldData: row.old_data,
+    newData: row.new_data,
+    nodeId: row.node_id,
+    txId: row.tx_id,
+    hlc: row.hlc,
+    comparedWithPrimary: Number(row.compared_with_primary) === 1,
+  }
 }
 
 /**
@@ -90,6 +146,26 @@ export async function ensureRolledBackChangesTable(conn: SQLiteConnection): Prom
   )
 }
 
+async function insertUnsharedChanges(
+  conn: SQLiteConnection,
+  changesTable: string,
+  origins: readonly string[],
+  unshared: UnsharedChanges,
+  term: bigint,
+  nowSeconds: number,
+): Promise<void> {
+  if (origins.length === 0) return
+  const { where, params, compared } = unsharedFilter(unshared, origins)
+  const stmt = await conn.prepare(
+    `INSERT INTO "${ROLLED_BACK_CHANGES_TABLE}" (${ROLLED_BACK_CHANGE_COLUMNS})
+     SELECT ${COPIED_CHANGE_COLUMNS}, ${compared} AS compared_with_primary FROM "${changesTable}"
+     WHERE ${where}
+     ORDER BY seq
+     ${KEEP_STRONGER_COMPARISON}`,
+  )
+  await stmt.run(nowSeconds, term.toString(), ...params)
+}
+
 /**
  * Copies every history change stamped later than one timestamp from the change log into the table of rolled-back
  * changes, marked as compared with the primary, so that the copies outlast the undo or full copy that follows. A change
@@ -104,7 +180,7 @@ export async function ensureRolledBackChangesTable(conn: SQLiteConnection): Prom
  * @returns A promise that settles once SQLite has copied the changes, at once when `origins` is empty.
  * @internal
  */
-export async function insertRolledBackChangesAfterHlc(
+export function insertRolledBackChangesAfterHlc(
   conn: SQLiteConnection,
   changesTable: string,
   origins: readonly string[],
@@ -112,15 +188,7 @@ export async function insertRolledBackChangesAfterHlc(
   term: bigint,
   nowSeconds: number,
 ): Promise<void> {
-  if (origins.length === 0) return
-  const stmt = await conn.prepare(
-    `INSERT INTO "${ROLLED_BACK_CHANGES_TABLE}" (${INSERT_ROLLED_BACK_COLUMNS})
-     SELECT seq, ?, ?, table_name, operation, row_id, old_data, new_data, node_id, tx_id, hlc, 1 FROM "${changesTable}"
-     WHERE hlc != '' AND hlc > ? AND node_id IN (${originPlaceholders(origins.length)})
-     ORDER BY seq
-     ${KEEP_STRONGER_COMPARISON}`,
-  )
-  await stmt.run(nowSeconds, term.toString(), hlc ?? '', ...origins)
+  return insertUnsharedChanges(conn, changesTable, origins, { afterHlc: hlc }, term, nowSeconds)
 }
 
 /**
@@ -137,7 +205,7 @@ export async function insertRolledBackChangesAfterHlc(
  * @returns A promise that settles once SQLite has copied the changes, at once when `origins` is empty.
  * @internal
  */
-export async function insertRolledBackChangesNotFromPrimary(
+export function insertRolledBackChangesNotFromPrimary(
   conn: SQLiteConnection,
   changesTable: string,
   origins: readonly string[],
@@ -145,15 +213,62 @@ export async function insertRolledBackChangesNotFromPrimary(
   term: bigint,
   nowSeconds: number,
 ): Promise<void> {
-  if (origins.length === 0) return
+  return insertUnsharedChanges(conn, changesTable, origins, { notFromPrimary: primaryNodeId }, term, nowSeconds)
+}
+
+/**
+ * Returns one page of the history changes that the current primary can lack, in the shape of rolled-back changes, by
+ * the same rules as {@link insertRolledBackChangesAfterHlc} and {@link insertRolledBackChangesNotFromPrimary}, so that
+ * a node can keep them outside the database that a full copy replaces.
+ *
+ * @param conn - The connection to read the change log through.
+ * @param changesTable - The change log table.
+ * @param origins - The IDs of the group members whose changes form the history.
+ * @param unshared - Which changes the primary can lack.
+ * @param stamp - The primary term of the full copy that follows, and the time to record, in seconds since the Unix epoch.
+ * @param afterSeq - The sequence after which the page starts.
+ * @param limit - The most changes to return.
+ * @returns The changes, oldest first, or none when `origins` is empty.
+ * @internal
+ */
+export async function selectUnsharedChanges(
+  conn: SQLiteConnection,
+  changesTable: string,
+  origins: readonly string[],
+  unshared: UnsharedChanges,
+  stamp: { term: bigint; nowSeconds: number },
+  afterSeq: bigint,
+  limit: number,
+): Promise<RolledBackChangeRow[]> {
+  if (origins.length === 0) return []
+  const { where, params, compared } = unsharedFilter(unshared, origins)
   const stmt = await conn.prepare(
-    `INSERT INTO "${ROLLED_BACK_CHANGES_TABLE}" (${INSERT_ROLLED_BACK_COLUMNS})
-     SELECT seq, ?, ?, table_name, operation, row_id, old_data, new_data, node_id, tx_id, hlc, 0 FROM "${changesTable}"
-     WHERE hlc != '' AND node_id IN (${originPlaceholders(origins.length)}) AND node_id != ?
-     ORDER BY seq
-     ${KEEP_STRONGER_COMPARISON}`,
+    `SELECT ${COPIED_CHANGE_COLUMNS}, ${compared} AS compared_with_primary FROM "${changesTable}"
+     WHERE ${where} AND seq > ?
+     ORDER BY seq LIMIT ?`,
   )
-  await stmt.run(nowSeconds, term.toString(), ...origins, primaryNodeId)
+  return stmt.all<RolledBackChangeRow>(stamp.nowSeconds, stamp.term.toString(), ...params, afterSeq.toString(), limit)
+}
+
+/**
+ * Returns one page of the changes that this node keeps from its rollbacks in the database, with the ID that orders
+ * them, so that a node can move them out of a database that a full copy replaces.
+ *
+ * @param conn - The connection to read the table through.
+ * @param afterId - The ID after which the page starts.
+ * @param limit - The most changes to return.
+ * @returns The changes, oldest first.
+ * @internal
+ */
+export async function selectRolledBackChangeRows(
+  conn: SQLiteConnection,
+  afterId: bigint,
+  limit: number,
+): Promise<(RolledBackChangeRow & { id: number | bigint })[]> {
+  const stmt = await conn.prepare(
+    `SELECT id, ${ROLLED_BACK_CHANGE_COLUMNS} FROM "${ROLLED_BACK_CHANGES_TABLE}" WHERE id > ? ORDER BY id LIMIT ?`,
+  )
+  return stmt.all<RolledBackChangeRow & { id: number | bigint }>(afterId.toString(), limit)
 }
 
 /**
@@ -165,23 +280,10 @@ export async function insertRolledBackChangesNotFromPrimary(
  */
 export async function selectRolledBackChanges(conn: SQLiteConnection): Promise<RolledBackChange[]> {
   const stmt = await conn.prepare(
-    `SELECT ${INSERT_ROLLED_BACK_COLUMNS} FROM "${ROLLED_BACK_CHANGES_TABLE}" ORDER BY id`,
+    `SELECT ${ROLLED_BACK_CHANGE_COLUMNS} FROM "${ROLLED_BACK_CHANGES_TABLE}" ORDER BY id`,
   )
-  const rows = (await stmt.all()) as RolledBackChangeRow[]
-  return rows.map(row => ({
-    seq: BigInt(row.seq),
-    rolledBackAt: Number(row.rolled_back_at),
-    rolledBackInTerm: BigInt(row.rolled_back_in_term),
-    tableName: row.table_name,
-    operation: row.operation,
-    rowId: row.row_id,
-    oldData: row.old_data,
-    newData: row.new_data,
-    nodeId: row.node_id,
-    txId: row.tx_id,
-    hlc: row.hlc,
-    comparedWithPrimary: Number(row.compared_with_primary) === 1,
-  }))
+  const rows = await stmt.all<RolledBackChangeRow>()
+  return rows.map(rolledBackChangeFromRow)
 }
 
 /**

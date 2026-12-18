@@ -299,8 +299,10 @@ export class InMemoryClusterCoordinator implements ClusterCoordinator {
 
   async raiseFeatureLevel(input: RaiseFeatureLevelInput): Promise<ReplicationGroupState | null> {
     assertRaiseFeatureLevelInput(input)
+    const session = (id: string) => this.liveNodeSession(input.clusterId, id)
+    const cluster = this.liveNodeIds(input.clusterId).flatMap(id => session(id) ?? [])
     return this.transitionGroup(input.clusterId, input.groupId, state =>
-      nextFeatureLevelState(state, input, id => this.liveNodeSession(input.clusterId, id), this.now()),
+      nextFeatureLevelState(state, input, session, cluster, this.now()),
     ).state
   }
 

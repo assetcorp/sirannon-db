@@ -1,7 +1,6 @@
 import type { HttpResponse } from 'uWebSockets.js'
 import { createHash } from 'node:crypto'
 import { decodeTaggedValues, encodeTaggedValues, encodeWireRowsInPlace } from '../core/cdc/encoding.js'
-import { ensureCdcEpoch } from '../core/cdc/epoch.js'
 import type { Database } from '../core/database.js'
 import type { SQLiteConnection } from '../core/driver/types.js'
 import type { SnapshotHookContext } from '../core/hooks/types.js'
@@ -75,10 +74,7 @@ export function handleSnapshotManifest(sirannon: Sirannon): DbRouteHandler {
     if (!database) return
 
     try {
-      let epoch = ''
-      await database.runCdcMaintenance(async writer => {
-        epoch = await ensureCdcEpoch(writer)
-      })
+      const epoch = await database.changeLogEpoch()
 
       const conn = await database.openFileConnection({ walMode: true })
       try {

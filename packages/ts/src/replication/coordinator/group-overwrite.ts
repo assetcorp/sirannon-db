@@ -1,5 +1,11 @@
 import type { SetReplicationGroupStateInput } from './group-inputs.js'
-import { buildReplicationGroupState, FIRST_FEATURE_LEVEL, groupMemberIds, isGroupMember } from './group-rules.js'
+import {
+  buildReplicationGroupState,
+  FIRST_FEATURE_LEVEL,
+  groupMemberIds,
+  isGroupMember,
+  PAGE_FEATURE_LEVEL,
+} from './group-rules.js'
 import type { ReplicationGroupState } from './types.js'
 
 export function prepareGroupOverwrite(
@@ -7,12 +13,15 @@ export function prepareGroupOverwrite(
   current: ReplicationGroupState | null,
   now: number,
 ): { state: ReplicationGroupState; membersToCheck: string[] } {
+  if (current?.pageUpgrade) throw new RangeError('The group has a pending upgrade snapshot')
   const previous = current?.featureLevel ?? FIRST_FEATURE_LEVEL
   const featureLevel = input.featureLevel ?? previous
   if (featureLevel < previous)
     throw new RangeError(
       `Replication group '${input.groupId}' is at feature level ${previous}, and a feature level is never lowered`,
     )
+  const lostSnapshot =
+    featureLevel === PAGE_FEATURE_LEVEL && previous >= PAGE_FEATURE_LEVEL && current?.pageSnapshotId === undefined
   const state = buildReplicationGroupState(
     {
       ...input,
@@ -20,6 +29,7 @@ export function prepareGroupOverwrite(
       inSyncMajorityTerm: input.inSyncMajorityTerm ?? input.primaryTerm ?? 0n,
     },
     now,
+    lostSnapshot ? null : undefined,
   )
   const members = groupMemberIds(state)
   if (featureLevel === previous) {

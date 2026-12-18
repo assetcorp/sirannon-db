@@ -56,6 +56,8 @@ export interface ReplicationAck {
   copyRequestId?: string
   /** Holds, on a position report that a replica sends before it reconciles its history, the term whose history the replica holds. */
   historyTerm?: bigint
+  /** Identifies the durable page commit at the reported sequence. */
+  commitId?: string
 }
 
 /**

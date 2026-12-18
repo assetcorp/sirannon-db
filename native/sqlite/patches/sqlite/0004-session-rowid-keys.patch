@@ -1,0 +1,97 @@
+Do not delete: this patch changes SQLite3 Multiple Ciphers
+(https://github.com/utelle/SQLite3MultipleCiphers), Copyright (c) 2019-2026
+Ulrich Telle, MIT licence. NOTICE at the repository root contains the licence text.
+With SQLITE_SESSION_OBJCONFIG_ROWID set, a session identifies every row of a
+rowid table by its rowid, which a declared primary key no longer replaces, and
+sqlite3changeset_apply identifies the rows of a rowid table the same way. A
+session that identifies rows by a declared primary key drops every change to a
+row whose key holds NULL, which a rowid table without NOT NULL on its key
+allows, and an applied insert takes a fresh rowid in place of the one that the
+row held.
+The patch also hashes a rowid with its type when a write records it, as
+sessionChangeHash does when the session grows its hash table. Without the type,
+a write after the table grows looks in another bucket, so the session records a
+second change for the same row, and the changeset fails to apply.
+
+--- a/sqlite3.c
++++ b/sqlite3.c
+@@ -235956,6 +235956,7 @@
+
+   assert( pTab->nTotalCol==pSession->hook.xCount(pSession->hook.pCtx) );
+   if( pTab->bRowid ){
++    h = sessionHashAppendType(h, SQLITE_INTEGER);
+     h = sessionHashAppendI64(h, iRowid);
+   }else{
+     assert( *pbNullPK==0 );
+@@ -236412,6 +236413,35 @@
+   return SQLITE_OK;
+ }
+
++static int sirannonSessionTableHasRowid(
++  sqlite3 *db,
++  const char *zDb,
++  const char *zTab,
++  int *pbHasRowid
++){
++  sqlite3_stmt *pStmt = 0;
++  int rc2;
++  int rc = sqlite3_prepare_v2(db,
++      "SELECT 1 FROM pragma_table_list(?1)"
++      " WHERE schema=?2 COLLATE NOCASE AND wr=0 AND type IN('table','shadow')",
++      -1, &pStmt, 0
++  );
++  *pbHasRowid = 0;
++  if( rc==SQLITE_OK ) rc = sqlite3_bind_text(pStmt, 1, zTab, -1, SQLITE_STATIC);
++  if( rc==SQLITE_OK ) rc = sqlite3_bind_text(pStmt, 2, zDb, -1, SQLITE_STATIC);
++  if( rc==SQLITE_OK ){
++    rc = sqlite3_step(pStmt);
++    if( rc==SQLITE_ROW ){
++      *pbHasRowid = 1;
++      rc = SQLITE_OK;
++    }else if( rc==SQLITE_DONE ){
++      rc = SQLITE_OK;
++    }
++  }
++  rc2 = sqlite3_finalize(pStmt);
++  return rc==SQLITE_OK ? rc2 : rc;
++}
++
+ /*
+ ** This function queries the database for the names of the columns of table
+ ** zThis, in schema zDb.
+@@ -236465,6 +236495,7 @@
+   u8 *abPK = 0;
+   int *aiIdx = 0;
+   int bRowid = 0;                 /* Set to true to use rowid as PK */
++  int bKeyByRowid = 0;
+
+   assert( pazCol && pabPK );
+
+@@ -236492,6 +236523,10 @@
+       return rc;
+     }
+   }else{
++    if( pbRowid ){
++      rc = sirannonSessionTableHasRowid(db, zDb, zThis, &bKeyByRowid);
++      if( rc!=SQLITE_OK ) return rc;
++    }
+     zPragma = sqlite3_mprintf("PRAGMA '%q'.table_xinfo('%q')", zDb, zThis);
+   }
+   if( !zPragma ){
+@@ -236514,6 +236549,7 @@
+     }
+     if( sqlite3_column_int(pStmt, 5) ) bRowid = 0;    /* pk */
+   }
++  if( bKeyByRowid ) bRowid = 1;
+   if( nDbCol==0 ) bRowid = 0;
+   nDbCol += bRowid;
+   nByte += strlen(SESSIONS_ROWID);
+@@ -236568,7 +236604,7 @@
+         }else{
+           azDflt[i] = 0;
+         }
+-        abPK[i] = sqlite3_column_int(pStmt, 5);
++        abPK[i] = bRowid ? 0 : sqlite3_column_int(pStmt, 5);
+         aiIdx[i] = sqlite3_column_int(pStmt, 0);
+         i++;
+       }

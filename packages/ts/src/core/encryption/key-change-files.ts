@@ -1,4 +1,5 @@
 import type { DatabaseFileSystem } from '../driver/file-system.js'
+import { localRolledBackChangesPath } from '../system-catalog/local-rolled-back-changes-table.js'
 
 /**
  * The number of bytes at the start of a database file that tell one file from another: the salt of an encrypted file,
@@ -44,6 +45,19 @@ export function keyChangeMarkerPath(path: string): string {
 export async function removeKeyChangeFile(files: DatabaseFileSystem, path: string): Promise<void> {
   const newFile = keyChangeFilePath(path)
   for (const suffix of SIDE_FILE_SUFFIXES) await files.remove(`${newFile}${suffix}`)
+}
+
+/**
+ * Deletes the new file of a key change and the copy of the database's store of rolled-back changes that the key
+ * change wrote under the target key, with the journal files that SQLite kept beside each.
+ *
+ * @param files - The driver's file operations.
+ * @param path - The database file.
+ * @internal
+ */
+export async function removeKeyChangeFiles(files: DatabaseFileSystem, path: string): Promise<void> {
+  await removeKeyChangeFile(files, path)
+  await removeKeyChangeFile(files, localRolledBackChangesPath(path))
 }
 
 /**

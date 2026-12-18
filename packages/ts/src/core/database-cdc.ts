@@ -1,17 +1,22 @@
 import { toError } from './caller-callbacks.js'
 import { CdcAwareTransaction, type CdcTransactionState } from './cdc/cdc-aware-transaction.js'
 import { type ChangeFeed, startChangeFeed } from './cdc/change-feed.js'
+import { type ChangeLogFollower, ChangeLogFollowers, rewindToInstalledLog } from './cdc/change-log-followers.js'
 import { pruneChangeLog } from './cdc/change-log-prune.js'
 import type { DatabaseChangeSignal } from './cdc/change-signal.js'
 import { ChangeTracker } from './cdc/change-tracker.js'
 import type { DeviceRetentionPolicy } from './cdc/device-retention.js'
-import { ensureCdcEpoch } from './cdc/epoch.js'
+import { ensureCdcEpoch, readCdcEpoch } from './cdc/epoch.js'
 import { readAtPosition } from './cdc/read-position.js'
 import { type ChangeDispatchObserver, SubscriptionBuilderImpl, SubscriptionManager } from './cdc/subscription.js'
 import type { SQLiteConnection } from './driver/types.js'
+import { CDCError, ForbiddenSqlError } from './errors.js'
 import type { ExecutionDeadline } from './execution-deadline.js'
+import { isReservedIdentifier } from './internal-tables.js'
+import type { RegisteredReplicationEngines } from './replication-engines.js'
 import type { StampStatement } from './sync/stamper.js'
 import { SyncStamper } from './sync/stamper.js'
+import { selectOrdinaryTableName } from './system-catalog/schema-objects.js'
 import { type StatementMeter, Transaction } from './transaction.js'
 import type { SubscriptionBuilder } from './types.js'
 import { runInSavepoint, runWriterTransaction, type WriterTransactionRunner } from './writer-transaction.js'
@@ -26,6 +31,7 @@ const MAX_CONSECUTIVE_POLL_FAILURES = 10
  * @internal
  */
 export interface DatabaseCdcDeps {
+  replicationEngines: RegisteredReplicationEngines
   /** Holds the writer for an operation that can commit a write, and fires the change signal once it ends. */
   runExclusive: RunExclusive
   /** Holds the writer for a read of the change log or a prune, without firing the change signal. */
@@ -53,6 +59,9 @@ export class DatabaseCdcController {
   private startsWhenFeedSettles = false
   private stamper: SyncStamper | null = null
   private epochRequest: Promise<string> | null = null
+  private readonly followers = new ChangeLogFollowers()
+  private installsUnderway = 0
+  private pollsAfterInstall = false
   private readonly liveConnectionListeners = new Set<() => void>()
   private readonly runExclusive: RunExclusive
   private readonly acquireWriter: () => SQLiteConnection
@@ -79,7 +88,42 @@ export class DatabaseCdcController {
     return this.deps.readChangeLog(read)
   }
 
+  resetEpoch() {
+    this.epochRequest = null
+    this.replanLiveQueries()
+  }
+
+  /** Registers a change feed outside this controller that a full copy moves to the end of the log it installs. */
+  followChangeLog(follower: ChangeLogFollower): () => void {
+    return this.followers.add(follower)
+  }
+
+  /** Stops every change feed and waits for the reads under way, ahead of a full copy that replaces the change log. */
+  async pauseForInstall(): Promise<void> {
+    this.installsUnderway++
+    if (this.feed !== null || this.startsWhenFeedSettles) this.pollsAfterInstall = true
+    this.stop()
+    await this.feedSettling
+    await this.followers.pause()
+  }
+
+  /** Moves every cursor past the installed log back to its end, so that subscribers receive every later change. */
+  async rewindToInstalledLog(writer: SQLiteConnection): Promise<void> {
+    if (this.tracker) await rewindToInstalledLog(this.tracker, writer)
+    await this.followers.rewindToInstalledLog(writer)
+  }
+
+  /** Lets the change feeds read again once a full copy has installed its log or given up. */
+  resumeAfterInstall(): void {
+    this.installsUnderway--
+    this.followers.resume()
+    if (this.installsUnderway > 0 || !this.pollsAfterInstall) return
+    this.pollsAfterInstall = false
+    this.ensurePolling()
+  }
+
   ensureEpoch(): Promise<string> {
+    if (this.deps.replicationEngines.writes?.maintenance) return this.readChangeLog(readCdcEpoch)
     this.epochRequest ??= this.runExclusive(() => ensureCdcEpoch(this.acquireWriter())).catch((err: unknown) => {
       this.epochRequest = null
       throw err
@@ -178,6 +222,16 @@ export class DatabaseCdcController {
 
   async watch(table: string): Promise<void> {
     const { tracker } = this.ensure()
+    if (this.deps.replicationEngines.writes?.maintenance) {
+      await this.readChangeLog(async conn => {
+        if (isReservedIdentifier(table)) throw new ForbiddenSqlError(`Table '${table}' is reserved for Sirannon`)
+        const stored = await selectOrdinaryTableName(conn, table)
+        if (!stored) throw new CDCError(`Table '${table}' does not exist or is not an ordinary table`)
+        await tracker.adoptTable(conn, stored)
+      })
+      this.ensurePolling()
+      return
+    }
     await this.runExclusive(async () => {
       await tracker.watch(this.acquireWriter(), table)
       await this.ensureStamper()
@@ -307,6 +361,10 @@ export class DatabaseCdcController {
 
   private ensurePolling(): void {
     if (this.feed) return
+    if (this.installsUnderway > 0) {
+      this.pollsAfterInstall = true
+      return
+    }
     if (this.feedSettling !== null) {
       this.startsWhenFeedSettles = true
       return
@@ -322,8 +380,14 @@ export class DatabaseCdcController {
       signal: this.deps.signal,
       intervalMs: this.deps.pollInterval,
       readChanges: () => readChangeLog(conn => tracker.poll(conn)),
-      prune: () =>
-        runWithoutChangeSignal(() => pruneChangeLog(this.acquireWriter(), tracker, deviceRetention, retention)),
+      prune: async () => {
+        const writes = this.deps.replicationEngines.writes
+        if (writes?.skipPrune) return null
+        const prune = (conn: SQLiteConnection) => pruneChangeLog(conn, tracker, deviceRetention, retention)
+        return writes?.maintenance
+          ? writes.maintenance(prune)
+          : runWithoutChangeSignal(() => prune(this.acquireWriter()))
+      },
       onFailure: (error, consecutiveFailures) => {
         if (consecutiveFailures < MAX_CONSECUTIVE_POLL_FAILURES) return true
         manager.reportError(toError(error))

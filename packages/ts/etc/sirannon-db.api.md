@@ -401,8 +401,6 @@ export class ChangeTracker {
     // @internal
     adoptTable(conn: SQLiteConnection, table: string): Promise<CaptureShape>;
     // @internal (undocumented)
-    advanceToLatest(conn: SQLiteConnection): Promise<void>;
-    // @internal (undocumented)
     get changeLogTable(): string;
     // @internal (undocumented)
     cleanup(conn: SQLiteConnection): Promise<number>;
@@ -428,6 +426,8 @@ export class ChangeTracker {
     readSinceTables(conn: SQLiteConnection, tables: readonly string[], afterSeq: bigint, upToSeq: bigint, limit: number): Promise<ChangeEvent[]>;
     // @internal
     refreshAllTriggersUsingConnection(conn: SQLiteConnection, rebuilt?: ReadonlySet<string>): Promise<void>;
+    // @internal (undocumented)
+    seekToLatest(conn: SQLiteConnection): Promise<void>;
     // @internal (undocumented)
     setPruneBoundary(source: PruneBoundarySource, seq: bigint): void;
     // @internal
@@ -678,6 +678,8 @@ export class DatabaseBackups extends DatabaseLifecycle {
     backupTo(options: BackupToDestinationOptions): Promise<BackupRunReport>;
     captureBackupChanges(): Promise<BackupRunReport | undefined>;
     checkpoint(): Promise<CheckpointResult>;
+    // @internal
+    installReplicationSnapshot(install: (writer: SQLiteConnection) => Promise<void>, replace?: () => Promise<void>): Promise<void>;
     scheduleBackup(options: BackupScheduleOptions): void;
     verifyBackup(name: string): Promise<BackupVerifyResult>;
 }
@@ -685,15 +687,21 @@ export class DatabaseBackups extends DatabaseLifecycle {
 // @public
 export class DatabaseChangeFeeds extends DatabaseBackups {
     // @internal
+    authorizeCdcMaintenance(): Promise<void>;
+    // @internal
     get cdcPollInterval(): number;
     // @internal
+    changeLogEpoch(): Promise<string>;
+    // @internal
     get changeSignal(): DatabaseChangeSignal;
+    // @internal
+    followChangeLog(follower: ChangeLogFollower): () => void;
     // @internal
     holdChangeLogPruning(source: PruneBoundarySource, seq: bigint | null): void;
     // @internal
     readChangeLog<T>(read: (conn: SQLiteConnection) => Promise<T>): Promise<T>;
     // @internal
-    runCdcMaintenance(op: (writer: SQLiteConnection) => Promise<unknown>): Promise<void>;
+    runCdcMaintenance(op: (writer: SQLiteConnection) => Promise<unknown>, prune?: boolean): Promise<void>;
 }
 
 // @public
@@ -741,6 +749,8 @@ export class DatabaseEncryption extends DatabaseChangeFeeds {
     get keepsIdleGroup(): boolean;
     // @internal
     openFileConnection(options: OpenOptions): Promise<SQLiteConnection>;
+    // @internal
+    openReplicationSnapshot(path: string, readonly?: boolean): Promise<SQLiteConnection>;
     // @internal
     registerReplicationEngine(writes?: ReplicatedWrites, pooled?: boolean): () => void;
     // @internal

@@ -3,7 +3,7 @@ import type { CompactionResult } from '../compaction/types.js'
 import type { SQLiteConnection } from '../driver/types.js'
 import { ReadOnlyError, SirannonError } from '../errors.js'
 import type { FileReplacement } from '../file-replacement.js'
-import type { RegisteredReplicationEngines } from '../replication-engines.js'
+import type { PageCompaction, RegisteredReplicationEngines } from '../replication-engines.js'
 import { EncryptionError } from './errors.js'
 import type { EncryptionKeySource } from './key.js'
 import {
@@ -167,7 +167,7 @@ export class DatabaseEncryptionController {
         'ENCRYPTION_UNSUPPORTED',
       )
     }
-    const endReplacement = this.deps.replicationEngines.beginReplacement('key change', engineDuringChange)
+    const { end: endReplacement } = this.deps.replicationEngines.beginReplacement('key change', engineDuringChange)
     try {
       return await this.runChange(target)
     } finally {
@@ -209,17 +209,20 @@ export class DatabaseEncryptionController {
    *
    * @returns The size of the database before the copy and after the replacement.
    * @throws `READ_ONLY` on a read-only database, `COMPACTION_IN_PROGRESS` while a compaction runs,
-   * `ENCRYPTION_CHANGE_IN_PROGRESS` while a key change runs, `REPLICATION_ACTIVE` while a replication engine writes to
-   * the database, `COMPACTION_UNSUPPORTED` when the database or its driver cannot replace the file,
+   * `ENCRYPTION_CHANGE_IN_PROGRESS` during a key change, `REPLICATION_ACTIVE` on a live replica or a live primary
+   * below feature level 6, `COMPACTION_UNSUPPORTED` when the database or its driver cannot replace the file,
    * `COMPACTION_ABORTED` when the compaction stops before the replacement, and the failure that follows the
    * replacement, which leaves the new file in place.
    */
   async compact(): Promise<CompactionResult> {
     if (this.deps.readOnly) throw new ReadOnlyError(this.deps.databaseId)
     if (this.running !== null) throw inProgress(this.runningReplacement)
-    const endReplacement = this.deps.replicationEngines.beginReplacement('compaction', engineDuringCompaction)
+    const { end: endReplacement, pages } = this.deps.replicationEngines.beginReplacement(
+      'compaction',
+      engineDuringCompaction,
+    )
     try {
-      const run = this.compactionRun()
+      const run = this.compactionRun(pages)
       const outcome = run.run().catch((err: unknown) => Promise.reject(asCompactionError(err)))
       this.running = outcome.then(
         () => undefined,
@@ -239,7 +242,7 @@ export class DatabaseEncryptionController {
     }
   }
 
-  private compactionRun(): KeyChangeRun {
+  private compactionRun(pages?: PageCompaction): KeyChangeRun {
     const isClosing = () => this.closing
     const progress: KeyChangeProgress = {
       update: () => undefined,
@@ -248,10 +251,14 @@ export class DatabaseEncryptionController {
       },
     }
     try {
-      return new KeyChangeRun(this.deps, this.deps.keyring.keySource, progress, 'compaction')
+      return new KeyChangeRun(this.deps, this.deps.keyring.keySource, progress, 'compaction', pages)
     } catch (err) {
       throw asCompactionError(err)
     }
+  }
+
+  async waitForReplacement() {
+    await this.running
   }
 
   /** Stops a running key change or compaction at its next step, and waits for it to leave the database as it was. */

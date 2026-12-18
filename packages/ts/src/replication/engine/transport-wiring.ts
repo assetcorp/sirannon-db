@@ -1,22 +1,20 @@
 import { HLC, HlcOverflowError } from '../../core/sync/hlc.js'
 import { setForeignKeysEnabled } from '../../core/system-catalog/index.js'
+import { replicatesPages } from '../coordinator/page-record.js'
 import { BatchValidationError, ReplicationError } from '../errors.js'
+import { pageGroups } from '../pages/registry.js'
 import type { NodeInfo, ReplicationBatch } from '../types.js'
 import { assertInboundCoordinatorMessage, assertNoRestartProofPending } from './coordinator-authority.js'
 import { handleCoordinatorAckProgress } from './coordinator-membership.js'
 import { creditsAcknowledgement } from './copy-proof.js'
 import { forgetPeerRefusal } from './encryption-refusal.js'
 import type { ReplicationEngine } from './engine.js'
-import {
-  acceptsBatchTerm,
-  ensureAnchoredToCurrentTerm,
-  handleHistoryRefusal,
-  isAnchoredToCurrentTerm,
-} from './history-anchor.js'
+import { acceptsBatchTerm, ensureAnchoredToCurrentTerm, isAnchoredToCurrentTerm } from './history-anchor.js'
 import { servesItsData } from './internal-types.js'
 import { acknowledgement, isPositionReport, positionReport } from './position-report.js'
 import { reportEngineError } from './report-error.js'
 import { noteRestartReport } from './restart-proof.js'
+import { registerSyncHandlers } from './sync-handlers.js'
 import { abortTransactionStream, applyReceivedBatch } from './transaction-stream.js'
 import { refreshTriggersAfterDdl } from './trigger-refresh.js'
 
@@ -73,6 +71,7 @@ export function wireTransportHandlers(engine: ReplicationEngine): void {
     stream: object | undefined,
   ): Promise<void> => {
     if (!engine.running) return
+    if (replicatesPages(engine.coordinatorState) || engine.coordinatorState?.pageUpgrade) return
     if (engine.syncState.phase !== 'ready' && engine.syncState.phase !== 'catching-up') return
 
     try {
@@ -174,6 +173,9 @@ export function wireTransportHandlers(engine: ReplicationEngine): void {
 
   engine.config.transport.onAckReceived((ack, fromPeerId) => {
     if (!engine.running) return
+    const pages = pageGroups.get(engine)
+    if (pages?.active()) return pages.ack(fromPeerId, ack)
+    if (ack.commitId !== undefined) return
     const stream = streams.get(fromPeerId)
     if (ack.nodeId !== fromPeerId) {
       engine.emitError({
@@ -282,6 +284,7 @@ export function wireTransportHandlers(engine: ReplicationEngine): void {
     const stream = {}
     streams.set(peer.id, stream)
     engine.peerTracker.addPeer(peer.id)
+    if (pageGroups.get(engine)?.changed()) return
     if (engine.host) engine.senderLoop.connected(peer.id)
     engine.log
       .getPeerAckedSeq(peer.id)
@@ -319,6 +322,8 @@ export function wireTransportHandlers(engine: ReplicationEngine): void {
     void abortTransactionStream(engine, peerId)
     forgetPeerRefusal(engine, peerId)
     engine.peerTracker.removePeer(peerId)
+    const pages = pageGroups.get(engine)
+    if (pages?.active() || engine.coordinatorState?.pageUpgrade) return pages?.disconnected(peerId)
 
     engine.syncServer.abortSessionsForPeer(peerId)
 
@@ -342,54 +347,5 @@ export function wireTransportHandlers(engine: ReplicationEngine): void {
     }
   })
 
-  engine.config.transport.onSyncRequested(async (request, fromPeerId) => {
-    if (!engine.running) return
-    await assertInboundCoordinatorMessage(engine, request, fromPeerId, 'sync-request')
-    await engine.syncServer.handleSyncRequest(request, fromPeerId)
-  })
-
-  engine.config.transport.onSyncBatchReceived(async (batch, fromPeerId) => {
-    if (!engine.running) return
-    await assertInboundCoordinatorMessage(engine, batch, fromPeerId, 'sync-data')
-    await engine.syncJoiner.handleSyncBatchReceived(batch, fromPeerId)
-  })
-
-  engine.config.transport.onSyncCompleteReceived(async (complete, fromPeerId) => {
-    if (!engine.running) return
-    await assertInboundCoordinatorMessage(engine, complete, fromPeerId, 'sync-data')
-    await engine.syncJoiner.handleSyncCompleteReceived(complete, fromPeerId)
-  })
-
-  engine.config.transport.onSyncAckReceived((ack, fromPeerId) => {
-    if (!engine.running) return
-    if (engine.syncJoiner.isSourceRejection(ack, fromPeerId)) {
-      engine.syncJoiner.handleSourceRejection(ack, fromPeerId)
-      return
-    }
-    if (handleHistoryRefusal(engine, ack, fromPeerId)) return
-    if (!engine.isCoordinatorMode()) {
-      if (ack.joinerNodeId !== fromPeerId) {
-        engine.emitError({
-          error: new ReplicationError(
-            `SyncAck joinerNodeId '${ack.joinerNodeId}' does not match sender '${fromPeerId}'`,
-            'SYNC_ACK_NODE_ID_MISMATCH',
-          ),
-          operation: 'sync-ack-identity-mismatch',
-          peerId: fromPeerId,
-          recoverable: true,
-        })
-        return
-      }
-      engine.syncServer.handleSyncAckReceived(ack)
-      return
-    }
-    assertInboundCoordinatorMessage(engine, ack, fromPeerId, 'ack')
-      .then(() => {
-        engine.syncServer.handleSyncAckReceived(ack)
-      })
-      .catch((err: unknown) => {
-        const wrappedErr = err instanceof Error ? err : new Error(String(err))
-        engine.emitError({ error: wrappedErr, operation: 'sync-ack-received', peerId: fromPeerId, recoverable: true })
-      })
-  })
+  registerSyncHandlers(engine)
 }

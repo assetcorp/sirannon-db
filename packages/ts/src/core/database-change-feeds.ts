@@ -1,3 +1,4 @@
+import type { ChangeLogFollower } from './cdc/change-log-followers.js'
 import type { DatabaseChangeSignal } from './cdc/change-signal.js'
 import type { PruneBoundarySource } from './cdc/prune-boundaries.js'
 import { DatabaseBackups } from './database-backups.js'
@@ -21,9 +22,53 @@ export class DatabaseChangeFeeds extends DatabaseBackups {
    *
    * @internal
    */
-  async runCdcMaintenance(op: (writer: SQLiteConnection) => Promise<unknown>): Promise<void> {
+  async runCdcMaintenance(op: (writer: SQLiteConnection) => Promise<unknown>, prune = false): Promise<void> {
     if (this.closed) return
+    const writes = this.runtime.replicationEngines.writes
+    if (prune && writes?.skipPrune) return
+    if (writes?.maintenance) {
+      await writes.maintenance(op)
+      return
+    }
     await this.runtime.writerLock.runWithoutChangeSignal(() => op(this.runtime.pool.acquireWriter()))
+  }
+
+  /**
+   * Checks that this node can run {@link DatabaseChangeFeeds.runCdcMaintenance} now, so that the server confirms a
+   * device subscription only where the device's acknowledgements can move its cursor.
+   *
+   * Only the primary of a replication group that copies pages writes to the change log, so on any other node of such
+   * a group this throws the error that a write to that node raises. On every other database it returns at once.
+   *
+   * @throws `STALE_PRIMARY` with the current primary in its details on a node that is not that group's primary, and
+   * `AUTHORITY_LOST` while the primary has yet to prove its authority or the group upgrades to page replication.
+   * @internal
+   */
+  async authorizeCdcMaintenance(): Promise<void> {
+    this.ensureNotClosed()
+    await this.runtime.replicationEngines.writes?.authorizeMaintenance?.()
+  }
+
+  /**
+   * Registers a change feed that reads this database's change log through a separate tracker, so that a full copy
+   * from the replication group stops the feed while it replaces the log, and moves the feed's cursor back to the last
+   * change of the log that it installs when the cursor lies past that change.
+   *
+   * @param follower - The feed's tracker, with the calls that stop the feed and let it read again.
+   * @returns A function that removes the registration.
+   * @internal
+   */
+  followChangeLog(follower: ChangeLogFollower): () => void {
+    return this.runtime.cdc.followChangeLog(follower)
+  }
+
+  /**
+   * Reads the epoch that identifies this database's change log.
+   * @returns The epoch that subscribers include in their cursors.
+   * @internal
+   */
+  changeLogEpoch(): Promise<string> {
+    return this.runtime.cdc.ensureEpoch()
   }
 
   /**

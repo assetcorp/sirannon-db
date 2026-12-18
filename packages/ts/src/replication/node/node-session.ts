@@ -173,7 +173,7 @@ export class NodeSession {
         .read(id)
         .then(async state => {
           if (!current() || !state) return
-          const next = state.pageSnapshotId ? state : await applyCoordinatorRestartRules(group.engine, state)
+          const next = await applyCoordinatorRestartRules(group.engine, state)
           if (current()) await beginRestartProof(group.engine, next)
         })
         .catch(error => {

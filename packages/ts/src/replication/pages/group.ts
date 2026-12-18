@@ -138,7 +138,25 @@ export class PageGroup {
   stop() {
     this.cancel()
     this.transport.pages = undefined
-    pageGroups.delete(this.engine)
+    this.term = this.store = this.base = this.observed = undefined
+  }
+
+  async holdsCopy(state: ReplicationGroupState) {
+    return !!state.pageSnapshotId && (await this.restartImage(state.pageSnapshotId)) !== null
+  }
+
+  async holdsDurabilityPoint(state: ReplicationGroupState) {
+    const { pageSnapshotId, durabilityCommitId, durabilityPointSeq } = state
+    if (!pageSnapshotId || !durabilityCommitId) return false
+    const image = await this.restartImage(pageSnapshotId)
+    if (image !== 'installed') return image?.commitId === durabilityCommitId && image.sequence === durabilityPointSeq
+    return (await selectPageCommit(this.engine.writerConn, durabilityCommitId))?.sequence === durabilityPointSeq
+  }
+
+  private async restartImage(id: string): Promise<'installed' | StagedImage | null> {
+    if ((await selectMetaValue(this.engine.writerConn, PAGE_BASE)) === id) return 'installed'
+    const saved = await new PageFile(this.engine.database.path, id).recover()
+    return saved?.commitId === id ? saved : null
   }
 
   disconnected(peer: string) {

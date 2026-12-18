@@ -63,8 +63,7 @@ export async function startCoordinatorMode(engine: ReplicationEngine, installed:
   engine.coordinatorState = opened.state
   engine.coordinatorAuthority = hasCurrentPrimaryAuthorityFor(engine, opened.state)
   const restart = !opened.created && !(await IdleGroup.continueSession(engine, opened.state))
-  const state =
-    restart && !opened.state.pageSnapshotId ? await applyCoordinatorRestartRules(engine, opened.state) : opened.state
+  const state = restart ? await applyCoordinatorRestartRules(engine, opened.state) : opened.state
   if (!engine.host) {
     const session = await registerPrivateSession(engine, config, state, sessionTtlMs(config))
     engine.nodeSessionLeaseId = session.lease.id

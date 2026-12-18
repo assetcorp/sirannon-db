@@ -3,10 +3,12 @@ import { randomBytes, randomUUID } from 'node:crypto'
 import { mkdtemp, readdir, rm, stat } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
+import { DatabaseSync } from 'node:sqlite'
 import { fileURLToPath } from 'node:url'
 import { expect, it } from 'vitest'
 import { Sirannon } from '../../core/sirannon.js'
 import { betterSqlite3 } from '../../drivers/better-sqlite3/index.js'
+import { createEtcdCoordinator } from '../../replication/coordinator/etcd.js'
 import type { ReplicationEngine } from '../../replication/engine.js'
 import { ReplicationPool } from '../../replication/replication-pool.js'
 import { authenticateSession, DATABASE_ID, deviceChange, push, wireBatch } from '../e2e/device-sync-server/harness.js'
@@ -54,6 +56,136 @@ it.skipIf(!binding)('keeps the live files writable when a replica loses the comp
 it.skipIf(!binding)('preserves rowids during live compaction on a plaintext primary', () =>
   exercise((directory, hosts) => compact(directory, hosts, undefined, true)),
 )
+
+it.skipIf(!binding)('upgrades and replicates pages through an engine that stopped and started again', () =>
+  exercise(restartEngine),
+)
+
+it.skipIf(!binding)('repairs a restarted primary whose file lost its pages and serves writes again', () =>
+  exercise(emptyPrimary),
+)
+
+it.skipIf(!binding)('keeps a group at level 5 while one member lacks Sirannon SQLite', () => exercise(unpatchedMember))
+
+async function restartEngine(directory: string, hosts: string[]) {
+  const key = randomBytes(32)
+  const { coordinators, engines, nodes, openNode, stop, until } = pageCluster(
+    hosts,
+    randomUUID(),
+    groupId,
+    directory,
+    key,
+  )
+  const sql = 'SELECT stock FROM inventory WHERE id = 1'
+  const settled = () =>
+    engines[0].status().health.canWrite &&
+    engines.every(e => e.status().health.canRead && e.status().coordinator?.inSyncNodeIds.length === 3)
+  try {
+    for (let i = 0; i < ids.length; i++) await openNode(i)
+    await until(settled)
+    await engines[0].execute('CREATE TABLE inventory (id INTEGER PRIMARY KEY, stock INTEGER)', undefined, all)
+    await engines[0].execute('INSERT INTO inventory VALUES (1, 21)', undefined, all)
+    await engines[1].stop()
+    await engines[1].start()
+    await until(settled)
+    await coordinators[0].raiseFeatureLevel({ clusterId, groupId, featureLevel: 6 })
+    await until(
+      async () => (await coordinators[0].getReplicationGroupState(clusterId, groupId))?.featureLevel === 6 && settled(),
+    )
+    await engines[1].stop()
+    await engines[1].start()
+    await until(settled)
+    await engines[0].execute('UPDATE inventory SET stock = 12 WHERE id = 1', undefined, all)
+    for (const id of ids)
+      expect(readWithIndependentAegis(join(directory, `${id}.db`), key, sql)).toEqual([{ stock: 12 }])
+  } finally {
+    await Promise.allSettled(nodes.map((_, i) => stop(i)))
+  }
+}
+
+async function emptyPrimary(directory: string, hosts: string[]) {
+  const key = randomBytes(32)
+  const keyPrefix = randomUUID()
+  const { engines, nodes, openNode, stop, until } = pageCluster(hosts, keyPrefix, groupId, directory, key)
+  const operator = createEtcdCoordinator({ hosts, keyPrefix, allowInsecure: true })
+  const [first, second, third] = ids
+  const majority = { writeConcern: { level: 'majority', timeoutMs: 8000 } } as const
+  const sql = 'SELECT stock FROM inventory WHERE id = 1'
+  const group = () => operator.getReplicationGroupState(clusterId, groupId)
+  try {
+    await openNode(0, 6)
+    await openNode(1)
+    await openNode(2)
+    await until(
+      () =>
+        engines[0].status().health.canWrite && engines.every(e => e.status().coordinator?.inSyncNodeIds.length === 3),
+    )
+    await engines[0].execute('CREATE TABLE inventory (id INTEGER PRIMARY KEY, stock INTEGER)', undefined, all)
+    await engines[0].execute('INSERT INTO inventory VALUES (1, 21)', undefined, all)
+    await stop(2)
+    await operator.updateNodeMaintenance({ clusterId, groupId, nodeId: third, repairing: true })
+    await engines[0].execute('UPDATE inventory SET stock = 22 WHERE id = 1', undefined, majority)
+    await stop(0)
+    await until(async () => engines[1].status().health.canWrite && (await group())?.inSyncNodeIds.join() === second)
+    await stop(1)
+    for (const name of await readdir(directory))
+      if (name.startsWith(`${second}.db`)) await rm(join(directory, name), { force: true })
+    await openNode(1)
+    await until(async () => (await group())?.repairingNodeIds.includes(second) === true)
+    expect(engines[1].status().health.canWrite).toBe(false)
+    await openNode(0)
+    await until(async () => {
+      const state = await group()
+      return (
+        engines[0].status().health.canWrite &&
+        state?.currentPrimary?.nodeId === first &&
+        state.inSyncNodeIds.includes(second) &&
+        !state.repairingNodeIds.includes(second)
+      )
+    })
+    await engines[0].execute('UPDATE inventory SET stock = 23 WHERE id = 1', undefined, majority)
+    for (const id of [first, second])
+      expect(readWithIndependentAegis(join(directory, `${id}.db`), key, sql)).toEqual([{ stock: 23 }])
+  } finally {
+    await Promise.allSettled(nodes.map((_, i) => stop(i)))
+    await operator.close()
+  }
+}
+
+async function unpatchedMember(directory: string, hosts: string[]) {
+  const { coordinators, drivers, engines, nodes, openNode, stop, until } = pageCluster(
+    hosts,
+    randomUUID(),
+    groupId,
+    directory,
+  )
+  drivers[2] = betterSqlite3()
+  const readStock = (id: string) => {
+    const file = new DatabaseSync(join(directory, `${id}.db`), { readOnly: true })
+    try {
+      return file.prepare('SELECT stock FROM inventory WHERE id = 1').all()
+    } finally {
+      file.close()
+    }
+  }
+  try {
+    for (let i = 0; i < ids.length; i++) await openNode(i)
+    await until(
+      () =>
+        engines[0].status().health.canWrite && engines.every(e => e.status().coordinator?.inSyncNodeIds.length === 3),
+    )
+    const levels = await Promise.all(ids.map(id => coordinators[0].getLiveNodeSession(clusterId, id)))
+    expect(levels.map(session => session?.featureLevel)).toEqual([6, 6, 5])
+    await expect(coordinators[0].raiseFeatureLevel({ clusterId, groupId, featureLevel: 6 })).rejects.toThrow()
+    const state = await coordinators[0].getReplicationGroupState(clusterId, groupId)
+    expect([state?.featureLevel, state?.pageUpgrade]).toEqual([5, undefined])
+    await engines[0].execute('CREATE TABLE inventory (id INTEGER PRIMARY KEY, stock INTEGER)', undefined, all)
+    await engines[0].execute('INSERT INTO inventory VALUES (1, 21)', undefined, all)
+    for (const id of ids) expect(readStock(id)).toEqual([{ stock: 21 }])
+  } finally {
+    await Promise.allSettled(nodes.map((_, i) => stop(i)))
+  }
+}
 
 async function compact(directory: string, hosts: string[], interrupt?: 'stop' | 'remove', plaintext = false) {
   const key = plaintext ? undefined : randomBytes(32)

@@ -1,11 +1,15 @@
+import { mkdtemp, rm } from 'node:fs/promises'
+import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { setTimeout as delay } from 'node:timers/promises'
 import { Sirannon } from '../../core/sirannon.js'
+import type { DatabaseOptions } from '../../core/types.js'
 import { betterSqlite3 } from '../../drivers/better-sqlite3/index.js'
 import { createEtcdCoordinator } from '../../replication/coordinator/etcd.js'
 import type { ReplicationEngine } from '../../replication/engine.js'
 import { type ReplicationGroupConfig, ReplicationNode } from '../../replication/node.js'
 import { builtSirannonSqliteBindingPath } from '../helpers/sirannon-sqlite.js'
+import { cleanupRunResources, failoverRunPrefix, startEtcdCluster } from './docker.js'
 
 export const ids = ['warehouse', 'store', 'depot']
 export const clusterId = 'stock'
@@ -89,10 +93,12 @@ export function pageCluster(
       ReplicationGroupConfig,
       'maxPendingBatches' | 'maxCopyBytesPerSecond' | 'maxCompactionBytesPerSecond'
     > = {},
+    options?: DatabaseOptions,
   ) {
     const { node, registry, nodeId } = await startNode(i)
     const fileKey = i === 2 ? lastKey : key
     const db = await registry.open(groupId, join(directory, `${nodeId}.db`), {
+      ...options,
       replicated: true,
       encryption: fileKey && { key: () => Uint8Array.from(fileKey) },
     })
@@ -110,4 +116,22 @@ export function pageCluster(
   }
 
   return { registries, coordinators, nodes, engines, errors, drivers, startNode, openNode, stop, until, route }
+}
+
+/**
+ * Runs a page cluster test against a fresh etcd cluster and a fresh directory, and removes both afterwards.
+ * @param test - The test, which receives the directory and the coordinator endpoints.
+ * @internal
+ */
+export async function onEtcd(test: (directory: string, hosts: string[]) => Promise<void>) {
+  const directory = await mkdtemp(join(tmpdir(), 'page-replication-'))
+  const prefix = failoverRunPrefix()
+  const external = process.env.SIRANNON_ETCD_ENDPOINT
+  try {
+    const hosts = external ? [external] : (await startEtcdCluster(prefix)).endpoints
+    await test(directory, hosts)
+  } finally {
+    if (!external) await cleanupRunResources(prefix)
+    await rm(directory, { force: true, recursive: true })
+  }
 }

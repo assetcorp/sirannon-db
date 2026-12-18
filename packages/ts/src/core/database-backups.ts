@@ -45,11 +45,14 @@ export class DatabaseBackups extends DatabaseLifecycle {
     await this.runtime.encryption.waitForReplacement()
     const { backups, cdc, pool, writerLock, fileConnections } = this.runtime
     const drainTimeoutMs = 30_000
-    await backups.pauseCopies()
-    let paused = false
+    let cyclePaused = false
+    let copiesPaused = false
     try {
-      paused = await backups.pauseCycle()
-      if (paused) await backups.forgetPausedChain()
+      await cdc.pauseForInstall()
+      cyclePaused = await backups.pauseCycle()
+      if (cyclePaused) await backups.forgetPausedChain()
+      copiesPaused = true
+      await backups.pauseCopies()
       try {
         if (replace) await fileConnections.closeForReplacement(drainTimeoutMs)
         await writerLock.runWithoutChangeSignal(async () => {
@@ -67,14 +70,16 @@ export class DatabaseBackups extends DatabaseLifecycle {
               cdc.resumeOnReopenedPool()
             }
           }
+          await cdc.rewindToInstalledLog(pool.acquireWriter())
           cdc.resetEpoch()
         })
       } finally {
         if (replace) await fileConnections.reopenAfterReplacement()
       }
     } finally {
-      backups.resumeCopies()
-      if (paused) await backups.resumeCycle({ newChain: false })
+      if (copiesPaused) backups.resumeCopies()
+      cdc.resumeAfterInstall()
+      if (cyclePaused) await backups.resumeCycle({ newChain: false })
     }
   }
   /**

@@ -1,6 +1,7 @@
 import { toError } from './caller-callbacks.js'
 import { CdcAwareTransaction, type CdcTransactionState } from './cdc/cdc-aware-transaction.js'
 import { type ChangeFeed, startChangeFeed } from './cdc/change-feed.js'
+import { type ChangeLogFollower, ChangeLogFollowers, rewindToInstalledLog } from './cdc/change-log-followers.js'
 import { pruneChangeLog } from './cdc/change-log-prune.js'
 import type { DatabaseChangeSignal } from './cdc/change-signal.js'
 import { ChangeTracker } from './cdc/change-tracker.js'
@@ -58,6 +59,9 @@ export class DatabaseCdcController {
   private startsWhenFeedSettles = false
   private stamper: SyncStamper | null = null
   private epochRequest: Promise<string> | null = null
+  private readonly followers = new ChangeLogFollowers()
+  private installsUnderway = 0
+  private pollsAfterInstall = false
   private readonly liveConnectionListeners = new Set<() => void>()
   private readonly runExclusive: RunExclusive
   private readonly acquireWriter: () => SQLiteConnection
@@ -87,6 +91,35 @@ export class DatabaseCdcController {
   resetEpoch() {
     this.epochRequest = null
     this.replanLiveQueries()
+  }
+
+  /** Registers a change feed outside this controller that a full copy moves to the end of the log it installs. */
+  followChangeLog(follower: ChangeLogFollower): () => void {
+    return this.followers.add(follower)
+  }
+
+  /** Stops every change feed and waits for the reads under way, ahead of a full copy that replaces the change log. */
+  async pauseForInstall(): Promise<void> {
+    this.installsUnderway++
+    if (this.feed !== null || this.startsWhenFeedSettles) this.pollsAfterInstall = true
+    this.stop()
+    await this.feedSettling
+    await this.followers.pause()
+  }
+
+  /** Moves every cursor past the installed log back to its end, so that subscribers receive every later change. */
+  async rewindToInstalledLog(writer: SQLiteConnection): Promise<void> {
+    if (this.tracker) await rewindToInstalledLog(this.tracker, writer)
+    await this.followers.rewindToInstalledLog(writer)
+  }
+
+  /** Lets the change feeds read again once a full copy has installed its log or given up. */
+  resumeAfterInstall(): void {
+    this.installsUnderway--
+    this.followers.resume()
+    if (this.installsUnderway > 0 || !this.pollsAfterInstall) return
+    this.pollsAfterInstall = false
+    this.ensurePolling()
   }
 
   ensureEpoch(): Promise<string> {
@@ -328,6 +361,10 @@ export class DatabaseCdcController {
 
   private ensurePolling(): void {
     if (this.feed) return
+    if (this.installsUnderway > 0) {
+      this.pollsAfterInstall = true
+      return
+    }
     if (this.feedSettling !== null) {
       this.startsWhenFeedSettles = true
       return

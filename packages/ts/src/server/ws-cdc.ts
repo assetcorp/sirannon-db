@@ -120,7 +120,7 @@ export class CdcContextRegistry {
     const tracker = new ChangeTracker({ retention: retentionMs })
     const manager = new SubscriptionManager(this.sirannon.metrics?.observeDispatch(database.id))
     const read = <T>(fn: (conn: SQLiteConnection) => Promise<T>): Promise<T> => database.readChangeLog(fn)
-    await read(conn => tracker.advanceToLatest(conn))
+    await read(conn => tracker.seekToLatest(conn))
     const epoch = await database.changeLogEpoch()
     this.assertOpen(database)
 
@@ -149,6 +149,11 @@ export class CdcContextRegistry {
         feed.resume()
       },
     })
+    const stopFollowing = database.followChangeLog({
+      tracker,
+      pause: () => feed.pause(),
+      resume: () => feed.resume(),
+    })
     entry.context = {
       read,
       tracker,
@@ -158,6 +163,7 @@ export class CdcContextRegistry {
       close: () => {
         feed.stop()
         releaseHold()
+        stopFollowing()
       },
       epoch,
     }

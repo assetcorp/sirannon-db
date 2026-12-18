@@ -1,3 +1,4 @@
+import type { ChangeLogFollower } from './cdc/change-log-followers.js'
 import type { DatabaseChangeSignal } from './cdc/change-signal.js'
 import type { PruneBoundarySource } from './cdc/prune-boundaries.js'
 import { DatabaseBackups } from './database-backups.js'
@@ -30,6 +31,19 @@ export class DatabaseChangeFeeds extends DatabaseBackups {
       return
     }
     await this.runtime.writerLock.runWithoutChangeSignal(() => op(this.runtime.pool.acquireWriter()))
+  }
+
+  /**
+   * Registers a change feed that reads this database's change log through a separate tracker, so that a full copy
+   * from the replication group stops the feed while it replaces the log, and moves the feed's cursor back to the last
+   * change of the log that it installs when the cursor lies past that change.
+   *
+   * @param follower - The feed's tracker, with the calls that stop the feed and let it read again.
+   * @returns A function that removes the registration.
+   * @internal
+   */
+  followChangeLog(follower: ChangeLogFollower): () => void {
+    return this.runtime.cdc.followChangeLog(follower)
   }
 
   /**

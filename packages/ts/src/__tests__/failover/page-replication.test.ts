@@ -1,7 +1,6 @@
 import { spawnSync } from 'node:child_process'
 import { randomBytes, randomUUID } from 'node:crypto'
-import { mkdtemp, readdir, rm, stat } from 'node:fs/promises'
-import { tmpdir } from 'node:os'
+import { readdir, rm, stat } from 'node:fs/promises'
 import { join } from 'node:path'
 import { DatabaseSync } from 'node:sqlite'
 import { fileURLToPath } from 'node:url'
@@ -15,57 +14,56 @@ import { authenticateSession, DATABASE_ID, deviceChange, push, wireBatch } from 
 import { listenOnLoopback } from '../e2e/lib/listening-server.js'
 import { readWithIndependentAegis } from '../helpers/independent-aegis.js'
 import { builtSirannonSqliteBindingPath } from '../helpers/sirannon-sqlite.js'
-import { cleanupRunResources, failoverRunPrefix, startEtcdCluster } from './docker.js'
-import { clusterId, ids, pageCluster } from './page-cluster.js'
+import { clusterId, ids, onEtcd, pageCluster } from './page-cluster.js'
 
 const binding = builtSirannonSqliteBindingPath()
 const all = { writeConcern: { level: 'all', timeoutMs: 8000 } } as const
 const groupId = DATABASE_ID
 const slowCopyBytesPerSecond = 4 * 1024 * 1024
 
-it.skipIf(!binding)('keeps confirmed writes after failover and a crash with a voter offline', () => exercise(replicate))
+it.skipIf(!binding)('keeps confirmed writes after failover and a crash with a voter offline', () => onEtcd(replicate))
 
 it.skipIf(!binding)('continues to replicate rows when a different key prevents the upgrade', () =>
-  exercise((directory, hosts) => replicate(directory, hosts, true)),
+  onEtcd((directory, hosts) => replicate(directory, hosts, true)),
 )
 
-it.skipIf(!binding)('reopens idle databases at the last confirmed page after a promotion', () => exercise(reopen))
+it.skipIf(!binding)('reopens idle databases at the last confirmed page after a promotion', () => onEtcd(reopen))
 
 it.skipIf(!binding)('promotes a replica that opened before the pool created its group at level 6', () =>
-  exercise((directory, hosts) => reopen(directory, hosts, 6)),
+  onEtcd((directory, hosts) => reopen(directory, hosts, 6)),
 )
 
-it.skipIf(!binding)('copies an uploaded database by page after the first primary restarts', () => exercise(upload))
+it.skipIf(!binding)('copies an uploaded database by page after the first primary restarts', () => onEtcd(upload))
 
 it.skipIf(!binding)('keeps serving reads and confirming writes while a new voter copies the database', () =>
-  exercise(copyUnderLoad),
+  onEtcd(copyUnderLoad),
 )
 
 it.skipIf(!binding)('confirms writes on all three files while both replicas copy the compacted database', () =>
-  exercise(compact),
+  onEtcd(compact),
 )
 
 it.skipIf(!binding)('keeps confirmed writes when the primary stops during a live compaction', () =>
-  exercise((directory, hosts) => compact(directory, hosts, 'stop')),
+  onEtcd((directory, hosts) => compact(directory, hosts, 'stop')),
 )
 
 it.skipIf(!binding)('keeps the live files writable when a replica loses the compacted copy', () =>
-  exercise((directory, hosts) => compact(directory, hosts, 'remove')),
+  onEtcd((directory, hosts) => compact(directory, hosts, 'remove')),
 )
 
 it.skipIf(!binding)('preserves rowids during live compaction on a plaintext primary', () =>
-  exercise((directory, hosts) => compact(directory, hosts, undefined, true)),
+  onEtcd((directory, hosts) => compact(directory, hosts, undefined, true)),
 )
 
 it.skipIf(!binding)('upgrades and replicates pages through an engine that stopped and started again', () =>
-  exercise(restartEngine),
+  onEtcd(restartEngine),
 )
 
 it.skipIf(!binding)('repairs a restarted primary whose file lost its pages and serves writes again', () =>
-  exercise(emptyPrimary),
+  onEtcd(emptyPrimary),
 )
 
-it.skipIf(!binding)('keeps a group at level 5 while one member lacks Sirannon SQLite', () => exercise(unpatchedMember))
+it.skipIf(!binding)('keeps a group at level 5 while one member lacks Sirannon SQLite', () => onEtcd(unpatchedMember))
 
 async function restartEngine(directory: string, hosts: string[]) {
   const key = randomBytes(32)
@@ -457,19 +455,6 @@ async function upload(directory: string, hosts: string[]) {
     }
   } finally {
     await Promise.allSettled(nodes.map((_, i) => stop(i)))
-  }
-}
-
-async function exercise(test: (directory: string, hosts: string[]) => Promise<void>) {
-  const directory = await mkdtemp(join(tmpdir(), 'page-replication-'))
-  const prefix = failoverRunPrefix()
-  const external = process.env.SIRANNON_ETCD_ENDPOINT
-  try {
-    const hosts = external ? [external] : (await startEtcdCluster(prefix)).endpoints
-    await test(directory, hosts)
-  } finally {
-    if (!external) await cleanupRunResources(prefix)
-    await rm(directory, { force: true, recursive: true })
   }
 }
 

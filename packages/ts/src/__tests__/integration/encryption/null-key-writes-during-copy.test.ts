@@ -13,6 +13,7 @@ const binding = builtSirannonSqliteBindingPath()
 const SEEDED_NOTES = 20_000
 const SEEDED_BODY_PADDING = 'x'.repeat(120)
 const WRITES_PER_BURST = 6
+const ORDERS_PER_RESTOCK = 1_000
 const NOTES_TABLE = 'CREATE TABLE notes (title TEXT PRIMARY KEY, body TEXT NOT NULL)'
 const NOTES_TABLE_WITH_ROWID_COLUMN = 'CREATE TABLE notes (title TEXT PRIMARY KEY, body TEXT NOT NULL, _rowid_ TEXT)'
 
@@ -54,9 +55,32 @@ class CommittedRows {
   }
 
   burst(): Promise<void> {
-    const next = this.queue.then(() => this.writeBurst())
+    return this.enqueue(() => this.writeBurst())
+  }
+
+  restockOrders(): Promise<void> {
+    return this.enqueue(() => this.writeRestock())
+  }
+
+  private enqueue(write: () => Promise<void>): Promise<void> {
+    const next = this.queue.then(write)
     this.queue = next.catch(() => undefined)
     return next
+  }
+
+  private async writeRestock(): Promise<void> {
+    const inserted: number[] = []
+    await this.db.transaction(async tx => {
+      for (let n = 0; n < ORDERS_PER_RESTOCK; n++) {
+        const result = await tx.execute('INSERT INTO orders (item) VALUES (?)', [`restock-${n}`])
+        inserted.push(Number(result.lastInsertRowId))
+      }
+    })
+    await this.db.transaction(async tx => {
+      for (const rowid of inserted)
+        await tx.execute('UPDATE orders SET item = ? WHERE id = ?', [`shelved-${rowid}`, rowid])
+    })
+    for (const rowid of inserted) this.orders.set(rowid, `shelved-${rowid}`)
   }
 
   private async writeBurst(): Promise<void> {
@@ -180,7 +204,10 @@ describe.skipIf(binding === null)('rows whose primary key holds NULL across a fi
     const change = db.changeEncryption({
       key: async () => {
         calls++
-        if (calls === 2) for (let n = 0; n < WRITES_PER_BURST; n++) await committed.burst()
+        if (calls === 2) {
+          for (let n = 0; n < WRITES_PER_BURST; n++) await committed.burst()
+          await committed.restockOrders()
+        }
         return Uint8Array.from(secondKey)
       },
     })

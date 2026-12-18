@@ -8,10 +8,22 @@ session that identifies rows by a declared primary key drops every change to a
 row whose key holds NULL, which a rowid table without NOT NULL on its key
 allows, and an applied insert takes a fresh rowid in place of the one that the
 row held.
+The patch also hashes a rowid with its type when a write records it, as
+sessionChangeHash does when the session grows its hash table. Without the type,
+a write after the table grows looks in another bucket, so the session records a
+second change for the same row, and the changeset fails to apply.
 
 --- a/sqlite3.c
 +++ b/sqlite3.c
-@@ -236412,6 +236412,35 @@
+@@ -235956,6 +235956,7 @@
+
+   assert( pTab->nTotalCol==pSession->hook.xCount(pSession->hook.pCtx) );
+   if( pTab->bRowid ){
++    h = sessionHashAppendType(h, SQLITE_INTEGER);
+     h = sessionHashAppendI64(h, iRowid);
+   }else{
+     assert( *pbNullPK==0 );
+@@ -236412,6 +236413,35 @@
    return SQLITE_OK;
  }
 
@@ -47,7 +59,7 @@ row held.
  /*
  ** This function queries the database for the names of the columns of table
  ** zThis, in schema zDb.
-@@ -236465,6 +236494,7 @@
+@@ -236465,6 +236495,7 @@
    u8 *abPK = 0;
    int *aiIdx = 0;
    int bRowid = 0;                 /* Set to true to use rowid as PK */
@@ -55,7 +67,7 @@ row held.
 
    assert( pazCol && pabPK );
 
-@@ -236492,6 +236522,10 @@
+@@ -236492,6 +236523,10 @@
        return rc;
      }
    }else{
@@ -66,7 +78,7 @@ row held.
      zPragma = sqlite3_mprintf("PRAGMA '%q'.table_xinfo('%q')", zDb, zThis);
    }
    if( !zPragma ){
-@@ -236514,6 +236548,7 @@
+@@ -236514,6 +236549,7 @@
      }
      if( sqlite3_column_int(pStmt, 5) ) bRowid = 0;    /* pk */
    }
@@ -74,7 +86,7 @@ row held.
    if( nDbCol==0 ) bRowid = 0;
    nDbCol += bRowid;
    nByte += strlen(SESSIONS_ROWID);
-@@ -236568,7 +236603,7 @@
+@@ -236568,7 +236604,7 @@
          }else{
            azDflt[i] = 0;
          }

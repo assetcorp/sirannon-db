@@ -11,6 +11,7 @@ export type PageMaintenance = <T>(
 ) => Promise<T>
 
 export interface PageCompaction {
+  readonly exportBytesPerSecond?: number
   verify(): Promise<void>
   beginExport(path: string): Promise<void>
   endExport(): Promise<void>

@@ -510,7 +510,9 @@ export interface ReplicationConfig {
     maxBatchChanges?: number;
     maxChangeBytes?: number;
     maxClockDriftMs?: number;
+    maxCompactionBytesPerSecond?: number;
     maxConcurrentSyncs?: number;
+    maxCopyBytesPerSecond?: number;
     maxPendingBatches?: number;
     maxSyncDurationMs?: number;
     maxSyncLagBeforeReady?: number;
@@ -561,6 +563,11 @@ export class ReplicationEngine extends ReplicationProgress {
     coordinatorState: ReplicationGroupState | null;
     // @internal (undocumented)
     coordinatorWatchDisposer: CoordinatorWatchDisposer | null;
+    // @internal (undocumented)
+    readonly copyRates: {
+        fullCopy: number | undefined;
+        compaction: number;
+    };
     // @internal (undocumented)
     readonly database: Database;
     // @internal

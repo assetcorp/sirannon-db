@@ -214,7 +214,7 @@ export class KeyChangeRun {
     })
     if (plan !== null && plan.schemaVersion !== this.schemaVersion) throw schemaChangedDuringCopy()
     if (exportFunction === null) await copyRowsThroughSql(snapshot, KEY_CHANGE_SCHEMA)
-    else await exportSnapshot(snapshot, exportFunction)
+    else await exportSnapshot(snapshot, exportFunction, this.pages?.exportBytesPerSecond)
     const rowsCopied = await finishSnapshotCopy(snapshot)
     await snapshot.exec('COMMIT')
     await detachNewFile(snapshot)

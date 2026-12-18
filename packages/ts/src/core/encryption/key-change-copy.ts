@@ -12,6 +12,7 @@ export const KEY_CHANGE_SCHEMA = 'sirannon_key_change'
 
 const ROWID_KEEPING_EXPORT = 'sirannon_export'
 const SQLCIPHER_EXPORT = 'sqlcipher_export'
+const PACED_EXPORT_ARGUMENTS = 2
 const HEX_DIGITS = '0123456789abcdef'
 const QUOTE = 0x27
 const LOWER_X = 0x78
@@ -147,10 +148,27 @@ export function exportFunctionMissing(): EncryptionError {
  *
  * @param snapshot - The snapshot connection, inside the read transaction that pins the snapshot.
  * @param exportFunction - The export function of the connection's SQLite build.
+ * @param bytesPerSecond - The most bytes per second that `sirannon_export` writes to the new file, or `undefined` for
+ * no limit.
  * @internal
  */
-export async function exportSnapshot(snapshot: SQLiteConnection, exportFunction: ExportFunction): Promise<void> {
-  await (await snapshot.prepare(`SELECT ${exportFunction}('${KEY_CHANGE_SCHEMA}')`)).get()
+export async function exportSnapshot(
+  snapshot: SQLiteConnection,
+  exportFunction: ExportFunction,
+  bytesPerSecond?: number,
+): Promise<void> {
+  const paced =
+    bytesPerSecond !== undefined &&
+    exportFunction === ROWID_KEEPING_EXPORT &&
+    (await (
+      await snapshot.prepare(
+        `SELECT 1 FROM pragma_function_list WHERE name = '${ROWID_KEEPING_EXPORT}' AND narg = ${PACED_EXPORT_ARGUMENTS}`,
+      )
+    ).get()) !== undefined
+  const sql = paced
+    ? `SELECT ${exportFunction}('${KEY_CHANGE_SCHEMA}', ${bytesPerSecond})`
+    : `SELECT ${exportFunction}('${KEY_CHANGE_SCHEMA}')`
+  await (await snapshot.prepare(sql)).get()
   if (exportFunction === SQLCIPHER_EXPORT) await copyRowidsAfterSqlcipherExport(snapshot, KEY_CHANGE_SCHEMA)
 }
 

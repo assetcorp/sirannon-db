@@ -29,6 +29,7 @@ export class PrimaryCompaction implements PageCompaction {
   private readonly windows = new Map<string, SnapshotWindow>()
   private readonly epoch: Int32Array
   private readonly term: bigint
+  readonly exportBytesPerSecond: number
   private readonly lease
   private position?: PagePosition
   private previous?: Point
@@ -45,6 +46,7 @@ export class PrimaryCompaction implements PageCompaction {
     this.epoch = group.epoch
     this.term = group.engine.coordinatorState?.primaryTerm ?? 0n
     this.lease = group.engine.host?.liveLease
+    this.exportBytesPerSecond = group.engine.copyRates.compaction
   }
 
   private check() {
@@ -135,6 +137,7 @@ export class PrimaryCompaction implements PageCompaction {
               this.group,
               Math.min(engine.maxPendingBatches, COMPACT_WINDOW),
               true,
+              engine.copyRates.compaction,
             ),
           )
       }

@@ -1,7 +1,10 @@
+import { setTimeout as delay } from 'node:timers/promises'
 import type { PagePart } from '../../transport/grpc/generated/replication.js'
 import { ReplicationError } from '../errors.js'
 import type { SyncAck } from '../types.js'
 import type { PageGroup } from './group.js'
+
+const MILLISECONDS_PER_SECOND = 1000
 
 export class SnapshotWindow {
   private sent = 0n
@@ -9,6 +12,8 @@ export class SnapshotWindow {
   private failure?: Error
   private timer?: ReturnType<typeof setTimeout>
   private wake?: () => void
+  private bytes = 0
+  private started?: number
 
   constructor(
     readonly id: string,
@@ -16,7 +21,17 @@ export class SnapshotWindow {
     private readonly group: PageGroup,
     private readonly limit: number,
     private readonly compact = false,
+    private readonly bytesPerSecond?: number,
   ) {}
+
+  private async pace(size: number) {
+    if (this.bytesPerSecond === undefined) return
+    const now = performance.now()
+    this.started ??= now
+    const due = this.started + (this.bytes * MILLISECONDS_PER_SECOND) / this.bytesPerSecond
+    this.bytes += size
+    if (due > now) await delay(due - now)
+  }
 
   get interruptedBurst() {
     return this.received < this.limit && this.sent - this.received > 1n
@@ -56,6 +71,8 @@ export class SnapshotWindow {
       )
       if (this.failure) throw this.failure
     }
+    await this.pace(part.data.byteLength)
+    if (this.failure) throw this.failure
     const verify = this.compact && part.last
     if (verify) clearTimeout(this.timer)
     if (this.sent === this.received || verify) {

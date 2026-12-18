@@ -202,7 +202,7 @@ export class PageCopies {
       throw new ReplicationError('Invalid request for a page copy')
     const epoch = this.group.epoch
     const limit = upgrade || this.serial.has(peer) ? 1 : Math.min(engine.maxPendingBatches, 8)
-    const window = new SnapshotWindow(requestId, peer, this.group, limit)
+    const window = new SnapshotWindow(requestId, peer, this.group, limit, false, engine.copyRates.fullCopy)
     this.progress.set(peer, window)
     const check = () => {
       const current = this.group.check(peer, primaryTerm, true)

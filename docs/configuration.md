@@ -250,6 +250,8 @@ Both options apply only to a local `db.live`. A remote subscription has no optio
 | `maxSyncLagBeforeReady` | `number` | `100` | Catch-up lag threshold, in sequences, to reach ready |
 | `syncAckTimeoutMs` | `number` | `30000` | Per-batch ack timeout during sync |
 | `catchUpDeadlineMs` | `number` | `600000` | Maximum time in catch-up before transitioning to ready |
+| `maxCopyBytesPerSecond` | `number` | No limit | Most bytes per second that the primary sends each replica in a full page copy |
+| `maxCompactionBytesPerSecond` | `number` | `67108864` | Most bytes per second that a live compaction writes to the primary's new file and sends each replica |
 | `resumeFromSeq` | `bigint` | - | Start replication from a specific sequence (out-of-band sync) |
 | `snapshotConnectionFactory` | `() => Promise<SQLiteConnection>` | - | Factory for read-only connections used during sync serving |
 | `changeTracker` | `ChangeTracker` | - | CDC trigger manager, required for first sync |

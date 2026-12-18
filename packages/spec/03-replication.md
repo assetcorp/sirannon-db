@@ -326,6 +326,8 @@ A replication engine must register with its database when it starts and unregist
 | `maxSyncLagBeforeReady` | 100 | No |
 | `syncAckTimeoutMs` | 30,000 | No |
 | `catchUpDeadlineMs` | 600,000 | No |
+| `maxCopyBytesPerSecond` | No limit | Yes |
+| `maxCompactionBytesPerSecond` | 67,108,864 | Yes |
 | `coordinator.sessionTtlMs` | 10,000 | Yes |
 | `coordinator.maxReplicaLagMs` | 1,000 | Yes |
 | `coordinator.controller` (enabled) | true | Yes |
@@ -333,6 +335,8 @@ A replication engine must register with its database when it starts and unregist
 | `coordinator.controller.tickIntervalMs` | 1,000 | No |
 
 `maxChangeBytes` caps the encoded size of one change and must be a whole number from 1 to 2,147,418,111, or the engine fails with `REPLICATION_ERROR`. A primary must roll back a write that produces a larger change with `REPLICATION_ERROR`. A node must refuse with the same code to start a group that copies rows if the file holds a row over the cap. A node that copies pages must apply the cap only to new changes. A group's cap must not exceed its host node's cap.
+
+`maxCopyBytesPerSecond` and `maxCompactionBytesPerSecond` must each be a whole number from 1. A primary must send no more than `maxCopyBytesPerSecond` bytes per second to each replica in a full page copy, and a [live compaction](09-failover.md#live-compaction) must write no more than `maxCompactionBytesPerSecond` bytes per second to the primary's new file and send no more than that rate to each replica.
 
 Static mode generates a `nodeId` when none is given; coordinator mode requires a stable persisted `nodeId` and rejects a configuration without one. The `snapshotThreshold` field is reserved and has no run-time effect.
 

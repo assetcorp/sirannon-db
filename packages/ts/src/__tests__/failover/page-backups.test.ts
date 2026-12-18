@@ -4,7 +4,7 @@ import { expect, it } from 'vitest'
 import { readSqlite } from '../e2e/lib/served-registry.js'
 import { builtSirannonSqliteBindingPath } from '../helpers/sirannon-sqlite.js'
 import { directoryDestination, storedBackupNames } from './directory-destination.js'
-import { ids, onEtcd, pageCluster } from './page-cluster.js'
+import { ids, onEtcd, pageCluster, preferredVoter } from './page-cluster.js'
 
 const binding = builtSirannonSqliteBindingPath()
 const all = { writeConcern: { level: 'all', timeoutMs: 8000 } } as const
@@ -39,7 +39,7 @@ it.skipIf(!binding)('installs the full copy on a joining replica whose backup ch
       })
       await until(
         () =>
-          engines.some(engine => engine.status().health.canWrite) &&
+          engines[ids.indexOf(preferredVoter(groupId))]?.status().health.canWrite === true &&
           engines.every(
             engine => engine.status().health.canRead && engine.status().coordinator?.inSyncNodeIds.length === 3,
           ),

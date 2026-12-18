@@ -14,6 +14,14 @@ import { cleanupRunResources, failoverRunPrefix, startEtcdCluster } from './dock
 export const ids = ['warehouse', 'store', 'depot']
 export const clusterId = 'stock'
 
+export function preferredVoter(groupId: string): string {
+  let hash = 0
+  for (const character of groupId) hash = (Math.imul(hash, 31) + character.charCodeAt(0)) >>> 0
+  const voter = ids[hash % ids.length]
+  if (voter === undefined) throw new Error('The cluster has no voters')
+  return voter
+}
+
 /**
  * Opens copies of a hosted database in the test process.
  * @param hosts - The coordinator endpoints.

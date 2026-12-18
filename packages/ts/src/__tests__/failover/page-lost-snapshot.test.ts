@@ -6,7 +6,7 @@ import { expect, it } from 'vitest'
 import { createEtcdCoordinator } from '../../replication/coordinator/etcd.js'
 import { builtSirannonSqliteBindingPath } from '../helpers/sirannon-sqlite.js'
 import { EtcdOracle } from './etcd-oracle.js'
-import { clusterId, ids, onEtcd, pageCluster } from './page-cluster.js'
+import { clusterId, ids, onEtcd, pageCluster, preferredVoter } from './page-cluster.js'
 
 const binding = builtSirannonSqliteBindingPath()
 const groupId = 'orders'
@@ -88,7 +88,7 @@ it.skipIf(!binding)(
       const oracle = new EtcdOracle(hosts, keyPrefix, clusterId, groupId)
       const writer = () => engines.find(engine => engine.status().health.canWrite)
       const settled = () =>
-        writer() !== undefined &&
+        writer() === engines[ids.indexOf(preferredVoter(groupId))] &&
         engines.every(
           engine => engine.status().health.canRead && engine.status().coordinator?.inSyncNodeIds.length === 3,
         )
@@ -153,7 +153,7 @@ it.skipIf(!binding)(
       const operator = createEtcdCoordinator({ hosts, keyPrefix, allowInsecure: true })
       const writer = () => engines.find(engine => engine.status().health.canWrite)
       const settled = () =>
-        writer() !== undefined &&
+        writer() === engines[ids.indexOf(preferredVoter(groupId))] &&
         engines.every(
           engine => engine.status().health.canRead && engine.status().coordinator?.inSyncNodeIds.length === 3,
         )

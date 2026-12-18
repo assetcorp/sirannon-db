@@ -2,7 +2,10 @@ import type { SQLiteConnection } from '../../core/driver/types.js'
 import { CHANGES_TABLE, ROLLED_BACK_CHANGES_TABLE } from '../../core/internal-tables.js'
 import { selectChangeTxIds, selectHistoryChangesBeforeSeq } from '../../core/system-catalog/changes-history.js'
 import { selectMinChangeSeqSql, seqFromColumn } from '../../core/system-catalog/changes-table.js'
-import { prepareUpsertLocalRolledBackChange } from '../../core/system-catalog/local-rolled-back-changes-table.js'
+import {
+  localRolledBackChangesPath,
+  prepareUpsertLocalRolledBackChange,
+} from '../../core/system-catalog/local-rolled-back-changes-table.js'
 import {
   type RolledBackChangeRow,
   selectRolledBackChangeRows,
@@ -13,7 +16,7 @@ import { selectTableExists } from '../../core/system-catalog/sqlite-catalog.js'
 import type { ReplicationEngine } from '../engine/engine.js'
 import { selectSharedPointHlc } from '../engine/history-rollback.js'
 import { historyOrigins } from '../engine/term-history.js'
-import { localRolledBackChangesPath, withLocalRolledBackChanges } from '../local-rolled-back-changes.js'
+import { withLocalRolledBackChanges } from '../local-rolled-back-changes.js'
 import { syncDirectory } from './staging.js'
 
 const KEPT_CHANGES_PER_READ = 64

@@ -1,21 +1,12 @@
 import { lstat } from 'node:fs/promises'
 import type { Database } from '../core/database.js'
 import type { SQLiteConnection } from '../core/driver/types.js'
-import { ensureLocalRolledBackChangesTable } from '../core/system-catalog/local-rolled-back-changes-table.js'
+import {
+  ensureLocalRolledBackChangesTable,
+  localRolledBackChangesPath,
+} from '../core/system-catalog/local-rolled-back-changes-table.js'
 
 const storeQueues = new WeakMap<Database, Promise<unknown>>()
-
-/**
- * Returns the path of the store that keeps a node's rolled-back changes outside the replicated database from feature
- * level 6.
- *
- * @param databasePath - The path of the replicated database.
- * @returns The path of the store, next to the database.
- * @internal
- */
-export function localRolledBackChangesPath(databasePath: string): string {
-  return `${databasePath}.rolled-back-changes`
-}
 
 async function storeExists(path: string): Promise<boolean> {
   try {

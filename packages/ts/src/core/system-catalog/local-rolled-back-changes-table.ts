@@ -8,6 +8,18 @@ import {
 } from './rolled-back-changes-table.js'
 
 /**
+ * Returns the path of the store that keeps a node's rolled-back changes outside the replicated database from feature
+ * level 6.
+ *
+ * @param databasePath - The path of the replicated database.
+ * @returns The path of the store, next to the database.
+ * @internal
+ */
+export function localRolledBackChangesPath(databasePath: string): string {
+  return `${databasePath}.rolled-back-changes`
+}
+
+/**
  * Creates the table that keeps this node's rolled-back changes in the store outside the replicated database, where the
  * table is missing. A full copy replaces the change log that numbered each change, so a change keeps one row for each
  * pair of sequence and transaction ID, and changes from two replaced files that reuse one sequence keep a row each.
@@ -85,6 +97,26 @@ export async function selectLocalRolledBackChanges(conn: SQLiteConnection): Prom
   )
   const rows = await stmt.all<RolledBackChangeRow>()
   return rows.map(rolledBackChangeFromRow)
+}
+
+/**
+ * Returns one page of the rolled-back changes that the store keeps, as SQLite stores them, with the ID that orders them.
+ *
+ * @param conn - The connection to the store.
+ * @param afterId - The ID after which the page starts.
+ * @param limit - The most changes to return.
+ * @returns The changes, oldest first.
+ * @internal
+ */
+export async function selectLocalRolledBackChangeRows(
+  conn: SQLiteConnection,
+  afterId: bigint,
+  limit: number,
+): Promise<(RolledBackChangeRow & { id: number | bigint })[]> {
+  const stmt = await conn.prepare(
+    `SELECT id, ${ROLLED_BACK_CHANGE_COLUMNS} FROM "${LOCAL_ROLLED_BACK_CHANGES_TABLE}" WHERE id > ? ORDER BY id LIMIT ?`,
+  )
+  return stmt.all<RolledBackChangeRow & { id: number | bigint }>(afterId.toString(), limit)
 }
 
 /**

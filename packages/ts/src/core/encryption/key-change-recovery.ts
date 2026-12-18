@@ -6,6 +6,7 @@ import {
   keyChangeFilePath,
   keyChangeMarkerPath,
   removeKeyChangeFile,
+  removeKeyChangeFiles,
   sameBytes,
 } from './key-change-files.js'
 import {
@@ -14,6 +15,7 @@ import {
   readKeyChangeMarker,
   removeKeyChangeMarker,
 } from './key-change-marker.js'
+import { moveLocalStoreCopy } from './key-change-store.js'
 
 /**
  * Which key the database file needs after an open found the marker of a key change that stopped part way, or both
@@ -79,14 +81,20 @@ export async function recoverInterruptedKeyChange(
     if (!movable) throw missingDatabaseFile(path)
     if (readOnly) return 'key-after-change'
     await files.rename(keyChangeFilePath(path), path)
+    await moveLocalStoreCopy(files, path)
     await flushDirectoryThroughMarker(driver, path)
     await removeKeyChangeMarker(files, path)
+    await removeKeyChangeFiles(files, path)
     return 'key-after-change'
   }
   const needed = keyBesideOriginalOrReplacement(marker, await files.exists(keyChangeFilePath(path)))
   if (readOnly) return needed
+  if (needed === 'key-after-change') {
+    await moveLocalStoreCopy(files, path)
+    await flushDirectoryThroughMarker(driver, path)
+  }
   await removeKeyChangeMarker(files, path)
-  await removeKeyChangeFile(files, path)
+  await removeKeyChangeFiles(files, path)
   return needed
 }
 

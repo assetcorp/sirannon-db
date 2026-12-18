@@ -31,7 +31,8 @@ export function pageCluster(
 ) {
   const binding = builtSirannonSqliteBindingPath()
   if (!binding) throw new Error('Page replication needs Sirannon SQLite')
-  const driver = betterSqlite3({ encryption: !!key, rowCounts: !key, sqliteBindingPath: binding })
+  const patched = betterSqlite3({ encryption: !!key, rowCounts: !key, sqliteBindingPath: binding })
+  const drivers = [patched, patched, patched]
   const registries: Sirannon[] = []
   const coordinators: ReturnType<typeof createEtcdCoordinator>[] = []
   const nodes: ReplicationNode[] = []
@@ -59,12 +60,14 @@ export function pageCluster(
     const nodeId = ids[i]
     const coordinator = createEtcdCoordinator({ hosts, keyPrefix, allowInsecure: true })
     coordinators[i] = coordinator
+    const driver = drivers[i]
     const registry = new Sirannon({ driver, writerPoolSize: 1 })
     registries[i] = registry
     const node = new ReplicationNode({
       nodeId,
       clusterId,
       coordinator,
+      driver,
       transport: { host: '127.0.0.1', insecure: true },
       controller: { tickIntervalMs: 100 },
       sessionTtlMs: 3500,
@@ -100,5 +103,5 @@ export function pageCluster(
     engines[i] = engine
   }
 
-  return { registries, coordinators, nodes, engines, errors, startNode, openNode, stop, until }
+  return { registries, coordinators, nodes, engines, errors, drivers, startNode, openNode, stop, until }
 }

@@ -78,6 +78,16 @@ export function bindPages(
 }
 
 /**
+ * Returns whether a connection that a driver opened directly can read and install database pages.
+ * @param connection - A connection from the driver's `open`, which no worker forwards.
+ * @returns True when the driver loaded Sirannon SQLite.
+ * @internal
+ */
+export function readsPages(connection: SQLiteConnection): boolean {
+  return typeof (connection as WithPages)[access] === 'function'
+}
+
+/**
  * Finds the worker that can execute and stamp a statement in one call.
  * @param connection - The transaction that the primary holds.
  * @returns The worker operation or undefined for a local connection.

@@ -1,12 +1,14 @@
-import type { Namespace } from 'etcd3'
+import type { ICompare, Namespace } from 'etcd3'
 import { FIRST_PRIMARY_TERM } from '../engine/constants.js'
 import { CoordinatorError, TopologyError } from '../errors.js'
 import { parseGroupState, parseNodeSession, serializeGroupState } from './etcd-codec.js'
 import { nodeSessionKey, replicationGroupKey } from './etcd-connection.js'
+import { readFencedClusterSessions } from './etcd-session-fence.js'
 import { assertMemberFeatureLevels, supportedFeatureLevel } from './feature-level-rules.js'
 import { prepareGroupOverwrite } from './group-overwrite.js'
 import { assertPrimaryInGroup, assertVoterCap, normaliseNodeIds, PAGE_FEATURE_LEVEL } from './group-rules.js'
 import { createPageBase, type PageCreation } from './page-creation.js'
+import { olderHostedSession, olderHostedSessionReason } from './page-upgrade.js'
 import type { CoordinatorNodeSession, ReplicationGroupState, SetReplicationGroupStateInput } from './types.js'
 
 export function assertActiveGroup(state: ReplicationGroupState): void {
@@ -62,17 +64,22 @@ export async function compareMemberSessions(
 }
 
 /**
- * Checks the first primary's lease in the transaction that creates the group.
+ * Checks the first primary's lease, and that no shared node of an earlier release holds a live session, in the
+ * transaction that creates the group.
  * @param namespace - The coordinator's etcd namespace.
  * @param input - The group and the primary's operation to commit its first snapshot.
  * @param compare - The transaction that checks that the group does not exist.
+ * @param fences - Receives the condition that fails the creation when a session registers after the check.
  * @returns The first durable position for a new page group, or undefined for row replication.
+ * @throws CoordinatorError without the first primary's live session, and while a shared node of an earlier release
+ * holds a live session.
  * @internal
  */
 export async function firstPagePosition(
   namespace: Namespace,
   input: SetReplicationGroupStateInput & PageCreation,
   compare: ReturnType<Namespace['if']>,
+  fences: ICompare[],
 ) {
   if (input.featureLevel !== PAGE_FEATURE_LEVEL) return
   const create = input[createPageBase]
@@ -97,5 +104,7 @@ export async function firstPagePosition(
     supportedFeatureLevel(session) < PAGE_FEATURE_LEVEL
   )
     throw new CoordinatorError('Creating a page group requires the live session of its first primary')
+  const older = olderHostedSession(await readFencedClusterSessions(namespace, input.clusterId, fences))
+  if (older) throw new CoordinatorError(olderHostedSessionReason(older))
   return create()
 }

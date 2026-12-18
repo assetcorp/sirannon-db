@@ -20,6 +20,33 @@ type Upgrade = NonNullable<ReplicationGroupState['pageUpgrade']>
 type Session = (node: string) => CoordinatorNodeSession | null
 
 /**
+ * Returns a live session from a shared node of an earlier release, which can take the controller lease and rewrite a
+ * group's record without the page replication fields that its release does not know.
+ *
+ * @param sessions - Every live session in the group's cluster.
+ * @returns The first session that registers a level from 4 up to but excluding 6, or undefined when none does.
+ * @internal
+ */
+export function olderHostedSession(sessions: Iterable<CoordinatorNodeSession>): CoordinatorNodeSession | undefined {
+  for (const session of sessions) {
+    const level = session.featureLevel
+    if (level !== undefined && level >= SHARED_NODE_FEATURE_LEVEL && level < PAGE_FEATURE_LEVEL) return session
+  }
+  return undefined
+}
+
+/**
+ * Returns the reason that a coordinator gives when it refuses page replication because of an earlier release.
+ *
+ * @param older - The session that {@link olderHostedSession} returned.
+ * @returns A message that identifies the node and the level that it registers.
+ * @internal
+ */
+export function olderHostedSessionReason(older: CoordinatorNodeSession): string {
+  return `Node '${older.nodeId}' supports feature level ${older.featureLevel}, and while it holds a live session it can take the controller lease and remove page replication from the group`
+}
+
+/**
  * Checks that the same primary and members hold the leases that authorised the snapshot.
  * @param state - The latest group record.
  * @param pending - The snapshot that the group is preparing.
@@ -48,7 +75,10 @@ export function matchesPageUpgrade(state: ReplicationGroupState, pending: Upgrad
  * @param input - The operator's request or a member's vote.
  * @param session - The live session of a group member.
  * @param updatedAtMs - The coordinator's current time.
+ * @param older - A live session from a shared node of an earlier release, which aborts a pending upgrade and refuses a
+ * new one.
  * @returns The record to store in the same transaction as the lease checks.
+ * @throws RangeError when the upgrade cannot start.
  * @internal
  */
 export function pageUpgradeState(
@@ -56,10 +86,13 @@ export function pageUpgradeState(
   input: RaiseFeatureLevelInput & { [pageVote]?: Vote },
   session: Session,
   updatedAtMs: number,
+  older?: CoordinatorNodeSession,
 ): ReplicationGroupState {
   const { pageUpgrade, ...rest } = state
   const vote = input[pageVote]
   if (vote && vote.id !== pageUpgrade?.id) return state
+  if (older && pageUpgrade) return { ...rest, updatedAtMs }
+  if (older) throw new RangeError(olderHostedSessionReason(older))
   if (!pageUpgrade) {
     const primary = state.currentPrimary?.nodeId
     const inSync = state.inSyncNodeIds

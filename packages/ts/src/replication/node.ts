@@ -15,6 +15,7 @@ import { ReplicationEngine } from './engine/engine.js'
 import { activeTransaction } from './engine/transaction-context.js'
 import { TopologyError } from './errors.js'
 import { BackupLimit } from './node/backup-limit.js'
+import { controllerIsIncompatible } from './node/controller-compatibility.js'
 import { NodeSession } from './node/node-session.js'
 import type { ReplicationGroupConfig, ReplicationNodeOptions } from './node/options.js'
 import { pooledWriter } from './node/pooled-writer.js'
@@ -321,10 +322,7 @@ export class ReplicationNode {
       syncing: 0,
     }
     for (const engine of this.groups.values()) groups[engine.status().health.state]++
-    const records = this.session?.records
-    const node = records?.controller?.metadata?.nodeId
-    const holder = typeof node === 'string' ? node : records?.controller?.holderId
-    const incompatibleController = !!holder && (records?.sessions.get(holder)?.featureLevel ?? 0) < 4
+    const incompatibleController = controllerIsIncompatible(this.session?.records, this.groups.values())
     return {
       nodeId: this.options.nodeId,
       connected: !!this.session?.liveLease,

@@ -22,6 +22,7 @@ import { ReplicationError } from '../errors.js'
 import { commitHooks, withReplicationLease } from '../node/pooled-writer.js'
 import type { ReplicationAck } from '../types.js'
 import { createBase, PAGE_BASE } from './base.js'
+import { countBufferMemoryInGlobalHeapLimit } from './buffer-memory-accounting.js'
 import { LiveCompaction } from './compaction.js'
 import { PageCopies } from './copies.js'
 import { PageHistory } from './history.js'
@@ -60,6 +61,7 @@ export class PageGroup {
   ) {
     if (creationLevel !== ROW_EXPIRY_FEATURE_LEVEL && creationLevel !== PAGE_FEATURE_LEVEL)
       throw new RangeError('A hosted group must start at feature level 5 or 6')
+    countBufferMemoryInGlobalHeapLimit()
     this.installation = new Installation(engine.database.path, engine.nodeId, transport.group)
     this.history = new PageHistory(engine, transport)
     pageGroups.set(engine, this)

@@ -48,6 +48,50 @@ export async function recoverHlcFromDurableState(engine: ReplicationEngine): Pro
   engine.hlc.receive(maxObserved)
 }
 
+function isLocalPrimary(engine: ReplicationEngine): boolean {
+  return engine.isCoordinatorMode() ? engine.coordinatorAuthority : engine.config.topology.role === 'primary'
+}
+
+/**
+ * Starts the first copy again on a replica whose saved sync status shows that the copy never finished, so that the
+ * replica serves reads and joins the in-sync set only once a complete copy is in place. When the saved status shows a
+ * copy that was still loading rows, the replica first empties its tables, because they hold part of that copy.
+ *
+ * A node starts nothing when it is the primary, when it trusts its file without a first copy, or when its saved
+ * status shows a finished copy.
+ *
+ * @param engine - The node's engine.
+ * @returns True when the node started a new first copy, and false when its file already holds a complete copy.
+ * @throws {@link SyncError} when the replica must copy and its configuration has no change tracker.
+ * @internal
+ */
+export async function restartUnfinishedFirstCopy(engine: ReplicationEngine): Promise<boolean> {
+  if (!engine.initialSync || isLocalPrimary(engine) || (await engine.log.isSyncCompleted())) return false
+  const savedState = await engine.log.getSyncState()
+  if (savedState.phase === 'syncing') {
+    if (!engine.tracker) {
+      throw new SyncError('Initial sync requires a ChangeTracker in ReplicationConfig')
+    }
+    await engine.log.wipeTables(
+      engine.writerConn,
+      await engine.log.getTablesInFkOrder(engine.writerConn),
+      engine.tracker,
+    )
+  }
+  engine.syncState = {
+    phase: 'pending',
+    sourcePeerId: null,
+    snapshotSeq: null,
+    completedTables: [],
+    totalTables: 0,
+    startedAt: null,
+    error: null,
+  }
+  await engine.log.setSyncMeta('pending')
+  await engine.syncJoiner.initiateSync()
+  return true
+}
+
 const databaseRegistrations = new WeakMap<ReplicationEngine, () => void>()
 
 export async function startEngine(engine: ReplicationEngine): Promise<void> {
@@ -101,34 +145,9 @@ async function startEngineSteps(engine: ReplicationEngine): Promise<void> {
   )
 
   if (pages?.changed()) return
-  const isPrimary = engine.isCoordinatorMode() ? engine.coordinatorAuthority : engine.config.topology.role === 'primary'
+  if (await restartUnfinishedFirstCopy(engine)) return
+  const isPrimary = isLocalPrimary(engine)
   const syncCompleted = await engine.log.isSyncCompleted()
-
-  if (engine.initialSync && !isPrimary && !syncCompleted) {
-    const savedState = await engine.log.getSyncState()
-    if (savedState.phase === 'syncing') {
-      if (!engine.tracker) {
-        throw new SyncError('Initial sync requires a ChangeTracker in ReplicationConfig')
-      }
-      await engine.log.wipeTables(
-        engine.writerConn,
-        await engine.log.getTablesInFkOrder(engine.writerConn),
-        engine.tracker,
-      )
-    }
-    engine.syncState = {
-      phase: 'pending',
-      sourcePeerId: null,
-      snapshotSeq: null,
-      completedTables: [],
-      totalTables: 0,
-      startedAt: null,
-      error: null,
-    }
-    await engine.log.setSyncMeta('pending')
-    await engine.syncJoiner.initiateSync()
-    return
-  }
 
   if (engine.initialSync && !isPrimary && syncCompleted) {
     const savedState = await engine.log.getSyncState()

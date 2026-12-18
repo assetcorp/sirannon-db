@@ -16,7 +16,7 @@ import { updateInSyncSetFromCurrent } from '../engine/in-sync-updates.js'
 import { applyRegistryMigrations } from '../engine/replicated-migrations.js'
 import { reportEngineError } from '../engine/report-error.js'
 import { checkRestartProof } from '../engine/restart-proof.js'
-import { recoverHlcFromDurableState } from '../engine/startup.js'
+import { recoverHlcFromDurableState, restartUnfinishedFirstCopy } from '../engine/startup.js'
 import { reportFromOutsideInSyncSet } from '../engine/takeover.js'
 import { ReplicationError } from '../errors.js'
 import { commitHooks, withReplicationLease } from '../node/pooled-writer.js'
@@ -181,6 +181,7 @@ export class PageGroup {
         await new PageFile(engine.database.path, this.pending).remove()
         this.pending = this.term = undefined
         this.transport.pages = undefined
+        if (await restartUnfinishedFirstCopy(engine)) return
         engine.syncState.phase = 'ready'
         engine.senderLoop.start()
       }

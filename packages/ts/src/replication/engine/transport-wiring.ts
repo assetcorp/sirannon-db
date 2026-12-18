@@ -1,5 +1,6 @@
 import { HLC, HlcOverflowError } from '../../core/sync/hlc.js'
 import { setForeignKeysEnabled } from '../../core/system-catalog/index.js'
+import { replicatesPages } from '../coordinator/page-record.js'
 import { BatchValidationError, ReplicationError } from '../errors.js'
 import { pageGroups } from '../pages/registry.js'
 import type { NodeInfo, ReplicationBatch } from '../types.js'
@@ -70,7 +71,7 @@ export function wireTransportHandlers(engine: ReplicationEngine): void {
     stream: object | undefined,
   ): Promise<void> => {
     if (!engine.running) return
-    if (engine.coordinatorState?.pageSnapshotId || engine.coordinatorState?.pageUpgrade) return
+    if (replicatesPages(engine.coordinatorState) || engine.coordinatorState?.pageUpgrade) return
     if (engine.syncState.phase !== 'ready' && engine.syncState.phase !== 'catching-up') return
 
     try {

@@ -1,5 +1,6 @@
 import { selectQuarantined, upsertQuarantined } from '../../core/system-catalog/index.js'
 import { IN_SYNC_ACKNOWLEDGEMENT_FEATURE_LEVEL, isGroupMember } from '../coordinator/group-rules.js'
+import { replicatesPages } from '../coordinator/page-record.js'
 import type { ReplicationGroupState } from '../coordinator/types.js'
 import { pageGroups } from '../pages/registry.js'
 import {
@@ -126,7 +127,7 @@ export async function markCoordinatorSyncReady(engine: ReplicationEngine): Promi
 
   const primaryAdmits = state.featureLevel >= IN_SYNC_ACKNOWLEDGEMENT_FEATURE_LEVEL
   if (primaryAdmits && !repairing) return keepCoordinatorState(engine, state)
-  const appliedSeq = state.pageSnapshotId
+  const appliedSeq = replicatesPages(state)
     ? engine.getAppliedSeq(sourceNodeId)
     : await engine.log.getLastAppliedSeq(sourceNodeId)
   if (appliedSeq < state.durabilityPointSeq) return keepCoordinatorState(engine, state)
@@ -216,7 +217,7 @@ export async function handleCoordinatorAckProgress(
   if (state.drainingNodeIds.includes(nodeId)) return
   if (!isGroupMember(state, nodeId)) return
   if (ackedSeq < admissionSeq(engine, state)) return
-  if (state.pageUpgrade || (state.pageSnapshotId && !pageGroups.get(engine)?.history.canAdmit(nodeId))) return
+  if (state.pageUpgrade || (replicatesPages(state) && !pageGroups.get(engine)?.history.canAdmit(nodeId))) return
 
   const admission: Promise<void> = config.coordinator
     .admitNodeToInSyncSet({

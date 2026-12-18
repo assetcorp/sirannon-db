@@ -27,6 +27,7 @@ import { LiveCompaction } from './compaction.js'
 import { PageCopies } from './copies.js'
 import { PageHistory } from './history.js'
 import { installSnapshot } from './install.js'
+import { groupPageSnapshot } from './lost-snapshot.js'
 import { PageInstalls } from './page-installs.js'
 import { pageGroups } from './registry.js'
 import { IncomingPages, Installation, PageFile, type StagedImage } from './staging.js'
@@ -233,10 +234,12 @@ export class PageGroup {
     const { engine, history } = this
     const epoch = this.epoch
     let current = history.current
+    const snapshot = await groupPageSnapshot(engine, state)
     if (
       !current ||
-      !state.durabilityCommitId ||
-      !(await history.contains(state.durabilityCommitId, state.durabilityPointSeq)) ||
+      !(state.durabilityCommitId
+        ? await history.contains(state.durabilityCommitId, state.durabilityPointSeq)
+        : !state.pageSnapshotId && current.sequence >= state.durabilityPointSeq) ||
       !engine.coordinatorAuthority ||
       state.inSyncSessionLeases?.[engine.nodeId] !== engine.host?.liveLease
     )
@@ -264,12 +267,15 @@ export class PageGroup {
       known: state,
       primaryTerm: state.primaryTerm,
       change: base =>
-        base.durabilityCommitId === start.commitId && base.durabilityPointSeq === start.sequence
+        base.pageSnapshotId === snapshot &&
+        base.durabilityCommitId === start.commitId &&
+        base.durabilityPointSeq === start.sequence
           ? null
           : {
               inSyncNodeIds: base.inSyncNodeIds,
               durabilityPointSeq: start.sequence,
               durabilityCommitId: start.commitId,
+              pageSnapshotId: snapshot,
             },
     })
     if (
@@ -288,10 +294,11 @@ export class PageGroup {
 
   private async activate(state: ReplicationGroupState) {
     const { engine } = this
-    const id = state.pageSnapshotId
-    if (!id) throw new ReplicationError('The coordinator has no page snapshot')
-    const file = new PageFile(engine.database.path, id)
     const epoch = this.epoch
+    const id = await groupPageSnapshot(engine, state)
+    if (epoch !== this.epoch) return
+    if (!state.pageSnapshotId) this.base = id
+    const file = new PageFile(engine.database.path, id)
     await PageFile.discardInterruptedCopies(engine.database.path, () => epoch === this.epoch)
     if (epoch !== this.epoch) return
     const saved = await file.recover()

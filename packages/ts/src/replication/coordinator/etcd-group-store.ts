@@ -203,7 +203,7 @@ export class EtcdGroupStore {
       ...current,
       currentPrimary: { ...input.nextPrimary },
       primaryTerm: current.primaryTerm + 1n,
-      durabilityPointSeq: current.pageSnapshotId ? current.durabilityPointSeq : 0n,
+      durabilityPointSeq: current.featureLevel >= PAGE_FEATURE_LEVEL ? current.durabilityPointSeq : 0n,
       updatedAtMs: Date.now(),
     }
     delete next.pageUpgrade

@@ -14,6 +14,7 @@ import { assertSqlAllowed } from '../../core/sql-guard.js'
 import { insertExpiryChange, insertMigrationChange } from '../../core/system-catalog/changes-table.js'
 import { selectUserTableNames } from '../../core/system-catalog/sqlite-catalog.js'
 import { ROW_EXPIRY_FEATURE_LEVEL } from '../coordinator/group-rules.js'
+import { replicatesPages } from '../coordinator/page-record.js'
 import { ReplicationError } from '../errors.js'
 
 const SWEEP_OPTIONS: QueryOptions = { writeConcern: { level: 'majority' } }
@@ -151,7 +152,7 @@ async function apply<T>(
             seq = await engine.log.getLocalSeq()
             await engine.log.updateColumnVersions(tx, before, seq)
             await schema.end(tx)
-            if (engine.coordinatorState?.pageSnapshotId) last = schema
+            if (replicatesPages(engine.coordinatorState)) last = schema
             if (
               !engine.running ||
               !(await canAcceptLocalWrite(engine)) ||
@@ -163,7 +164,7 @@ async function apply<T>(
         })
         schema.committed()
         if (seq) noteAssignedSeq(engine, seq)
-        if (schema.effects.droppedTables.length && !engine.coordinatorState?.pageSnapshotId)
+        if (schema.effects.droppedTables.length && !replicatesPages(engine.coordinatorState))
           await engine.tracker?.pruneDroppedTables(writer, schema.effects.droppedTables)
         return result
       } catch (error) {
@@ -178,7 +179,7 @@ async function apply<T>(
 
 function copiesPages(engine: ReplicationEngine): boolean {
   const state = engine.coordinatorState
-  return !!state?.pageSnapshotId || !!state?.pageUpgrade
+  return replicatesPages(state) || !!state?.pageUpgrade
 }
 
 async function maintenanceGroup(engine: ReplicationEngine) {
@@ -241,7 +242,7 @@ export function databaseWrites(engine: ReplicationEngine): ReplicatedWrites {
     get skipPrune() {
       return (
         !!engine.coordinatorState?.pageUpgrade ||
-        (!!engine.coordinatorState?.pageSnapshotId && !engine.coordinatorAuthority)
+        (replicatesPages(engine.coordinatorState) && !engine.coordinatorAuthority)
       )
     },
     sweep: async (sql, params) => {

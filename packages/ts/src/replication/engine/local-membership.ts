@@ -1,5 +1,6 @@
 import { selectMaxAssignedChangeSeq, selectPrimaryTermStart } from '../../core/system-catalog/index.js'
 import { isGroupMember } from '../coordinator/group-rules.js'
+import { replicatesPages } from '../coordinator/page-record.js'
 import type { ReplicationGroupState } from '../coordinator/types.js'
 import { CoordinatorError, TopologyError } from '../errors.js'
 import { pageGroups } from '../pages/registry.js'
@@ -125,12 +126,12 @@ async function writeLocalRepairing(
 }
 
 async function holdsCompleteCopy(engine: ReplicationEngine, state: ReplicationGroupState): Promise<boolean> {
-  if (!state.pageSnapshotId) return engine.log.isSyncCompleted()
+  if (!replicatesPages(state)) return engine.log.isSyncCompleted()
   return (await pageGroups.get(engine)?.holdsCopy(state)) ?? false
 }
 
 async function fileReachesDurabilityPoint(engine: ReplicationEngine, state: ReplicationGroupState): Promise<boolean> {
-  if (state.pageSnapshotId) return (await pageGroups.get(engine)?.holdsDurabilityPoint(state)) ?? false
+  if (replicatesPages(state)) return (await pageGroups.get(engine)?.holdsDurabilityPoint(state)) ?? false
   const termStart = await selectPrimaryTermStart(engine.writerConn)
   if (termStart === null || termStart.term !== state.primaryTerm) return false
   return (await selectMaxAssignedChangeSeq(engine.writerConn)) >= state.durabilityPointSeq

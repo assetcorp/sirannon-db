@@ -18,6 +18,7 @@ import {
 } from '../../core/system-catalog/missed-capture-table.js'
 import type { Params } from '../../core/types.js'
 import { runInSavepoint } from '../../core/writer-transaction.js'
+import { replicatesPages } from '../coordinator/page-record.js'
 import { pageGroups } from '../pages/registry.js'
 import { throwNotCurrentPrimary } from './coordinator-authority.js'
 import type { ReplicationEngine } from './engine.js'
@@ -111,7 +112,7 @@ export class PrimarySchemaWrite {
     this.term = engine.coordinatorState?.primaryTerm
     this.lease = engine.nodeSessionLeaseId
     this.store = engine.coordinatorState?.storeId
-    if (engine.coordinatorState?.pageSnapshotId) this.checkCapture = false
+    if (replicatesPages(engine.coordinatorState)) this.checkCapture = false
   }
 
   get currentPrimaryState() {

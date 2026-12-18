@@ -13,6 +13,7 @@ import {
   removeDisplacedPrimaryFromInSyncSet,
   SHARED_NODE_FEATURE_LEVEL,
 } from './group-rules.js'
+import { replicatesPages } from './page-record.js'
 import type { CoordinatorWatchDisposer, ReplicationGroupState } from './types.js'
 
 const RECORDS_PER_PAGE = 512
@@ -201,7 +202,7 @@ export class EtcdClusterStore {
       ...group,
       currentPrimary: { nodeId: target, endpoint: session.endpoint },
       primaryTerm: group.primaryTerm + 1n,
-      durabilityPointSeq: group.pageSnapshotId ? group.durabilityPointSeq : 0n,
+      durabilityPointSeq: replicatesPages(group) ? group.durabilityPointSeq : 0n,
       updatedAtMs: Date.now(),
       inSyncNodeIds: records.effective(group).inSyncNodeIds,
     }

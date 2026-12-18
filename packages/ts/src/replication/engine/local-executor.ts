@@ -8,6 +8,7 @@ import { execute, withoutRowCounts } from '../../core/query-executor.js'
 import type { Transaction } from '../../core/transaction.js'
 import type { ExecuteResult, Params, QueryOptions, WriteConcern } from '../../core/types.js'
 import { runWriterTransaction } from '../../core/writer-transaction.js'
+import { replicatesPages } from '../coordinator/page-record.js'
 import { ReplicationError } from '../errors.js'
 import { commitReplicatedWrite } from '../node/pooled-writer.js'
 import type { ForwardedTransactionResult } from '../types.js'
@@ -165,7 +166,7 @@ export class LocalExecutor {
     const run = async (tx: SQLiteConnection) => {
       undo()
       meter.outcomes.length = 0
-      if (groupable && statements.length === 1 && engine.coordinatorState?.pageSnapshotId) {
+      if (groupable && statements.length === 1 && replicatesPages(engine.coordinatorState)) {
         const { sql, params } = statements[0]
         const written = await write.tryPageStatement(tx, sql, params).catch(error => {
           meter.outcomes.push(failedStatementOutcome(error))
@@ -224,7 +225,7 @@ export class LocalExecutor {
   }
 
   private async afterSchemaChanges(write: PrimarySchemaWrite): Promise<void> {
-    if (!write.sawSchemaChange || this.engine.coordinatorState?.pageSnapshotId) return
+    if (!write.sawSchemaChange || replicatesPages(this.engine.coordinatorState)) return
     const tracker = this.engine.tracker
     if (write.effects.droppedTables.length > 0 && tracker) {
       await tracker.pruneDroppedTables(this.engine.writerConn, write.effects.droppedTables)

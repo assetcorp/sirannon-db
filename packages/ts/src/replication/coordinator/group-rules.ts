@@ -9,6 +9,7 @@ import {
   assertSubset,
   normaliseNodeIds,
 } from './group-validation.js'
+import { nextPageDurabilityState } from './page-term-start.js'
 import type {
   AdmitNodeToInSyncSetInput,
   CoordinatorCompatibilityMetadata,
@@ -191,24 +192,11 @@ export function nextInSyncSetState(
   const inSyncNodeIds = normaliseNodeIds(input.inSyncNodeIds, 'inSyncNodeIds')
   assertSubset(inSyncNodeIds, state.votingDataBearingNodeIds, 'inSyncNodeIds')
   assertNoInSyncAdditions(state.inSyncNodeIds, inSyncNodeIds)
-  if (state.featureLevel >= PAGE_FEATURE_LEVEL && input.durabilityCommitId !== undefined) {
-    if (
-      !/^[0-9a-f]{32}$/.test(input.durabilityCommitId) ||
-      input.expectedPrimaryTerm !== state.primaryTerm ||
-      !input.expectedPrimaryNodeId ||
-      input.durabilityPointSeq === undefined ||
-      input.durabilityPointSeq < state.durabilityPointSeq
-    )
-      throw new RangeError('Invalid page durability point')
-    return {
-      ...state,
-      durabilityPointSeq: input.durabilityPointSeq,
-      durabilityCommitId: input.durabilityCommitId,
-      updatedAtMs: nowMs,
-    }
-  }
+  if (state.featureLevel >= PAGE_FEATURE_LEVEL && input.durabilityCommitId !== undefined)
+    return nextPageDurabilityState(state, input, nowMs)
+  if (input.pageSnapshotId !== undefined) throw new RangeError('A page snapshot ID requires a page durability point')
   if (
-    state.pageSnapshotId &&
+    state.featureLevel >= PAGE_FEATURE_LEVEL &&
     input.durabilityPointSeq !== undefined &&
     state.durabilityPointSeq !== input.durabilityPointSeq
   )
@@ -328,7 +316,7 @@ function assertNodeInGroup(state: ReplicationGroupState, nodeId: string): void {
 export function buildReplicationGroupState(
   input: SetReplicationGroupStateInput,
   nowMs: number = Date.now(),
-  base?: PagePosition,
+  base?: PagePosition | null,
 ): ReplicationGroupState {
   assertNonEmpty(input.clusterId, 'clusterId')
   assertNonEmpty(input.groupId, 'groupId')
@@ -342,7 +330,7 @@ export function buildReplicationGroupState(
   assertNonNegativeSeq(input.durabilityPointSeq ?? 0n, 'durabilityPointSeq')
   const featureLevel = input.featureLevel ?? FIRST_FEATURE_LEVEL
   assertFeatureLevel(featureLevel)
-  if (featureLevel >= PAGE_FEATURE_LEVEL && (featureLevel !== PAGE_FEATURE_LEVEL || !base))
+  if (featureLevel >= PAGE_FEATURE_LEVEL && (featureLevel !== PAGE_FEATURE_LEVEL || base === undefined))
     throw new RangeError('Page replication requires a verified snapshot')
   assertVoterCap(votingDataBearingNodeIds.length + pendingVoterNodeIds.length, input.groupId)
   assertPrimaryInGroup(input.currentPrimary ?? null, votingDataBearingNodeIds)

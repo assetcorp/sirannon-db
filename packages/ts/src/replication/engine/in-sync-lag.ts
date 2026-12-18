@@ -1,4 +1,5 @@
 import { majorityOf } from '../coordinator/group-rules.js'
+import { replicatesPages } from '../coordinator/page-record.js'
 import type { ReplicationGroupState } from '../coordinator/types.js'
 import { pageGroups } from '../pages/registry.js'
 import { DEFAULT_MAX_REPLICA_LAG_MS, REPLICA_LAG_CHECK_INTERVAL_MS } from './constants.js'
@@ -130,7 +131,7 @@ export async function removeLaggingReplicas(engine: ReplicationEngine): Promise<
   const nowMs = Date.now()
   sampleAssignedSeq(engine, engine.lastLocalSeq, nowMs)
   const overdue = overdueSeq(engine, nowMs)
-  const pages = state.pageSnapshotId ? pageGroups.get(engine) : undefined
+  const pages = replicatesPages(state) ? pageGroups.get(engine) : undefined
   if (!pages && overdue === null) return
   const lagging = state.inSyncNodeIds
     .filter(nodeId => {

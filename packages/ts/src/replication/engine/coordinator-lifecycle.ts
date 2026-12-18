@@ -1,4 +1,5 @@
 import { SHARED_NODE_FEATURE_LEVEL } from '../coordinator/group-rules.js'
+import { replicatesPages } from '../coordinator/page-record.js'
 import type { CoordinatorWatchDisposer, ReplicationGroupState } from '../coordinator/types.js'
 import { CoordinatorError } from '../errors.js'
 import { IdleGroup } from '../node/idle-group.js'
@@ -56,7 +57,7 @@ export async function startCoordinatorMode(engine: ReplicationEngine, installed:
   }
   if (engine.host) opened.state = engine.host.project(opened.state)
   if (!acceptsGroupState(engine, opened.state) && engine.coordinatorState) opened.state = engine.coordinatorState
-  if (!opened.created && !opened.state.pageSnapshotId) await forgetUnheldFirstPrimaryTermStart(engine, opened.state)
+  if (!opened.created && !replicatesPages(opened.state)) await forgetUnheldFirstPrimaryTermStart(engine, opened.state)
   noteCoordinatorContact(engine)
   if (engine.host && opened.state.featureLevel < SHARED_NODE_FEATURE_LEVEL)
     throw new CoordinatorError(`A shared node requires a group at feature level ${SHARED_NODE_FEATURE_LEVEL} or higher`)
@@ -203,7 +204,7 @@ function keepRejoinCurrent(engine: ReplicationEngine): void {
 }
 
 function demoteFormerPrimary(engine: ReplicationEngine, next: ReplicationGroupState): void {
-  if (next.pageSnapshotId) return
+  if (replicatesPages(next)) return
   if (!engine.running) return
   handleFormerPrimaryDemotion(engine, next).catch((err: unknown) =>
     reportEngineError(engine, err, 'coordinator-former-primary-demotion', false),

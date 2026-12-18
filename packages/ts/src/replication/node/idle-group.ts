@@ -11,6 +11,7 @@ import {
 } from '../../core/system-catalog/index.js'
 import { selectPageCommit } from '../../core/system-catalog/page-commits-table.js'
 import { groupMemberIds, ROW_EXPIRY_FEATURE_LEVEL, SHARED_NODE_FEATURE_LEVEL } from '../coordinator/group-rules.js'
+import { replicatesPages } from '../coordinator/page-record.js'
 import type { ReplicationGroupState } from '../coordinator/types.js'
 import type { ReplicationEngine } from '../engine/engine.js'
 import type { CopyProof } from '../engine/in-sync-state.js'
@@ -88,7 +89,7 @@ export class IdleGroup {
       if (primary !== engine.nodeId || !state.inSyncNodeIds.includes(id)) return false
       if (!lease || lease !== engine.host.peerLease(engine, id)) return false
     }
-    if (state.pageSnapshotId) {
+    if (replicatesPages(state)) {
       const pages = pageGroups.get(engine)
       const point = pages?.history.current
       if (!pages || pages.replaced || !point || point.sequence !== engine.lastLocalSeq) return false
@@ -182,13 +183,13 @@ export class IdleGroup {
       state.inSyncSessionLeases?.[engine.nodeId] !== idle.lease ||
       state.repairingNodeIds.includes(engine.nodeId) ||
       state.faultedNodeIds.includes(engine.nodeId) ||
-      state.pageSnapshotId !== idle.snapshotId ||
+      (state.pageSnapshotId ?? idle.snapshotId) !== idle.snapshotId ||
       engine.host?.liveLease !== idle.lease
     )
       return false
     const primary = state.currentPrimary?.nodeId === engine.nodeId
     if (state.primaryTerm === idle.term && primary !== idle.primary) return false
-    if (state.pageSnapshotId) {
+    if (replicatesPages(state)) {
       if (!idle.commitId || idle.acknowledged !== engine.lastLocalSeq) return false
       const point = await selectPageCommit(engine.writerConn)
       if (

@@ -1,5 +1,6 @@
 import { compatibilityAllowsPromotion } from '../coordinator/compatibility.js'
 import { isGroupMember } from '../coordinator/group-rules.js'
+import { replicatesPages } from '../coordinator/page-record.js'
 import type { ReplicationGroupState } from '../coordinator/types.js'
 import {
   AuthorityError,
@@ -174,7 +175,7 @@ export async function canAcceptLocalWrite(engine: ReplicationEngine): Promise<bo
 
 function assertEligiblePrimary(engine: ReplicationEngine, state: ReplicationGroupState): void {
   if (state.pageUpgrade) throw new AuthorityError('Writes are paused during the page upgrade', 'AUTHORITY_LOST')
-  if (state.pageSnapshotId && engine.history.termStartTerm !== state.primaryTerm)
+  if (replicatesPages(state) && engine.history.termStartTerm !== state.primaryTerm)
     throw new AuthorityError('The primary has not verified its page history', 'AUTHORITY_LOST')
   if (engine.host && (!engine.host.lease || state.inSyncSessionLeases?.[engine.nodeId] !== engine.host.lease))
     throw new AuthorityError('This primary has not proved its session', 'AUTHORITY_LOST')

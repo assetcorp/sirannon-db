@@ -1108,6 +1108,7 @@ export interface UpdateInSyncSetInput {
     expectedPrimaryTerm?: bigint;
     groupId: string;
     inSyncNodeIds: string[];
+    pageSnapshotId?: string;
 }
 
 // @public

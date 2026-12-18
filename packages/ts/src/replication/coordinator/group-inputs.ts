@@ -160,6 +160,12 @@ export interface UpdateInSyncSetInput {
   durabilityPointSeq?: bigint
   /** Identifies the page commit that the primary recorded at the start of its term. */
   durabilityCommitId?: string
+  /**
+   * Identifies the group's page snapshot, which the primary reads from its own file. The coordinator accepts it only
+   * with `durabilityCommitId`, and restores it to a group at feature level 6 whose record lacks it. For a group whose
+   * record holds an ID, the update must name that ID or leave the field out.
+   */
+  pageSnapshotId?: string
   /** Holds the primary term under which the caller acts. When it is set, the coordinator applies the update only while the group is still at this term, and it returns the group unchanged once the term has moved on. */
   expectedPrimaryTerm?: bigint
   /** Identifies the primary under which the caller acts. When it is set, the coordinator applies the update only while this node is still the group's primary, and it returns the group unchanged once another node holds primary duty. */

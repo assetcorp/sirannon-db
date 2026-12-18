@@ -8,11 +8,11 @@ import { deletePeerStates, deleteRolledBackChanges, selectTableExists } from '..
 import { deleteMetaValue, upsertMetaValue } from '../../core/system-catalog/meta-table.js'
 import { ensurePageCommits, insertPageCommit } from '../../core/system-catalog/page-commits-table.js'
 import { deleteLocalHistory } from '../../core/system-catalog/replication-history-meta.js'
-import { deleteAllStagedChanges, selectMaxStagedSeq } from '../../core/system-catalog/staged-changes-table.js'
-import { deleteSyncState, selectSyncMetaRow } from '../../core/system-catalog/sync-state-table.js'
+import { deleteAllStagedChanges } from '../../core/system-catalog/staged-changes-table.js'
+import { deleteSyncState } from '../../core/system-catalog/sync-state-table.js'
 import type { ReplicationEngine } from '../engine/engine.js'
 import { withReplicationLease } from '../node/pooled-writer.js'
-import { PageFile } from './staging.js'
+import { keepRolledBackChanges } from './kept-changes.js'
 
 export const PAGE_BASE = 'page_snapshot'
 
@@ -46,11 +46,7 @@ export async function createBase(engine: ReplicationEngine) {
   const commitId = randomBytes(16).toString('hex')
   const sequence = await withReplicationLease(engine.writerConn, async conn => {
     await replicationPages(conn, { kind: 'enable' })
-    if (
-      (await selectSyncMetaRow(conn)) ||
-      ((await selectTableExists(conn, STAGED_CHANGES_TABLE)) && (await selectMaxStagedSeq(conn)) !== null)
-    )
-      await new PageFile(engine.database.path).snapshot(conn, true, randomBytes(16).toString('hex'))
+    await keepRolledBackChanges(engine, conn)
     return conn.transaction(tx => commitBase(tx, commitId))
   })
   return { commitId, sequence }

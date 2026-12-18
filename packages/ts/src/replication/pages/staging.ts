@@ -119,7 +119,6 @@ export class SnapshotBlocks {
  * Reads one committed image in page order while the caller holds a read transaction.
  * @param tx - The connection that pins the snapshot.
  * @param consume - Receives the blocks in order while the worker reads the next one.
- * @param originalId - Identifies the local copy that a replica keeps before it replaces its database.
  * @param share - Shares recent blocks with other readers of the same commit.
  * @returns The layout and position of the snapshot.
  * @internal
@@ -127,11 +126,10 @@ export class SnapshotBlocks {
 export async function readSnapshot(
   tx: SQLiteConnection,
   consume: (snapshot: Snapshot, data: Uint8Array, last: boolean) => Promise<void>,
-  originalId?: string,
   share?: (position: PagePosition) => SnapshotBlocks,
 ): Promise<Snapshot> {
   const sequence = await selectMaxAssignedChangeSeq(tx)
-  const position = originalId ? { commitId: originalId, sequence } : await selectPageCommit(tx)
+  const position = await selectPageCommit(tx)
   if (!position || position.sequence !== sequence)
     throw new ReplicationError('The database lacks a matching page commit')
   const blocks = share?.(position)
@@ -255,9 +253,9 @@ export class PageFile {
     await rm(this.path, { force: true })
   }
 
-  async snapshot(conn: SQLiteConnection, durable: boolean, originalId?: string): Promise<StagedImage> {
+  async snapshot(conn: SQLiteConnection, durable: boolean): Promise<StagedImage> {
     try {
-      const snapshot = await conn.transaction(tx => readSnapshot(tx, (_, data) => this.write(data), originalId))
+      const snapshot = await conn.transaction(tx => readSnapshot(tx, (_, data) => this.write(data)))
       return await this.finish(snapshot, durable)
     } finally {
       await this.discard()

@@ -1,6 +1,8 @@
 import type { SQLiteConnection } from '../driver/types.js'
 import { CHANGE_LOG_COLUMNS, seqFromColumn } from './changes-table.js'
 
+const SQLITE_MAX_INTEGER = '9223372036854775807'
+
 function originPlaceholders(originCount: number): string {
   return Array.from({ length: originCount }, () => '?').join(', ')
 }
@@ -84,6 +86,59 @@ export async function selectNewestHistoryChange(
       txId: row.tx_id,
     }
   )
+}
+
+/**
+ * Returns one page of the history changes in the change log, newest sequence first.
+ *
+ * @param conn - The connection to read the change log through.
+ * @param tableName - The change log table.
+ * @param origins - The IDs of the group members whose changes form the history.
+ * @param beforeSeq - The sequence below which the page starts, or null to start at the newest change.
+ * @param limit - The most changes to return.
+ * @returns Each change's sequence, timestamp, and transaction ID, or none when `origins` is empty.
+ * @internal
+ */
+export async function selectHistoryChangesBeforeSeq(
+  conn: SQLiteConnection,
+  tableName: string,
+  origins: readonly string[],
+  beforeSeq: bigint | null,
+  limit: number,
+): Promise<HistoryChangeRef[]> {
+  if (origins.length === 0) return []
+  const stmt = await conn.prepare(
+    `SELECT seq, hlc, tx_id FROM "${tableName}"
+     WHERE hlc != '' AND node_id IN (${originPlaceholders(origins.length)}) AND seq < ?
+     ORDER BY seq DESC LIMIT ?`,
+  )
+  const bound = beforeSeq === null ? SQLITE_MAX_INTEGER : beforeSeq.toString()
+  const rows = await stmt.all<{ seq: unknown; hlc: string; tx_id: string }>(...origins, bound, limit)
+  return rows.map(row => ({ seq: seqFromColumn(row.seq), hlc: row.hlc, txId: row.tx_id }))
+}
+
+/**
+ * Returns the transaction ID that the change log records at each of a set of sequences.
+ *
+ * @param conn - The connection to read the change log through.
+ * @param tableName - The change log table.
+ * @param seqs - The sequences to look up.
+ * @returns The transaction ID by sequence, without the sequences that the log no longer holds.
+ * @internal
+ */
+export async function selectChangeTxIds(
+  conn: SQLiteConnection,
+  tableName: string,
+  seqs: readonly bigint[],
+): Promise<Map<bigint, string>> {
+  const found = new Map<bigint, string>()
+  if (seqs.length === 0) return found
+  const stmt = await conn.prepare(
+    `SELECT seq, tx_id FROM "${tableName}" WHERE seq IN (${originPlaceholders(seqs.length)})`,
+  )
+  const rows = await stmt.all<{ seq: unknown; tx_id: string }>(...seqs.map(seq => seq.toString()))
+  for (const row of rows) found.set(seqFromColumn(row.seq), row.tx_id)
+  return found
 }
 
 /**

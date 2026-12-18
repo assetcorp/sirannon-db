@@ -1,12 +1,14 @@
-import { randomBytes } from 'node:crypto'
 import { renameSync } from 'node:fs'
 import { lstat } from 'node:fs/promises'
 import { replicationPages } from '../../core/driver/pages.js'
 import { selectMetaValue } from '../../core/system-catalog/meta-table.js'
 import { ReplicationError } from '../errors.js'
+import { withReplicationLease } from '../node/pooled-writer.js'
 import { PAGE_BASE } from './base.js'
 import type { PageGroup } from './group.js'
-import { PageFile, type StagedImage, syncDirectory } from './staging.js'
+import { keepRolledBackChanges } from './kept-changes.js'
+import type { StagedImage } from './staging.js'
+import { syncDirectory } from './staging.js'
 
 /**
  * Checks the contents and identity of a private database before installation.
@@ -83,6 +85,11 @@ export async function installSnapshot(
   }
   const verified = compacted ?? (peer && (await verifySnapshot(group, image, epoch)))
   check()
+  if (!compacted) {
+    const copy = peer && term !== undefined ? { path: image.data.path, primaryNodeId: peer, term } : undefined
+    await withReplicationLease(engine.writerConn, live => keepRolledBackChanges(engine, live, copy))
+    check()
+  }
   async function replace() {
     if (!verified) throw new ReplicationError('The replica has no verified snapshot')
     for (const suffix of ['-wal', '-shm', '-journal']) {
@@ -108,12 +115,6 @@ export async function installSnapshot(
         if (pageSize !== image.pageSize || !limit || Number(limit.max_page_count) < image.databasePages)
           throw new ReplicationError('The snapshot exceeds the replica limit or uses a different page size')
       }
-      if (!compacted)
-        await new PageFile(path).snapshot(
-          conn,
-          true,
-          group.history.current?.commitId ?? randomBytes(16).toString('hex'),
-        )
       check()
       await installation.invalidate()
       group.replaced = true

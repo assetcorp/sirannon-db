@@ -265,7 +265,7 @@ export class PageCopies {
             return shared.blocks
           }
           try {
-            position = await reader.transaction(tx => readSnapshot(tx, send, undefined, share))
+            position = await reader.transaction(tx => readSnapshot(tx, send, share))
           } finally {
             release?.()
             await reader.close()

@@ -168,6 +168,8 @@ Each group records a `featureLevel`, which is 1 in a group state written without
 - The primary must count only acknowledgements from the current group opening that prove the required commit or a verified successor.
 - For admission, the primary must verify both the durability point and the latest commit that it confirmed.
 - The controller must refuse promotion with `NO_SAFE_PRIMARY` when it cannot prove that an eligible voter holds every write confirmed at `majority` or `all`.
+- When a level 6 group's record lacks its page snapshot ID, the primary must restore that ID from its file in the write that records the start of its term, and only while it holds the session lease that the record binds to it in the in-sync set.
+- The coordinator must accept a page snapshot ID only while the group's record lacks one.
 
 **Rejoining a group**
 

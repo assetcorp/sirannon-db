@@ -184,7 +184,58 @@ describe.each(DRIVER_PLACEMENTS)('transaction column reads with $label', ({ driv
       expect(storedEntries(path), label).toEqual(before)
     }
 
+    await expect(
+      db.transaction(async tx => {
+        await Promise.allSettled([
+          tx.queryWithColumns(rollingBack, [], { maxRows: 0 }),
+          db.execute("INSERT INTO entries (memo, amount) VALUES ('joined', 3)"),
+          tx.execute("INSERT INTO entries (memo, amount) VALUES ('overlapping', 3)"),
+          db.execute("INSERT INTO entries (memo, amount) VALUES ('joined again', 3)"),
+        ])
+      }),
+    ).rejects.toMatchObject({ code: 'TRANSACTION_ERROR' })
+    expect(storedEntries(path)).toEqual(before)
+
     await db.execute("INSERT INTO entries (memo, amount) VALUES ('next', 4)")
     expect(storedEntries(path).map(entry => entry.memo)).toEqual(['kept', 'next'])
+  })
+
+  it('commits none of the statements still waiting when the callback fails, at the top level and in a nested transaction', async () => {
+    const { db, path } = await openEntries()
+    await db.execute("INSERT INTO entries (id, memo, amount) VALUES (1, 'kept', 1)")
+    const clash = "INSERT INTO entries (id, memo, amount) VALUES (1, 'clash', 1)"
+    const outcomes: Promise<string>[] = []
+
+    function failTogether(tx: Transaction): Promise<unknown> {
+      const statements = [
+        tx.execute(clash),
+        tx.execute("INSERT INTO entries (memo, amount) VALUES ('queued', 2)"),
+        tx.query("INSERT INTO entries (memo, amount) VALUES ('queued', 3) RETURNING id"),
+        tx.queryWithColumns(RETURNING_WRITE, [ENTRIES_PER_WRITE, 'queued-'], { maxRows: 1 }),
+        tx.execute("INSERT INTO entries (memo, amount) VALUES ('queued', 4)"),
+      ]
+      outcomes.push(
+        ...statements.map(statement =>
+          statement.then(
+            () => 'done',
+            error => (error as { code?: string }).code ?? 'none',
+          ),
+        ),
+      )
+      return Promise.all(statements)
+    }
+
+    await expect(db.transaction(failTogether)).rejects.toMatchObject({ code: 'QUERY_ERROR' })
+    expect(storedEntries(path).map(entry => entry.memo)).toEqual(['kept'])
+
+    await db.transaction(async tx => {
+      await tx.execute(MARKER_WRITE)
+      await expect(db.transaction(failTogether)).rejects.toMatchObject({ code: 'QUERY_ERROR' })
+      await tx.execute("INSERT INTO entries (memo, amount) VALUES ('after nested', 5)")
+    })
+
+    const settled = await Promise.all(outcomes)
+    expect(settled.filter(outcome => outcome === 'QUERY_ERROR')).toHaveLength(2)
+    expect(storedEntries(path).map(entry => entry.memo)).toEqual(['kept', 'marker', 'after nested'])
   })
 })

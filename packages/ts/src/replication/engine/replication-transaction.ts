@@ -30,7 +30,13 @@ export interface ReplicationTransactionHooks {
  * hands every schema change on the replication allowlist to the `runSchemaChange` hook, which runs it and logs it
  * inside the same transaction. `executeBatch`, `query`, and `queryWithColumns` throw a `ReplicationError` for any
  * schema change. Each statement waits for the writes that joined this transaction through the database before it,
- * so that a joined write that rolls back its savepoint never takes a statement of this handle with it.
+ * so that a joined write that rolls back its savepoint leaves the statements of this handle in place.
+ *
+ * A nested `transaction(fn)` callback runs inside a savepoint, and SQLite rolls that savepoint back when the callback
+ * throws. A statement that you send through this outer handle while the nested callback runs executes inside the same
+ * savepoint, so that rollback undoes it too. Send the statements of a nested callback through the handle that the
+ * nested callback receives. A statement that you send through this outer handle after a nested callback starts waits
+ * for that callback to finish, so a nested callback that awaits such a statement never returns.
  *
  * Because the class extends `Transaction`, it keeps the private
  * `_lastInsertRowId` field that TypeScript compares structurally, so a

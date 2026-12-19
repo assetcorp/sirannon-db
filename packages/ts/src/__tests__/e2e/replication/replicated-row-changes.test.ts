@@ -148,6 +148,8 @@ it('keeps every copy in step through hooks, nested callbacks, caught failures, s
   const schemaChanges: ((tx: Transaction) => Promise<unknown>)[] = [
     tx => tx.queryWithColumns('CREATE TABLE copies (id INTEGER)', [], { maxRows: 0 }),
     tx => tx.query('CREATE TABLE copies AS SELECT 1 AS id'),
+    tx => tx.queryWithColumns('; /* a leading empty statement */ CREATE TABLE copies AS SELECT 1 AS id'),
+    tx => tx.query(';; CREATE TABLE copies (id INTEGER)'),
   ]
   for (const schemaChange of schemaChanges) {
     await expect(primary.transaction(schemaChange, majority)).rejects.toMatchObject({ code: 'REPLICATION_ERROR' })
@@ -162,6 +164,19 @@ it('keeps every copy in step through hooks, nested callbacks, caught failures, s
       ]),
     majority,
   )
+
+  const queued: Promise<unknown>[] = []
+  await expect(
+    primary.transaction(tx => {
+      queued.push(
+        tx.query('SELECT * FROM missing_receipts'),
+        ...[7, 8, 9].map(id => tx.queryWithColumns('INSERT INTO receipts VALUES (?) RETURNING id', [id])),
+        db.execute('INSERT INTO receipts VALUES (10)'),
+      )
+      return Promise.all(queued)
+    }, majority),
+  ).rejects.toMatchObject({ code: 'QUERY_ERROR' })
+  await Promise.allSettled(queued)
 
   for (const rows of await files('SELECT id FROM receipts ORDER BY id'))
     expect(rows).toEqual([{ id: 2 }, { id: 3 }, { id: 5 }, { id: 6 }])

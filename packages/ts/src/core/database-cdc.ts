@@ -17,7 +17,7 @@ import type { RegisteredReplicationEngines } from './replication-engines.js'
 import type { StampStatement } from './sync/stamper.js'
 import { SyncStamper } from './sync/stamper.js'
 import { selectOrdinaryTableName } from './system-catalog/schema-objects.js'
-import { type StatementMeter, Transaction } from './transaction.js'
+import { callWithTransaction, type StatementMeter, Transaction } from './transaction.js'
 import type { SubscriptionBuilder } from './types.js'
 import { runInSavepoint, runWriterTransaction, type WriterTransactionRunner } from './writer-transaction.js'
 
@@ -300,13 +300,7 @@ export class DatabaseCdcController {
     if (!tracker) {
       return runInTransaction(writer, async txConn => {
         await this.openStamps(txConn, runInTransaction)
-        const tx = new Transaction(txConn).withMeter(meter).withDeadline(deadline)
-        let value: T
-        try {
-          value = await fn(tx)
-        } finally {
-          tx.end()
-        }
+        const value = await callWithTransaction(new Transaction(txConn).withMeter(meter).withDeadline(deadline), fn)
         await this.applyStamps(txConn, runInTransaction)
         deadline?.remainingMs()
         return value
@@ -317,12 +311,7 @@ export class DatabaseCdcController {
     const result = await runInTransaction(writer, async txConn => {
       await this.openStamps(txConn, runInTransaction)
       const tx = new CdcAwareTransaction(txConn, tracker, state).withMeter(meter).withDeadline(deadline)
-      let value: T
-      try {
-        value = await fn(tx)
-      } finally {
-        tx.end()
-      }
+      const value = await callWithTransaction<Transaction, T>(tx, fn)
       await this.applyStamps(txConn, runInTransaction)
       deadline?.remainingMs()
       return value

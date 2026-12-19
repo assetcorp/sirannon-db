@@ -67,6 +67,7 @@ export class Transaction {
   private meter: StatementMeter | null = null
   private deadline: ExecutionDeadline | null = null
   private ended = false
+  private abandoned = false
 
   constructor(private readonly conn: SQLiteConnection) {}
 
@@ -149,14 +150,19 @@ export class Transaction {
   }
 
   private inTurn<T>(sql: string, apply: () => Promise<T>): Promise<T> {
-    return runTransactionStatement(this.conn, () => this.aroundStatement(sql, apply))
+    return this.inOrder(() => this.aroundStatement(sql, apply))
+  }
+
+  private inOrder<T>(work: () => Promise<T>): Promise<T> {
+    return runTransactionStatement(this.conn, () => {
+      if (this.abandoned) return Promise.reject(transactionClosed())
+      return work()
+    })
   }
 
   private async recordInsertedRowId(sql: string): Promise<void> {
     if (!insertsRows(sql)) return
-    const row = await runTransactionStatement(this.conn, () =>
-      queryOne<{ id: number | bigint }>(this.conn, LAST_INSERT_ROWID_SQL),
-    )
+    const row = await this.inOrder(() => queryOne<{ id: number | bigint }>(this.conn, LAST_INSERT_ROWID_SQL))
     if (row !== undefined) this._lastInsertRowId = row.id
   }
 
@@ -215,7 +221,7 @@ export class Transaction {
       deadline === null || deadline.remainingMs() === undefined
         ? () => executeBatch(this.conn, sql, paramsBatch, undefined, check)
         : () => deadline.run(timeLimitMs => executeBatch(this.conn, sql, paramsBatch, timeLimitMs, check))
-    const write = () => runTransactionStatement(this.conn, () => followExpiryRules(this.conn, sql, statements))
+    const write = () => this.inOrder(() => followExpiryRules(this.conn, sql, statements))
     const results = this.meter
       ? await this.meter.track(sql, write, batchWriteOutcome, failedStatementOutcome)
       : await write()
@@ -277,6 +283,17 @@ export class Transaction {
   }
 
   /**
+   * Ends this transaction after its function failed, so that every statement of this handle that still waits for
+   * its turn refuses to execute with `TRANSACTION_CLOSED` and never runs after the rollback.
+   *
+   * @internal
+   */
+  abandon(): void {
+    this.abandoned = true
+    this.ended = true
+  }
+
+  /**
    * Refuses the call once this transaction has ended, so that a subclass can check the transaction before the
    * subclass executes any statement.
    *
@@ -295,15 +312,32 @@ export class Transaction {
     runInTransaction: WriterTransactionRunner = runWriterTransaction,
     deadline: ExecutionDeadline | null = null,
   ): Promise<T> {
-    return runInTransaction(conn, async txConn => {
-      const tx = new Transaction(txConn).withMeter(meter).withDeadline(deadline)
-      try {
+    return runInTransaction(conn, txConn =>
+      callWithTransaction(new Transaction(txConn).withMeter(meter).withDeadline(deadline), async tx => {
         const value = await fn(tx)
         deadline?.remainingMs()
         return value
-      } finally {
-        tx.end()
-      }
-    })
+      }),
+    )
+  }
+}
+
+/**
+ * Calls `fn` with `tx` and ends `tx` once `fn` settles, abandoning it when `fn` throws, so that a statement of `tx`
+ * that still waits for its turn never executes after the rollback.
+ *
+ * @param tx - The transaction handle that `fn` receives.
+ * @param fn - The function that executes statements on `tx`.
+ * @returns What `fn` returns.
+ * @internal
+ */
+export async function callWithTransaction<H extends Transaction, T>(tx: H, fn: (tx: H) => Promise<T>): Promise<T> {
+  try {
+    return await fn(tx)
+  } catch (error) {
+    tx.abandon()
+    throw error
+  } finally {
+    tx.end()
   }
 }

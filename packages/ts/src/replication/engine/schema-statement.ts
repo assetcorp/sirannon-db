@@ -1,11 +1,10 @@
 import { assertSqlAllowed } from '../../core/sql-guard.js'
+import { withoutLeadingComments } from '../../core/sql-statement-start.js'
 import { checkSchemaChange, type SchemaChange } from '../../core/sync/schema-change.js'
 import { replicatesSchemaObjects } from '../coordinator/feature-level-rules.js'
 import { REPLICATED_SCHEMA_OBJECTS_FEATURE_LEVEL } from '../coordinator/group-rules.js'
 import { ReplicationError } from '../errors.js'
 import type { ReplicationEngine } from './engine.js'
-
-const LEADING_COMMENTS_RE = /^(?:\s|--[^\n]*(?:\n|$)|\/\*[\s\S]*?\*\/)*/
 
 const SCHEMA_STATEMENT_RE = /^(?:CREATE|ALTER|DROP)\b/i
 
@@ -38,9 +37,9 @@ export interface ReplicatedSchemaChange {
  * replication allowlist before the primary runs it. Every replica refuses a schema change outside that allowlist, so
  * the primary refuses it too, and the replicas keep the same schema as the primary.
  *
- * @param sql - The statement that the caller wants to run, which can open with whitespace and comments.
- * @returns The statement without its leading whitespace and comments, with what it changes, when it is a schema change
- * on the allowlist, or `null` for every statement that changes no schema.
+ * @param sql - The statement that the caller wants to run, which can open with whitespace, comments, and semicolons.
+ * @returns The statement without its leading whitespace, comments, and semicolons, with what it changes, when it is a
+ * schema change on the allowlist, or `null` for every statement that changes no schema.
  * @throws ForbiddenSqlError when the query API refuses the statement, such as one that names a reserved table.
  * @throws ReplicationError when the statement changes the schema in a way that replicas cannot replay, such as a
  * temporary object, `CREATE TABLE ... AS SELECT`, or a string that holds two statements.
@@ -48,7 +47,7 @@ export interface ReplicatedSchemaChange {
  * @internal
  */
 export function replicatedSchemaChangeOf(sql: string): ReplicatedSchemaChange | null {
-  const statement = sql.replace(LEADING_COMMENTS_RE, '')
+  const statement = withoutLeadingComments(sql)
   if (!SCHEMA_STATEMENT_RE.test(statement)) return null
   assertSqlAllowed(statement)
   const check = checkSchemaChange(statement)

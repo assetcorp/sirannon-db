@@ -1,7 +1,7 @@
 import { AsyncLocalStorage } from 'node:async_hooks'
 import type { SQLiteConnection } from '../../core/driver/types.js'
 import { ExecutionDeadline, executionTimeoutOf } from '../../core/execution-deadline.js'
-import type { Transaction } from '../../core/transaction.js'
+import { callWithTransaction, type Transaction } from '../../core/transaction.js'
 import type { QueryOptions } from '../../core/types.js'
 import { runInSavepoint, runTransactionStatement } from '../../core/writer-transaction.js'
 import type { ReplicationEngine } from './engine.js'
@@ -19,8 +19,6 @@ interface Scope {
   active: boolean
 }
 const local = new AsyncLocalStorage<Scope>()
-
-async function settledStatements(): Promise<void> {}
 
 export function withTransaction<T>(
   engine: ReplicationEngine,
@@ -84,11 +82,12 @@ export function joinTransaction<T>(
         : executionTimeoutOf(options, !!(await scope.conn.prepare('SELECT 1')).withTimeLimit)
     const deadline =
       limit === undefined ? scope.tx.executionDeadline : new ExecutionDeadline(limit, scope.tx.executionDeadline)
-    await runTransactionStatement(scope.conn, settledStatements)
     const nested = scope.tx.nested(scope.conn, deadline)
     const undo = scope.schema.savepoint()
     try {
-      return await runInSavepoint(scope.conn, conn => withTransaction(scope.engine, conn, nested, scope.schema, fn))
+      return await runInSavepoint(scope.conn, conn =>
+        callWithTransaction(nested, handle => withTransaction(scope.engine, conn, handle, scope.schema, fn)),
+      )
     } catch (error) {
       undo()
       throw error
@@ -110,16 +109,15 @@ export function joinTransaction<T>(
  * @internal
  */
 export function joinStatement<T>(scope: Scope, sql: string, run: () => Promise<T>): Promise<T> {
-  return enqueue(scope, () =>
-    runTransactionStatement(scope.conn, async () => {
-      if (writeTarget(sql) === null) return scope.tx.check(sql, run)
-      const undo = scope.schema.savepoint()
-      try {
-        return await runInSavepoint(scope.conn, () => scope.tx.check(sql, run))
-      } catch (error) {
-        undo()
-        throw error
-      }
-    }),
-  )
+  const inTurn = () => runTransactionStatement(scope.conn, () => scope.tx.check(sql, run))
+  return enqueue(scope, async () => {
+    if (writeTarget(sql) === null) return inTurn()
+    const undo = scope.schema.savepoint()
+    try {
+      return await runInSavepoint(scope.conn, inTurn)
+    } catch (error) {
+      undo()
+      throw error
+    }
+  })
 }

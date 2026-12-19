@@ -7,13 +7,22 @@ const rolledBack = new WeakSet<object>()
 const ROLLED_BACK_BY_SQLITE_MESSAGE =
   'SQLite rolled this transaction back when one of its statements failed, so the transaction executes no further statements and commits nothing'
 
+const ROLLING_BACK_MESSAGE =
+  'This transaction failed and is rolling back, so it executes no further statements; execute them in a new transaction'
+
 interface OpenTransaction {
   tail: Promise<void>
   inFlight: number
   endedBySqlite: SirannonError | null
+  rollingBack: boolean
 }
 
 const openTransactions = new WeakMap<SQLiteConnection, OpenTransaction>()
+
+function refusalOf(open: OpenTransaction): SirannonError | null {
+  if (open.endedBySqlite) return open.endedBySqlite
+  return open.rollingBack ? new SirannonError(ROLLING_BACK_MESSAGE, 'TRANSACTION_CLOSED') : null
+}
 
 function rolledBackBySqlite(cause: unknown): SirannonError {
   return isExecutionTimeout(cause)
@@ -40,8 +49,9 @@ async function noteFailure(conn: SQLiteConnection, open: OpenTransaction, cause:
  * @internal
  */
 export function refuseEndedTransaction(conn: SQLiteConnection): void {
-  const ended = openTransactions.get(conn)?.endedBySqlite
-  if (ended) throw ended
+  const open = openTransactions.get(conn)
+  const refusal = open === undefined ? null : refusalOf(open)
+  if (refusal) throw refusal
 }
 
 /**
@@ -58,7 +68,8 @@ export function runTransactionStatement<T>(conn: SQLiteConnection, statement: ()
   const open = openTransactions.get(conn)
   if (open === undefined) return statement()
   const run = async () => {
-    if (open.endedBySqlite) throw open.endedBySqlite
+    const refusal = refusalOf(open)
+    if (refusal) throw refusal
     try {
       return await statement()
     } catch (error) {
@@ -128,7 +139,7 @@ export async function runWriterTransaction<T>(
   let bodyFinished = false
   try {
     return await conn.transaction(async txConn => {
-      const open: OpenTransaction = { tail: Promise.resolve(), inFlight: 0, endedBySqlite: null }
+      const open: OpenTransaction = { tail: Promise.resolve(), inFlight: 0, endedBySqlite: null, rollingBack: false }
       openTransactions.set(txConn, open)
       openTransactions.set(conn, open)
       try {
@@ -137,6 +148,12 @@ export async function runWriterTransaction<T>(
         await open.tail
         if (open.endedBySqlite) throw open.endedBySqlite
         return value
+      } catch (error: unknown) {
+        if (!bodyFinished) {
+          open.rollingBack = true
+          await open.tail
+        }
+        throw error
       } finally {
         openTransactions.delete(txConn)
         openTransactions.delete(conn)
@@ -160,10 +177,14 @@ export type WriterTransactionRunner = <T>(
 
 const JOINED_TRANSACTION_SAVEPOINT = 'sirannon_joined'
 
+function execInTurn(conn: SQLiteConnection, sql: string): Promise<void> {
+  return runTransactionStatement(conn, () => conn.exec(sql))
+}
+
 async function unwindSavepoint(conn: SQLiteConnection): Promise<void> {
   try {
-    await conn.exec(`ROLLBACK TO ${JOINED_TRANSACTION_SAVEPOINT}`)
-    await conn.exec(`RELEASE ${JOINED_TRANSACTION_SAVEPOINT}`)
+    await execInTurn(conn, `ROLLBACK TO ${JOINED_TRANSACTION_SAVEPOINT}`)
+    await execInTurn(conn, `RELEASE ${JOINED_TRANSACTION_SAVEPOINT}`)
   } catch {}
 }
 
@@ -185,19 +206,19 @@ export async function runInSavepoint<T>(
   body: (txConn: SQLiteConnection) => Promise<T>,
 ): Promise<T> {
   refuseEndedTransaction(conn)
-  await conn.exec(`SAVEPOINT ${JOINED_TRANSACTION_SAVEPOINT}`)
+  await execInTurn(conn, `SAVEPOINT ${JOINED_TRANSACTION_SAVEPOINT}`)
   let value: T
   try {
     value = await body(conn)
   } catch (err: unknown) {
     const open = openTransactions.get(conn)
-    if (open) await noteFailure(conn, open, err)
+    if (open) await runTransactionStatement(conn, () => noteFailure(conn, open, err)).catch(() => {})
     await unwindSavepoint(conn)
     throw err
   }
   refuseEndedTransaction(conn)
   try {
-    await conn.exec(`RELEASE ${JOINED_TRANSACTION_SAVEPOINT}`)
+    await execInTurn(conn, `RELEASE ${JOINED_TRANSACTION_SAVEPOINT}`)
   } catch (err: unknown) {
     await unwindSavepoint(conn)
     throw commitFailure(err)

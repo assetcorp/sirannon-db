@@ -223,6 +223,8 @@ describe.skipIf(binding === null && !SIRANNON_SQLITE_REQUIRED)(
                 tx.queryWithColumns(slowInsert, [], { maxRows: 1 }),
                 tx.queryWithColumns(`${INSERT_SQL} RETURNING id`, ['queued'], { maxRows: 1 }),
                 tx.execute(INSERT_SQL, ['queued-execute']),
+                db.execute(INSERT_SQL, ['queued-joined']),
+                db.execute(INSERT_SQL, ['queued-joined-again']),
               ])
             },
             { executionTimeoutMs: LIMIT_MS },

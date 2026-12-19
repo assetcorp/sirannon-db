@@ -1645,6 +1645,8 @@ export function toSubprotocolCredential(prefix: string, credential: string): str
 export class Transaction {
     constructor(conn: SQLiteConnection);
     // @internal
+    abandon(): void;
+    // @internal
     protected aroundStatement<T>(_sql: string, apply: () => Promise<T>): Promise<T>;
     // @internal
     protected assertOpen(): void;

@@ -83,7 +83,12 @@ export function bunSqlite(driverOptions?: BunSqliteOptions): SQLiteDriver {
               return narrowRowIntegers((stmt.get(...bindableParams(params)) as T | null) ?? undefined)
             },
             async allWithColumns(limits, ...params) {
-              return readWithColumns(stmt, limits, params)
+              const uncached = db.prepare(sql)
+              try {
+                return readWithColumns(uncached, limits, params)
+              } finally {
+                uncached.finalize()
+              }
             },
             async run(...params: unknown[]) {
               stmt.run(...bindableParams(params))

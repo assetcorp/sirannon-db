@@ -1,3 +1,19 @@
+## 0.5.4 (2026-12-19)
+
+### 🚀 Features
+
+- **core:** read column details under row and byte limits inside a transaction ([414377eb](https://github.com/assetcorp/sirannon-db/commit/414377eb))
+
+### 🩹 Fixes
+
+- **core:** refuse statements after SQLite rolls a transaction back and keep replicated callbacks in step ([8d220c89](https://github.com/assetcorp/sirannon-db/commit/8d220c89))
+- **core:** refuse statements still waiting when a transaction callback fails and skip leading semicolons in statement checks ([3bac1a0a](https://github.com/assetcorp/sirannon-db/commit/3bac1a0a))
+- **replication:** record the replication check state at the savepoint so a failed joined write keeps missed captures ([b70caacb](https://github.com/assetcorp/sirannon-db/commit/b70caacb))
+
+### ❤️ Thank You
+
+- assetcorp @assetcorp
+
 ## 0.5.3 (2026-12-18)
 
 ### 🚀 Features

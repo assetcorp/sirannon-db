@@ -83,13 +83,14 @@ export function joinTransaction<T>(
     const deadline =
       limit === undefined ? scope.tx.executionDeadline : new ExecutionDeadline(limit, scope.tx.executionDeadline)
     const nested = scope.tx.nested(scope.conn, deadline)
-    const undo = scope.schema.savepoint()
+    let undo: (() => void) | undefined
     try {
-      return await runInSavepoint(scope.conn, conn =>
-        callWithTransaction(nested, handle => withTransaction(scope.engine, conn, handle, scope.schema, fn)),
-      )
+      return await runInSavepoint(scope.conn, conn => {
+        undo = scope.schema.savepoint()
+        return callWithTransaction(nested, handle => withTransaction(scope.engine, conn, handle, scope.schema, fn))
+      })
     } catch (error) {
-      undo()
+      undo?.()
       throw error
     } finally {
       nested.end()
@@ -112,11 +113,14 @@ export function joinStatement<T>(scope: Scope, sql: string, run: () => Promise<T
   const inTurn = () => runTransactionStatement(scope.conn, () => scope.tx.check(sql, run))
   return enqueue(scope, async () => {
     if (writeTarget(sql) === null) return inTurn()
-    const undo = scope.schema.savepoint()
+    let undo: (() => void) | undefined
     try {
-      return await runInSavepoint(scope.conn, inTurn)
+      return await runInSavepoint(scope.conn, () => {
+        undo = scope.schema.savepoint()
+        return inTurn()
+      })
     } catch (error) {
-      undo()
+      undo?.()
       throw error
     }
   })

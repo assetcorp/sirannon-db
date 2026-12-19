@@ -33,10 +33,11 @@ export interface ReplicationTransactionHooks {
  * so that a joined write that rolls back its savepoint leaves the statements of this handle in place.
  *
  * A nested `transaction(fn)` callback runs inside a savepoint, and SQLite rolls that savepoint back when the callback
- * throws. A statement that you send through this outer handle while the nested callback runs executes inside the same
- * savepoint, so that rollback undoes it too. Send the statements of a nested callback through the handle that the
- * nested callback receives. A statement that you send through this outer handle after a nested callback starts waits
- * for that callback to finish, so a nested callback that awaits such a statement never returns.
+ * throws. When code inside the nested callback sends a statement through this outer handle, the statement executes
+ * inside that savepoint, so the rollback undoes it too. Send the statements of a nested callback through the handle
+ * that the nested callback receives. When the outer callback sends a statement through this handle while a nested
+ * callback is still open, the statement waits until the nested callback finishes, so a nested callback that awaits
+ * that statement never returns.
  *
  * Because the class extends `Transaction`, it keeps the private
  * `_lastInsertRowId` field that TypeScript compares structurally, so a

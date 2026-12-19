@@ -104,6 +104,40 @@ it('copies every row of a capped RETURNING write and refuses majority acknowledg
     ).rejects.toMatchObject({ code: 'WRITE_CONCERN_ERROR' })
   }
   expect(await files('SELECT id FROM local_notes ORDER BY id')).toEqual([[{ id: 1 }, { id: 2 }, { id: 3 }], [], []])
+
+  const failingJoins: [string, () => Promise<unknown>][] = [
+    [
+      'a nested callback that throws',
+      () =>
+        primary.database.transaction(async () => {
+          throw new Error('the nested callback failed')
+        }),
+    ],
+    [
+      'a joined write that conflicts',
+      () => primary.database.queryWithColumns('INSERT INTO receipts VALUES (1) RETURNING id'),
+    ],
+  ]
+  for (const [index, [label, failingJoin]] of failingJoins.entries()) {
+    const noteId = 10 + index
+    await expect(
+      primary.transaction(async tx => {
+        await tx.execute(`INSERT INTO receipts VALUES (${100 + index})`)
+        const [unwatched, joined] = await Promise.allSettled([
+          tx.queryWithColumns(`INSERT INTO local_notes VALUES (${noteId}) RETURNING id`),
+          failingJoin(),
+        ])
+        expect(unwatched, label).toMatchObject({ status: 'fulfilled', value: { rows: [[noteId]] } })
+        expect(joined.status, label).toBe('rejected')
+      }, majority),
+      label,
+    ).rejects.toMatchObject({ code: 'WRITE_CONCERN_ERROR' })
+  }
+  expect(await files('SELECT id FROM local_notes WHERE id >= 10 ORDER BY id')).toEqual([
+    [{ id: 10 }, { id: 11 }],
+    [],
+    [],
+  ])
 })
 
 it('keeps every copy in step through hooks, nested callbacks, caught failures, schema changes, and overlapping statements', async () => {

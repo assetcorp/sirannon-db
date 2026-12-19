@@ -1,6 +1,7 @@
 import type { SQLiteConnection } from './driver/types.js'
 import { SirannonError } from './errors.js'
 import type { ExecutionDeadline } from './execution-deadline.js'
+import { tokenizeSql } from './live/sql-tokens.js'
 import type { QueryFailureMeasure, QueryOutcomeMeasure } from './metrics/collector.js'
 import {
   batchWriteOutcome,
@@ -10,10 +11,11 @@ import {
   writeOutcome,
 } from './metrics/outcomes.js'
 import { queryWithColumnsMetered, readLimitsFrom } from './query-columns.js'
-import { execute, executeBatch, queryMetered, withoutRowCounts } from './query-executor.js'
+import { execute, executeBatch, queryMetered, queryOne, withoutRowCounts } from './query-executor.js'
 import { followExpiryRules } from './row-expiry/expiry-rules.js'
+import { withoutLeadingComments } from './sql-statement-start.js'
 import type { ExecuteResult, Params, QueryWithColumnsResult, TransactionColumnReadOptions } from './types.js'
-import { runWriterTransaction, type WriterTransactionRunner } from './writer-transaction.js'
+import { runTransactionStatement, runWriterTransaction, type WriterTransactionRunner } from './writer-transaction.js'
 
 /**
  * Receives each statement that a transaction executes, so that Sirannon can fire its query hooks and report its metrics.
@@ -29,6 +31,21 @@ export interface StatementMeter {
     measureFailure: QueryFailureMeasure,
     params?: Params,
   ): Promise<T>
+}
+
+const INSERTING_STATEMENT_RE = /^(?:insert|replace)\b/i
+const COMMON_TABLE_PREFIX_RE = /^with\b/i
+const STATEMENT_VERBS = new Set(['select', 'insert', 'replace', 'update', 'delete', 'values'])
+const LAST_INSERT_ROWID_SQL = 'SELECT last_insert_rowid() AS id'
+
+function insertsRows(sql: string): boolean {
+  const statement = withoutLeadingComments(sql)
+  if (INSERTING_STATEMENT_RE.test(statement)) return true
+  if (!COMMON_TABLE_PREFIX_RE.test(statement)) return false
+  const verb = tokenizeSql(statement).find(
+    token => token.depth === 0 && token.kind === 'word' && !token.quoted && STATEMENT_VERBS.has(token.lower),
+  )
+  return verb?.lower === 'insert' || verb?.lower === 'replace'
 }
 
 function transactionClosed(): SirannonError {
@@ -64,13 +81,15 @@ export class Transaction {
   async query<T = Record<string, unknown>>(sql: string, params?: Params): Promise<T[]> {
     this.assertOpen()
     const deadline = this.deadline
-    const read =
+    const statement =
       deadline === null || deadline.remainingMs() === undefined
         ? () => queryMetered<T>(this.conn, sql, params)
         : () => deadline.run(timeLimitMs => queryMetered<T>(this.conn, sql, params, undefined, timeLimitMs))
+    const read = () => this.inTurn(sql, statement)
     const metered = this.meter
       ? await this.meter.track(sql, read, readOutcome, failedStatementOutcome, params)
       : await read()
+    await this.recordInsertedRowId(sql)
     return metered.value
   }
 
@@ -103,15 +122,42 @@ export class Transaction {
     this.assertOpen()
     const limits = readLimitsFrom(options, false)
     const deadline = this.deadline
-    const read =
+    const statement =
       deadline === null || deadline.remainingMs() === undefined
         ? () => queryWithColumnsMetered(this.conn, sql, params, limits)
         : () =>
             deadline.run(timeLimitMs => queryWithColumnsMetered(this.conn, sql, params, limits, undefined, timeLimitMs))
+    const read = () => this.inTurn(sql, statement)
     const metered = this.meter
       ? await this.meter.track(sql, read, columnReadOutcome, failedStatementOutcome, params)
       : await read()
+    await this.recordInsertedRowId(sql)
     return metered.value
+  }
+
+  /**
+   * Executes one statement of this transaction on `apply`, for a subclass that checks each statement's effects. The
+   * transaction calls it after every earlier statement of the transaction has settled.
+   *
+   * @param _sql - The statement that `apply` executes.
+   * @param apply - The call that executes the statement.
+   * @returns What `apply` returns.
+   * @internal
+   */
+  protected aroundStatement<T>(_sql: string, apply: () => Promise<T>): Promise<T> {
+    return apply()
+  }
+
+  private inTurn<T>(sql: string, apply: () => Promise<T>): Promise<T> {
+    return runTransactionStatement(this.conn, () => this.aroundStatement(sql, apply))
+  }
+
+  private async recordInsertedRowId(sql: string): Promise<void> {
+    if (!insertsRows(sql)) return
+    const row = await runTransactionStatement(this.conn, () =>
+      queryOne<{ id: number | bigint }>(this.conn, LAST_INSERT_ROWID_SQL),
+    )
+    if (row !== undefined) this._lastInsertRowId = row.id
   }
 
   /**
@@ -129,7 +175,7 @@ export class Transaction {
       deadline === null || deadline.remainingMs() === undefined
         ? () => execute(this.conn, sql, params)
         : () => deadline.run(timeLimitMs => execute(this.conn, sql, params, false, timeLimitMs))
-    const write = () => followExpiryRules(this.conn, sql, statement)
+    const write = () => this.inTurn(sql, () => followExpiryRules(this.conn, sql, statement))
     const result = this.meter
       ? await this.meter.track(sql, write, writeOutcome, failedStatementOutcome, params)
       : await write()
@@ -169,7 +215,7 @@ export class Transaction {
       deadline === null || deadline.remainingMs() === undefined
         ? () => executeBatch(this.conn, sql, paramsBatch, undefined, check)
         : () => deadline.run(timeLimitMs => executeBatch(this.conn, sql, paramsBatch, timeLimitMs, check))
-    const write = () => followExpiryRules(this.conn, sql, statements)
+    const write = () => runTransactionStatement(this.conn, () => followExpiryRules(this.conn, sql, statements))
     const results = this.meter
       ? await this.meter.track(sql, write, batchWriteOutcome, failedStatementOutcome)
       : await write()
@@ -177,6 +223,16 @@ export class Transaction {
       this._lastInsertRowId = results[results.length - 1].lastInsertRowId
     }
     return results.map(withoutRowCounts)
+  }
+
+  /**
+   * The receiver of each statement that this transaction executes, which a handle that joins this transaction reports
+   * to as well.
+   *
+   * @internal
+   */
+  protected get statementMeter(): StatementMeter | null {
+    return this.meter
   }
 
   /**

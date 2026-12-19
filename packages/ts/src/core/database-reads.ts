@@ -200,7 +200,7 @@ async function onReadConnection<T>(
         () => withReadDeadline(deps, limit, remaining => op(held.conn, undefined, remaining)),
         measure,
       )
-    return (await (held.check ? held.check(sql, tracked) : tracked())).value
+    return (await (held.join ? held.join(sql, tracked) : tracked())).value
   }
   const refusal = deps.pool.readerCount === 0 ? deps.writerLock.callerRefusal() : null
   if (refusal !== null) throw refusal

@@ -106,6 +106,68 @@ it('copies every row of a capped RETURNING write and refuses majority acknowledg
   expect(await files('SELECT id FROM local_notes ORDER BY id')).toEqual([[{ id: 1 }, { id: 2 }, { id: 3 }], [], []])
 })
 
+it('keeps every copy in step through hooks, nested callbacks, caught failures, schema changes, and overlapping statements', async () => {
+  const { primary, files } = await group([
+    'CREATE TABLE receipts (id INTEGER PRIMARY KEY)',
+    'CREATE TABLE local_notes (id INTEGER PRIMARY KEY)',
+  ])
+  const db = primary.database
+  const removeHook = db.onBeforeQuery(context => {
+    if (context.sql.includes('refused by the hook')) throw new Error('the hook refused it')
+  })
+  try {
+    await primary.transaction(async () => {
+      await expect(
+        db.transaction(tx =>
+          tx.queryWithColumns('INSERT INTO receipts VALUES (1) RETURNING id -- refused by the hook'),
+        ),
+      ).rejects.toThrow('the hook refused it')
+    }, majority)
+  } finally {
+    removeHook()
+  }
+
+  await primary.transaction(async tx => {
+    const nested = db.transaction(async inner => {
+      await inner.query('SELECT 1')
+      await new Promise(resolve => setImmediate(resolve))
+      throw new Error('the nested callback failed')
+    })
+    const outer = tx.queryWithColumns('INSERT INTO receipts VALUES (2) RETURNING id')
+    await expect(nested).rejects.toThrow('the nested callback failed')
+    expect((await outer).rows).toEqual([[2]])
+  }, majority)
+
+  await primary.transaction(async tx => {
+    await tx.execute('INSERT INTO receipts VALUES (3)')
+    await expect(
+      db.queryWithColumns('INSERT OR FAIL INTO receipts VALUES (4), (3) RETURNING id', [], { maxRows: 0 }),
+    ).rejects.toThrow(/UNIQUE/)
+  }, majority)
+
+  const schemaChanges: ((tx: Transaction) => Promise<unknown>)[] = [
+    tx => tx.queryWithColumns('CREATE TABLE copies (id INTEGER)', [], { maxRows: 0 }),
+    tx => tx.query('CREATE TABLE copies AS SELECT 1 AS id'),
+  ]
+  for (const schemaChange of schemaChanges) {
+    await expect(primary.transaction(schemaChange, majority)).rejects.toMatchObject({ code: 'REPLICATION_ERROR' })
+  }
+
+  await primary.transaction(
+    tx =>
+      Promise.all([
+        tx.queryWithColumns('DELETE FROM local_notes WHERE id = 99 RETURNING id'),
+        tx.queryWithColumns('INSERT INTO receipts VALUES (5) RETURNING id'),
+        db.queryWithColumns('INSERT INTO receipts VALUES (6) RETURNING id'),
+      ]),
+    majority,
+  )
+
+  for (const rows of await files('SELECT id FROM receipts ORDER BY id'))
+    expect(rows).toEqual([{ id: 2 }, { id: 3 }, { id: 5 }, { id: 6 }])
+  expect(await files("SELECT name FROM sqlite_master WHERE name = 'copies'")).toEqual([[], [], []])
+})
+
 it('moves a composite key and records the former identity on every node', async () => {
   const resolver: ConflictResolver = {
     resolve(ctx) {

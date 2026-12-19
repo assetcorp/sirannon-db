@@ -62,6 +62,17 @@ function arrayReadsKeepStaleWidths(): boolean {
   return staleArrayWidths
 }
 
+function stepRows(stmt: StatementWithColumns, bound: unknown[], accept: (row: unknown[]) => boolean): void {
+  const rows = stmt.iterate(...bound) as IterableIterator<unknown[]>
+  try {
+    for (const row of rows) {
+      if (!accept(row)) break
+    }
+  } finally {
+    rows.return?.()
+  }
+}
+
 function columnDetailsOf(stmt: StatementWithColumns): ColumnDetail[] {
   return stmt.columns().map(column => ({
     name: column.name,
@@ -94,15 +105,19 @@ export function readWithColumns(
   stmt.setReturnArrays(true)
   try {
     if (!limitsRows(limits)) {
-      const read = arrayReadsKeepStaleWidths()
-        ? [...(stmt.iterate(...bound) as IterableIterator<unknown[]>)]
-        : (stmt.all(...bound) as unknown[][])
-      return { columns: columnDetailsOf(stmt), rows: unlimitedRows(read, limits), truncated: null }
+      if (!arrayReadsKeepStaleWidths()) {
+        const rows = stmt.all(...bound) as unknown[][]
+        return { columns: columnDetailsOf(stmt), rows: unlimitedRows(rows, limits), truncated: null }
+      }
+      const rows: unknown[][] = []
+      stepRows(stmt, bound, row => {
+        rows.push(row)
+        return true
+      })
+      return { columns: columnDetailsOf(stmt), rows: unlimitedRows(rows, limits), truncated: null }
     }
     const collector = new RowCollector(limits)
-    for (const row of stmt.iterate(...bound) as IterableIterator<unknown[]>) {
-      if (!collector.accept(row)) break
-    }
+    stepRows(stmt, bound, row => collector.accept(row))
     return { columns: columnDetailsOf(stmt), rows: collector.rows, truncated: collector.truncated }
   } finally {
     stmt.setReturnArrays(false)

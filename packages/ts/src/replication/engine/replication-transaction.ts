@@ -4,6 +4,10 @@ import { Transaction } from '../../core/transaction.js'
 import type { ExecuteResult, Params, QueryWithColumnsResult, TransactionColumnReadOptions } from '../../core/types.js'
 import { ReplicationError } from '../errors.js'
 import { type ReplicatedSchemaChange, replicatedSchemaChangeOf } from './schema-statement.js'
+import { joinedWorkAhead } from './transaction-context.js'
+
+const SCHEMA_CHANGE_THROUGH_QUERY_MESSAGE =
+  'A schema change inside a replication transaction executes through execute, which records it for the replicas, so query and queryWithColumns refuse it'
 
 /**
  * Holds the call through which {@link ReplicationTransaction} hands each schema change to `LocalExecutor`, which runs
@@ -22,11 +26,11 @@ export interface ReplicationTransactionHooks {
 /**
  * Gives the callback of `ReplicationEngine.transaction(fn)` a {@link Transaction} that records DDL for replication.
  *
- * `query` and `queryWithColumns` behave as they do on the base class. `execute` throws a
- * `ReplicationError` for a schema change that replicas cannot replay, before
- * SQLite runs it, and hands every schema change on the replication allowlist to
- * the `runSchemaChange` hook, which runs it and logs it inside the same
- * transaction. `executeBatch` throws a `ReplicationError` for any schema change.
+ * `execute` throws a `ReplicationError` for a schema change that replicas cannot replay, before SQLite runs it, and
+ * hands every schema change on the replication allowlist to the `runSchemaChange` hook, which runs it and logs it
+ * inside the same transaction. `executeBatch`, `query`, and `queryWithColumns` throw a `ReplicationError` for any
+ * schema change. Each statement waits for the writes that joined this transaction through the database before it,
+ * so that a joined write that rolls back its savepoint never takes a statement of this handle with it.
  *
  * Because the class extends `Transaction`, it keeps the private
  * `_lastInsertRowId` field that TypeScript compares structurally, so a
@@ -45,18 +49,22 @@ export class ReplicationTransaction extends Transaction {
   async execute(sql: string, params?: Params): Promise<ExecuteResult> {
     this.assertOpen()
     const planned = replicatedSchemaChangeOf(sql)
-    if (planned === null) return this.check(sql, () => super.execute(sql, params))
-    return this.hooks.runSchemaChange(planned, statement => super.execute(statement, params))
+    return this.afterJoinedWork(() =>
+      planned === null
+        ? super.execute(sql, params)
+        : this.hooks.runSchemaChange(planned, statement => super.execute(statement, params)),
+    )
   }
 
   nested(conn: SQLiteConnection, deadline = this.executionDeadline): ReplicationTransaction {
     this.assertOpen()
-    return new ReplicationTransaction(conn, this.hooks, deadline)
+    return new ReplicationTransaction(conn, this.hooks, deadline).withMeter(this.statementMeter)
   }
 
   async query<T = Record<string, unknown>>(sql: string, params?: Params): Promise<T[]> {
     this.assertOpen()
-    return this.check(sql, () => super.query<T>(sql, params))
+    this.refuseSchemaChange(sql)
+    return this.afterJoinedWork(() => super.query<T>(sql, params))
   }
 
   async queryWithColumns(
@@ -65,7 +73,12 @@ export class ReplicationTransaction extends Transaction {
     options?: TransactionColumnReadOptions,
   ): Promise<QueryWithColumnsResult> {
     this.assertOpen()
-    return this.check(sql, () => super.queryWithColumns(sql, params, options))
+    this.refuseSchemaChange(sql)
+    return this.afterJoinedWork(() => super.queryWithColumns(sql, params, options))
+  }
+
+  protected aroundStatement<T>(sql: string, apply: () => Promise<T>): Promise<T> {
+    return this.check(sql, apply)
   }
 
   /**
@@ -87,8 +100,19 @@ export class ReplicationTransaction extends Transaction {
     if (replicatedSchemaChangeOf(sql) !== null) {
       throw new ReplicationError('DDL statements are not allowed via executeBatch inside a replication transaction')
     }
-    return this.hooks.needsCaptureCheck?.()
-      ? this.executeCheckedBatch(sql, paramsBatch, apply => this.check(sql, apply))
-      : super.executeBatch(sql, paramsBatch)
+    return this.afterJoinedWork(() =>
+      this.hooks.needsCaptureCheck?.()
+        ? this.executeCheckedBatch(sql, paramsBatch, apply => this.check(sql, apply))
+        : super.executeBatch(sql, paramsBatch),
+    )
+  }
+
+  private refuseSchemaChange(sql: string): void {
+    if (replicatedSchemaChangeOf(sql) !== null) throw new ReplicationError(SCHEMA_CHANGE_THROUGH_QUERY_MESSAGE)
+  }
+
+  private afterJoinedWork<T>(run: () => Promise<T>): Promise<T> {
+    const ahead = joinedWorkAhead(this)
+    return ahead === undefined ? run() : ahead.then(run)
   }
 }

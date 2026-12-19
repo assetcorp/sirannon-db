@@ -35,7 +35,9 @@ function columnDetailsOf(names: readonly string[]): ColumnDetail[] {
 /**
  * Executes a statement through `expo-sqlite` and returns its column names with each row as an array. `expo-sqlite`
  * reports no column's declared type or source, so each of those is `null`. A read without limits takes every row in
- * one call, and a read with a limit steps one row at a time and stops at the limits.
+ * one call, and a read with a limit steps one row at a time and stops at the limits. A statement that returns no
+ * columns takes the single call too, because the `expo-sqlite` row iterator steps a finished statement again, and
+ * SQLite then executes a write a second time.
  *
  * @param handle - The open `expo-sqlite` database handle.
  * @param sql - The statement text.
@@ -54,7 +56,7 @@ export async function readWithColumns(
   try {
     const columns = columnDetailsOf(await stmt.getColumnNamesAsync())
     const result = await stmt.executeForRawResultAsync(expoBindParams(params))
-    if (!limitsRows(limits)) {
+    if (!limitsRows(limits) || columns.length === 0) {
       return { columns, rows: unlimitedRows(await result.getAllAsync(), limits), truncated: null }
     }
     const collector = new RowCollector(limits)

@@ -105,7 +105,7 @@ const { created, open } = await db.transaction(async tx => {
 })
 ```
 
-A limit leaves rows out of the answer, but the write still makes every change, so the `INSERT` above creates an order for every customer even when `created` holds only 100 rows. SQLite keeps every row of a `RETURNING` clause in memory until the statement finishes, so a limit bounds the rows that Sirannon copies into the answer, while SQLite's copy stays the size of the whole result. The time limit of the `transaction` call covers each read in the callback, so `tx.queryWithColumns` takes no `executionTimeoutMs` or read concern.
+A limit leaves rows out of the answer, but the write still makes every change, so the `INSERT` above creates an order for every customer even when `created` holds only 100 rows. SQLite keeps every row of a `RETURNING` clause in memory until the statement finishes, so a limit bounds the rows that Sirannon copies into the answer, while SQLite's copy stays the size of the whole result. The time limit of the `transaction` call covers each read in the callback, so `tx.queryWithColumns` takes no `executionTimeoutMs` or read concern. Inside a replicated `transaction` callback, `tx.query` and `tx.queryWithColumns` refuse a schema change with `REPLICATION_ERROR`, because only `tx.execute` records a schema change for the replicas.
 
 ## Execution time limits
 

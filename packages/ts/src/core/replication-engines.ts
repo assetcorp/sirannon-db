@@ -27,7 +27,7 @@ export interface PageCompaction {
 export interface TransactionReader {
   conn: SQLiteConnection
   deadline: ExecutionDeadline | null
-  check?: <T>(sql: string, apply: () => Promise<T>) => Promise<T>
+  join?: <T>(sql: string, run: () => Promise<T>) => Promise<T>
 }
 
 export type ReplicatedWrites = Pick<

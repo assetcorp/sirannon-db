@@ -1645,6 +1645,8 @@ export function toSubprotocolCredential(prefix: string, credential: string): str
 export class Transaction {
     constructor(conn: SQLiteConnection);
     // @internal
+    protected aroundStatement<T>(_sql: string, apply: () => Promise<T>): Promise<T>;
+    // @internal
     protected assertOpen(): void;
     // @internal
     end(): void;
@@ -1657,6 +1659,8 @@ export class Transaction {
     queryWithColumns(sql: string, params?: Params, options?: TransactionColumnReadOptions): Promise<QueryWithColumnsResult>;
     // @internal (undocumented)
     static run<T>(conn: SQLiteConnection, fn: (tx: Transaction) => Promise<T>, meter?: StatementMeter | null, runInTransaction?: WriterTransactionRunner, deadline?: ExecutionDeadline | null): Promise<T>;
+    // @internal
+    protected get statementMeter(): StatementMeter | null;
     // @internal
     withDeadline(deadline: ExecutionDeadline | null): this;
     // @internal

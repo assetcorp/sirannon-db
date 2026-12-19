@@ -211,6 +211,33 @@ describe.skipIf(binding === null && !SIRANNON_SQLITE_REQUIRED)(
         await expect.poll(() => delivered).toEqual(['after-timeout'])
       })
 
+      it(`commits nothing from a statement queued behind a write that runs past the limit, with the writer worker set to ${writerWorker}`, async () => {
+        const { db, path, delivered } = await openLedger({ writerWorker })
+        const changesBefore = fileChangeCount(path)
+        const slowInsert = `INSERT INTO ledger (entry) SELECT 'slow-' || n FROM (WITH RECURSIVE c(n) AS (SELECT 1 UNION ALL SELECT n + 1 FROM c LIMIT 2000000000) SELECT n FROM c) RETURNING id`
+
+        const outcome = await timed(() =>
+          db.transaction(
+            async tx => {
+              await Promise.allSettled([
+                tx.queryWithColumns(slowInsert, [], { maxRows: 1 }),
+                tx.queryWithColumns(`${INSERT_SQL} RETURNING id`, ['queued'], { maxRows: 1 }),
+                tx.execute(INSERT_SQL, ['queued-execute']),
+              ])
+            },
+            { executionTimeoutMs: LIMIT_MS },
+          ),
+        )
+
+        expect(outcome.error).toMatchObject({ code: 'EXECUTION_TIMEOUT' })
+        expect(outcome.elapsedMs).toBeLessThan(PROMPT_FAILURE_BOUND_MS)
+        expect(fileLedger(path)).toEqual(seededEntries())
+        expect(fileChangeCount(path)).toBe(changesBefore)
+
+        await expect(db.execute(INSERT_SQL, ['after-timeout'])).resolves.toMatchObject({ changes: 1 })
+        await expect.poll(() => delivered).toEqual(['after-timeout'])
+      })
+
       it(`rolls back a transaction whose capped column read runs past the limit, with the writer worker set to ${writerWorker}`, async () => {
         const { db, path, delivered } = await openLedger({ writerWorker })
         const changesBefore = fileChangeCount(path)

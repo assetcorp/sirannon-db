@@ -67,7 +67,7 @@ describe.each(DRIVER_PLACEMENTS)('transaction column reads with $label', ({ driv
       { options: {}, returned: ENTRIES_PER_WRITE, truncated: null },
     ]
 
-    const { writes, uncommitted, visibleOutside } = await db.transaction(async tx => {
+    const { writes, uncommitted, visibleOutside, lastInsertRowId } = await db.transaction(async tx => {
       const writes: QueryWithColumnsResult[] = []
       for (const [index, entry] of cases.entries()) {
         writes.push(await tx.queryWithColumns(RETURNING_WRITE, [ENTRIES_PER_WRITE, prefixOf(index)], entry.options))
@@ -75,7 +75,7 @@ describe.each(DRIVER_PLACEMENTS)('transaction column reads with $label', ({ driv
       const uncommitted = await tx.queryWithColumns('SELECT e.id, e.id, e.memo FROM entries e ORDER BY e.id', [], {
         maxRows: 5,
       })
-      return { writes, uncommitted, visibleOutside: storedEntries(path).length }
+      return { writes, uncommitted, visibleOutside: storedEntries(path).length, lastInsertRowId: tx.lastInsertRowId }
     })
 
     expect(visibleOutside).toBe(0)
@@ -105,6 +105,7 @@ describe.each(DRIVER_PLACEMENTS)('transaction column reads with $label', ({ driv
     expect(uncommitted.columns.map(column => column.name)).toEqual(['id', 'id', 'memo'])
     expect(uncommitted.truncated).toBe('rows')
     expect(uncommitted.rows).toEqual(stored.slice(0, 5).map(entry => [entry.id, entry.id, entry.memo]))
+    expect(lastInsertRowId).toBe(stored[stored.length - 1].id)
 
     await expect(
       db.transaction(async tx => {
@@ -147,5 +148,43 @@ describe.each(DRIVER_PLACEMENTS)('transaction column reads with $label', ({ driv
       leaked.queryWithColumns(RETURNING_WRITE, [ENTRIES_PER_WRITE, 'leaked-'], { maxRows: 1 }),
     ).rejects.toMatchObject({ code: 'TRANSACTION_CLOSED' })
     expect(storedEntries(path).map(entry => entry.memo)).toEqual(['marker'])
+  })
+
+  it('refuses every later statement and the commit once a failed statement makes SQLite roll the transaction back', async () => {
+    const { db, path } = await openEntries()
+    await db.execute("INSERT INTO entries (id, memo, amount) VALUES (1, 'kept', 1)")
+    const before = storedEntries(path)
+    const rollingBack =
+      "INSERT OR ROLLBACK INTO entries (id, memo, amount) VALUES (2, 'new', 2), (1, 'clash', 1) RETURNING id"
+    const afterRollback: [string, (tx: Transaction) => Promise<unknown>][] = [
+      ['execute', tx => tx.execute("INSERT INTO entries (memo, amount) VALUES ('after', 3)")],
+      ['query', tx => tx.query("INSERT INTO entries (memo, amount) VALUES ('after', 3) RETURNING id")],
+      [
+        'queryWithColumns',
+        tx =>
+          tx.queryWithColumns("INSERT INTO entries (memo, amount) VALUES ('after', 3) RETURNING id", [], {
+            maxRows: 0,
+          }),
+      ],
+    ]
+
+    for (const [label, later] of afterRollback) {
+      const refusals: unknown[] = []
+      await expect(
+        db.transaction(async tx => {
+          await tx.queryWithColumns(rollingBack, [], { maxRows: 0 }).catch(error => refusals.push(error))
+          await later(tx).catch(error => refusals.push(error))
+        }),
+        label,
+      ).rejects.toMatchObject({ code: 'TRANSACTION_ERROR' })
+      expect(
+        refusals.map(error => (error as { code?: string }).code),
+        label,
+      ).toEqual(['QUERY_ERROR', 'TRANSACTION_ERROR'])
+      expect(storedEntries(path), label).toEqual(before)
+    }
+
+    await db.execute("INSERT INTO entries (memo, amount) VALUES ('next', 4)")
+    expect(storedEntries(path).map(entry => entry.memo)).toEqual(['kept', 'next'])
   })
 })

@@ -29,7 +29,7 @@ import { PrimarySchemaWrite, PrimaryTriggerGuards } from './primary-schema.js'
 import { ReplicationTransaction } from './replication-transaction.js'
 import { replicatedSchemaChangeOf } from './schema-statement.js'
 import { ensurePrimaryTermStart } from './term-history.js'
-import { activeTransaction, withTransaction } from './transaction-context.js'
+import { activeTransaction, joinStatement, withTransaction } from './transaction-context.js'
 
 interface MigrationStatement {
   text: string
@@ -261,7 +261,7 @@ export function databaseWrites(engine: ReplicationEngine): ReplicatedWrites {
         return {
           conn: held.conn,
           deadline: held.tx.executionDeadline,
-          check: (sql, apply) => held.tx.check(sql, apply),
+          join: (sql, run) => joinStatement(held, sql, run),
         }
       if (engine.usesDatabaseWriter) {
         assertReadyPhase(engine, 'serve reads')

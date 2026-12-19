@@ -257,7 +257,12 @@ export function databaseWrites(engine: ReplicationEngine): ReplicatedWrites {
     },
     authorizeRead: async level => {
       const held = activeTransaction(engine)
-      if (held) return { conn: held.conn, deadline: held.tx.executionDeadline }
+      if (held)
+        return {
+          conn: held.conn,
+          deadline: held.tx.executionDeadline,
+          check: (sql, apply) => held.tx.check(sql, apply),
+        }
       if (engine.usesDatabaseWriter) {
         assertReadyPhase(engine, 'serve reads')
         await assertReadConcern(engine, level)

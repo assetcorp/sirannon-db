@@ -1654,6 +1654,7 @@ export class Transaction {
     protected executeCheckedBatch(sql: string, paramsBatch: Params[], check?: <T>(apply: () => Promise<T>) => Promise<T>): Promise<ExecuteResult[]>;
     get lastInsertRowId(): number | bigint;
     query<T = Record<string, unknown>>(sql: string, params?: Params): Promise<T[]>;
+    queryWithColumns(sql: string, params?: Params, options?: TransactionColumnReadOptions): Promise<QueryWithColumnsResult>;
     // @internal (undocumented)
     static run<T>(conn: SQLiteConnection, fn: (tx: Transaction) => Promise<T>, meter?: StatementMeter | null, runInTransaction?: WriterTransactionRunner, deadline?: ExecutionDeadline | null): Promise<T>;
     // @internal
@@ -1661,6 +1662,9 @@ export class Transaction {
     // @internal
     withMeter(meter: StatementMeter | null): this;
 }
+
+// @public
+export type TransactionColumnReadOptions = Pick<QueryWithColumnsOptions, 'maxRows' | 'maxBytes'>;
 
 // @public
 export class TransactionError extends SirannonError {

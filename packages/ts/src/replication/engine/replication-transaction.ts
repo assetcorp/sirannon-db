@@ -1,7 +1,7 @@
 import type { SQLiteConnection } from '../../core/driver/types.js'
 import { ExecutionDeadline } from '../../core/execution-deadline.js'
 import { Transaction } from '../../core/transaction.js'
-import type { ExecuteResult, Params } from '../../core/types.js'
+import type { ExecuteResult, Params, QueryWithColumnsResult, TransactionColumnReadOptions } from '../../core/types.js'
 import { ReplicationError } from '../errors.js'
 import { type ReplicatedSchemaChange, replicatedSchemaChangeOf } from './schema-statement.js'
 
@@ -22,7 +22,7 @@ export interface ReplicationTransactionHooks {
 /**
  * Gives the callback of `ReplicationEngine.transaction(fn)` a {@link Transaction} that records DDL for replication.
  *
- * `query` behaves as it does on the base class. `execute` throws a
+ * `query` and `queryWithColumns` behave as they do on the base class. `execute` throws a
  * `ReplicationError` for a schema change that replicas cannot replay, before
  * SQLite runs it, and hands every schema change on the replication allowlist to
  * the `runSchemaChange` hook, which runs it and logs it inside the same
@@ -59,7 +59,26 @@ export class ReplicationTransaction extends Transaction {
     return this.check(sql, () => super.query<T>(sql, params))
   }
 
-  private check<T>(sql: string, apply: () => Promise<T>): Promise<T> {
+  async queryWithColumns(
+    sql: string,
+    params?: Params,
+    options?: TransactionColumnReadOptions,
+  ): Promise<QueryWithColumnsResult> {
+    this.assertOpen()
+    return this.check(sql, () => super.queryWithColumns(sql, params, options))
+  }
+
+  /**
+   * Executes one statement of this transaction through `apply` and checks that the change log recorded every row
+   * that the statement changed, so that a write concern above `local` fails for a transaction whose changes the log
+   * missed.
+   *
+   * @param sql - The statement that `apply` executes.
+   * @param apply - The call that executes the statement on this transaction's connection.
+   * @returns What `apply` returns.
+   * @internal
+   */
+  check<T>(sql: string, apply: () => Promise<T>): Promise<T> {
     return this.hooks.checkStatement ? this.hooks.checkStatement(sql, apply) : apply()
   }
 

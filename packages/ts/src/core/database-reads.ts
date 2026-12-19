@@ -7,7 +7,7 @@ import type { QueryOutcomeMeasure } from './metrics/collector.js'
 import { columnReadOutcome, readOneOutcome, readOutcome } from './metrics/outcomes.js'
 import { queryWithColumnsMetered, readLimitsFrom } from './query-columns.js'
 import { query, queryForWire, queryMetered, queryOne, queryOneMetered, queryRowsForWire } from './query-executor.js'
-import type { RegisteredReplicationEngines } from './replication-engines.js'
+import type { RegisteredReplicationEngines, TransactionReader } from './replication-engines.js'
 import type { Params, QueryOptions, QueryWithColumnsOptions, QueryWithColumnsResult } from './types.js'
 import type { WriterLock } from './writer-lock.js'
 
@@ -17,7 +17,7 @@ export interface DatabaseReadDeps {
   observer: DatabaseObserver
   executionTimeouts: boolean
   replicationEngines?: RegisteredReplicationEngines
-  transactionReader?: { conn: SQLiteConnection; deadline: ExecutionDeadline | null }
+  transactionReader?: TransactionReader
 }
 
 /**
@@ -193,14 +193,15 @@ async function onReadConnection<T>(
   limit: number | undefined,
 ): Promise<T> {
   const held = deps.transactionReader
-  if (held)
-    return (
-      await deps.observer.track(
+  if (held) {
+    const tracked = () =>
+      deps.observer.track(
         sql,
         () => withReadDeadline(deps, limit, remaining => op(held.conn, undefined, remaining)),
         measure,
       )
-    ).value
+    return (await (held.check ? held.check(sql, tracked) : tracked())).value
+  }
   const refusal = deps.pool.readerCount === 0 ? deps.writerLock.callerRefusal() : null
   if (refusal !== null) throw refusal
   if (deps.pool.readerCount === 0) {

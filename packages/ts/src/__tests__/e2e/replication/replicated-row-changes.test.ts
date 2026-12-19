@@ -1,5 +1,6 @@
 import { expect, it } from 'vitest'
 import type { ConflictResolver } from '../../../core/sync/types.js'
+import type { Transaction } from '../../../core/transaction.js'
 import { caughtUp, readRows } from '../lib/replication-scene.js'
 import { PRIMARY, REPLICA, ready, SECOND_REPLICA, sceneForEachTest } from './harness.js'
 
@@ -68,6 +69,41 @@ it('refuses majority acknowledgement when only part of a transaction reaches the
   expect(await files('SELECT id FROM local_notes ORDER BY id')).toEqual([[{ id: 2 }, { id: 4 }], [], []])
   for (const rows of await files('SELECT id FROM receipts ORDER BY id'))
     expect(rows).toEqual([{ id: 1 }, { id: 2 }, { id: 3 }, { id: 12 }])
+})
+
+it('copies every row of a capped RETURNING write and refuses majority acknowledgement when one reaches an unwatched table', async () => {
+  const { primary, files } = await group([
+    'CREATE TABLE receipts (id INTEGER PRIMARY KEY)',
+    'CREATE TABLE local_notes (id INTEGER PRIMARY KEY)',
+  ])
+  const receiptCount = 25
+  const capped = await primary.transaction(
+    tx =>
+      tx.queryWithColumns(
+        `INSERT INTO receipts (id) WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < ${receiptCount}) SELECT i FROM n RETURNING id`,
+        [],
+        { maxRows: 2 },
+      ),
+    majority,
+  )
+  expect(capped.truncated).toBe('rows')
+  expect(capped.rows).toHaveLength(2)
+  for (const rows of await files('SELECT count(*) AS n FROM receipts')) expect(rows).toEqual([{ n: receiptCount }])
+
+  const unrecordedWrites: [string, (tx: Transaction, sql: string) => Promise<unknown>][] = [
+    ['transaction queryWithColumns', (tx, sql) => tx.queryWithColumns(sql, [], { maxRows: 0 })],
+    ['database query inside the callback', (_tx, sql) => primary.database.query(sql)],
+    ['database queryWithColumns inside the callback', (_tx, sql) => primary.database.queryWithColumns(sql)],
+  ]
+  for (const [index, [label, write]] of unrecordedWrites.entries()) {
+    await expect(
+      primary.transaction(async tx => {
+        await write(tx, `INSERT INTO local_notes VALUES (${index + 1}) RETURNING id`)
+      }, majority),
+      label,
+    ).rejects.toMatchObject({ code: 'WRITE_CONCERN_ERROR' })
+  }
+  expect(await files('SELECT id FROM local_notes ORDER BY id')).toEqual([[{ id: 1 }, { id: 2 }, { id: 3 }], [], []])
 })
 
 it('moves a composite key and records the former identity on every node', async () => {

@@ -24,6 +24,12 @@ export interface PageCompaction {
   cancel(): void
 }
 
+export interface TransactionReader {
+  conn: SQLiteConnection
+  deadline: ExecutionDeadline | null
+  check?: <T>(sql: string, apply: () => Promise<T>) => Promise<T>
+}
+
 export type ReplicatedWrites = Pick<
   Database,
   'execute' | 'executeBatch' | 'executeTransaction' | 'transaction' | 'migrate' | 'rollback'
@@ -35,9 +41,7 @@ export type ReplicatedWrites = Pick<
   authorizeMaintenance?: () => Promise<void>
   skipPrune?: boolean
   sweep?: (sql: string, params: unknown[]) => Promise<ExecuteResult | null>
-  authorizeRead?: (
-    level?: string,
-  ) => Promise<{ conn: SQLiteConnection; deadline: ExecutionDeadline | null } | undefined>
+  authorizeRead?: (level?: string) => Promise<TransactionReader | undefined>
 }
 
 /**

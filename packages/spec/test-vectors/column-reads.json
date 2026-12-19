@@ -25,9 +25,21 @@
       { "limits": { "maxBytes": 21 }, "returned": 1, "truncated": "bytes" },
       { "limits": { "maxBytes": 22 }, "returned": 2, "truncated": "bytes" },
       { "limits": { "maxBytes": 33 }, "returned": 3, "truncated": null },
-      { "limits": { "maxRows": 0, "maxBytes": 0 }, "returned": 0, "truncated": "rows" },
-      { "limits": { "maxRows": 1, "maxBytes": 5 }, "returned": 0, "truncated": "bytes" },
-      { "limits": { "maxRows": 2, "maxBytes": 22 }, "returned": 2, "truncated": "rows" }
+      {
+        "limits": { "maxRows": 0, "maxBytes": 0 },
+        "returned": 0,
+        "truncated": "rows"
+      },
+      {
+        "limits": { "maxRows": 1, "maxBytes": 5 },
+        "returned": 0,
+        "truncated": "bytes"
+      },
+      {
+        "limits": { "maxRows": 2, "maxBytes": 22 },
+        "returned": 2,
+        "truncated": "rows"
+      }
     ]
   },
   "emptyResult": [

@@ -152,6 +152,8 @@ Group statements into a transaction through `transaction()` or `executeTransacti
 const { columns, rows, truncated } = await db.queryWithColumns('SELECT * FROM orders', [], { maxRows: 500 })
 ```
 
+Inside a `transaction()` callback, `tx.queryWithColumns` takes the same limits and sees the callback's uncommitted writes. It also returns the rows of a write with a `RETURNING` clause, and a limit there leaves rows out of the answer while the write still makes every change.
+
 `bulkLoad` writes a large import in one transaction under relaxed durability, and then it restores the durability level that you configured. Read the [bulk load guide](https://sirannon.sondelali.com/docs/bulk-load) for the details, and the guides on [migrations](https://sirannon.sondelali.com/docs/migrations) and on [hooks, metrics, and the multi-tenant lifecycle](https://sirannon.sondelali.com/docs/hooks-metrics-and-lifecycle) for the rest of the core engine. Backups have a [separate guide](https://sirannon.sondelali.com/docs/backups).
 
 ## Change data capture and live queries

@@ -342,6 +342,7 @@ export type {
   Subscription,
   SubscriptionBuilder,
   SubscriptionOptions,
+  TransactionColumnReadOptions,
   WriteConcern,
   WriteConcernLevel,
 } from './query-types.js'

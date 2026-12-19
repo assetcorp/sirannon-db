@@ -39,6 +39,13 @@ await db.execute('ALTER TABLE evolving ADD COLUMN label TEXT')
 result.schemaRead = await db.queryWithColumns(evolving)
 await db.execute('ALTER TABLE evolving ADD COLUMN amount INTEGER')
 result.schemaLimited = await db.queryWithColumns(evolving, [], { maxRows: 1 })
+await db.execute('CREATE TABLE orders (id INTEGER PRIMARY KEY)')
+await db.transaction(async tx => {
+  result.repeatedReturning = await outcome(() =>
+    tx.queryWithColumns('INSERT INTO orders VALUES (1), (2) RETURNING id, id', [], { maxRows: 1 }),
+  )
+  await tx.execute('INSERT INTO orders VALUES (3)')
+})
 await sirannon.shutdown()
 
 process.stdout.write(

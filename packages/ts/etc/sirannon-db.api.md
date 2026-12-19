@@ -1645,6 +1645,10 @@ export function toSubprotocolCredential(prefix: string, credential: string): str
 export class Transaction {
     constructor(conn: SQLiteConnection);
     // @internal
+    abandon(): void;
+    // @internal
+    protected aroundStatement<T>(_sql: string, apply: () => Promise<T>): Promise<T>;
+    // @internal
     protected assertOpen(): void;
     // @internal
     end(): void;
@@ -1654,13 +1658,19 @@ export class Transaction {
     protected executeCheckedBatch(sql: string, paramsBatch: Params[], check?: <T>(apply: () => Promise<T>) => Promise<T>): Promise<ExecuteResult[]>;
     get lastInsertRowId(): number | bigint;
     query<T = Record<string, unknown>>(sql: string, params?: Params): Promise<T[]>;
+    queryWithColumns(sql: string, params?: Params, options?: TransactionColumnReadOptions): Promise<QueryWithColumnsResult>;
     // @internal (undocumented)
     static run<T>(conn: SQLiteConnection, fn: (tx: Transaction) => Promise<T>, meter?: StatementMeter | null, runInTransaction?: WriterTransactionRunner, deadline?: ExecutionDeadline | null): Promise<T>;
+    // @internal
+    protected get statementMeter(): StatementMeter | null;
     // @internal
     withDeadline(deadline: ExecutionDeadline | null): this;
     // @internal
     withMeter(meter: StatementMeter | null): this;
 }
+
+// @public
+export type TransactionColumnReadOptions = Pick<QueryWithColumnsOptions, 'maxRows' | 'maxBytes'>;
 
 // @public
 export class TransactionError extends SirannonError {

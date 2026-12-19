@@ -18,7 +18,12 @@ import type { StatementMeter, Transaction } from './transaction.js'
 import type { BulkLoadOptions, BulkLoadResult, ExecuteResult, Params, QueryOptions } from './types.js'
 import type { WriteGate } from './worker/gate.js'
 import type { WriterLock } from './writer-lock.js'
-import { runInSavepoint, runWriterTransaction, type WriterTransactionRunner } from './writer-transaction.js'
+import {
+  runInSavepoint,
+  runTransactionStatement,
+  runWriterTransaction,
+  type WriterTransactionRunner,
+} from './writer-transaction.js'
 
 export interface DatabaseWriteDeps {
   pool: ConnectionPool
@@ -300,7 +305,7 @@ export class DatabaseWriteController {
         runInTransaction(writer, async txConn => {
           const opening = cdc.openStamps(txConn, runInTransaction)
           if (opening !== null) await opening.catch(rethrowWithoutLateRowCounts)
-          const value = await run(txConn)
+          const value = await runTransactionStatement(txConn, () => run(txConn))
           countsBeforeCommit = rowCountsOf(measure(value))
           const stamping = cdc.applyStamps(txConn, runInTransaction)
           if (stamping !== null) await stamping.catch(rethrowWithoutLateRowCounts)

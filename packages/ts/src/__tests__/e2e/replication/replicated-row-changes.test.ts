@@ -1,5 +1,6 @@
 import { expect, it } from 'vitest'
 import type { ConflictResolver } from '../../../core/sync/types.js'
+import type { Transaction } from '../../../core/transaction.js'
 import { caughtUp, readRows } from '../lib/replication-scene.js'
 import { PRIMARY, REPLICA, ready, SECOND_REPLICA, sceneForEachTest } from './harness.js'
 
@@ -68,6 +69,152 @@ it('refuses majority acknowledgement when only part of a transaction reaches the
   expect(await files('SELECT id FROM local_notes ORDER BY id')).toEqual([[{ id: 2 }, { id: 4 }], [], []])
   for (const rows of await files('SELECT id FROM receipts ORDER BY id'))
     expect(rows).toEqual([{ id: 1 }, { id: 2 }, { id: 3 }, { id: 12 }])
+})
+
+it('copies every row of a capped RETURNING write and refuses majority acknowledgement when one reaches an unwatched table', async () => {
+  const { primary, files } = await group([
+    'CREATE TABLE receipts (id INTEGER PRIMARY KEY)',
+    'CREATE TABLE local_notes (id INTEGER PRIMARY KEY)',
+  ])
+  const receiptCount = 25
+  const capped = await primary.transaction(
+    tx =>
+      tx.queryWithColumns(
+        `INSERT INTO receipts (id) WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < ${receiptCount}) SELECT i FROM n RETURNING id`,
+        [],
+        { maxRows: 2 },
+      ),
+    majority,
+  )
+  expect(capped.truncated).toBe('rows')
+  expect(capped.rows).toHaveLength(2)
+  for (const rows of await files('SELECT count(*) AS n FROM receipts')) expect(rows).toEqual([{ n: receiptCount }])
+
+  const unrecordedWrites: [string, (tx: Transaction, sql: string) => Promise<unknown>][] = [
+    ['transaction queryWithColumns', (tx, sql) => tx.queryWithColumns(sql, [], { maxRows: 0 })],
+    ['database query inside the callback', (_tx, sql) => primary.database.query(sql)],
+    ['database queryWithColumns inside the callback', (_tx, sql) => primary.database.queryWithColumns(sql)],
+  ]
+  for (const [index, [label, write]] of unrecordedWrites.entries()) {
+    await expect(
+      primary.transaction(async tx => {
+        await write(tx, `INSERT INTO local_notes VALUES (${index + 1}) RETURNING id`)
+      }, majority),
+      label,
+    ).rejects.toMatchObject({ code: 'WRITE_CONCERN_ERROR' })
+  }
+  expect(await files('SELECT id FROM local_notes ORDER BY id')).toEqual([[{ id: 1 }, { id: 2 }, { id: 3 }], [], []])
+
+  const failingJoins: [string, () => Promise<unknown>][] = [
+    [
+      'a nested callback that throws',
+      () =>
+        primary.database.transaction(async () => {
+          throw new Error('the nested callback failed')
+        }),
+    ],
+    [
+      'a joined write that conflicts',
+      () => primary.database.queryWithColumns('INSERT INTO receipts VALUES (1) RETURNING id'),
+    ],
+  ]
+  for (const [index, [label, failingJoin]] of failingJoins.entries()) {
+    const noteId = 10 + index
+    await expect(
+      primary.transaction(async tx => {
+        await tx.execute(`INSERT INTO receipts VALUES (${100 + index})`)
+        const [unwatched, joined] = await Promise.allSettled([
+          tx.queryWithColumns(`INSERT INTO local_notes VALUES (${noteId}) RETURNING id`),
+          failingJoin(),
+        ])
+        expect(unwatched, label).toMatchObject({ status: 'fulfilled', value: { rows: [[noteId]] } })
+        expect(joined.status, label).toBe('rejected')
+      }, majority),
+      label,
+    ).rejects.toMatchObject({ code: 'WRITE_CONCERN_ERROR' })
+  }
+  expect(await files('SELECT id FROM local_notes WHERE id >= 10 ORDER BY id')).toEqual([
+    [{ id: 10 }, { id: 11 }],
+    [],
+    [],
+  ])
+})
+
+it('keeps every copy in step through hooks, nested callbacks, caught failures, schema changes, and overlapping statements', async () => {
+  const { primary, files } = await group([
+    'CREATE TABLE receipts (id INTEGER PRIMARY KEY)',
+    'CREATE TABLE local_notes (id INTEGER PRIMARY KEY)',
+  ])
+  const db = primary.database
+  const removeHook = db.onBeforeQuery(context => {
+    if (context.sql.includes('refused by the hook')) throw new Error('the hook refused it')
+  })
+  try {
+    await primary.transaction(async () => {
+      await expect(
+        db.transaction(tx =>
+          tx.queryWithColumns('INSERT INTO receipts VALUES (1) RETURNING id -- refused by the hook'),
+        ),
+      ).rejects.toThrow('the hook refused it')
+    }, majority)
+  } finally {
+    removeHook()
+  }
+
+  await primary.transaction(async tx => {
+    const nested = db.transaction(async inner => {
+      await inner.query('SELECT 1')
+      await new Promise(resolve => setImmediate(resolve))
+      throw new Error('the nested callback failed')
+    })
+    const outer = tx.queryWithColumns('INSERT INTO receipts VALUES (2) RETURNING id')
+    await expect(nested).rejects.toThrow('the nested callback failed')
+    expect((await outer).rows).toEqual([[2]])
+  }, majority)
+
+  await primary.transaction(async tx => {
+    await tx.execute('INSERT INTO receipts VALUES (3)')
+    await expect(
+      db.queryWithColumns('INSERT OR FAIL INTO receipts VALUES (4), (3) RETURNING id', [], { maxRows: 0 }),
+    ).rejects.toThrow(/UNIQUE/)
+  }, majority)
+
+  const schemaChanges: ((tx: Transaction) => Promise<unknown>)[] = [
+    tx => tx.queryWithColumns('CREATE TABLE copies (id INTEGER)', [], { maxRows: 0 }),
+    tx => tx.query('CREATE TABLE copies AS SELECT 1 AS id'),
+    tx => tx.queryWithColumns('; /* a leading empty statement */ CREATE TABLE copies AS SELECT 1 AS id'),
+    tx => tx.query(';; CREATE TABLE copies (id INTEGER)'),
+  ]
+  for (const schemaChange of schemaChanges) {
+    await expect(primary.transaction(schemaChange, majority)).rejects.toMatchObject({ code: 'REPLICATION_ERROR' })
+  }
+
+  await primary.transaction(
+    tx =>
+      Promise.all([
+        tx.queryWithColumns('DELETE FROM local_notes WHERE id = 99 RETURNING id'),
+        tx.queryWithColumns('INSERT INTO receipts VALUES (5) RETURNING id'),
+        db.queryWithColumns('INSERT INTO receipts VALUES (6) RETURNING id'),
+      ]),
+    majority,
+  )
+
+  const queued: Promise<unknown>[] = []
+  await expect(
+    primary.transaction(tx => {
+      queued.push(
+        tx.query('SELECT * FROM missing_receipts'),
+        ...[7, 8, 9].map(id => tx.queryWithColumns('INSERT INTO receipts VALUES (?) RETURNING id', [id])),
+        db.execute('INSERT INTO receipts VALUES (10)'),
+      )
+      return Promise.all(queued)
+    }, majority),
+  ).rejects.toMatchObject({ code: 'QUERY_ERROR' })
+  await Promise.allSettled(queued)
+
+  for (const rows of await files('SELECT id FROM receipts ORDER BY id'))
+    expect(rows).toEqual([{ id: 2 }, { id: 3 }, { id: 5 }, { id: 6 }])
+  expect(await files("SELECT name FROM sqlite_master WHERE name = 'copies'")).toEqual([[], [], []])
 })
 
 it('moves a composite key and records the former identity on every node', async () => {

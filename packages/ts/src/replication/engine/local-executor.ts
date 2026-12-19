@@ -5,7 +5,7 @@ import { canGroupTransaction } from '../../core/group-committer.js'
 import { batchWriteOutcome, failedStatementOutcome, writeOutcome } from '../../core/metrics/outcomes.js'
 import { StatementRecorder } from '../../core/metrics/statement-recorder.js'
 import { execute, withoutRowCounts } from '../../core/query-executor.js'
-import type { Transaction } from '../../core/transaction.js'
+import { callWithTransaction, type Transaction } from '../../core/transaction.js'
 import type { ExecuteResult, Params, QueryOptions, WriteConcern } from '../../core/types.js'
 import { runWriterTransaction } from '../../core/writer-transaction.js'
 import { replicatesPages } from '../coordinator/page-record.js'
@@ -259,12 +259,9 @@ export class LocalExecutor {
             ),
         }
         const replicationTx = new ReplicationTransaction(tx, hooks, deadline).withMeter(engine.database.observer.meter)
-        let result: T
-        try {
-          result = await withTransaction(engine, tx, replicationTx, write, fn)
-        } finally {
-          replicationTx.end()
-        }
+        const result = await callWithTransaction(replicationTx, handle =>
+          withTransaction(engine, tx, handle, write, fn),
+        )
 
         newSeq = await write.flushRows(tx)
         await write.end(tx)

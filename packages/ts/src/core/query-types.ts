@@ -82,6 +82,14 @@ export interface QueryWithColumnsOptions extends QueryOptions {
 }
 
 /**
+ * The two limits of {@link Transaction.queryWithColumns}, which stop the read before it holds more rows or bytes than
+ * the caller can take. The time limit of the {@link Database.transaction} call governs how long the read can take.
+ *
+ * @public
+ */
+export type TransactionColumnReadOptions = Pick<QueryWithColumnsOptions, 'maxRows' | 'maxBytes'>
+
+/**
  * What {@link DatabaseColumnQueries.queryWithColumns} returns: the details of each result column, and each row as an array of its
  * values in column order, so that two columns of the same name each keep their value.
  *

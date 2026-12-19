@@ -129,5 +129,12 @@ describe.skipIf(!bunInstalled)('the Bun driver', () => {
       rows: [[1, null, null]],
       truncated: null,
     })
+    expect(output.repeatedReturning).toEqual({ refused: 'COLUMN_DETAILS_UNSUPPORTED' })
+    const orders = new BetterSqlite3(join(dir, 'columns.db'), { readonly: true, fileMustExist: true })
+    try {
+      expect(orders.prepare('SELECT id FROM orders ORDER BY id').all()).toEqual([{ id: 3 }])
+    } finally {
+      orders.close()
+    }
   }, 90_000)
 })

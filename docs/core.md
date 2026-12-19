@@ -87,6 +87,26 @@ Sirannon counts 8 bytes towards `maxBytes` for every value, so a result of many 
 
 Without limits, Sirannon fetches every row in one driver call, as `query` does, while a read with a limit keeps in memory only the rows that Sirannon returns. On better-sqlite3 and Bun, each step of that read can take longer than one row of the single call. On Bun, `queryWithColumns` fails with `COLUMN_DETAILS_UNSUPPORTED` when a read with a limit returns two columns of the same name, because bun:sqlite steps through rows only as objects keyed by column name, where one key can store only one of the two values. Give each column a distinct name with `AS`, or read without limits.
 
+### Inside a transaction
+
+A `transaction` callback can call `tx.queryWithColumns` with the same `maxRows` and `maxBytes` limits. The call executes on the transaction's connection, so it sees every write that the callback has made and not yet committed, and it accepts a write that returns rows, such as an `INSERT` with a `RETURNING` clause:
+
+```ts
+const { created, open } = await db.transaction(async tx => {
+  const created = await tx.queryWithColumns(
+    'INSERT INTO orders (customer_id, total) SELECT id, 0 FROM customers RETURNING id, customer_id',
+    [],
+    { maxRows: 100 },
+  )
+  const open = await tx.queryWithColumns('SELECT id, total FROM orders WHERE total = 0', [], {
+    maxBytes: 1024 * 1024,
+  })
+  return { created, open }
+})
+```
+
+A limit leaves rows out of the answer, but the write still makes every change, so the `INSERT` above creates an order for every customer even when `created` holds only 100 rows. SQLite keeps every row of a `RETURNING` clause in memory until the statement finishes, so a limit bounds the rows that Sirannon copies into the answer, while SQLite's copy stays the size of the whole result. The time limit of the `transaction` call covers each read in the callback, so `tx.queryWithColumns` takes no `executionTimeoutMs` or read concern. Inside a replicated `transaction` callback, `tx.query` and `tx.queryWithColumns` refuse a schema change with `REPLICATION_ERROR`, because only `tx.execute` records a schema change for the replicas.
+
 ## Execution time limits
 
 Without a limit, SQLite keeps a statement's connection busy until it finishes the statement, while every caller that needs that connection waits. Set `executionTimeoutMs` on a call to cap how long it can execute. Once the limit passes, SQLite stops the statement that is executing, after which Sirannon rolls back the call's transaction and fails the call with an `ExecutionTimeoutError` whose code is `EXECUTION_TIMEOUT`. Because the call writes nothing, you can retry it. Set the limit to a whole number of milliseconds from 1 to 2147483647, because Sirannon refuses any other value with `INVALID_EXECUTION_TIMEOUT` before it executes a statement.

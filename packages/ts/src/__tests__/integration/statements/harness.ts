@@ -61,6 +61,10 @@ export const STATEMENT_ENTRY_POINTS: StatementEntryPoint[] = [
   ['executeTransaction', (db, sql) => db.executeTransaction([{ sql: 'DELETE FROM notes WHERE id < 0' }, { sql }])],
   ['transaction execute', (db, sql) => db.transaction(tx => tx.execute(sql))],
   ['transaction query', (db, sql) => db.transaction(tx => tx.query(sql))],
+  [
+    'transaction queryWithColumns',
+    (db, sql) => db.transaction(tx => tx.queryWithColumns(sql, [], { maxRows: 10, maxBytes: 4096 })),
+  ],
   ['transaction database execute', (db, sql) => db.transaction(() => db.execute(sql))],
   ['bulkLoad', (db, sql) => db.bulkLoad(sql, [[]])],
 ]

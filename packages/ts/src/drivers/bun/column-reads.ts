@@ -51,6 +51,7 @@ export function readWithColumns(stmt: Statement, limits: ColumnReadLimits, param
     const rows = unlimitedRows(stmt.values(...bound), limits)
     return { columns: columnDetailsOf(stmt), rows, truncated: null }
   }
+  limitedColumnDetailsOf(stmt)
   let columns: ColumnDetail[] | undefined
   const collector = new RowCollector(limits)
   for (const record of stmt.iterate(...bound)) {

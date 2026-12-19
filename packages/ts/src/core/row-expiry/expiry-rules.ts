@@ -108,17 +108,18 @@ export async function expiryIndexNames(conn: SQLiteConnection, table: string, co
  * @internal
  */
 export async function followExpiryRules<T>(conn: SQLiteConnection, sql: string, execute: () => Promise<T>): Promise<T> {
-  if (!RULE_CHANGING_START_RE.test(withoutLeadingComments(sql))) return execute()
+  const statement = withoutLeadingComments(sql)
+  if (!RULE_CHANGING_START_RE.test(statement)) return execute()
   if (!(await selectTableExists(conn, EXPIRY_RULES_TABLE))) return execute()
-  const check = checkSchemaChange(sql)
+  const check = checkSchemaChange(statement)
   if ('refusal' in check) {
-    const tokens = tokenizeSql(sql)
+    const tokens = tokenizeSql(statement)
     if (isKeyword(tokens[0], 'drop') && isKeyword(tokens[1], 'index')) await assertIndexDropAllowed(conn, tokens)
     return execute()
   }
   const { change } = check
   if (change.kind === 'drop-index') {
-    await assertIndexDropAllowed(conn, tokenizeSql(sql))
+    await assertIndexDropAllowed(conn, tokenizeSql(statement))
     return execute()
   }
   if (change.kind === 'rename-table') {

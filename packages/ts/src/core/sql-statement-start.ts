@@ -1,10 +1,11 @@
 /**
- * The regular expression source that matches the whitespace, line comments, and block comments before a statement's
- * first keyword, for a pattern that has to match that keyword wherever it starts.
+ * The regular expression source that matches the whitespace, semicolons, line comments, and block comments before a
+ * statement's first keyword, which SQLite skips when it prepares the statement, for a pattern that has to match that
+ * keyword wherever it starts.
  *
  * @internal
  */
-export const LEADING_COMMENTS_PATTERN = String.raw`^(?:\s|--[^\n]*(?:\n|$)|\/\*[\s\S]*?\*\/)*`
+export const LEADING_COMMENTS_PATTERN = String.raw`^(?:\s|;|--[^\n]*(?:\n|$)|\/\*[\s\S]*?\*\/)*`
 
 const LEADING_COMMENTS_RE = new RegExp(LEADING_COMMENTS_PATTERN)
 
@@ -14,7 +15,7 @@ const TRANSACTION_BOUND_VERB_RE = new RegExp(
 )
 
 /**
- * Returns a statement without the whitespace and comments that come before its first keyword.
+ * Returns a statement without the whitespace, semicolons, and comments that come before its first keyword.
  *
  * @param sql - The statement.
  * @returns The statement from its first keyword onwards.

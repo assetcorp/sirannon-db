@@ -13,7 +13,7 @@ import { bindParams, execute } from './query-executor.js'
 import { runsInsideTransaction } from './sql-statement-start.js'
 import type { ExecuteResult, Params } from './types.js'
 import type { WriterLock } from './writer-lock.js'
-import { commitFailure } from './writer-transaction.js'
+import { commitFailure, runTransactionStatement } from './writer-transaction.js'
 
 export const DEFAULT_MAX_GROUP_SIZE = 1000
 
@@ -195,7 +195,9 @@ export class GroupCommitter {
     const result =
       opening !== null || timedTransaction
         ? await this.runStampedAlone(writer, opening, write, deadline)
-        : await write()
+        : joinsOpenTransaction
+          ? await runTransactionStatement(writer, write)
+          : await write()
     await this.hooks.afterCommit(writer, statement.sql)
     return result
   }

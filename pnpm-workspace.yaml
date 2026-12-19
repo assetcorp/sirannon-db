@@ -16,8 +16,10 @@ minimumReleaseAgeExclude:
   - cross-spawn@7.1.2
 
 overrides:
-  '@expo/fingerprint>minimatch@10': 11.0.8
-  '@microsoft/api-extractor>minimatch@10': 11.0.8
+  '@expo/fingerprint>minimatch@10': 11.0.10
+  '@microsoft/api-extractor>minimatch@10': 11.0.10
+  'minimatch@11': 11.0.10
+  'semver@7': 7.8.6
   'tsup@8.5.1>esbuild': 0.27.2
 
 hoistPattern:

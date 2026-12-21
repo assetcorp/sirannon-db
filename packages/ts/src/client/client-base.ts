@@ -1,7 +1,7 @@
-import type { ClientOptions } from '../core/types.js'
+import type { ClientOptions, RequestCredentialsMode } from '../core/types.js'
 import { RemoteDatabase } from './database-proxy.js'
 import { toBaseUrl, toWsUrl } from './endpoint-urls.js'
-import { DEFAULT_HTTP_REQUEST_TIMEOUT_MS } from './http-json.js'
+import { DEFAULT_HTTP_REQUEST_TIMEOUT_MS, DEFAULT_REQUEST_CREDENTIALS } from './http-json.js'
 import { ServerCapabilities } from './server-capabilities.js'
 import { HttpTransport } from './transport/http.js'
 import { WebSocketTransport } from './transport/ws.js'
@@ -11,6 +11,7 @@ import type { Transport } from './types.js'
 export interface TransportSettings {
   transport: 'websocket' | 'http'
   headers: Record<string, string> | undefined
+  credentials: RequestCredentialsMode
   webSocketProtocols: string | string[] | undefined
   autoReconnect: boolean
   reconnectInterval: number
@@ -27,6 +28,7 @@ export function resolveTransportSettings(options?: ClientOptions): TransportSett
   return {
     transport,
     headers: options?.headers,
+    credentials: options?.credentials ?? DEFAULT_REQUEST_CREDENTIALS,
     webSocketProtocols: options?.webSocketProtocols,
     autoReconnect: options?.autoReconnect ?? true,
     reconnectInterval: options?.reconnectInterval ?? 1000,
@@ -39,7 +41,7 @@ export function createEndpointTransport(settings: TransportSettings, baseUrl: st
   const encodedId = encodeURIComponent(databaseId)
 
   if (settings.transport === 'http') {
-    return new HttpTransport(`${base}/db/${encodedId}`, settings.headers, settings.requestTimeout)
+    return new HttpTransport(`${base}/db/${encodedId}`, settings.headers, settings.requestTimeout, settings.credentials)
   }
 
   return new WebSocketTransport(`${toWsUrl(base)}/db/${encodedId}`, {
@@ -47,6 +49,7 @@ export function createEndpointTransport(settings: TransportSettings, baseUrl: st
     reconnectInterval: settings.reconnectInterval,
     protocols: settings.webSocketProtocols,
     headers: settings.headers,
+    credentials: settings.credentials,
     requestTimeout: settings.requestTimeout,
   })
 }
@@ -90,7 +93,7 @@ export abstract class DatabaseClient {
     const timeout = this.settings.requestTimeout
     return new ServerCapabilities(
       () => this.resolveServerUrl(databaseId),
-      this.settings.headers,
+      this.settings,
       timeout !== undefined && timeout > 0 ? timeout : DEFAULT_HTTP_REQUEST_TIMEOUT_MS,
     )
   }

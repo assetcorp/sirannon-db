@@ -80,6 +80,7 @@ export function createSyncCollaborators(
       baseUrl,
       databaseId: options.databaseId,
       headers: options.headers,
+      credentials: options.credentials,
       requestTimeout: options.requestTimeout,
       batchSize: options.batchSize ?? DEFAULT_BATCH_SIZE,
       intervalMs: options.pushIntervalMs ?? DEFAULT_PUSH_INTERVAL_MS,

@@ -1,3 +1,4 @@
+export type { RequestCredentialsMode } from '../core/server-options.js'
 export { FieldMergeResolver } from '../core/sync/conflict/field-merge.js'
 export { LWWResolver } from '../core/sync/conflict/lww.js'
 export { PrimaryWinsResolver } from '../core/sync/conflict/primary-wins.js'
@@ -9,6 +10,7 @@ export type {
 export { SirannonClient } from './client.js'
 export type { ColumnQueryRequest } from './column-answers.js'
 export { type LoadAllOptions, RemoteDatabase } from './database-proxy.js'
+export type { RequestIdentity } from './http-json.js'
 export { RemoteLiveQuery } from './remote-live-query.js'
 export {
   ServerCapabilities,

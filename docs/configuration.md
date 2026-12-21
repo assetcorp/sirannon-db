@@ -163,6 +163,7 @@ Both options apply only to a local `db.live`. A remote subscription has no optio
 | `transport` | `'websocket' \| 'http'` | `'websocket'` | Transport protocol |
 | `headers` | `Record<string, string>` | - | Custom headers for HTTP requests, and for the WebSocket upgrade under Node and Bun; a browser client that sets it without `webSocketProtocols` on the WebSocket transport fails with `INVALID_ARGUMENT` |
 | `webSocketProtocols` | `string \| string[]` | - | Subprotocols offered during the upgrade, which is how a browser sends a credential; the client offers `sirannon.v1` ahead of them and the server selects that identifier |
+| `credentials` | `'omit' \| 'same-origin' \| 'include'` | `'omit'` | Whether a browser sends cookies with HTTP requests; choose another mode only when your `authenticate` hook reads a session cookie, and note that a browser sends cookies with the WebSocket upgrade whatever this says |
 | `autoReconnect` | `boolean` | `true` | Reconnect on WebSocket disconnect |
 | `reconnectInterval` | `number` | `1000` | Reconnect delay in ms |
 | `requestTimeout` | `number` | `30_000` | Per-request timeout in ms on the WebSocket transport; raise it for large writes, or set `0` to wait indefinitely |
@@ -196,6 +197,7 @@ Both options apply only to a local `db.live`. A remote subscription has no optio
 | `tables` | `readonly string[]` | required | Tables that the device syncs |
 | `headers` | `Record<string, string>` | - | Headers sent on push, snapshot, and migration requests, and on the pull upgrade under Node and Bun; a browser device that sets it without `webSocketProtocols` fails with `INVALID_ARGUMENT` |
 | `webSocketProtocols` | `string \| string[]` | - | Subprotocols offered on the pull upgrade, which is how a browser device sends a credential; the controller offers `sirannon.v1` ahead of them |
+| `credentials` | `'omit' \| 'same-origin' \| 'include'` | `'omit'` | Whether a browser sends cookies with push, snapshot, capability, and migration requests |
 | `batchSize` | `number` | `100` | Changes per push request |
 | `pushIntervalMs` | `number` | `1_000` | Push loop interval, also the base for retry backoff |
 | `ackIntervalMs` | `number` | `2_000` | Interval at which the device acknowledges applied changes |
@@ -222,6 +224,7 @@ Both options apply only to a local `db.live`. A remote subscription has no optio
 | `url` | `string` | required | Server base URL |
 | `databaseId` | `string` | required | Database to copy |
 | `headers` | `Record<string, string>` | - | Headers sent on the manifest and page requests |
+| `credentials` | `'omit' \| 'same-origin' \| 'include'` | `'omit'` | Whether a browser sends cookies with the manifest and page requests |
 | `pageSize` | `number` | `500` | Rows per snapshot page |
 | `requestTimeoutMs` | `number` | `30_000` | Per-request timeout in ms |
 | `onProgress` | `(progress: SnapshotProgress) => void` | - | Table and row progress during the copy |

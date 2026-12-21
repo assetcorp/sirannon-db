@@ -185,9 +185,7 @@ export class SyncController {
     void this.pull.persist()
   }
 
-  /**
-   * Resumes pushing and pulling after a pause.
-   */
+  /** Resumes pushing and pulling after a pause. */
   async resume(): Promise<void> {
     if (this.state !== 'paused') return
     this.setState('stopped')
@@ -249,6 +247,7 @@ export class SyncController {
       this.capabilities = await verifyDeviceSyncCapabilities({
         url: this.baseUrl,
         headers: this.options.headers,
+        credentials: this.options.credentials,
         requestTimeoutMs: this.options.requestTimeout,
       })
     } catch (err) {
@@ -266,6 +265,7 @@ export class SyncController {
       url: this.baseUrl,
       databaseId: this.options.databaseId,
       headers: this.options.headers,
+      credentials: this.options.credentials,
       requestTimeoutMs: this.options.requestTimeout,
     })
     this.schemaVersion = result.schemaVersion
@@ -309,6 +309,7 @@ export class SyncController {
         url: this.baseUrl,
         databaseId: this.options.databaseId,
         headers: this.options.headers,
+        credentials: this.options.credentials,
         pageSize: options?.pageSize,
         requestTimeoutMs: this.options.requestTimeout,
         onProgress: options?.onProgress ?? this.options.onSnapshotProgress,

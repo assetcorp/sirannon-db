@@ -460,6 +460,7 @@ export interface CheckpointResult {
 // @public
 export interface ClientOptions {
     autoReconnect?: boolean;
+    credentials?: RequestCredentialsMode;
     headers?: Record<string, string>;
     reconnectInterval?: number;
     requestTimeout?: number;
@@ -1398,6 +1399,9 @@ export interface RequestContext {
     path: string;
     remoteAddress: string;
 }
+
+// @public
+export type RequestCredentialsMode = 'omit' | 'same-origin' | 'include';
 
 // @public
 export class RequestDeniedError extends SirannonError {

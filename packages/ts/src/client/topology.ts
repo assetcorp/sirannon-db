@@ -73,7 +73,7 @@ export class TopologyAwareClient extends DatabaseClient implements TopologyRouti
     const timeout = this.settings.requestTimeout
     return new ServerCapabilities(
       () => url,
-      this.settings.headers,
+      this.settings,
       timeout !== undefined && timeout > 0 ? timeout : DEFAULT_HTTP_REQUEST_TIMEOUT_MS,
     )
   })
@@ -278,7 +278,7 @@ export class TopologyAwareClient extends DatabaseClient implements TopologyRouti
     try {
       const response = await fetch(`${base}/db/${encodedId}/cluster`, {
         headers: this.settings.headers,
-        credentials: 'omit',
+        credentials: this.settings.credentials,
         signal: controller.signal,
       })
       if (!response.ok) return null

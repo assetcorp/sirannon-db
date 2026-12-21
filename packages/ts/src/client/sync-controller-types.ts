@@ -1,5 +1,5 @@
 import type { ConflictResolver } from '../core/sync/types.js'
-import type { ChangeEvent } from '../core/types.js'
+import type { ChangeEvent, RequestCredentialsMode } from '../core/types.js'
 import type { SnapshotProgress } from './snapshot-loader.js'
 
 /**
@@ -16,6 +16,8 @@ export interface SyncControllerOptions {
   tables: readonly string[]
   /** Headers that the controller adds to every HTTP request, and to the pull subscription's WebSocket upgrade in a runtime whose WebSocket constructor accepts handshake headers. */
   headers?: Record<string, string>
+  /** Whether a browser sends cookies with the controller's HTTP requests; the default is `'omit'`. Choose another mode only when the server's `authenticate` hook reads a session cookie. */
+  credentials?: RequestCredentialsMode
   /** Subprotocols that the controller offers on the pull subscription's WebSocket upgrade, which is how a browser device sends a credential. The controller offers `sirannon.v1` ahead of them. */
   webSocketProtocols?: string | string[]
   /** The number of changes that the controller reads from the outbox for one push, a whole number from 1 to 1000. */

@@ -1,4 +1,5 @@
 import { decodeWireRowsInPlace, encodeTaggedValues } from '../../core/cdc/encoding.js'
+import type { RequestCredentialsMode } from '../../core/server-options.js'
 import type { BulkLoadDurability, ChangeEvent, Params, ReadConcern, WriteConcern } from '../../core/types.js'
 import type { CheckpointResponse } from '../../server/checkpoint-protocol.js'
 import type {
@@ -11,7 +12,7 @@ import type {
   TransactionResponse,
 } from '../../server/protocol.js'
 import { type ColumnQueryRequest, columnQueryBody, columnsAnswerFrom } from '../column-answers.js'
-import { DEFAULT_HTTP_REQUEST_TIMEOUT_MS, postJson } from '../http-json.js'
+import { DEFAULT_HTTP_REQUEST_TIMEOUT_MS, DEFAULT_REQUEST_CREDENTIALS, postJson } from '../http-json.js'
 import type { RemoteSubscription, Transport } from '../types.js'
 import { RemoteError } from '../types.js'
 
@@ -37,11 +38,13 @@ export class HttpTransport implements Transport {
    * @param baseUrl - The URL of the database, including its `/db/{id}` path.
    * @param headers - The headers to send with every request.
    * @param checkpointTimeout - The checkpoint deadline in milliseconds, with zero disabling the deadline.
+   * @param credentials - Whether a browser sends cookies with each request; the default sends none.
    */
   constructor(
     baseUrl: string,
     headers?: Record<string, string>,
     private readonly checkpointTimeout: number = DEFAULT_HTTP_REQUEST_TIMEOUT_MS,
+    private readonly credentials: RequestCredentialsMode = DEFAULT_REQUEST_CREDENTIALS,
   ) {
     this.baseUrl = baseUrl.replace(/\/$/, '')
     this.headers = {
@@ -114,7 +117,7 @@ export class HttpTransport implements Transport {
       const answer = await postJson(
         `${this.baseUrl}/checkpoint`,
         {},
-        this.headers,
+        { headers: this.headers, credentials: this.credentials },
         this.checkpointTimeout,
         request.signal,
       )
@@ -202,7 +205,7 @@ export class HttpTransport implements Transport {
         method: 'POST',
         headers: this.headers,
         body: JSON.stringify(body),
-        credentials: 'omit',
+        credentials: this.credentials,
         signal,
       })
     } catch (err) {

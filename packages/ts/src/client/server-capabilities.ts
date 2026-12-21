@@ -1,5 +1,5 @@
 import { SQL_QUERY_CAPABILITY } from '../server/capabilities.js'
-import { DEFAULT_HTTP_REQUEST_TIMEOUT_MS } from './http-json.js'
+import { DEFAULT_HTTP_REQUEST_TIMEOUT_MS, type RequestIdentity } from './http-json.js'
 import type { CapabilityReport } from './sync-capabilities.js'
 import { fetchCapabilityReport } from './sync-capabilities.js'
 import { RemoteError } from './types.js'
@@ -51,7 +51,7 @@ export class ServerCapabilities implements ServerCapabilityCheck {
 
   constructor(
     private readonly resolveUrl: () => string | Promise<string>,
-    private readonly headers: Record<string, string> | undefined,
+    private readonly identity: RequestIdentity,
     private readonly requestTimeoutMs: number = DEFAULT_HTTP_REQUEST_TIMEOUT_MS,
   ) {}
 
@@ -120,7 +120,8 @@ export class ServerCapabilities implements ServerCapabilityCheck {
     const url = await this.resolveUrl()
     return fetchCapabilityReport({
       url,
-      headers: this.headers,
+      headers: this.identity.headers,
+      credentials: this.identity.credentials,
       requestTimeoutMs: this.requestTimeoutMs,
       cancel: this.lifetime.signal,
     })

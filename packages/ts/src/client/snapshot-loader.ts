@@ -1,6 +1,7 @@
 import { invokeCallerCallback } from '../core/caller-callbacks.js'
 import { decodeTaggedValues } from '../core/cdc/encoding.js'
 import type { DeviceSyncPort } from '../core/database-sync.js'
+import type { RequestCredentialsMode } from '../core/server-options.js'
 import { canonicaliseForChecksum } from '../core/sync/canonicalise.js'
 import { sha256Hex } from '../core/sync/sha256.js'
 import { SEQ_STRING_RE, validateDdlSafety } from '../core/sync/validators.js'
@@ -46,6 +47,8 @@ export interface SnapshotDownloadOptions {
   databaseId: string
   /** Headers that `downloadDatabaseSnapshot` adds to each snapshot request. */
   headers?: Record<string, string>
+  /** Whether a browser sends cookies with each snapshot request; the default is `'omit'`. */
+  credentials?: RequestCredentialsMode
   /** The number of rows to request per page, a whole number from 1 to 1000. Defaults to 500. */
   pageSize?: number
   /** The time limit, in milliseconds, for each request. */
@@ -190,9 +193,7 @@ export async function downloadDatabaseSnapshot(
   const pageSize = options.pageSize ?? DEFAULT_SNAPSHOT_PAGE_ROWS
   const timeoutMs = options.requestTimeoutMs ?? DEFAULT_HTTP_REQUEST_TIMEOUT_MS
 
-  const manifest = validateManifest(
-    await postJson(`${baseUrl}/db/${encodedId}/snapshot`, {}, options.headers, timeoutMs),
-  )
+  const manifest = validateManifest(await postJson(`${baseUrl}/db/${encodedId}/snapshot`, {}, options, timeoutMs))
   const tables = manifest.tables.map(table => table.name)
   const totalRows = manifest.tables.reduce((sum, table) => sum + table.rowCount, 0)
 
@@ -209,7 +210,7 @@ export async function downloadDatabaseSnapshot(
           await postJson(
             `${baseUrl}/db/${encodedId}/snapshot/page`,
             { table: table.name, ...(afterKey !== undefined ? { afterKey } : {}), limit: pageSize },
-            options.headers,
+            options,
             timeoutMs,
           ),
         )

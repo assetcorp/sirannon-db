@@ -1,6 +1,20 @@
+import type { RequestCredentialsMode } from '../core/server-options.js'
 import { RemoteError } from './types.js'
 
 export const DEFAULT_HTTP_REQUEST_TIMEOUT_MS = 30_000
+export const DEFAULT_REQUEST_CREDENTIALS: RequestCredentialsMode = 'omit'
+
+/**
+ * The headers that the client sends with an HTTP request, and whether a browser adds its cookies.
+ *
+ * @public
+ */
+export interface RequestIdentity {
+  /** Headers that the client adds to the request. */
+  headers?: Record<string, string>
+  /** Whether a browser sends cookies with the request; the default is `'omit'`. */
+  credentials?: RequestCredentialsMode
+}
 
 export function unrefTimer(timer: ReturnType<typeof setTimeout> | ReturnType<typeof setInterval>): void {
   const unrefable = timer as unknown as { unref?: () => void }
@@ -17,7 +31,7 @@ async function requestJson(url: string, init: RequestInit, timeoutMs: number, ca
 
   let response: Response
   try {
-    response = await fetch(url, { ...init, credentials: 'omit', signal: controller.signal })
+    response = await fetch(url, { ...init, signal: controller.signal })
   } catch (err) {
     clearTimeout(timer)
     cancel?.removeEventListener('abort', abort)
@@ -62,7 +76,7 @@ async function requestJson(url: string, init: RequestInit, timeoutMs: number, ca
 export async function postJson(
   url: string,
   body: unknown,
-  headers: Record<string, string> | undefined,
+  identity: RequestIdentity | undefined,
   timeoutMs: number = DEFAULT_HTTP_REQUEST_TIMEOUT_MS,
   cancel?: AbortSignal,
 ): Promise<unknown> {
@@ -70,7 +84,8 @@ export async function postJson(
     url,
     {
       method: 'POST',
-      headers: { 'content-type': 'application/json', ...headers },
+      headers: { 'content-type': 'application/json', ...identity?.headers },
+      credentials: identity?.credentials ?? DEFAULT_REQUEST_CREDENTIALS,
       body: JSON.stringify(body),
     },
     timeoutMs,
@@ -80,9 +95,18 @@ export async function postJson(
 
 export async function getJson(
   url: string,
-  headers: Record<string, string> | undefined,
+  identity: RequestIdentity | undefined,
   timeoutMs: number = DEFAULT_HTTP_REQUEST_TIMEOUT_MS,
   cancel?: AbortSignal,
 ): Promise<unknown> {
-  return requestJson(url, { method: 'GET', headers: { ...headers } }, timeoutMs, cancel)
+  return requestJson(
+    url,
+    {
+      method: 'GET',
+      headers: { ...identity?.headers },
+      credentials: identity?.credentials ?? DEFAULT_REQUEST_CREDENTIALS,
+    },
+    timeoutMs,
+    cancel,
+  )
 }

@@ -17,7 +17,7 @@ async function requestJson(url: string, init: RequestInit, timeoutMs: number, ca
 
   let response: Response
   try {
-    response = await fetch(url, { ...init, signal: controller.signal })
+    response = await fetch(url, { ...init, credentials: 'omit', signal: controller.signal })
   } catch (err) {
     clearTimeout(timer)
     cancel?.removeEventListener('abort', abort)

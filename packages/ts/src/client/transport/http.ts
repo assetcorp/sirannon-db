@@ -202,6 +202,7 @@ export class HttpTransport implements Transport {
         method: 'POST',
         headers: this.headers,
         body: JSON.stringify(body),
+        credentials: 'omit',
         signal,
       })
     } catch (err) {

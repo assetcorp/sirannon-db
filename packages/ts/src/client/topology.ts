@@ -278,6 +278,7 @@ export class TopologyAwareClient extends DatabaseClient implements TopologyRouti
     try {
       const response = await fetch(`${base}/db/${encodedId}/cluster`, {
         headers: this.settings.headers,
+        credentials: 'omit',
         signal: controller.signal,
       })
       if (!response.ok) return null
@@ -368,7 +369,10 @@ async function measureEndpointLatency(url: string): Promise<EndpointLatency> {
   const timeout = setTimeout(() => controller.abort(), LATENCY_PROBE_TIMEOUT_MS)
   unrefTimer(timeout)
   try {
-    const response = await fetch(`${url}/health`, { signal: controller.signal as RequestInit['signal'] })
+    const response = await fetch(`${url}/health`, {
+      credentials: 'omit',
+      signal: controller.signal as RequestInit['signal'],
+    })
     if (!response.ok) {
       return { url, latencyMs: Number.MAX_SAFE_INTEGER, reachable: false }
     }

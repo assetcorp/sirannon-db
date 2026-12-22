@@ -8,7 +8,7 @@ This page lists every option that the registry, the databases that it opens, the
 | --- | --- | --- | --- |
 | `driver` | `SQLiteDriver` | Yes | The SQLite driver adapter to use |
 | `hooks` | `HookConfig` | No | Hooks that Sirannon calls around queries and connections, and before a subscription, a snapshot, or a device push |
-| `metrics` | `MetricsConfig` | No | Callbacks for each statement's timing and row counts, for each database open and close, and for each change event that Sirannon delivers to subscribers |
+| `metrics` | `MetricsConfig` | No | Callbacks for each statement's timing and row counts, for each database open and close, for each change event that Sirannon delivers to subscribers, and for a change log that Sirannon repeatedly fails to prune |
 | `lifecycle` | `LifecycleConfig` | No | Auto-open resolver, idle timeout, max open databases |
 | `migrations` | `MigrationSource` | No | Migration set, or a function returning it, applied to every writable database before it registers |
 | `writerWorker` | `boolean \| WriterWorkerOptions` | No | Default writer-worker setting for every database this registry opens |
@@ -139,7 +139,7 @@ Both options apply only to a local `db.live`. A remote subscription has no optio
 | `cors` | `boolean \| CorsOptions` | `false` | CORS configuration |
 | `maxBodyBytes` | `number` | `1_048_576` | Maximum HTTP body and WebSocket message size; a positive integer no larger than `4_294_967_295` |
 | `maxWebSocketBackpressureBytes` | `number` | larger of `16_777_216` and `maxBodyBytes` | Bytes buffered per connection before the server closes it, so that the client reconnects and resumes with no frame lost |
-| `cdcRetentionMs` | `number` | `3_600_000` | How long, in ms, each database that this server serves keeps a change in the change log, which bounds how far back `sinceSeq` can resume; the `cdcRetention` option of the registry or of a database overrides this, and the longest window applies when several servers serve one registry |
+| `cdcRetentionMs` | `number` | `3_600_000` | How long, in ms, each database that this server serves keeps a change in the change log, which bounds how far back `sinceSeq` can resume; the `cdcRetention` option of the registry or of a database overrides this, the longest window applies when several servers serve one registry, and the last server's window goes on applying after that server closes |
 | `deviceCursorRetentionMs` | `number` | `2_592_000_000` | How long, 30 days by default, a device's cursor may hold changes back before the server deletes it; that device then resyncs from a snapshot, and the `deviceCursorRetention` option of a database overrides this |
 | `maxChangesHeldForDevice` | `number` | `0` | Most changes that one device's cursor may hold back before the server drops it; `0` sets no limit, and the database option of the same name overrides this |
 | `maxUnacknowledgedChanges` | `number` | `1_000` | How far past its acknowledged sequence a device may get before delivery pauses; the server still delivers a larger transaction whole |
@@ -249,7 +249,7 @@ Both options apply only to a local `db.live`. A remote subscription has no optio
 | `maxSyncDurationMs` | `number` | `1800000` | Source aborts sync after this duration |
 | `maxSyncLagBeforeReady` | `number` | `100` | Catch-up lag threshold, in sequences, to reach ready |
 | `syncAckTimeoutMs` | `number` | `30000` | Per-batch ack timeout during sync |
-| `catchUpDeadlineMs` | `number` | `600000` | Maximum time in catch-up before transitioning to ready |
+| `catchUpDeadlineMs` | `number` | `600000` | Maximum time in catch-up before transitioning to ready; on a static primary, also how long the primary keeps its change log for a replica that needs a change that the primary has already deleted |
 | `maxCopyBytesPerSecond` | `number` | No limit | Most bytes per second that the primary sends each replica in a full page copy |
 | `maxCompactionBytesPerSecond` | `number` | `67108864` | Most bytes per second that a live compaction writes to the primary's new file and sends each replica |
 | `resumeFromSeq` | `bigint` | - | Start replication from a specific sequence (out-of-band sync) |

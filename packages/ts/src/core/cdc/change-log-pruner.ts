@@ -28,6 +28,7 @@ export interface ChangeLogPrunerDeps {
 
 interface BatchOutcome {
   elapsedMs: number
+  deletingMs: number
   deleted: number
   more: boolean
 }
@@ -36,8 +37,9 @@ interface BatchOutcome {
  * Deletes the expired changes of one database in short transactions, so that a write never waits long for a prune,
  * however many changes the log holds.
  *
- * Each batch deletes as many changes as the writer handled in about 10 ms of the batches before it. The batches of
- * every database in the process take turns, and leave about half of the time to the application.
+ * Each batch deletes as many changes as the batches before it deleted in about 10 ms. The batches of every database in
+ * the process take turns, and each one is followed by a pause of at least the time that it took, commit included, so
+ * that a slow disk leaves the application about half of the time too.
  *
  * @internal
  */
@@ -114,27 +116,29 @@ export class ChangeLogPruner {
   private async runBatch(policy: ChangeRetentionPolicy, dropsCursors: boolean): Promise<BatchOutcome> {
     const { writes } = this.deps.engines
     const limit = this.batchChanges
-    const outcome: BatchOutcome = { elapsedMs: 0, deleted: 0, more: false }
+    const outcome: BatchOutcome = { elapsedMs: 0, deletingMs: 0, deleted: 0, more: false }
     let settled = (): void => {}
+    let startedAt = Number.POSITIVE_INFINITY
     const work = async (tx: SQLiteConnection): Promise<void> => {
       if (this.access !== 'ready' || this.deps.engines.writes !== writes) return
       this.underway = new Promise(resolve => {
         settled = resolve
       })
-      const startedAt = performance.now()
-      const { deleted, finished } = await pruneOldestChanges(tx, {
+      startedAt = performance.now()
+      const { deleted, deletingMs, finished } = await pruneOldestChanges(tx, {
         policy,
         holds: this.holds,
         guard: writes?.changeLog ?? this.unreplicated,
         limit,
         dropsCursors,
       })
-      outcome.elapsedMs = performance.now() - startedAt
+      outcome.deletingMs = deletingMs
       outcome.deleted = deleted
       outcome.more = !finished
     }
     try {
       await this.transact(writes, work)
+      outcome.elapsedMs = Math.max(0, performance.now() - startedAt)
     } finally {
       this.underway = null
       settled()
@@ -151,14 +155,14 @@ export class ChangeLogPruner {
     return this.deps.runWithoutChangeSignal(() => this.deps.acquireWriter().transaction(work))
   }
 
-  private resizeBatch({ elapsedMs, deleted }: BatchOutcome, limit: number): void {
+  private resizeBatch({ elapsedMs, deletingMs, deleted }: BatchOutcome, limit: number): void {
     if (deleted === 0) return
     this.expectedMs = elapsedMs
-    if (elapsedMs > LONG_BATCH_MS) {
-      this.batchChanges = Math.max(1, Math.floor((limit * TARGET_BATCH_MS) / elapsedMs))
+    if (deletingMs > LONG_BATCH_MS) {
+      this.batchChanges = Math.max(1, Math.floor((limit * TARGET_BATCH_MS) / deletingMs))
       return
     }
-    if (elapsedMs < SHORT_BATCH_MS && deleted >= limit) {
+    if (deletingMs < SHORT_BATCH_MS && deleted >= limit) {
       this.batchChanges = Math.min(LARGEST_BATCH_CHANGES, limit * 2)
     }
   }

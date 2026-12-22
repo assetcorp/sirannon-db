@@ -1,6 +1,7 @@
 import type { SQLiteConnection } from '../driver/types.js'
 import { META_TABLE } from '../internal-tables.js'
 import { deleteMetaValue, ensureMetaTable, selectMetaValue, upsertMetaValue } from './meta-table.js'
+import { STATIC_LOG_META_KEY } from './replication-static-meta.js'
 import { selectTableExists } from './sqlite-catalog.js'
 
 const PRIMARY_TERM_START_META_KEY = 'replication_primary_term_start'
@@ -24,6 +25,7 @@ export async function deleteLocalHistory(conn: SQLiteConnection): Promise<void> 
     QUARANTINED_META_KEY,
     COPY_REQUEST_META_KEY,
     FORMER_SOURCE_REPLICAS_META_KEY,
+    STATIC_LOG_META_KEY,
   ]) {
     await deleteMetaValue(conn, key)
   }

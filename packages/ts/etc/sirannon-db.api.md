@@ -393,6 +393,12 @@ export interface ChangeEvent<T = Record<string, unknown>> {
 }
 
 // @public
+export interface ChangeLogFailureMetrics {
+    databaseId: string;
+    error: Error;
+}
+
+// @public
 export type ChangeOperation = 'insert' | 'update' | 'delete';
 
 // @public
@@ -1120,6 +1126,8 @@ export class MetricsCollector {
     // (undocumented)
     trackCDCEvent(metrics: CDCMetrics): void;
     // (undocumented)
+    trackChangeLogFailure(metrics: ChangeLogFailureMetrics): void;
+    // (undocumented)
     trackConnection(metrics: ConnectionMetrics): void;
     // (undocumented)
     trackQuery<T>(fn: () => Promise<T>, context: Omit<QueryMetrics, 'durationMs' | 'error'>, measure?: QueryOutcomeMeasure<T>, measureFailure?: QueryFailureMeasure, measureLate?: LateOutcomeMeasure): Promise<T>;
@@ -1130,6 +1138,7 @@ export class MetricsCollector {
 // @public
 export interface MetricsConfig {
     onCDCEvent?: (metrics: CDCMetrics) => void;
+    onChangeLogFailure?: (metrics: ChangeLogFailureMetrics) => void;
     onConnectionClose?: (metrics: ConnectionMetrics) => void;
     onConnectionOpen?: (metrics: ConnectionMetrics) => void;
     onQueryComplete?: (metrics: QueryMetrics) => void;

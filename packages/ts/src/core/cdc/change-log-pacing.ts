@@ -21,11 +21,12 @@ export function startBackgroundTimer(callback: () => void, delayMs: number): Ret
 
 /**
  * Reserves a turn for one step of background work, so that the steps of every database in the process together take
- * about half of the time and leave the other half to the application.
+ * about half of the time and leave the other half to the application. After a step that took longer than its estimate,
+ * or that started late, the next step waits for at least as long as that step took.
  *
  * @param estimateMs - How long the step will take, in milliseconds.
- * @returns How long to wait before the step starts, and the call that corrects the reservation with the time that the
- * step took.
+ * @returns How long to wait before the step starts, and the call to make as soon as the step ends, with the time that
+ * the step took.
  * @internal
  */
 export function reserveTurn(estimateMs: number): { waitMs: number; finished: (elapsedMs: number) => void } {
@@ -35,7 +36,8 @@ export function reserveTurn(estimateMs: number): { waitMs: number; finished: (el
   return {
     waitMs: startsAt - now,
     finished: elapsedMs => {
-      nextTurnAt += (elapsedMs - estimateMs) * TURN_SHARE
+      const corrected = nextTurnAt + (elapsedMs - estimateMs) * TURN_SHARE
+      nextTurnAt = Math.max(corrected, performance.now() + elapsedMs)
     },
   }
 }

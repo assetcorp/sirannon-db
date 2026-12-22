@@ -326,7 +326,13 @@ export type {
   HookConfig,
   QueryHookContext,
 } from './hook-types.js'
-export type { CDCMetrics, ConnectionMetrics, MetricsConfig, QueryMetrics } from './metrics-types.js'
+export type {
+  CDCMetrics,
+  ChangeLogFailureMetrics,
+  ConnectionMetrics,
+  MetricsConfig,
+  QueryMetrics,
+} from './metrics-types.js'
 export * from './operation-registry.js'
 export type {
   ChangeEvent,

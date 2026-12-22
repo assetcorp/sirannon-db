@@ -13,7 +13,7 @@ import {
 } from '../system-catalog/index.js'
 import type { ChangeLogGuard } from './change-log-guard.js'
 import type { ChangeLogHolds } from './change-log-holds.js'
-import { dropExpiredDeviceCursors, selectDeviceSyncBoundary } from './device-retention.js'
+import { dropExpiredDeviceCursors, selectAcknowledgedByDevices, selectDurablePushCursor } from './device-retention.js'
 import type { ChangeRetentionPolicy } from './server-retention.js'
 
 const EXPIRY_SLACK_MS = 10
@@ -34,6 +34,22 @@ export interface PruneBatch {
 }
 
 /**
+ * Says what one call of {@link pruneOldestChanges} did.
+ *
+ * @internal
+ */
+export interface PrunedChanges {
+  /** The number of changes deleted. */
+  deleted: number
+  /** How long the deletes took, in milliseconds, without the reads that cost the same for a batch of any size. */
+  deletingMs: number
+  /** Whether a further batch would delete nothing now. */
+  finished: boolean
+}
+
+const NOTHING_PRUNED: PrunedChanges = { deleted: 0, deletingMs: 0, finished: true }
+
+/**
  * Says when the oldest change and the oldest device cursor pass their windows, in milliseconds since the Unix epoch,
  * with `null` where the database holds none and `Infinity` where the setting keeps them for ever.
  *
@@ -50,13 +66,10 @@ export interface ChangeLogExpiry {
  *
  * @param tx - The connection of that transaction.
  * @param batch - The retention policy, the bounds of every reader, and the size of the batch.
- * @returns The number of changes deleted, and `finished` as `true` when a further batch would delete nothing now.
+ * @returns The changes deleted, and whether a further batch could delete more now.
  * @internal
  */
-export async function pruneOldestChanges(
-  tx: SQLiteConnection,
-  batch: PruneBatch,
-): Promise<{ deleted: number; finished: boolean }> {
+export async function pruneOldestChanges(tx: SQLiteConnection, batch: PruneBatch): Promise<PrunedChanges> {
   await lockChangesForDelete(tx, CHANGES_TABLE)
   if (batch.dropsCursors) {
     await dropExpiredDeviceCursors(tx, batch.policy)
@@ -64,17 +77,29 @@ export async function pruneOldestChanges(
   }
   const cutoff = (Date.now() - batch.policy.retentionMs) / 1000
   const newestExpired = await selectNewestChangeBefore(tx, CHANGES_TABLE, cutoff)
-  if (newestExpired === null) return { deleted: 0, finished: true }
+  if (newestExpired === null) return NOTHING_PRUNED
 
   let through = lowerOf(newestExpired.seq, batch.holds.lowest())
   through = lowerOf(through, await batch.guard.boundary(tx, newestExpired))
-  through = lowerOf(through, await selectDeviceSyncBoundary(tx, through))
-  const end = await selectOldestChangesEnd(tx, CHANGES_TABLE, through, batch.limit)
-  if (end === null) return { deleted: 0, finished: true }
+  through = lowerOf(through, await selectDurablePushCursor(tx))
+  let end = await selectOldestChangesEnd(tx, CHANGES_TABLE, through, batch.limit)
+  if (end === null) return NOTHING_PRUNED
+  const acknowledged = await selectAcknowledgedByDevices(tx, end)
+  if (acknowledged < end) {
+    through = acknowledged
+    end = await selectOldestChangesEnd(tx, CHANGES_TABLE, through, batch.limit)
+    if (end === null) return NOTHING_PRUNED
+  }
 
-  await keepColumnVersionsOfDeletedChanges(tx, batch.guard.nodeId, end)
+  const startedAt = performance.now()
+  await keepColumnVersionsOfDeletedChanges(tx, {
+    localNodeId: batch.guard.nodeId,
+    acceptsDeviceSync: batch.policy.acceptsDeviceSync,
+    through: end,
+  })
   await batch.guard.beforeDelete(tx, end)
-  return { deleted: await deleteChangesUpToSeq(tx, CHANGES_TABLE, end), finished: end >= through }
+  const deleted = await deleteChangesUpToSeq(tx, CHANGES_TABLE, end)
+  return { deleted, deletingMs: performance.now() - startedAt, finished: end >= through }
 }
 
 /**
@@ -91,7 +116,7 @@ export async function readChangeLogExpiry(
 ): Promise<ChangeLogExpiry> {
   if (!(await selectTableExists(conn, CHANGES_TABLE))) return { changes: null, cursors: null }
   const oldestCursor = (await selectTableExists(conn, DEVICE_CURSORS_TABLE))
-    ? await selectMinDeviceCursorWindowStart(conn, CHANGES_TABLE)
+    ? await selectMinDeviceCursorWindowStart(conn, CHANGES_TABLE, (Date.now() - policy.cursorRetentionMs) / 1000)
     : null
   return {
     changes: await readOldestChangeExpiry(conn, policy),

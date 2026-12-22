@@ -16,7 +16,7 @@ import {
   OUTBOUND_READ_FAILURE,
 } from '../../helpers/fault-drivers/failing-outbound-read-driver.js'
 import { decodeHlc } from '../lib/device-sync-oracle.js'
-import type { ManagedNode } from '../lib/factory.js'
+import type { ManagedNode, NodeStorage } from '../lib/factory.js'
 import { LOOPBACK_HOST, loopbackEndpoint } from '../lib/loopback.js'
 import {
   caughtUp,
@@ -53,6 +53,15 @@ async function logsEmptied(...nodes: ManagedNode[]): Promise<void> {
       `the change log of ${node.nodeId} to empty`,
     )
   }
+}
+
+async function copyFile(node: ManagedNode): Promise<{ storage: NodeStorage; seq: bigint }> {
+  const tempDir = mkdtempSync(join(tmpdir(), 'sirannon-copied-file-'))
+  onTestFinished(() => rmSync(tempDir, { recursive: true, force: true }))
+  const dbPath = join(tempDir, 'copy.db')
+  const seq = node.engine.getCurrentSeq()
+  await node.conn.exec(`VACUUM INTO '${dbPath}'`)
+  return { storage: { tempDir, dbPath }, seq }
 }
 
 function ackedBy(primary: ManagedNode, replicaId: string): bigint {
@@ -305,6 +314,73 @@ describe('replication through network faults and restarts', () => {
     const again = await scene.replica(PRIMARY, { port: promoted.port, storage: firstStorage })
     await converged(promoted, [again], 'orders', [...before, ...after, ...missed])
     await logsEmptied(promoted)
+  }, 60_000)
+
+  it('gives a replica every row when it follows a promoted node that has deleted changes the replica never received', async () => {
+    const { scene } = handle
+    const options = { schema: [DURABLE_ORDERS_SCHEMA], watch: ['orders'], registryOptions: SHORT_RETENTION }
+    const first = await scene.primary(PRIMARY, options)
+    const second = await scene.replica(REPLICA, { port: first.port, registryOptions: SHORT_RETENTION })
+    const third = await scene.replica(SECOND_REPLICA, { port: first.port, registryOptions: SHORT_RETENTION })
+    await ready(second, third)
+    const before = orders(1, 5, 'before-the-promotion')
+    await writeOrders(first, before)
+    await caughtUp(second, first)
+    await caughtUp(third, first)
+    const thirdStorage = await scene.stop(third)
+    const secondStorage = await scene.stop(second)
+    await scene.stop(first)
+
+    const promoted = await scene.primary(REPLICA, { ...options, storage: secondStorage })
+    const missed = orders(6, 5, 'missed')
+    await writeOrders(promoted, missed)
+    await logsEmptied(promoted)
+    const returned = await scene.replica(SECOND_REPLICA, { port: promoted.port, storage: thirdStorage })
+    const later = orders(11, 5, 'later')
+    await writeOrders(promoted, later)
+    await converged(promoted, [returned], 'orders', [...before, ...missed, ...later])
+  }, 60_000)
+
+  it('reports a copied file that the primary has outrun, and empties the log while the replica that holds it stays connected', async () => {
+    const { scene } = handle
+    const primary = await scene.primary(PRIMARY, {
+      schema: [DURABLE_ORDERS_SCHEMA],
+      watch: ['orders'],
+      registryOptions: SHORT_RETENTION,
+      config: { catchUpDeadlineMs: 500 },
+    })
+    const copied = orders(1, 5, 'copied')
+    await writeOrders(primary, copied)
+    const stale = await copyFile(primary)
+    const missed = orders(6, 5, 'missed')
+    await writeOrders(primary, missed)
+    await logsEmptied(primary)
+
+    const outrun = await scene.replica(REPLICA, {
+      port: primary.port,
+      storage: stale.storage,
+      config: { initialSync: false, resumeFromSeq: stale.seq },
+    })
+    const later = orders(11, 5, 'later')
+    await writeOrders(primary, later)
+    await eventually(
+      () => errorsOf(outrun, 'batch-received').some(event => event.error.message.includes('has deleted changes')),
+      'the replica to report the deleted changes',
+    )
+    await logsEmptied(primary)
+    expect(primary.engine.status().peers.find(peer => peer.nodeId === REPLICA)?.connected).toBe(true)
+    expect(tableRows(outrun.dbPath, 'orders')).toEqual(copied)
+
+    await scene.stop(outrun)
+    const fresh = await copyFile(primary)
+    const resumed = await scene.replica(REPLICA, {
+      port: primary.port,
+      storage: fresh.storage,
+      config: { initialSync: false, resumeFromSeq: fresh.seq },
+    })
+    const last = orders(16, 5, 'last')
+    await writeOrders(primary, last)
+    await converged(primary, [resumed], 'orders', [...copied, ...missed, ...later, ...last])
   }, 60_000)
 
   it('reports a failed change-log read as a recoverable sender error and sends the backlog once reads succeed', async () => {

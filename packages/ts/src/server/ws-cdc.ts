@@ -1,6 +1,6 @@
 import { startChangeFeed } from '../core/cdc/change-feed.js'
 import { ChangeTracker } from '../core/cdc/change-tracker.js'
-import type { ChangeRetentionOptions } from '../core/cdc/device-retention.js'
+import type { ServerRetentionOptions } from '../core/cdc/server-retention.js'
 import { SubscriptionManager } from '../core/cdc/subscription.js'
 import type { Database } from '../core/database.js'
 import type { SQLiteConnection } from '../core/driver/types.js'
@@ -14,8 +14,10 @@ export function toChangeRetentionOptions(options?: {
   cdcRetentionMs?: number
   deviceCursorRetentionMs?: number
   maxChangesHeldForDevice?: number
-}): ChangeRetentionOptions {
+  acceptDeviceSync?: boolean
+}): ServerRetentionOptions {
   return {
+    acceptsDeviceSync: options?.acceptDeviceSync === true,
     ...(options?.cdcRetentionMs === undefined ? {} : { cdcRetention: options.cdcRetentionMs }),
     ...(options?.deviceCursorRetentionMs === undefined
       ? {}
@@ -57,7 +59,7 @@ export class CdcContextRegistry {
   private readonly feeds = new Map<string, DatabaseFeed>()
   private closed = false
 
-  constructor(sirannon: Sirannon, retention: ChangeRetentionOptions = {}) {
+  constructor(sirannon: Sirannon, retention: ServerRetentionOptions = {}) {
     this.sirannon = sirannon
     this.removeRetention = sirannon.serverRetention.register(retention)
   }

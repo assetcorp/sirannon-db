@@ -47,27 +47,22 @@ export async function dropExpiredDeviceCursors(conn: SQLiteConnection, policy: D
 }
 
 /**
- * Returns the highest sequence that pruning can delete without taking a change from device sync. On a server, that is
- * the sequence below the first change that waits for a device whose cursor is below `belowSeq`. On a device, it is the
- * push position that the file records, so that a process that restarts keeps every local change that the device has yet
- * to push, even before its sync loop starts.
+ * Returns the highest sequence up to a limit that pruning can delete without taking a change from a device that syncs
+ * with this server, which is the sequence below the first change that waits for a device.
  *
  * @param conn - The connection to read the tables through, in a database that holds a change log.
- * @param belowSeq - The highest sequence that the caller would delete.
- * @returns That sequence, or `null` when device sync needs no change kept.
+ * @param throughSeq - The highest sequence that the caller would delete.
+ * @returns That sequence, or `throughSeq` when no change up to it waits for a device.
  * @internal
  */
-export async function selectDeviceSyncBoundary(conn: SQLiteConnection, belowSeq: bigint): Promise<bigint | null> {
-  const pushed = await selectDurablePushCursor(conn)
-  const acknowledged = (await selectTableExists(conn, DEVICE_CURSORS_TABLE))
-    ? await selectMinDeviceCursorBoundary(conn, CHANGES_TABLE, belowSeq)
-    : null
-  if (pushed === null || acknowledged === null) return pushed ?? acknowledged
-  return pushed < acknowledged ? pushed : acknowledged
+export async function selectAcknowledgedByDevices(conn: SQLiteConnection, throughSeq: bigint): Promise<bigint> {
+  if (!(await selectTableExists(conn, DEVICE_CURSORS_TABLE))) return throughSeq
+  return selectMinDeviceCursorBoundary(conn, CHANGES_TABLE, throughSeq)
 }
 
 /**
- * Returns the position up to which this device has pushed its local changes, as the file records it.
+ * Returns the position up to which this device has pushed its local changes, as the file records it, so that a process
+ * that restarts keeps every local change that the device has yet to push, even before its sync loop starts.
  *
  * @param conn - The connection to read the table through.
  * @returns That position, or `null` when the database has never synced as a device or the stored value is malformed.

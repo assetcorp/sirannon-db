@@ -4,6 +4,7 @@ import type { PeerState } from '../peer-types.js'
 import type { ReplicationBatch } from '../types.js'
 import { refusePlaintextPeer, withholdsDataFrom } from './encryption-refusal.js'
 import type { ReplicationEngine } from './engine.js'
+import { MissedHistoryNotices } from './missed-history.js'
 import { ensurePrimaryTermStart, historyOrigins } from './term-history.js'
 
 /**
@@ -23,8 +24,11 @@ export class SenderLoop {
   private timer: ReturnType<typeof setInterval> | null = null
   private dispatch: (() => void) | null = null
   private readonly awaitingPosition = new Map<string, number>()
+  readonly missedHistory: MissedHistoryNotices
 
-  constructor(private readonly engine: ReplicationEngine) {}
+  constructor(private readonly engine: ReplicationEngine) {
+    this.missedHistory = new MissedHistoryNotices(engine)
+  }
 
   start(): void {
     if (this.dispatch) return
@@ -183,6 +187,7 @@ export class SenderLoop {
     const term = engine.coordinatorState?.primaryTerm
     const connection = engine.config.transport.peers().get(peerId)
     const rawBatch = await read(fromSeq)
+    if (peerState && (await this.missedHistory.missedBy(peerId, fromSeq, rawBatch))) return false
     const peer = engine.config.transport.peers().get(peerId)
     if (
       !rawBatch ||

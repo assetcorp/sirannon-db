@@ -1,6 +1,6 @@
 import type { SQLiteConnection } from '../driver/types.js'
 import { APPLIED_CHANGES_TABLE, CHANGES_TABLE, PAGE_COMMITS_TABLE, PEER_STATE_TABLE } from '../internal-tables.js'
-import { recordDeletedHistory } from '../sync/history-base.js'
+import { recordDeletedHistory, recordDeletedStaticHistory } from '../sync/history-base.js'
 import {
   selectAppliedSourceExists,
   selectFormerSourceReplicas,
@@ -8,6 +8,7 @@ import {
   selectPeerAckedSeqs,
   selectSeqBeforeOldestChange,
   selectStampedChangeExists,
+  selectStaticLogRecord,
   selectTableExists,
 } from '../system-catalog/index.js'
 import type { ChangeLogGuard } from './change-log-guard.js'
@@ -17,9 +18,10 @@ import type { ChangeLogGuard } from './change-log-guard.js'
  * a node that replicates it at other times.
  *
  * The guard keeps every change that a replica has yet to confirm, as the file records the confirmations, until the log
- * holds only changes that the database recorded without its engine, which no replica receives. It keeps the whole log of
- * a file that holds a replication group's history until the database records a change without the group, because the
- * group expects to find that history when the node starts its engine again.
+ * holds only changes that the database recorded without its engine, which no replica receives. A replica that needs a
+ * change that the log has already lost has to take another copy, so the guard keeps nothing for it. The guard keeps the
+ * whole log of a file that holds a replication group's history until the database records a change without the group,
+ * because the group expects to find that history when the node starts its engine again.
  *
  * @param openedAt - When this process opened the database, in seconds since the Unix epoch.
  * @returns The guard.
@@ -36,7 +38,8 @@ export function unreplicatedChangeLog(openedAt: number): ChangeLogGuard {
       return (await selectStampedChangeExists(tx, CHANGES_TABLE)) ? confirmed : null
     },
     beforeDelete: async (tx, through) => {
-      if (await selectHoldsGroupHistory(tx)) await recordDeletedHistory(tx, through, null)
+      if (await selectHoldsGroupHistory(tx)) return recordDeletedHistory(tx, through, null)
+      return recordDeletedStaticHistory(tx, through)
     },
   }
 }
@@ -45,9 +48,10 @@ async function selectLowestConfirmedSeq(tx: SQLiteConnection): Promise<bigint | 
   if (!(await selectTableExists(tx, PEER_STATE_TABLE))) return null
   const recordsSources = await selectTableExists(tx, APPLIED_CHANGES_TABLE)
   const formerSources = await selectFormerSourceReplicas(tx)
+  const deletedThrough = (await selectStaticLogRecord(tx))?.deletedThrough ?? 0n
   let lowest: bigint | null = null
   for (const [peer, seq] of await selectPeerAckedSeqs(tx)) {
-    if (lowest !== null && seq >= lowest) continue
+    if (seq < deletedThrough || (lowest !== null && seq >= lowest)) continue
     if (recordsSources && !formerSources.includes(peer) && (await selectAppliedSourceExists(tx, peer))) continue
     lowest = seq
   }

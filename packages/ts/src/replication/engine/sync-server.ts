@@ -356,6 +356,7 @@ export class SyncServer {
         recoverable: true,
       })
     }
+    engine.senderLoop.missedHistory.copied(session.joinerNodeId, session.snapshotSeq)
     engine.log.unregisterActiveSyncSeq(session.snapshotSeq)
     clearTimeout(session.timeoutTimer)
     this.activeSyncs.delete(session.requestId)

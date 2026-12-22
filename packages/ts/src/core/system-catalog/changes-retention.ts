@@ -85,6 +85,30 @@ export async function selectMinNodeChangeSeqAfter(
 }
 
 /**
+ * Returns the last change that one node stamped at or below a sequence.
+ *
+ * @param conn - The connection to read the change log through.
+ * @param tableName - The change log table, which has to be a safe identifier.
+ * @param nodeId - The node.
+ * @param throughSeq - The highest sequence to consider.
+ * @returns The sequence of that change, or `null` when the log holds none.
+ * @internal
+ */
+export async function selectMaxNodeChangeSeqThrough(
+  conn: SQLiteConnection,
+  tableName: string,
+  nodeId: string,
+  throughSeq: bigint,
+): Promise<bigint | null> {
+  assertSafeIdentifier(tableName)
+  const stmt = await conn.prepare(
+    `SELECT seq FROM "${tableName}" WHERE node_id = ? AND seq <= ? ORDER BY node_id DESC, seq DESC LIMIT 1`,
+  )
+  const row = (await stmt.get(nodeId, throughSeq.toString())) as { seq?: unknown } | undefined
+  return row === undefined ? null : seqFromColumn(row.seq)
+}
+
+/**
  * Returns whether the log holds a change that a replication node stamped with its ID.
  *
  * @param conn - The connection to read the change log through.

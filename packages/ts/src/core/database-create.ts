@@ -215,7 +215,11 @@ export async function createDatabaseRuntime(
       acquireWriter: () => pool.acquireWriter(),
       runWithoutChangeSignal: op => writerLock.runWithoutChangeSignal(op),
       detached: op => writerLock.detached(op),
-      onFailing: error => cdc.subscriptions?.reportError(toError(error)),
+      onFailing: cause => {
+        const error = toError(cause)
+        cdc.subscriptions?.reportError(error)
+        internals?.metrics?.trackChangeLogFailure({ databaseId: id, error })
+      },
     })
     if (readOnly) retention.stop()
     writerLock.onRelease(retention.noteWrite)

@@ -1,7 +1,7 @@
 import { invokeCallerCallback } from '../caller-callbacks.js'
 import type { ChangeDispatchObserver } from '../cdc/subscription.js'
 import { addRowCounts, type RowCounts, rowCountsOf } from '../driver/row-counts.js'
-import type { CDCMetrics, ConnectionMetrics, MetricsConfig, QueryMetrics } from '../types.js'
+import type { CDCMetrics, ChangeLogFailureMetrics, ConnectionMetrics, MetricsConfig, QueryMetrics } from '../types.js'
 import { type LateRowCounts, lateRowCountsOf } from './late-row-counts.js'
 
 export type QueryOutcome = Pick<QueryMetrics, 'rowsReturned' | 'changes' | 'rowsRead' | 'rowsWritten'>
@@ -110,6 +110,10 @@ export class MetricsCollector {
     invokeCallerCallback(() => this.config.onCDCEvent?.(metrics))
   }
 
+  trackChangeLogFailure(metrics: ChangeLogFailureMetrics): void {
+    invokeCallerCallback(() => this.config.onChangeLogFailure?.(metrics))
+  }
+
   observeDispatch(databaseId: string): ChangeDispatchObserver | undefined {
     if (!this.config.onCDCEvent) return undefined
     return (event, subscriberCount) => {
@@ -122,7 +126,8 @@ export class MetricsCollector {
       this.config.onQueryComplete ||
       this.config.onConnectionOpen ||
       this.config.onConnectionClose ||
-      this.config.onCDCEvent
+      this.config.onCDCEvent ||
+      this.config.onChangeLogFailure
     )
   }
 }

@@ -1,7 +1,13 @@
 import { selectDurablePushCursor } from '../cdc/device-retention.js'
 import type { SQLiteConnection } from '../driver/types.js'
-import { CHANGES_TABLE, META_TABLE } from '../internal-tables.js'
-import { selectMaxChangeSeq, selectMetaValue, selectTableExists, upsertMetaValue } from '../system-catalog/index.js'
+import { CHANGES_TABLE, DEVICE_CURSORS_TABLE, META_TABLE } from '../internal-tables.js'
+import {
+  ensureColumnVersionsTable,
+  selectMaxChangeSeq,
+  selectMetaValue,
+  selectTableExists,
+  upsertMetaValue,
+} from '../system-catalog/index.js'
 import { recordLocalColumnVersions } from './stamp-ops.js'
 import { NODE_ID_META_KEY } from './stamper.js'
 import { SEQ_STRING_RE } from './validators.js'
@@ -19,37 +25,44 @@ const acceptEveryChange = (): void => {}
  * @internal
  */
 export async function catchUpLocalColumnVersions(tx: SQLiteConnection, localNodeId: string): Promise<void> {
-  const afterSeq = (await selectVersionedSeq(tx)) ?? 0n
+  const versioned = await selectVersionedSeq(tx)
+  const afterSeq = versioned ?? 0n
   const latestSeq = await selectMaxChangeSeq(tx, CHANGES_TABLE)
-  if (latestSeq <= afterSeq) return
+  if (versioned !== null && latestSeq <= afterSeq) return
   await recordLocalColumnVersions(tx, CHANGES_TABLE, localNodeId, afterSeq)
   await upsertMetaValue(tx, COLUMN_VERSIONS_SEQ_META_KEY, latestSeq.toString())
 }
 
 /**
  * Records the column versions of the local changes that a transaction is about to delete from the log, which
- * {@link catchUpLocalColumnVersions} could not read afterwards. A database that has never synced keeps none.
+ * {@link catchUpLocalColumnVersions} could not read afterwards. A database that takes no part in device sync keeps
+ * none, which it shows by a server that accepts no pushes and by a file that holds no trace of an earlier sync.
  *
- * @param tx - The connection of the transaction that deletes the changes.
- * @param localNodeId - The ID that this node stamps on its changes, or `null` to read it from the database.
- * @param through - The highest sequence that the transaction deletes.
+ * @param tx - The connection of the transaction that deletes the changes, in a database that holds a change log.
+ * @param options - The ID that this node stamps on its changes, or `null` to read it from the database, whether a
+ * server accepts pushes from devices, and the highest sequence that the transaction deletes.
  * @internal
  */
 export async function keepColumnVersionsOfDeletedChanges(
   tx: SQLiteConnection,
-  localNodeId: string | null,
-  through: bigint,
+  options: { localNodeId: string | null; acceptsDeviceSync: boolean; through: bigint },
 ): Promise<void> {
+  const { through } = options
   if (!(await selectTableExists(tx, META_TABLE))) return
   const versioned = await selectVersionedSeq(tx)
-  if (versioned === null && (await selectDurablePushCursor(tx)) === null) return
+  if (versioned === null && !options.acceptsDeviceSync && !(await hasSynced(tx))) return
   const afterSeq = versioned ?? 0n
   if (through <= afterSeq) return
-  const nodeId = localNodeId ?? (await selectMetaValue(tx, NODE_ID_META_KEY))
+  const nodeId = options.localNodeId ?? (await selectMetaValue(tx, NODE_ID_META_KEY))
   if (nodeId === null) return
+  await ensureColumnVersionsTable(tx)
   const readsInPages = through - afterSeq > 1n ? afterSeq : afterSeq - 1n
   await recordLocalColumnVersions(tx, CHANGES_TABLE, nodeId, readsInPages, acceptEveryChange, through)
   await upsertMetaValue(tx, COLUMN_VERSIONS_SEQ_META_KEY, through.toString())
+}
+
+async function hasSynced(conn: SQLiteConnection): Promise<boolean> {
+  return (await selectDurablePushCursor(conn)) !== null || (await selectTableExists(conn, DEVICE_CURSORS_TABLE))
 }
 
 async function selectVersionedSeq(conn: SQLiteConnection): Promise<bigint | null> {

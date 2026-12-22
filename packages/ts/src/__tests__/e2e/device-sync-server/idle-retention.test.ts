@@ -1,17 +1,23 @@
-import { mkdtempSync } from 'node:fs'
-import { tmpdir } from 'node:os'
-import { join } from 'node:path'
 import { afterEach, describe, expect, it } from 'vitest'
-import { releaseServedRegistries, waitUntil } from '../lib/served-registry.js'
+import type { ServerOptions } from '../../../core/types.js'
+import { encodeHlc } from '../lib/device-sync-oracle.js'
+import type { RawDeviceClient } from '../lib/raw-device-client.js'
+import { releaseServedRegistries, scratchDirectory, waitUntil } from '../lib/served-registry.js'
 import {
   DEVICE,
   type DeviceServer,
   destroyClients,
+  deviceChange,
   deviceCursors,
   pause,
+  push,
   serverChangeLog,
   startDeviceServer,
+  storedNotes,
+  wireBatch,
 } from './harness.js'
+
+const RESUME_WINDOW_MS = 4_000
 
 const servers: DeviceServer[] = []
 
@@ -20,18 +26,18 @@ afterEach(async () => {
   await releaseServedRegistries()
 })
 
-async function serve(directory: string, cdcRetention: number): Promise<DeviceServer> {
+async function serve(directory: string, cdcRetention: number, options: ServerOptions = {}): Promise<DeviceServer> {
   const served = await startDeviceServer({
     directory,
     database: { cdcPollInterval: 5, cdcRetention },
-    server: { authenticate: () => ({ userId: 'subscriber' }) },
+    server: { authenticate: () => ({ userId: 'subscriber' }), ...options },
   })
   servers.push(served)
   return served
 }
 
-async function openServer(directory: string, cdcRetention: number) {
-  const served = await serve(directory, cdcRetention)
+async function openServer(directory: string, cdcRetention: number, options: ServerOptions = {}) {
+  const served = await serve(directory, cdcRetention, options)
   const client = await served.connect()
   const subscribed = await client.subscribeDevice({ id: 'notes', tables: ['notes'], deviceId: DEVICE })
   return { served, client, epoch: String(subscribed.epoch) }
@@ -39,7 +45,7 @@ async function openServer(directory: string, cdcRetention: number) {
 
 describe('retention without later application writes', () => {
   it('prunes held changes after an existing device cursor advances beyond them', async () => {
-    const directory = mkdtempSync(join(tmpdir(), 'sirannon-ack-retention-'))
+    const directory = scratchDirectory('ack-retention')
     const { served, client } = await openServer(directory, 0)
     await served.db.execute("INSERT INTO notes VALUES (1, 'first'), (2, 'second')")
     await client.waitForEvents('notes', 2)
@@ -58,7 +64,7 @@ describe('retention without later application writes', () => {
   })
 
   it('keeps what a disconnected device has yet to acknowledge through a restart with no subscriber, and prunes the rest', async () => {
-    const directory = mkdtempSync(join(tmpdir(), 'sirannon-offline-device-retention-'))
+    const directory = scratchDirectory('offline-device-retention')
     const first = await openServer(directory, 0)
     await first.served.db.execute("INSERT INTO notes VALUES (1, 'acknowledged')")
     await first.client.waitForEvents('notes', 1)
@@ -90,8 +96,60 @@ describe('retention without later application writes', () => {
     expect(client.eventsFor('notes').map(event => event.row.id)).toEqual([2, 3, 4])
   })
 
+  it('delivers every change without a gap to a device that resumes below the position it had acknowledged', async () => {
+    const directory = scratchDirectory('resumed-below-cursor')
+    const { served, client, epoch } = await openServer(directory, RESUME_WINDOW_MS, { maxUnacknowledgedChanges: 10 })
+    const ack = (from: RawDeviceClient, seq: bigint) =>
+      from.request({ type: 'ack', id: from.nextId(), deviceId: DEVICE, seq: seq.toString() })
+    const notes = Array.from({ length: 50 }, (_, index) => index + 1)
+    for (const id of notes) {
+      await served.db.execute('INSERT INTO notes VALUES (?, ?)', [id, `note ${id}`])
+      if (id % 10 > 0) continue
+      await client.waitForEvents('notes', id)
+      expect((await ack(client, client.eventsFor('notes')[id - 1].seq)).type).toBe('result')
+    }
+    destroyClients(served)
+
+    const restored = await served.connect()
+    const resumed = await restored.subscribeDevice({
+      id: 'notes',
+      tables: ['notes'],
+      deviceId: DEVICE,
+      sinceSeq: 0n,
+      epoch,
+    })
+    expect(resumed.resync).not.toBe(true)
+    await restored.waitForEvents('notes', 10)
+    await pause(RESUME_WINDOW_MS + 1_500)
+    for (let received = 10; received < notes.length; received += 10) {
+      expect((await ack(restored, restored.eventsFor('notes')[received - 1].seq)).type).toBe('result')
+      await restored.waitForEvents('notes', received + 10)
+    }
+    expect(restored.eventsFor('notes').map(event => event.row.id)).toEqual(notes)
+  }, 30_000)
+
+  it('keeps a newer server edit when an older device edit arrives after the change log lost the newer one', async () => {
+    const directory = scratchDirectory('expired-edit')
+    const served = await serve(directory, 0)
+    await served.db.execute("INSERT INTO notes VALUES (1, 'original')")
+    const madeOffline = encodeHlc(Date.now(), 0, DEVICE)
+    await pause(20)
+    await served.db.execute("UPDATE notes SET body = 'newer server edit' WHERE id = 1")
+    await waitUntil(() => serverChangeLog(served.path).length === 0, 'both server changes to expire')
+
+    const older = deviceChange({
+      operation: 'update',
+      id: 1,
+      hlc: madeOffline,
+      oldData: { id: 1, body: 'original' },
+      newData: { id: 1, body: 'older device edit' },
+    })
+    expect((await push(served.base, wireBatch([older]))).status).toBe(200)
+    expect(storedNotes(served.path)).toEqual([{ id: 1, body: 'newer server edit' }])
+  })
+
   it('prunes expired changes after reopening when the subscriber starts at the end of the log', async () => {
-    const directory = mkdtempSync(join(tmpdir(), 'sirannon-reopened-retention-'))
+    const directory = scratchDirectory('reopened-retention')
     const first = await openServer(directory, 3_600_000)
     await first.served.db.execute("INSERT INTO notes VALUES (1, 'retained before reopening')")
     await first.client.waitForEvents('notes', 1)

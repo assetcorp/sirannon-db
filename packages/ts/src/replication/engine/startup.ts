@@ -13,6 +13,7 @@ import { validateExistingRows } from './copy-snapshot.js'
 import type { ReplicationEngine } from './engine.js'
 import { ensureAnchoredToCurrentTerm } from './history-anchor.js'
 import { refreshMemberAddresses } from './member-addresses.js'
+import { claimStaticLog } from './missed-history.js'
 import { applyRegistryMigrations, databaseWrites } from './replicated-migrations.js'
 import { reportEngineError } from './report-error.js'
 import { loadTermHistory } from './term-history.js'
@@ -114,6 +115,7 @@ async function startEngineSteps(engine: ReplicationEngine): Promise<void> {
     else await engine.log.ensureReplicationTables()
     if (!engine.host) await validateExistingRows(engine)
     await recoverHlcFromDurableState(engine)
+    await claimStaticLog(engine)
     await loadAppliedSeqs(engine)
   }
   engine.lastSentSeq = await engine.log.getPosition()

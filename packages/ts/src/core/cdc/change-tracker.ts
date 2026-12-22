@@ -1,6 +1,6 @@
 import type { SQLiteConnection } from '../driver/types.js'
 import { CDCError } from '../errors.js'
-import { CHANGES_TABLE } from '../internal-tables.js'
+import { CHANGES_TABLE, REPLACED_ROWS_TABLE } from '../internal-tables.js'
 import {
   deleteReplacedRowsOfTable,
   ensureChangesTable,
@@ -102,18 +102,20 @@ export class ChangeTracker {
 
   /**
    * Drops a table's change-capture triggers and removes it from the watched set, as {@link ChangeTracker.unwatch} does,
-   * for a caller that reloads the table's rows and watches it again afterwards.
+   * for a caller that reloads the table's rows and watches it again afterwards. It also drops the triggers that an
+   * earlier process left on a table that this tracker has yet to watch.
    *
    * @param conn - The writer connection on which the tracker drops the triggers.
    * @param table - The name of the table, in any letter case.
+   * @throws {@link CDCError} when the name has a form that trigger SQL cannot hold.
    * @internal
    */
   async stopCapturing(conn: SQLiteConnection, table: string): Promise<void> {
-    const watched = this.watchedTableNamed(table)
-    if (watched === undefined) return
-    await dropCdcTriggers(conn, watched)
-    await deleteReplacedRowsOfTable(conn, watched)
-    this.watched.remove(watched)
+    assertCaptureIdentifier(table, 'table name')
+    const stored = this.watchedTableNamed(table) ?? (await selectOrdinaryTableName(conn, table)) ?? table
+    await dropCdcTriggers(conn, stored)
+    if (await selectTableExists(conn, REPLACED_ROWS_TABLE)) await deleteReplacedRowsOfTable(conn, stored)
+    this.watched.remove(stored)
   }
 
   /**

@@ -46,12 +46,16 @@ const db = await sirannon.open('orders', './orders.db', { cdcRetention: 15 * 60_
 
 Sirannon deletes the oldest changes first, in short transactions that let other writes commit between them. A log that already contains millions of changes therefore empties in the background after you open the database. With the default window, Sirannon looks for expired changes at most once a minute, and it sets no timer while the log is empty.
 
+A server's `cdcRetentionMs` applies to each database that you open without a `cdcRetention`, and it goes on applying after the server closes, until the registry shuts down. When you open such a database before you create the server, Sirannon waits for a minute before it deletes anything, so that your server can start first. A second process that opens the same file cannot see the server's settings, so give that process the same `cdcRetention` when your server keeps changes for longer than an hour.
+
 Sirannon keeps an expired change for as long as a reader needs it:
 
 - A subscriber in this process holds each change that it has yet to receive.
 - A replica holds each change that it has yet to confirm, as the [replication guide](replication.md#how-long-does-the-primary-keep-changes-for-an-offline-replica) explains.
 - A device holds each change above the position that it last acknowledged, up to the limits that `deviceCursorRetention` and `maxChangesHeldForDevice` set.
 - On a device, each local change stays in the log until the device pushes it to the server.
+
+When five tries in a row to delete expired changes fail, for example because another process holds the write lock, Sirannon calls the `onChangeLogFailure` [metrics callback](#hooks-and-metrics) with the error, so that you learn that the log grows. It goes on trying after that.
 
 SQLite puts the pages of the deleted changes on the file's list of free pages and uses them for later writes, so the file keeps its size. Call `compact()` to shrink a file after a large log empties.
 
@@ -302,6 +306,7 @@ const withMetrics = new Sirannon({
     onQueryComplete: m => histogram.observe(m.durationMs),
     onConnectionOpen: m => gauge.inc({ db: m.databaseId }),
     onCDCEvent: m => counter.inc({ table: m.table, op: m.operation }),
+    onChangeLogFailure: m => console.error(`The change log of ${m.databaseId} grows`, m.error),
   },
 })
 ```

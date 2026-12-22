@@ -12,6 +12,7 @@ import type { ReplicationEngine } from './engine.js'
 import { noteFormerSourceRole } from './former-source.js'
 import { acceptsBatchTerm, ensureAnchoredToCurrentTerm, isAnchoredToCurrentTerm } from './history-anchor.js'
 import { servesItsData } from './internal-types.js'
+import { receiveMissedHistory } from './missed-history.js'
 import { acknowledgement, isPositionReport, positionReport } from './position-report.js'
 import { reportEngineError } from './report-error.js'
 import { noteRestartReport } from './restart-proof.js'
@@ -108,6 +109,11 @@ export function wireTransportHandlers(engine: ReplicationEngine): void {
         throw new BatchValidationError(
           `Peer ${fromPeerId} stamped this batch ${lead}ms ahead of the local clock, and this node refuses a lead above its maxClockDriftMs of ${engine.maxClockDriftMs}ms`,
         )
+      }
+
+      if (batch.changes.length === 0 && !engine.isCoordinatorMode()) {
+        await receiveMissedHistory(engine, batch, fromPeerId)
+        return
       }
 
       const applyResult = await applyReceivedBatch(engine, batch)
@@ -287,6 +293,7 @@ export function wireTransportHandlers(engine: ReplicationEngine): void {
     engine.peerTracker.addPeer(peer.id)
     if (pageGroups.get(engine)?.changed()) return
     if (engine.host) engine.senderLoop.connected(peer.id)
+    engine.senderLoop.missedHistory.forget(peer.id)
     noteFormerSourceRole(engine, peer)
       .then(() => engine.log.getPeerAckedSeq(peer.id))
       .then(async ackedSeq => {

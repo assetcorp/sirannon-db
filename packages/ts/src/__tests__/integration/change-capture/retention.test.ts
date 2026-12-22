@@ -100,7 +100,12 @@ describe('change-log retention', () => {
     expect(changeLogSize(workspace.path('unsubscribed-hour'))).toBe(1_000)
   })
 
-  it('drains a log of 200,000 expired changes while writes keep committing between the deletes', async () => {
+  it.each([
+    { maker: 'the application', nodeId: '' },
+    { maker: 'one device that has acknowledged nothing', nodeId: 'd0'.repeat(16) },
+  ])('drains 200,000 expired changes that $maker made while writes keep committing between the deletes', async ({
+    nodeId,
+  }) => {
     const path = workspace.path('backlog')
     const registry = workspace.registry()
     const first = await registry.open('backlog', path, { cdcRetention: HOUR_MS })
@@ -110,25 +115,31 @@ describe('change-log retention', () => {
     writeRaw(
       path,
       `WITH RECURSIVE n(id) AS (SELECT 1 UNION ALL SELECT id + 1 FROM n WHERE id < ${BACKLOG_CHANGES})
-       INSERT INTO _sirannon_changes (table_name, operation, row_id, new_data, changed_at)
-       SELECT 'orders', 'INSERT', id, printf('{"id":%d,"note":"%.*c"}', id, 200, 'x'), unixepoch() - 7200 FROM n`,
+       INSERT INTO _sirannon_changes (table_name, operation, row_id, new_data, changed_at, node_id)
+       SELECT 'orders', 'INSERT', id, printf('{"id":%d,"note":"%.*c"}', id, 200, 'x'), unixepoch() - 7200, '${nodeId}' FROM n`,
     )
+    if (nodeId !== '') {
+      writeRaw(
+        path,
+        `CREATE TABLE _sirannon_device_cursors (device_id TEXT PRIMARY KEY, acked_seq INTEGER NOT NULL DEFAULT 0, updated_at REAL NOT NULL);
+         INSERT INTO _sirannon_device_cursors VALUES ('${nodeId}', 0, unixepoch())`,
+      )
+    }
 
     const db = await registry.open('backlog', path, { cdcRetention: HOUR_MS, cdcPollInterval: 1 })
     await db.watch('orders')
-    const sizesBetweenWrites = new Set<number>()
+    const oldestBetweenWrites = new Set<number>()
     const deadline = Date.now() + BACKLOG_DRAIN_MS
     let written = 0
-    for (let remaining = BACKLOG_CHANGES; remaining > 0; ) {
-      if (Date.now() > deadline) throw new Error(`Timed out with ${remaining} expired changes in the log`)
+    for (let oldest = 1; oldest <= BACKLOG_CHANGES; ) {
+      if (Date.now() > deadline) throw new Error(`Timed out with change ${oldest} in the log`)
       await pause(1)
       await db.execute('INSERT INTO orders VALUES (?)', [++written])
-      const expired = 'SELECT count(*) AS n FROM _sirannon_changes WHERE changed_at < unixepoch() - 3600'
-      remaining = Number(readRaw<{ n: bigint }>(path, expired)[0].n)
-      if (remaining > 0 && remaining < BACKLOG_CHANGES) sizesBetweenWrites.add(remaining)
+      oldest = Number(readRaw<{ seq: bigint }>(path, 'SELECT min(seq) AS seq FROM _sirannon_changes')[0].seq)
+      if (oldest > 1 && oldest <= BACKLOG_CHANGES) oldestBetweenWrites.add(oldest)
     }
 
-    expect(sizesBetweenWrites.size).toBeGreaterThanOrEqual(10)
+    expect(oldestBetweenWrites.size).toBeGreaterThanOrEqual(5)
     expect(changeLogSize(path)).toBe(written)
   }, 60_000)
 })

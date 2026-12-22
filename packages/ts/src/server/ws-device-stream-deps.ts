@@ -15,7 +15,8 @@ export type DeviceStreamPacing = 'perTransaction' | 'perEvent'
 
 export interface DeviceStreamDeps {
   deviceId: string
-  holdsCursor: boolean
+  /** The highest sequence that the device had acknowledged when it subscribed, or `null` when it had no cursor. */
+  storedCursor: bigint | null
   maxUnacknowledgedChanges: number
   pacing: DeviceStreamPacing
   packer: DeviceFramePacker | null

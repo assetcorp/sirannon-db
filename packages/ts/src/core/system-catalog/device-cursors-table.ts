@@ -1,5 +1,7 @@
 import type { SQLiteConnection } from '../driver/types.js'
 import { DEVICE_CURSORS_TABLE } from '../internal-tables.js'
+import { selectNewestChangeBefore } from './changes-retention.js'
+import { selectMaxChangeSeq, seqFromColumn } from './changes-table.js'
 import { assertSafeIdentifier } from './columns.js'
 
 /**
@@ -131,16 +133,17 @@ export async function prepareUpdateDeviceCursor(
 }
 
 /**
- * Returns whether a device has a cursor.
+ * Returns the highest change-log sequence that a device has acknowledged.
  *
  * @param conn - The connection to read the table through.
  * @param deviceId - The device.
- * @returns `true` when the table holds a cursor for the device.
+ * @returns That sequence, or `null` when the table holds no cursor for the device.
  * @internal
  */
-export async function selectDeviceCursorExists(conn: SQLiteConnection, deviceId: string): Promise<boolean> {
-  const stmt = await conn.prepare(`SELECT 1 AS present FROM "${DEVICE_CURSORS_TABLE}" WHERE device_id = ?`)
-  return (await stmt.get(deviceId)) !== undefined
+export async function selectDeviceCursorSeq(conn: SQLiteConnection, deviceId: string): Promise<bigint | null> {
+  const stmt = await conn.prepare(`SELECT acked_seq FROM "${DEVICE_CURSORS_TABLE}" WHERE device_id = ?`)
+  const row = (await stmt.get(deviceId)) as { acked_seq?: unknown } | undefined
+  return row === undefined ? null : seqFromColumn(row.acked_seq)
 }
 
 /**
@@ -161,6 +164,9 @@ export async function deleteDeviceCursorsUpdatedBefore(conn: SQLiteConnection, c
  * Deletes the cursor of every device that has passed one of the limits in `bounds`. A change waits for a device when
  * its sequence is above the device's acknowledged sequence and another node or device made it.
  *
+ * The statement reads the changes that a device made itself only where the device is close to a limit, because one
+ * device can fill the log with its own writes.
+ *
  * @param conn - The writer connection.
  * @param changesTable - The change log table, which has to be a safe identifier.
  * @param bounds - The limits.
@@ -174,29 +180,44 @@ export async function deleteExpiredDeviceCursors(
 ): Promise<number> {
   assertSafeIdentifier(changesTable)
 
+  const lastSeq = await selectMaxChangeSeq(conn, changesTable)
+  const aged = await selectNewestChangeBefore(conn, changesTable, bounds.changeAgeCutoff)
   const stmt = await conn.prepare(
-    `DELETE FROM "${DEVICE_CURSORS_TABLE}"
-     WHERE updated_at < ?
-        OR (? > 0 AND (
-              SELECT 1 FROM "${changesTable}" AS held
-              WHERE held.seq > "${DEVICE_CURSORS_TABLE}".acked_seq
-                AND held.node_id != "${DEVICE_CURSORS_TABLE}".device_id
-              LIMIT 1 OFFSET ?
-            ) IS NOT NULL)
+    `WITH bounds AS (
+       SELECT ? AS idle_cutoff, ? AS most_held, CAST(? AS INTEGER) AS last_seq,
+              CAST(? AS INTEGER) AS aged_seq, ? AS age_cutoff
+     )
+     DELETE FROM "${DEVICE_CURSORS_TABLE}"
+     WHERE updated_at < (SELECT idle_cutoff FROM bounds)
         OR EXISTS (
-             SELECT 1 FROM "${changesTable}" AS oldest
-             WHERE oldest.seq = (
-                     SELECT MIN(later.seq) FROM "${changesTable}" AS later
-                     WHERE later.seq > "${DEVICE_CURSORS_TABLE}".acked_seq
-                       AND later.node_id != "${DEVICE_CURSORS_TABLE}".device_id
-                   )
-               AND oldest.changed_at < ?
+             SELECT 1 FROM bounds
+             WHERE most_held > 0
+               AND last_seq - "${DEVICE_CURSORS_TABLE}".acked_seq > most_held
+               AND last_seq - "${DEVICE_CURSORS_TABLE}".acked_seq - (
+                     SELECT COUNT(*) FROM "${changesTable}" AS written
+                     WHERE written.node_id = "${DEVICE_CURSORS_TABLE}".device_id
+                       AND written.seq > "${DEVICE_CURSORS_TABLE}".acked_seq
+                   ) > most_held
+               AND (
+                     SELECT 1 FROM "${changesTable}" AS held
+                     WHERE held.seq > "${DEVICE_CURSORS_TABLE}".acked_seq
+                       AND held.node_id != "${DEVICE_CURSORS_TABLE}".device_id
+                     LIMIT 1 OFFSET (SELECT most_held FROM bounds)
+                   ) IS NOT NULL
+           )
+        OR EXISTS (
+             SELECT 1 FROM "${changesTable}" AS waiting
+             WHERE waiting.seq > "${DEVICE_CURSORS_TABLE}".acked_seq
+               AND waiting.seq <= (SELECT aged_seq FROM bounds)
+               AND waiting.node_id != "${DEVICE_CURSORS_TABLE}".device_id
+               AND waiting.changed_at < (SELECT age_cutoff FROM bounds)
            )`,
   )
   const result = await stmt.run(
     bounds.idleCutoff,
     bounds.maxChangesHeldForDevice,
-    bounds.maxChangesHeldForDevice,
+    lastSeq.toString(),
+    (aged?.seq ?? 0n).toString(),
     bounds.changeAgeCutoff,
   )
   return result.changes
@@ -207,31 +228,40 @@ export async function deleteExpiredDeviceCursors(
  * acknowledgement and of the recording time of the oldest change that waits for that device. The database prunes again
  * once that moment plus the window has passed, because {@link deleteExpiredDeviceCursors} then drops the cursor.
  *
+ * A device can fill the log with changes that it made itself, which never wait for it, so the function first takes the
+ * recording time of the oldest change of any origin, and looks for the first change that waits only when that time is
+ * at or before `cutoff`.
+ *
  * @param conn - The connection to read the tables through.
  * @param changesTable - The change log table, which has to be a safe identifier.
- * @returns The time in seconds since the Unix epoch, or `null` when no device has a cursor.
+ * @param cutoff - The time from which a window has passed, in seconds since the Unix epoch.
+ * @returns The time in seconds since the Unix epoch, or an earlier one after `cutoff`, or `null` when no device has a
+ * cursor.
  * @internal
  */
 export async function selectMinDeviceCursorWindowStart(
   conn: SQLiteConnection,
   changesTable: string,
+  cutoff: number,
 ): Promise<number | null> {
   assertSafeIdentifier(changesTable)
 
+  const earliest = await selectMinCursorTime(
+    conn,
+    `SELECT later.changed_at FROM "${changesTable}" AS later
+     WHERE later.seq > cursors.acked_seq ORDER BY later.seq LIMIT 1`,
+  )
+  if (earliest === null || earliest > cutoff) return earliest
+  return selectMinCursorTime(
+    conn,
+    `SELECT waiting.changed_at FROM "${changesTable}" AS waiting
+     WHERE waiting.seq > cursors.acked_seq AND waiting.node_id != cursors.device_id ORDER BY waiting.seq LIMIT 1`,
+  )
+}
+
+async function selectMinCursorTime(conn: SQLiteConnection, oldestChangeSql: string): Promise<number | null> {
   const stmt = await conn.prepare(
-    `SELECT MIN(
-              MIN(
-                cursors.updated_at,
-                COALESCE(
-                  (SELECT oldest.changed_at FROM "${changesTable}" AS oldest
-                   WHERE oldest.seq = (
-                           SELECT MIN(later.seq) FROM "${changesTable}" AS later
-                           WHERE later.seq > cursors.acked_seq AND later.node_id != cursors.device_id
-                         )),
-                  cursors.updated_at
-                )
-              )
-            ) AS window_start
+    `SELECT MIN(MIN(cursors.updated_at, COALESCE((${oldestChangeSql}), cursors.updated_at))) AS window_start
      FROM "${DEVICE_CURSORS_TABLE}" AS cursors`,
   )
   const row = (await stmt.get()) as { window_start?: unknown } | undefined
@@ -240,39 +270,37 @@ export async function selectMinDeviceCursorWindowStart(
 }
 
 /**
- * Returns the highest sequence up to which the change log can drop changes without losing one that waits for a device
- * whose cursor is below a sequence: for each of those devices, the sequence just below the first change that waits for
- * it, or the log's highest sequence when none waits, and the lowest of those across every such device.
+ * Returns how much of the oldest part of the change log no device waits for: the sequence just below the first change,
+ * at or below a sequence, that waits for a device.
  *
  * @param conn - The connection to read the tables through.
  * @param changesTable - The change log table, which has to be a safe identifier.
- * @param belowSeq - The sequence below which a cursor counts, because a device that acknowledged it holds back nothing
- * up to it.
- * @returns That sequence, or `null` when no device has a cursor below `belowSeq`.
+ * @param throughSeq - The highest sequence that the caller would delete. The statement reads no change above it, so
+ * that its cost depends on the size of the caller's range, however many changes the log holds.
+ * @returns That sequence, or `throughSeq` when no change up to it waits for a device.
  * @internal
  */
 export async function selectMinDeviceCursorBoundary(
   conn: SQLiteConnection,
   changesTable: string,
-  belowSeq: bigint,
-): Promise<bigint | null> {
+  throughSeq: bigint,
+): Promise<bigint> {
   assertSafeIdentifier(changesTable)
 
   const stmt = await conn.prepare(
     `SELECT MIN(
-              COALESCE(
-                (SELECT MIN(later.seq) FROM "${changesTable}" AS later
-                 WHERE later.seq > cursors.acked_seq AND later.node_id != cursors.device_id) - 1,
-                (SELECT COALESCE(MAX(seq), 0) FROM "${changesTable}")
-              )
-            ) AS boundary
+              (SELECT waiting.seq FROM "${changesTable}" AS waiting
+               WHERE waiting.seq > cursors.acked_seq AND waiting.seq <= ? AND waiting.node_id != cursors.device_id
+               ORDER BY waiting.seq LIMIT 1)
+            ) AS first_waiting
      FROM "${DEVICE_CURSORS_TABLE}" AS cursors
      WHERE cursors.acked_seq < ?`,
   )
-  const row = (await stmt.get(belowSeq.toString())) as { boundary?: unknown } | undefined
-  const boundary = row?.boundary
-  if (boundary === undefined || boundary === null) return null
-  return typeof boundary === 'bigint' ? boundary : BigInt(String(boundary))
+  const through = throughSeq.toString()
+  const row = (await stmt.get(through, through)) as { first_waiting?: unknown } | undefined
+  return row?.first_waiting === undefined || row.first_waiting === null
+    ? throughSeq
+    : seqFromColumn(row.first_waiting) - 1n
 }
 
 /**

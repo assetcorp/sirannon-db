@@ -2,7 +2,7 @@ import { needsResync } from '../core/cdc/primed-subscription.js'
 import { filteredChange } from '../core/cdc/subscription.js'
 import { selectMaxAssignedChangeSeq } from '../core/system-catalog/index.js'
 import type { ChangeEvent, Subscription } from '../core/types.js'
-import { DEVICE_CURSOR_DROPPED_REASON, deviceCursorExists, WS_CLOSE_DEVICE_CURSOR_DROPPED } from './device-cursors.js'
+import { DEVICE_CURSOR_DROPPED_REASON, storedDeviceCursor, WS_CLOSE_DEVICE_CURSOR_DROPPED } from './device-cursors.js'
 import type { CDCContext } from './ws-cdc.js'
 import type { WSConnection } from './ws-connection.js'
 import type { ConnectionState } from './ws-connection-state.js'
@@ -48,8 +48,8 @@ export async function subscribeDevice(
       await state.database.watch(table)
     }
     const tracker = ctx.tracker
-    const holdsCursor = await ctx.read(conn => deviceCursorExists(conn, deviceId))
-    if (holdsCursor) logBound = () => null
+    const storedCursor = await ctx.read(conn => storedDeviceCursor(conn, deviceId))
+    if (storedCursor !== null && sinceSeq !== undefined && storedCursor <= sinceSeq) logBound = () => null
     epoch = ctx.epoch
     const logEnd =
       sinceSeq === undefined ? 0n : await ctx.read(conn => selectMaxAssignedChangeSeq(conn, tracker.changeLogTable))
@@ -69,7 +69,7 @@ export async function subscribeDevice(
     stream = new DeviceChangeStream(
       {
         deviceId,
-        holdsCursor,
+        storedCursor,
         maxUnacknowledgedChanges: deps.maxUnacknowledgedChanges,
         pacing: stagedStream ? 'perEvent' : 'perTransaction',
         packer: stagedStream
@@ -92,7 +92,7 @@ export async function subscribeDevice(
         readLog: (afterSeq, upToSeq, limit) =>
           ctx.read(async conn => {
             const events = await tracker.readSinceTables(conn, tables, afterSeq, upToSeq, limit)
-            if (stream.holdsCursor && !(await deviceCursorExists(conn, deviceId))) {
+            if (stream.holdsCursor && (await storedDeviceCursor(conn, deviceId)) === null) {
               throw new DroppedDeviceCursor()
             }
             return events

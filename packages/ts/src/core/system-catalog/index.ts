@@ -25,6 +25,7 @@ export {
   deleteChangesUpToSeq,
   lockChangesForDelete,
   type RecordedChange,
+  selectMaxNodeChangeSeqThrough,
   selectMinNodeChangeSeqAfter,
   selectNewestChangeBefore,
   selectOldestChangesEnd,
@@ -73,7 +74,7 @@ export {
   ensureDeviceCursorsTable,
   prepareUpdateDeviceCursor,
   prepareUpsertDeviceCursor,
-  selectDeviceCursorExists,
+  selectDeviceCursorSeq,
   selectDeviceCursors,
   selectMinDeviceCursorBoundary,
   selectMinDeviceCursorWindowStart,
@@ -142,6 +143,7 @@ export {
   upsertPrimaryTermStart,
   upsertQuarantined,
 } from './replication-history-meta.js'
+export { type StaticLogRecord, selectStaticLogRecord, upsertStaticLogRecord } from './replication-static-meta.js'
 export { ensureBatchApplyTables, ensureReplicationStateTables } from './replication-tables.js'
 export {
   deleteRolledBackChanges,

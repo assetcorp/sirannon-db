@@ -13,7 +13,7 @@ const SHORTEST_SPACING_MS = 100
 const LONGEST_SPACING_MS = 60_000
 const PASSES_PER_RETENTION_WINDOW = 60
 const LONGEST_RETRY_MS = 3_600_000
-const FAILURES_BEFORE_REPORT = 10
+const FAILURES_BEFORE_REPORT = 5
 const SHORTEST_CLOSE_BUDGET_MS = 50
 const LONGEST_CLOSE_BUDGET_MS = 1_000
 const CLOSE_BUDGET_SHARE = 1 / 4
@@ -33,7 +33,7 @@ export interface ChangeLogRetentionDeps extends ChangeLogPrunerDeps {
   readChangeLog: <T>(read: (conn: SQLiteConnection) => Promise<T>) => Promise<T>
   /** Runs a call outside the write that the caller may hold. */
   detached: <T>(op: () => T) => T
-  /** Receives the error of the tenth prune in a row to fail. */
+  /** Receives the error of the fifth prune in a row to fail. */
   onFailing: (error: unknown) => void
 }
 
@@ -42,9 +42,10 @@ export interface ChangeLogRetentionDeps extends ChangeLogPrunerDeps {
  *
  * The database sets one timer for the moment at which its oldest change or device cursor passes its window, and sets
  * none while the log is empty, so an idle database costs nothing. A pass starts no sooner than 100 poll intervals
- * after the one before, and no sooner than a sixtieth of the window, up to one minute. A pass that a reader or another
- * node holds back tries again after a wait that doubles up to the length of the window, and at once when the holder
- * reports progress.
+ * after the one before, and no sooner than a sixtieth of the window, up to one minute. The first pass of a database
+ * that sets no window waits for a minute, so that a server that keeps changes for longer than the default can start
+ * first. A pass that a reader or another node holds back tries again after a wait that doubles up to the length of the
+ * window, and at once when the holder reports progress.
  *
  * @internal
  */
@@ -70,7 +71,7 @@ export class ChangeLogRetention {
   constructor(private readonly deps: ChangeLogRetentionDeps) {
     this.pruner = new ChangeLogPruner(deps)
     this.policy = deps.servers.resolve(deps.options)
-    this.notBefore = this.openedAt + this.pollSpacing()
+    this.notBefore = this.firstPassAt()
     this.removeListeners = [
       deps.servers.onChange(() => this.applyServerSettings()),
       deps.engines.onChange(() => this.enginesChanged()),
@@ -174,6 +175,7 @@ export class ChangeLogRetention {
       changes: movedExpiry(this.expiry.changes, previous.retentionMs, this.policy.retentionMs),
       cursors: movedExpiry(this.expiry.cursors, previous.cursorRetentionMs, this.policy.cursorRetentionMs),
     }
+    if (this.passStartedAt === Number.NEGATIVE_INFINITY) this.notBefore = this.firstPassAt()
     this.noteProgress()
     this.schedule()
   }
@@ -266,6 +268,11 @@ export class ChangeLogRetention {
 
   private readExpiry(): Promise<ChangeLogExpiry> {
     return this.deps.readChangeLog(conn => readChangeLogExpiry(conn, this.policy))
+  }
+
+  private firstPassAt(): number {
+    const windowIsSet = this.deps.options.cdcRetention !== undefined || this.deps.servers.configured
+    return this.openedAt + (windowIsSet ? this.pollSpacing() : LONGEST_SPACING_MS)
   }
 
   private writesUnseen(): boolean {

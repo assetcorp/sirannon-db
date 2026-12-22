@@ -1,12 +1,13 @@
 import type { ReplicatedChangeLog } from '../../core/cdc/change-log-guard.js'
 import type { SQLiteConnection } from '../../core/driver/types.js'
 import { CHANGES_TABLE } from '../../core/internal-tables.js'
-import { recordDeletedHistory } from '../../core/sync/history-base.js'
+import { recordDeletedHistory, recordDeletedStaticHistory } from '../../core/sync/history-base.js'
 import {
   selectAppliedSourceExists,
   selectFormerSourceReplicas,
   selectMinNodeChangeSeqAfter,
   selectPeerAckedSeqs,
+  selectStaticLogRecord,
 } from '../../core/system-catalog/index.js'
 import { groupMemberIds } from '../coordinator/group-rules.js'
 import { replicatesPages } from '../coordinator/page-record.js'
@@ -22,10 +23,11 @@ const HOLDS_WHOLE_LOG = 0n
  * Says which changes the other nodes of an engine's group need, so that the database can prune its change log.
  *
  * A primary keeps every change that it has yet to send to a replica or that the replica has yet to confirm, and every
- * change that a sync under way has to send after its copy. A replica in coordinator mode keeps no change for another
- * node, but it prunes only while it follows a primary whose history it has reconciled, because its log decides what it
- * has to discard or prove once the primary is gone. On a group that copies pages only the primary prunes, and its
- * replicas receive the shorter log with the pages.
+ * change that a sync under way has to send after its copy. For a replica of a static topology that needs a change that
+ * the primary has already deleted, the primary keeps the log only for the time that the replica has to take another
+ * copy. A replica in coordinator mode keeps no change for another node, but it prunes only while it follows a primary
+ * whose history it has reconciled, because its log decides what it has to discard or prove once the primary is gone. On
+ * a group that copies pages only the primary prunes, and its replicas receive the shorter log with the pages.
  *
  * @param engine - The engine that writes to the database.
  * @returns The guard, which reads the engine's state each time that the database asks.
@@ -37,7 +39,8 @@ export function replicatedChangeLog(engine: ReplicationEngine): ReplicatedChange
     ready: () => canPrune(engine),
     boundary: async tx => lowerOf(engine.log.getLowestActiveSyncSeq(), await replicaBoundary(engine, tx)),
     beforeDelete: async (tx, through) => {
-      if (!engine.isCoordinatorMode() || replicatesPages(engine.coordinatorState)) return
+      if (!engine.isCoordinatorMode()) return recordDeletedStaticHistory(tx, through)
+      if (replicatesPages(engine.coordinatorState)) return
       await recordDeletedHistory(tx, through, historyOrigins(engine))
     },
     ...(engine.usesDatabaseWriter
@@ -114,17 +117,20 @@ async function groupReplicaBoundary(
 async function staticReplicaBoundary(engine: ReplicationEngine, tx: SQLiteConnection): Promise<bigint | null> {
   const { topology, transport } = engine.config
   const confirmed = await selectPeerAckedSeqs(tx)
+  const deletedThrough = (await selectStaticLogRecord(tx))?.deletedThrough ?? 0n
   const peers = transport.peers()
+  const keptFor = (id: string, recorded: bigint) =>
+    engine.senderLoop.missedHistory.keptAfter(id, reportedPosition(engine, id, recorded), deletedThrough, peers.has(id))
   let boundary: bigint | null = null
   for (const [id, peer] of peers) {
     if (!topology.shouldReplicateTo(id, peer.role)) continue
-    boundary = lowerOf(boundary, reportedPosition(engine, id, confirmed.get(id) ?? HOLDS_WHOLE_LOG))
+    boundary = lowerOf(boundary, keptFor(id, confirmed.get(id) ?? HOLDS_WHOLE_LOG))
   }
   const formerSources = topology.requiresConflictResolution() ? null : await selectFormerSourceReplicas(tx)
   for (const [id, seq] of confirmed) {
     if (peers.has(id)) continue
     const isReplica = !formerSources || formerSources.includes(id) || !(await selectAppliedSourceExists(tx, id))
-    if (isReplica) boundary = lowerOf(boundary, reportedPosition(engine, id, seq))
+    if (isReplica) boundary = lowerOf(boundary, keptFor(id, seq))
   }
   return boundary
 }

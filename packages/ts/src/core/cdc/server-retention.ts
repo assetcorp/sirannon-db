@@ -12,36 +12,56 @@ import {
  */
 export interface ChangeRetentionPolicy extends DeviceRetentionPolicy {
   retentionMs: number
+  /** Whether a server accepts pushes from devices, which resolve against the column versions of deleted changes. */
+  acceptsDeviceSync: boolean
+}
+
+/**
+ * Holds the settings of one server that decide what the change logs of its databases keep.
+ *
+ * @internal
+ */
+export interface ServerRetentionOptions extends ChangeRetentionOptions {
+  acceptsDeviceSync?: boolean
 }
 
 /**
  * Holds the retention settings of every server that serves one registry, which apply to each database that sets none.
  * When several servers serve the registry, the longest window and the highest limit apply, so that no server loses a
- * change that its settings keep.
+ * change that its settings keep. The settings of the last server to close go on applying, because the databases can
+ * stay open until another server serves them.
  *
  * @internal
  */
 export class ServerChangeRetention {
-  private readonly servers = new Set<{ options: ChangeRetentionOptions }>()
+  private readonly servers = new Set<{ options: ServerRetentionOptions }>()
   private readonly listeners = new Set<() => void>()
+  private lastClosed: ServerRetentionOptions | null = null
+
+  /** Says whether a server serves the registry, or has served it. */
+  get configured(): boolean {
+    return this.servers.size > 0 || this.lastClosed !== null
+  }
 
   /**
    * Adds the settings of one server.
    *
    * @param options - The server's settings, where a missing setting stands for its default.
-   * @returns A function that removes the settings.
+   * @returns A function that removes the settings once the server closes.
    */
-  register(options: ChangeRetentionOptions): () => void {
+  register(options: ServerRetentionOptions): () => void {
     const entry = { options }
     this.servers.add(entry)
     this.notify()
     return () => {
-      if (this.servers.delete(entry)) this.notify()
+      if (!this.servers.delete(entry)) return
+      this.lastClosed = options
+      if (this.servers.size > 0) this.notify()
     }
   }
 
   /**
-   * Registers a function to call after a server adds or removes its settings.
+   * Registers a function to call after a server changes the settings that apply.
    *
    * @param listener - The function, which reads the new policy through {@link ServerChangeRetention.resolve}.
    * @returns A function that removes the registration.
@@ -60,7 +80,7 @@ export class ServerChangeRetention {
    * @returns Each of the database's settings, or the servers' setting where the database has none, or the default.
    */
   resolve(database: ChangeRetentionOptions): ChangeRetentionPolicy {
-    const servers = [...this.servers].map(server => server.options)
+    const servers = this.applicableSettings()
     return {
       retentionMs:
         database.cdcRetention ??
@@ -76,7 +96,13 @@ export class ServerChangeRetention {
         ),
       maxChangesHeldForDevice:
         database.maxChangesHeldForDevice ?? highestLimit(servers.map(server => server.maxChangesHeldForDevice ?? 0)),
+      acceptsDeviceSync: servers.some(server => server.acceptsDeviceSync === true),
     }
+  }
+
+  private applicableSettings(): ServerRetentionOptions[] {
+    if (this.servers.size > 0) return [...this.servers].map(server => server.options)
+    return this.lastClosed === null ? [] : [this.lastClosed]
   }
 
   private notify(): void {

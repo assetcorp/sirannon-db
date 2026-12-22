@@ -290,6 +290,7 @@ export async function createDatabaseRuntime(
       onKeyChanged: internals?.onEncryptionChanged,
     })
 
+    if (!readOnly) await retention.open(pool.acquireWriter())
     if (options?.backups && !readOnly) {
       if (options.replicated) backups.defer(options.backups)
       else backups.startCycle(options.backups)
@@ -303,7 +304,6 @@ export async function createDatabaseRuntime(
       writes,
       replicationEngines,
     })
-    if (!readOnly) await retention.open(pool.acquireWriter())
     opening = false
     return {
       driver,

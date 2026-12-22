@@ -372,11 +372,25 @@ position = hex(utf8("1:" + epoch + ":" + seq))
 
 A sequence means nothing in another file's sequence space, so the token carries the epoch with it. The code holding a token passes it back without reading it, so the encoding stays free to change. An implementation must refuse a token that fails to decode, carries another version, or holds a malformed epoch or sequence, and must not interpret it.
 
-### Polling and Cleanup
+### Polling
 
-The poll loop reads rows where `seq > lastSeq`, ordered by `seq`, up to a recommended 1000 rows per poll, and it reads only while a subscriber is active. It must read after each writer-lock hold that can have committed a write and after the driver's `watchDatabaseFile` reports a write. It must read again after a read that returned changes, leaving at least `cdcPollInterval` between the starts of two reads. When another connection can write to the file and no file watch works, the loop must read once per `cdcPollInterval` as well. The loop must schedule each read after the writer-lock hold ends, so that no read delays a commit. An implementation prunes old rows by deleting rows older than the retention window (recommended 3,600,000 ms), at most once per 100 poll intervals (recommended): after a read that returned changes, after a prune boundary moves, after a device acknowledgement, when a subscription starts, and when the oldest remaining change or device cursor passes its retention window. Where a prune boundary is set, `seq` also bounds the deletion, so the implementation retains unacknowledged changes.
+The poll loop reads rows where `seq > lastSeq`, ordered by `seq`, up to a recommended 1000 rows per poll, and it reads only while a subscriber is active. It must read after each writer-lock hold that can have committed a write and after the driver's `watchDatabaseFile` reports a write. It must read again after a read that returned changes, leaving at least `cdcPollInterval` between the starts of two reads. When another connection can write to the file and no file watch works, the loop must read once per `cdcPollInterval` as well. The loop must schedule each read after the writer-lock hold ends, so that no read delays a commit.
 
 An implementation must stop the loop after a bounded number of consecutive poll failures (recommended 10), and it must pass the last failure to the `onError` of every active subscription.
+
+### Change-Log Retention
+
+- An implementation must delete each change that is older than `cdcRetention` from every database that records changes, with or without a subscriber, in ascending `seq` order.
+- An implementation must keep each change that a subscriber has yet to receive, that a [device](08-device-sync.md#device-cursors-and-retention) needs, or that [another node](03-replication.md#change-log-holds) needs, however old the change is.
+- An implementation must delete changes in short transactions (recommended 10 ms) and let waiting writes commit between them.
+- An implementation must leave the longer of 100 poll intervals and a sixtieth of `cdcRetention`, up to one minute, between the starts of two passes (recommended).
+- A database must take `cdcRetention`, `deviceCursorRetention`, and `maxChangesHeldForDevice` each from the first of these that sets it: its `DatabaseOptions`, the registry, the [servers](05-server.md#server-configuration) of that registry, the stored server settings, and the default.
+- When the server settings differ from the defaults, or a server accepts device sync, an implementation must store them in `_sirannon_meta` under `change_log_server_settings`.
+- The stored value must be a JSON object that holds `cdcRetention`, `deviceCursorRetention`, and `maxChangesHeldForDevice` as strings, with `Infinity` for a window without an end, and `acceptsDeviceSync` as a boolean that stays true once any server of the database has accepted device sync.
+- For one minute after a process starts its first server, an implementation must apply the longer of each stored and new window and the higher limit, where 0 is the highest limit.
+- An implementation must wait one minute after it opens a database before the first pass when no option, server, or stored setting gives `cdcRetention`, or when the database holds device cursors and none of them gives both device limits.
+- When such a database closes within that minute with expired changes, an implementation must store the time in `_sirannon_meta` under `change_log_unserved_since`, in milliseconds since the Unix epoch, and may delete the changes only at a close at least one hour after the stored time.
+- After five consecutive failed passes, an implementation must call `onChangeLogFailure` once and pass the last error to the `onError` of every active subscription, and it must keep trying.
 
 ### Change Events and Subscriptions
 
@@ -471,7 +485,7 @@ A statement can name the `rowid` as `rowid`, `oid`, or `_rowid_` wherever the ta
 
 ## System Catalogue
 
-Sirannon keeps its internal tables under the `_sirannon_` prefix: `_sirannon_changes` (above), `_sirannon_meta` (a `key TEXT PRIMARY KEY, value TEXT NOT NULL` store), `_sirannon_migrations` (below), `_sirannon_expiry_rules` (see [Row Expiry](#row-expiry)), `_sirannon_replaced_rows` (the rows that a `REPLACE` is about to delete, described under [Triggers](#triggers)), and the replication and device-sync tables defined in [03-replication.md](03-replication.md) and [08-device-sync.md](08-device-sync.md). The meta table holds `cdc_epoch`, `node_id`, `hlc_clock`, `stamp_floor_seq`, and the device-sync cursor keys. A live query adds one temporary table under the same prefix and drops it when the query closes. To check change capture for [Write Concern](03-replication.md#write-concern), a primary may add a temporary table under the same prefix and temporary triggers whose names begin with `_sirannon_trg_`.
+Sirannon keeps its internal tables under the `_sirannon_` prefix: `_sirannon_changes` (above), `_sirannon_meta` (a `key TEXT PRIMARY KEY, value TEXT NOT NULL` store), `_sirannon_migrations` (below), `_sirannon_expiry_rules` (see [Row Expiry](#row-expiry)), `_sirannon_replaced_rows` (the rows that a `REPLACE` is about to delete, described under [Triggers](#triggers)), and the replication and device-sync tables defined in [03-replication.md](03-replication.md) and [08-device-sync.md](08-device-sync.md). The meta table holds `cdc_epoch`, `node_id`, `hlc_clock`, `stamp_floor_seq`, `change_log_server_settings`, `change_log_unserved_since`, the device-sync cursor keys, and the replication keys. A live query adds one temporary table under the same prefix and drops it when the query closes. To check change capture for [Write Concern](03-replication.md#write-concern), a primary may add a temporary table under the same prefix and temporary triggers whose names begin with `_sirannon_trg_`.
 
 ---
 
@@ -1207,6 +1221,7 @@ MetricsConfig {
   onQueryComplete?:   (metrics: QueryMetrics) -> void
   onConnectionOpen?:  (metrics: ConnectionMetrics) -> void
   onConnectionClose?: (metrics: ConnectionMetrics) -> void
+  onChangeLogFailure?: (metrics: ChangeLogFailureMetrics) -> void
 }
 
 QueryMetrics {
@@ -1222,9 +1237,11 @@ QueryMetrics {
 }
 
 ConnectionMetrics  { databaseId: string, path: string, readerCount: number, event: 'open' | 'close' }
+
+ChangeLogFailureMetrics { databaseId: string, error: Error }
 ```
 
-Metrics callbacks are optional and configured only when `metrics` is supplied. `onConnectionClose` reports `readerCount` as 0. An error thrown by a metrics callback must not affect database operations.
+Metrics callbacks are optional and configured only when `metrics` is supplied. `onConnectionClose` reports `readerCount` as 0. An error thrown by a metrics callback must not affect database operations. An implementation must call `onChangeLogFailure` as [Change-Log Retention](#change-log-retention) requires, and again only after a pass has succeeded in between.
 
 An implementation must set `rowsReturned` to the number of rows that each successful read returns, `changes` to the number of rows that each successful write changes, and, when the driver reports `rowCounts`, `rowsRead` and `rowsWritten` on every statement, failed or not.
 

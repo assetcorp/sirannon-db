@@ -17,7 +17,7 @@ import { ensurePrimaryTermStart, historyOrigins } from './term-history.js'
  * @internal
  */
 export class SenderLoop {
-  private pruneDirty = true
+  private needsFlush = true
   private pending = false
   private sending: Promise<void> | null = null
   private timer: ReturnType<typeof setInterval> | null = null
@@ -42,10 +42,7 @@ export class SenderLoop {
 
   arm(): void {
     if (this.timer !== null || !this.dispatch) return
-    this.timer = setInterval(() => {
-      if (!this.engine.host) this.pruneDirty = true
-      this.checkProgress()
-    }, this.engine.batchIntervalMs)
+    this.timer = setInterval(() => this.checkProgress(), this.engine.batchIntervalMs)
     this.timer.unref?.()
   }
 
@@ -63,7 +60,7 @@ export class SenderLoop {
 
   checkProgress(): void {
     const engine = this.engine
-    if (!engine.host || this.pruneDirty) {
+    if (!engine.host || this.needsFlush) {
       this.wake()
       return
     }
@@ -88,7 +85,7 @@ export class SenderLoop {
   }
 
   noteAck(peerId: string, previousPending: number): void {
-    this.pruneDirty = true
+    this.needsFlush = true
     this.arm()
     const peer = this.engine.peerTracker.getPeerState(peerId)
     if (
@@ -105,14 +102,11 @@ export class SenderLoop {
     const engine = this.engine
     if (!engine.running || !this.dispatch) return
     try {
-      engine.lastSentSeq = engine.host ? engine.lastLocalSeq : await engine.log.getLocalSeq()
+      engine.lastSentSeq = engine.host ? engine.lastLocalSeq : await engine.log.getPosition()
       if (!engine.host || engine.coordinatorAuthority) await this.sendPendingBatches()
-      if (this.pruneDirty) {
-        this.pruneDirty = false
-        await this.updatePruneBoundary()
-      }
+      this.needsFlush = false
     } catch (error) {
-      this.pruneDirty = true
+      this.needsFlush = true
       engine.emitError({
         error: error instanceof Error ? error : new Error(String(error)),
         operation: 'sender-loop',
@@ -127,18 +121,6 @@ export class SenderLoop {
     this.dispatch = null
     this.pending = false
     await this.sending
-  }
-
-  private async updatePruneBoundary(): Promise<void> {
-    const engine = this.engine
-    const minAcked = await engine.log.getMinAckedSeq()
-    engine.database.holdChangeLogPruning('replication', minAcked)
-    if (!engine.tracker) return
-    if (minAcked === null) {
-      engine.tracker.clearPruneBoundary('replication')
-    } else {
-      engine.tracker.setPruneBoundary('replication', minAcked)
-    }
   }
 
   private async sendPendingBatches(): Promise<void> {

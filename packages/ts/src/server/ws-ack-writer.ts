@@ -43,8 +43,8 @@ export class DeviceAckWriter {
 
   /**
    * @param database - The database whose cursor table the writer updates.
-   * @param onCursorsStored - Called after a transaction stores acknowledgements, so that the change feed can prune
-   * changes that those cursors release and schedule cursor expiry.
+   * @param onCursorsStored - Called after a transaction stores acknowledgements, so that the database can prune the
+   * changes that those cursors release and schedule the expiry of the cursors.
    */
   constructor(
     private readonly database: Database,

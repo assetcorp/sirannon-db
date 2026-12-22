@@ -175,7 +175,7 @@ When a `REPLACE` deletes a stored row because the new row has the same primary k
 
 Migrations and rollbacks preserve capture on tables that another process or an earlier session watched. After each schema statement, Sirannon restores their capture triggers. For a table that the migration creates, Sirannon installs the triggers at the next statement that alters or drops a table, an index, a trigger, or a view, or at the end of that migration. A `CREATE` statement leaves every created table waiting, so a migration can create its tables and indexes before it copies rows into them. Sirannon excludes every write to that table during this interval from the change log, including copied rows, and captures writes after it installs the triggers.
 
-When you delete a row from a watched table, `_sirannon_changes` keeps the deleted row until the retention period that `cdcRetention` sets removes it.
+When you delete a row from a watched table, `_sirannon_changes` keeps the deleted row for the period that `cdcRetention` sets, which is one hour by default. Sirannon then removes it, with or without a subscriber, once every subscriber, replica, and device that needs the change has received it.
 
 A live query holds the current result of a query and updates its rows from those same events:
 

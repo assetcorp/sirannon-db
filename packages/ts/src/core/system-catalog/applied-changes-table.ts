@@ -98,6 +98,19 @@ export async function selectMaxAppliedSourceSeq(conn: SQLiteConnection, sourceNo
 }
 
 /**
+ * Returns whether this database has applied a change from one source.
+ *
+ * @param conn - The connection to read the table through.
+ * @param sourceNodeId - The source node or device.
+ * @returns `true` when the table holds a change from the source.
+ * @internal
+ */
+export async function selectAppliedSourceExists(conn: SQLiteConnection, sourceNodeId: string): Promise<boolean> {
+  const stmt = await conn.prepare(`SELECT 1 AS present FROM ${APPLIED_CHANGES_TABLE} WHERE source_node_id = ? LIMIT 1`)
+  return (await stmt.get(sourceNodeId)) !== undefined
+}
+
+/**
  * Returns the highest sequence applied from each source.
  *
  * @param conn - The connection to read the table through.

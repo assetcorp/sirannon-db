@@ -50,13 +50,16 @@ export interface WatchedTableInfo {
 }
 
 /**
- * Configures a change tracker's retention period, change log table, and poll size.
+ * Configures a change tracker's change log table and poll size.
  *
  * @public
  */
 export interface ChangeTrackerOptions {
   /**
-   * The age in milliseconds after which the tracker's cleanup can delete a change, which defaults to `3_600_000`, one hour.
+   * This setting has no effect, because the database keeps its change log within the `cdcRetention` that you open it
+   * with, whichever trackers read the log.
+   *
+   * @deprecated Use {@link DatabaseOptions.cdcRetention}. It will be removed in 2.0.
    */
   retention?: number
   /**

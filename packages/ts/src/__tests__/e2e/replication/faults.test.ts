@@ -36,6 +36,7 @@ const DURABLE_ORDERS_SCHEMA =
 const PACKAGE_ROOT = fileURLToPath(new URL('../../../../', import.meta.url))
 const HERE = fileURLToPath(new URL('.', import.meta.url))
 const SHUTDOWN_BOUND_MS = 5_000
+const SHORT_RETENTION = { cdcRetention: 300, cdcPollInterval: 1 }
 
 function orders(from: number, count: number, label: string): Row[] {
   return Array.from({ length: count }, (_, at) => order(from + at, `${label}-${from + at}`, from + at))
@@ -43,6 +44,15 @@ function orders(from: number, count: number, label: string): Row[] {
 
 async function writeOrders(node: ManagedNode, rows: Row[]): Promise<void> {
   for (const row of rows) await node.engine.execute(INSERT_ORDER, [row.id, row.customer, row.total])
+}
+
+async function logsEmptied(...nodes: ManagedNode[]): Promise<void> {
+  for (const node of nodes) {
+    await eventually(
+      () => readRows(node.dbPath, 'SELECT count(*) AS n FROM _sirannon_changes')[0]?.n === 0,
+      `the change log of ${node.nodeId} to empty`,
+    )
+  }
 }
 
 function ackedBy(primary: ManagedNode, replicaId: string): bigint {
@@ -228,40 +238,74 @@ describe('replication through network faults and restarts', () => {
     expect(errorsOf(resumed, 'sync-response-timeout')).toEqual([])
   })
 
-  it('keeps on the primary every change that an offline replica has yet to acknowledge while a subscriber prunes the change log', async () => {
+  it('empties both change logs without a subscriber, keeps every change that an offline replica has yet to acknowledge, and lets both nodes restart on an empty log', async () => {
     const { scene } = handle
-    const primary = await scene.primary(PRIMARY, {
-      schema: [DURABLE_ORDERS_SCHEMA],
-      watch: ['orders'],
-      registryOptions: { cdcRetention: 200 },
-    })
-    await primary.db.watch('orders')
-    const seen: unknown[] = []
-    primary.db.on('orders').subscribe(event => seen.push(event))
-    const replica = await scene.replica(REPLICA, { port: primary.port })
+    const primaryOptions = { schema: [DURABLE_ORDERS_SCHEMA], watch: ['orders'], registryOptions: SHORT_RETENTION }
+    const primary = await scene.primary(PRIMARY, primaryOptions)
+    const replica = await scene.replica(REPLICA, { port: primary.port, registryOptions: SHORT_RETENTION })
     await ready(replica)
-    await writeOrders(primary, orders(1, 1, 'acknowledged'))
+    const delivered = orders(1, 5, 'delivered')
+    await writeOrders(primary, delivered)
     const acknowledged = primary.engine.getCurrentSeq()
-    await eventually(() => ackedBy(primary, REPLICA) >= acknowledged, 'the replica to acknowledge the first write')
+    await logsEmptied(primary, replica)
 
     const storage = await scene.stop(replica)
-    const missed = orders(2, 10, 'missed')
+    const missed = orders(6, 10, 'missed')
     await writeOrders(primary, missed)
-    await eventually(
-      () =>
-        readRows(primary.dbPath, 'SELECT count(*) AS n FROM _sirannon_changes WHERE seq <= ?', [acknowledged])[0]?.n ===
-        0,
-      'the subscriber to prune the acknowledged change',
-      20_000,
-    )
-
-    expect(seen.length).toBeGreaterThanOrEqual(11)
+    await new Promise(resolve => setTimeout(resolve, SHORT_RETENTION.cdcRetention * 5))
     expect(
       readRows(primary.dbPath, 'SELECT count(*) AS n FROM _sirannon_changes WHERE seq > ?', [acknowledged]),
     ).toEqual([{ n: missed.length }])
-    const restarted = await scene.replica(REPLICA, { port: primary.port, storage })
-    await converged(primary, [restarted], 'orders', orders(1, 1, 'acknowledged').concat(missed))
-  })
+
+    const returned = await scene.replica(REPLICA, { port: primary.port, storage, registryOptions: SHORT_RETENTION })
+    await converged(primary, [returned], 'orders', [...delivered, ...missed])
+    await logsEmptied(primary, returned)
+
+    await scene.stop(returned)
+    await scene.stop(primary)
+    const restarted = await scene.primary(PRIMARY, {
+      ...primaryOptions,
+      storage: { tempDir: primary.tempDir, dbPath: primary.dbPath },
+      listenPort: primary.port,
+    })
+    const resumed = await scene.replica(REPLICA, { port: primary.port, storage, registryOptions: SHORT_RETENTION })
+    const later = orders(16, 5, 'after-both-restarts')
+    await writeOrders(restarted, later)
+    await converged(restarted, [resumed], 'orders', [...delivered, ...missed, ...later])
+    await logsEmptied(restarted, resumed)
+  }, 60_000)
+
+  it('keeps every change for a former primary that comes back as a replica and goes offline again', async () => {
+    const { scene } = handle
+    const options = { schema: [DURABLE_ORDERS_SCHEMA], watch: ['orders'], registryOptions: SHORT_RETENTION }
+    const first = await scene.primary(PRIMARY, options)
+    const second = await scene.replica(REPLICA, { port: first.port, registryOptions: SHORT_RETENTION })
+    await ready(second)
+    const before = orders(1, 5, 'before-the-swap')
+    await writeOrders(first, before)
+    await caughtUp(second, first)
+    const firstStorage = await scene.stop(first)
+    const secondStorage = await scene.stop(second)
+
+    const promoted = await scene.primary(REPLICA, { ...options, storage: secondStorage })
+    const returned = await scene.replica(PRIMARY, { port: promoted.port, storage: firstStorage })
+    const after = orders(6, 5, 'after-the-swap')
+    await writeOrders(promoted, after)
+    await converged(promoted, [returned], 'orders', [...before, ...after])
+    await logsEmptied(promoted)
+    const acknowledged = promoted.engine.getCurrentSeq()
+
+    await scene.stop(returned)
+    const missed = orders(11, 5, 'missed')
+    await writeOrders(promoted, missed)
+    await new Promise(resolve => setTimeout(resolve, SHORT_RETENTION.cdcRetention * 5))
+    expect(
+      readRows(promoted.dbPath, 'SELECT count(*) AS n FROM _sirannon_changes WHERE seq > ?', [acknowledged]),
+    ).toEqual([{ n: missed.length }])
+    const again = await scene.replica(PRIMARY, { port: promoted.port, storage: firstStorage })
+    await converged(promoted, [again], 'orders', [...before, ...after, ...missed])
+    await logsEmptied(promoted)
+  }, 60_000)
 
   it('reports a failed change-log read as a recoverable sender error and sends the backlog once reads succeed', async () => {
     const { scene } = handle

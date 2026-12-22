@@ -49,7 +49,7 @@ export interface DeviceSyncPort {
   readOutboxBatch(afterSeq: bigint, limit: number): Promise<ReplicationBatch | null>
   /** Counts the local changes that the device has yet to push. */
   countOutboxPending(afterSeq: bigint): Promise<number>
-  /** Returns the position up to which the device has pushed. */
+  /** Returns the position up to which the device has pushed. The first call stores position 0, and from then on the database keeps every local change that the device has yet to push. */
   getPushCursor(): Promise<bigint>
   /** Stores the position up to which the device has pushed. */
   setPushCursor(seq: bigint): Promise<void>

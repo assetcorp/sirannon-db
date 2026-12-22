@@ -36,7 +36,7 @@ This page lists every option that the registry, the databases that it opens, the
 | `walMode` | `boolean` | `true` | Enable WAL mode |
 | `synchronous` | `'off' \| 'normal' \| 'full' \| 'extra'` | `'normal'` | Writer durability (`PRAGMA synchronous`); a bulk load restores this level when it finishes |
 | `cdcPollInterval` | `number` | `50` | Shortest gap, in ms, between two reads of the change log; Sirannon reads the log after each write, including a write from another process that the driver reports, and reads it once per interval only when the driver cannot watch the file |
-| `cdcRetention` | `number` | `3_600_000` | CDC retention period in ms |
+| `cdcRetention` | `number` | `3_600_000` | How long, in ms, Sirannon keeps a change in the change log, with or without a subscriber; a change stays for longer while a subscriber, a replica, or a device has yet to receive it, as the [core guide](core.md#change-log-retention) explains |
 | `deviceCursorRetention` | `number` | `2_592_000_000` | How long, in ms, a device's cursor may hold changes back; Sirannon deletes the cursor once the device's last acknowledgement, or the oldest change that the cursor holds back, is older than this |
 | `maxChangesHeldForDevice` | `number` | `0` | Most changes that one device's cursor may hold back; a device further behind resyncs from a snapshot, and `0` sets no limit |
 | `writerWorker` | `boolean \| WriterWorkerOptions` | `false` | Run writes on a dedicated worker thread so that a disk flush never blocks the serving thread |
@@ -139,7 +139,7 @@ Both options apply only to a local `db.live`. A remote subscription has no optio
 | `cors` | `boolean \| CorsOptions` | `false` | CORS configuration |
 | `maxBodyBytes` | `number` | `1_048_576` | Maximum HTTP body and WebSocket message size; a positive integer no larger than `4_294_967_295` |
 | `maxWebSocketBackpressureBytes` | `number` | larger of `16_777_216` and `maxBodyBytes` | Bytes buffered per connection before the server closes it, so that the client reconnects and resumes with no frame lost |
-| `cdcRetentionMs` | `number` | `3_600_000` | How long the server keeps change events, which bounds change-log growth and how far back `sinceSeq` can resume |
+| `cdcRetentionMs` | `number` | `3_600_000` | How long, in ms, each database that this server serves keeps a change in the change log, which bounds how far back `sinceSeq` can resume; the `cdcRetention` option of the registry or of a database overrides this, and the longest window applies when several servers serve one registry |
 | `deviceCursorRetentionMs` | `number` | `2_592_000_000` | How long, 30 days by default, a device's cursor may hold changes back before the server deletes it; that device then resyncs from a snapshot, and the `deviceCursorRetention` option of a database overrides this |
 | `maxChangesHeldForDevice` | `number` | `0` | Most changes that one device's cursor may hold back before the server drops it; `0` sets no limit, and the database option of the same name overrides this |
 | `maxUnacknowledgedChanges` | `number` | `1_000` | How far past its acknowledged sequence a device may get before delivery pauses; the server still delivers a larger transaction whole |

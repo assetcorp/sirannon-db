@@ -2,7 +2,6 @@ import { PAGE_COMMITS_TABLE } from '../../core/internal-tables.js'
 import { loadPersistedHlc } from '../../core/sync/hlc-store.js'
 import {
   selectMaxAppliedSourceSeqByNode,
-  selectMaxAssignedChangeSeq,
   selectTableExists,
   setForeignKeysEnabled,
 } from '../../core/system-catalog/index.js'
@@ -100,6 +99,7 @@ export async function startEngine(engine: ReplicationEngine): Promise<void> {
   databaseRegistrations.set(engine, engine.database.registerReplicationEngine(databaseWrites(engine), !!engine.host))
   engine.running = true
   engine.history.active = false
+  await engine.database.settleChangeLogPruning()
   await startEngineSteps(engine)
   engine.history.active = true
   if (pageGroups.get(engine)?.changed()) return
@@ -116,9 +116,7 @@ async function startEngineSteps(engine: ReplicationEngine): Promise<void> {
     await recoverHlcFromDurableState(engine)
     await loadAppliedSeqs(engine)
   }
-  engine.lastSentSeq = engine.host
-    ? await selectMaxAssignedChangeSeq(engine.writerConn)
-    : await engine.log.getLocalSeq()
+  engine.lastSentSeq = await engine.log.getPosition()
   engine.lastLocalSeq = engine.lastSentSeq
   await startCoordinatorMode(engine, installed)
   const pages = pageGroups.get(engine)
@@ -173,7 +171,7 @@ async function startEngineSteps(engine: ReplicationEngine): Promise<void> {
     await engine.log.setSyncMeta('ready', engine.resumeFromSeq)
     engine.syncState.phase = 'ready'
   } else if (!engine.initialSync && !syncCompleted) {
-    const localSeq = await engine.log.getLocalSeq()
+    const localSeq = await engine.log.getPosition()
     if (localSeq > 0n) {
       await engine.log.setSyncMeta('ready', localSeq)
     }
@@ -231,10 +229,7 @@ async function stopEngineSteps(engine: ReplicationEngine): Promise<void> {
   }
 
   await engine.senderLoop.stop()
-  engine.database.holdChangeLogPruning('replication', null)
-  if (engine.tracker) {
-    engine.tracker.clearPruneBoundary('replication')
-  }
   await stopCoordinatorMode(engine)
   await engine.config.transport.disconnect()
+  await engine.database.settleChangeLogPruning()
 }

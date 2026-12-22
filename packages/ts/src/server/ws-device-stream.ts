@@ -1,43 +1,13 @@
 import { TransactionGrouper } from '../core/cdc/transaction-grouper.js'
 import type { ChangeEvent } from '../core/types.js'
-import type { WSSendOutcome } from './ws-connection.js'
-import type { DeviceFramePacker, FrameAppendOutcome } from './ws-device-frames.js'
+import type { FrameAppendOutcome } from './ws-device-frames.js'
 import { DeviceSocketWatch } from './ws-device-socket-watch.js'
+import type { DeviceStreamDeps } from './ws-device-stream-deps.js'
 
 export const DEFAULT_MAX_UNACKNOWLEDGED_CHANGES = 1_000
 
 const MAX_CATCHUP_READ_BATCH = 1_000
 const MIN_CATCHUP_READ_BATCH = 32
-
-/**
- * How the delivery window paces the stream. Under `perTransaction`, which suits
- * a device that applies each transaction from memory, the stream checks the
- * window only before a new transaction starts, so the device receives a
- * transaction larger than the window whole. Under `perEvent`, which suits a
- * device that stages changes to disk and acknowledges them as it stages them,
- * the stream can pause at any event, because the device keeps sending
- * acknowledgements in the middle of a transaction.
- */
-export type DeviceStreamPacing = 'perTransaction' | 'perEvent'
-
-export interface DeviceStreamDeps {
-  deviceId: string
-  holdsCursor: boolean
-  maxUnacknowledgedChanges: number
-  pacing: DeviceStreamPacing
-  packer: DeviceFramePacker | null
-  sendEvent(event: ChangeEvent): WSSendOutcome
-  socketBuffered(): number
-  socketCongested(): boolean
-  flushSocket(): void
-  socketCheckIntervalMs: number
-  onOverload(): void
-  onFault(err: unknown): void
-  readLog(afterSeq: bigint, upToSeq: bigint, limit: number): Promise<ChangeEvent[]>
-  logCursor(): bigint
-  logCursorAtTxBoundary(): boolean
-  transform(event: ChangeEvent): ChangeEvent | null
-}
 
 /**
  * Streams the change log to one device subscription with bounded memory.
@@ -103,6 +73,18 @@ export class DeviceChangeStream {
 
   get catchingUp(): boolean {
     return this.mode === 'catchup'
+  }
+
+  /**
+   * The highest sequence that pruning can delete without taking a change that this stream has yet to send, or `null`
+   * when the stream needs nothing kept. A device with a stored cursor needs nothing here, because the change log keeps
+   * every change above that cursor, up to the limits that the server's settings place on it.
+   */
+  get logBound(): bigint | null {
+    if (this.halted || this.cursorStored) return null
+    if (this.mode === 'catchup') return this.resumePosition()
+    const pendingSeq = this.grouper?.pendingSeq ?? null
+    return pendingSeq === null ? null : pendingSeq - 1n
   }
 
   start(): void {
@@ -238,10 +220,14 @@ export class DeviceChangeStream {
     this.mode = 'catchup'
     this.grouper = null
     this.heldSeq = null
-    this.catchupFrom = this.processedSeq > this.highestQueuedSeq ? this.processedSeq : this.highestQueuedSeq
+    this.catchupFrom = this.resumePosition()
     if (!this.socketWait) {
       this.requestDrain()
     }
+  }
+
+  private resumePosition(): bigint {
+    return this.processedSeq > this.highestQueuedSeq ? this.processedSeq : this.highestQueuedSeq
   }
 
   /**

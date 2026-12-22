@@ -1,11 +1,14 @@
 import type { SQLiteConnection } from '../driver/types.js'
+import { META_TABLE } from '../internal-tables.js'
 import { deleteMetaValue, ensureMetaTable, selectMetaValue, upsertMetaValue } from './meta-table.js'
+import { selectTableExists } from './sqlite-catalog.js'
 
 const PRIMARY_TERM_START_META_KEY = 'replication_primary_term_start'
 const ANCHORED_TERM_META_KEY = 'replication_anchored_term'
 const HISTORY_BASE_META_KEY = 'replication_history_base'
 const QUARANTINED_META_KEY = 'replication_quarantined'
 const COPY_REQUEST_META_KEY = 'replication_copy_request_id'
+const FORMER_SOURCE_REPLICAS_META_KEY = 'replication_former_source_replicas'
 const DECIMAL_DIGITS = /^\d+$/
 
 /**
@@ -20,6 +23,7 @@ export async function deleteLocalHistory(conn: SQLiteConnection): Promise<void> 
     HISTORY_BASE_META_KEY,
     QUARANTINED_META_KEY,
     COPY_REQUEST_META_KEY,
+    FORMER_SOURCE_REPLICAS_META_KEY,
   ]) {
     await deleteMetaValue(conn, key)
   }
@@ -148,8 +152,26 @@ export async function upsertAnchoredTerm(conn: SQLiteConnection, term: bigint): 
 }
 
 /**
- * Returns the history transaction that a full copy left this node holding without a change-log entry, or null when no
- * copy recorded one.
+ * Returns whether this node's database records a primary term, which it does once the node has held a replication
+ * group's history. The function only reads, so that a reader connection can call it.
+ *
+ * @param conn - The connection to read through.
+ * @returns `true` when the database records the term that the node reconciled with or the start of its term as primary.
+ *
+ * @internal
+ */
+export async function selectHoldsGroupHistory(conn: SQLiteConnection): Promise<boolean> {
+  if (!(await selectTableExists(conn, META_TABLE))) return false
+  return (
+    (await selectMetaValue(conn, ANCHORED_TERM_META_KEY)) !== null ||
+    (await selectMetaValue(conn, PRIMARY_TERM_START_META_KEY)) !== null
+  )
+}
+
+/**
+ * Returns the newest history transaction that this node holds without a change-log entry, because a full copy brought
+ * its rows or because pruning deleted its changes, or null when the node records none. The function only reads, so that
+ * the connection of a read snapshot can call it.
  *
  * @param conn - The connection to read through.
  * @returns That transaction, or null.
@@ -157,16 +179,16 @@ export async function upsertAnchoredTerm(conn: SQLiteConnection, term: bigint): 
  * @internal
  */
 export async function selectHistoryBase(conn: SQLiteConnection): Promise<StoredHistoryPoint | null> {
-  await ensureMetaTable(conn)
+  if (!(await selectTableExists(conn, META_TABLE))) return null
   return parseHistoryPoint(await selectMetaValue(conn, HISTORY_BASE_META_KEY))
 }
 
 /**
- * Records the history transaction that a full copy left this node holding, or forgets the recorded one when the copy
- * named none.
+ * Records the newest history transaction that this node holds without a change-log entry, or forgets the recorded one
+ * when a full copy named none.
  *
  * @param conn - The connection to write through.
- * @param point - The newest history transaction in the copy, or null.
+ * @param point - The newest history transaction in the copy or among the changes that pruning deletes, or null.
  *
  * @internal
  */
@@ -200,6 +222,39 @@ export async function selectCopyRequestId(conn: SQLiteConnection): Promise<strin
 export async function upsertCopyRequestId(conn: SQLiteConnection, requestId: string): Promise<void> {
   await ensureMetaTable(conn)
   await upsertMetaValue(conn, COPY_REQUEST_META_KEY, requestId)
+}
+
+/**
+ * Returns the nodes that once sent this node their changes and have since connected as its replicas.
+ *
+ * @param conn - The connection to read through.
+ * @returns The node IDs, or an empty list when none is recorded or the stored value is malformed.
+ *
+ * @internal
+ */
+export async function selectFormerSourceReplicas(conn: SQLiteConnection): Promise<string[]> {
+  if (!(await selectTableExists(conn, META_TABLE))) return []
+  const raw = await selectMetaValue(conn, FORMER_SOURCE_REPLICAS_META_KEY)
+  if (raw === null) return []
+  try {
+    const parsed: unknown = JSON.parse(raw)
+    return Array.isArray(parsed) ? parsed.filter(id => typeof id === 'string') : []
+  } catch {
+    return []
+  }
+}
+
+/**
+ * Records the nodes that once sent this node their changes and have since connected as its replicas.
+ *
+ * @param conn - The connection to write through.
+ * @param nodeIds - The node IDs, which replace the recorded ones.
+ *
+ * @internal
+ */
+export async function upsertFormerSourceReplicas(conn: SQLiteConnection, nodeIds: readonly string[]): Promise<void> {
+  await ensureMetaTable(conn)
+  await upsertMetaValue(conn, FORMER_SOURCE_REPLICAS_META_KEY, JSON.stringify(nodeIds))
 }
 
 /**

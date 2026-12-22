@@ -17,6 +17,11 @@ export class TransactionGrouper {
 
   constructor(private readonly deliver: (event: ChangeEvent) => boolean) {}
 
+  /** The sequence of the event that the grouper holds back until it knows whether the transaction ends there, or `null`. */
+  get pendingSeq(): bigint | null {
+    return this.pending?.seq ?? null
+  }
+
   receive(event: ChangeEvent): boolean {
     if (this.stopped) return false
 

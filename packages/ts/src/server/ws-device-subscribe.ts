@@ -41,12 +41,15 @@ export async function subscribeDevice(
   let resync: boolean
   let epoch: string
   let subscription: Subscription | null = null
+  let logBound = (): bigint | null => sinceSeq ?? null
+  const releaseLog = await state.database.holdChangeLog(() => logBound())
   try {
     for (const table of tables) {
       await state.database.watch(table)
     }
     const tracker = ctx.tracker
     const holdsCursor = await ctx.read(conn => deviceCursorExists(conn, deviceId))
+    if (holdsCursor) logBound = () => null
     epoch = ctx.epoch
     const logEnd =
       sinceSeq === undefined ? 0n : await ctx.read(conn => selectMaxAssignedChangeSeq(conn, tracker.changeLogTable))
@@ -104,6 +107,7 @@ export async function subscribeDevice(
       resumeFrom,
       resumeFrom < boundary ? 'catchup' : 'live',
     )
+    logBound = () => stream.logBound
 
     const subscriptions = tables.map(table =>
       ctx.manager.subscribe(table, filter, event => {
@@ -117,6 +121,7 @@ export async function subscribeDevice(
       unsubscribe: () => {
         removeBatchEnd()
         stream.stop()
+        releaseLog()
         state.deviceStreams.delete(id)
         for (const tableSubscription of subscriptions) {
           tableSubscription.unsubscribe()
@@ -130,6 +135,7 @@ export async function subscribeDevice(
     }
     state.deviceStreams.set(id, stream)
   } catch (err) {
+    releaseLog()
     if (subscription) deps.detachSubscription(conn, id, subscription)
     throw err
   }

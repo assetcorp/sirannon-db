@@ -3,12 +3,13 @@ import { HLC } from '../../core/sync/hlc.js'
 import { isWellFormedHlc } from '../../core/sync/hlc-store.js'
 import {
   selectCompletedSyncTableNames,
+  selectHistoryBase,
   selectMaxAppliedSourceSeq,
+  selectMaxAssignedChangeSeq,
   selectMaxChangeHlc,
   selectMaxChangeSeq,
   selectMaxColumnVersionHlc,
   selectMaxNodeChangeSeq,
-  selectMinPeerAckedSeq,
   selectPeerAckedSeq,
   selectSyncMetaRow,
   upsertPeerAckedSeq,
@@ -27,6 +28,7 @@ export class StateOps {
 
     best = mergeCandidate(best, await selectMaxChangeHlc(this.conn, changesTable))
     best = mergeCandidate(best, await selectMaxColumnVersionHlc(this.conn))
+    best = mergeCandidate(best, (await selectHistoryBase(this.conn))?.hlc ?? null)
 
     return best
   }
@@ -51,16 +53,16 @@ export class StateOps {
     return selectMaxNodeChangeSeq(this.conn, changesTable, nodeId)
   }
 
-  async getMinAckedSeq(): Promise<bigint | null> {
-    let result = await selectMinPeerAckedSeq(this.conn)
+  getPosition(changesTable: string): Promise<bigint> {
+    return selectMaxAssignedChangeSeq(this.conn, changesTable)
+  }
 
+  getLowestActiveSyncSeq(): bigint | null {
+    let lowest: bigint | null = null
     for (const syncSeq of this.activeSyncSnapshotSeqs.keys()) {
-      if (result === null || syncSeq < result) {
-        result = syncSeq
-      }
+      if (lowest === null || syncSeq < lowest) lowest = syncSeq
     }
-
-    return result
+    return lowest
   }
 
   registerActiveSyncSeq(seq: bigint): void {

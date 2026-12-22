@@ -4,8 +4,9 @@ import { selectMaxAssignedChangeSeq } from '../../core/system-catalog/changes-ta
 import { ReplicationError } from '../errors.js'
 import { snapshotPageRows, startupStorageBounds } from '../log/snapshot-bytes.js'
 import type { ReplicationEngine } from './engine.js'
+import { selectCopyHistoryPoint } from './shared-history.js'
 import { migrationCopyPages } from './sync-migrations.js'
-import { selectCopyHistoryPoint } from './term-history.js'
+import { historyOrigins } from './term-history.js'
 
 export async function validateExistingRows(engine: ReplicationEngine): Promise<string[]> {
   const limit = maxChangeBytes(engine.config.maxChangeBytes)
@@ -38,7 +39,9 @@ export async function openCopySnapshot(engine: ReplicationEngine, open: () => Pr
   try {
     await conn.exec('BEGIN')
     const snapshotSeq = await selectMaxAssignedChangeSeq(conn)
-    const historyPoint = await selectCopyHistoryPoint(engine, conn)
+    const historyPoint = engine.isCoordinatorMode()
+      ? await selectCopyHistoryPoint(conn, historyOrigins(engine))
+      : undefined
     const allTables = await engine.log.getTablesInFkOrder(conn)
     return { readConn: conn, snapshotSeq, historyPoint, allTables }
   } catch (error) {

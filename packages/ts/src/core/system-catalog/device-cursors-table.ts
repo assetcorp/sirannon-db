@@ -178,10 +178,11 @@ export async function deleteExpiredDeviceCursors(
     `DELETE FROM "${DEVICE_CURSORS_TABLE}"
      WHERE updated_at < ?
         OR (? > 0 AND (
-              SELECT COUNT(*) FROM "${changesTable}" AS held
+              SELECT 1 FROM "${changesTable}" AS held
               WHERE held.seq > "${DEVICE_CURSORS_TABLE}".acked_seq
                 AND held.node_id != "${DEVICE_CURSORS_TABLE}".device_id
-            ) > ?)
+              LIMIT 1 OFFSET ?
+            ) IS NOT NULL)
         OR EXISTS (
              SELECT 1 FROM "${changesTable}" AS oldest
              WHERE oldest.seq = (
@@ -203,8 +204,8 @@ export async function deleteExpiredDeviceCursors(
 
 /**
  * Returns the earliest moment from which a device cursor's retention window runs: the oldest of each cursor's last
- * acknowledgement and of the recording time of the oldest change that waits for that device. A change feed prunes
- * again once that moment plus the window has passed, because {@link deleteExpiredDeviceCursors} then drops the cursor.
+ * acknowledgement and of the recording time of the oldest change that waits for that device. The database prunes again
+ * once that moment plus the window has passed, because {@link deleteExpiredDeviceCursors} then drops the cursor.
  *
  * @param conn - The connection to read the tables through.
  * @param changesTable - The change log table, which has to be a safe identifier.
@@ -239,18 +240,21 @@ export async function selectMinDeviceCursorWindowStart(
 }
 
 /**
- * Returns the highest sequence up to which the change log can drop changes without losing one that a device still
- * waits for: for each device, the sequence just below the first change that waits for it, or the log's highest
- * sequence when none waits, and the lowest of those across every device.
+ * Returns the highest sequence up to which the change log can drop changes without losing one that waits for a device
+ * whose cursor is below a sequence: for each of those devices, the sequence just below the first change that waits for
+ * it, or the log's highest sequence when none waits, and the lowest of those across every such device.
  *
  * @param conn - The connection to read the tables through.
  * @param changesTable - The change log table, which has to be a safe identifier.
- * @returns That sequence, or `null` when no device has a cursor.
+ * @param belowSeq - The sequence below which a cursor counts, because a device that acknowledged it holds back nothing
+ * up to it.
+ * @returns That sequence, or `null` when no device has a cursor below `belowSeq`.
  * @internal
  */
 export async function selectMinDeviceCursorBoundary(
   conn: SQLiteConnection,
   changesTable: string,
+  belowSeq: bigint,
 ): Promise<bigint | null> {
   assertSafeIdentifier(changesTable)
 
@@ -262,9 +266,10 @@ export async function selectMinDeviceCursorBoundary(
                 (SELECT COALESCE(MAX(seq), 0) FROM "${changesTable}")
               )
             ) AS boundary
-     FROM "${DEVICE_CURSORS_TABLE}" AS cursors`,
+     FROM "${DEVICE_CURSORS_TABLE}" AS cursors
+     WHERE cursors.acked_seq < ?`,
   )
-  const row = (await stmt.get()) as { boundary?: unknown } | undefined
+  const row = (await stmt.get(belowSeq.toString())) as { boundary?: unknown } | undefined
   const boundary = row?.boundary
   if (boundary === undefined || boundary === null) return null
   return typeof boundary === 'bigint' ? boundary : BigInt(String(boundary))

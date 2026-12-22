@@ -36,6 +36,25 @@ On a database opened with the `backups` option, `checkpoint()` takes a turn of t
 
 `query` and `execute` refuse `PRAGMA wal_checkpoint` with `FORBIDDEN_SQL`. A checkpoint on a reader connection can return a backup copy to its first page, and on a database with backups, a checkpoint outside the cycle can discard log frames that no backup contains yet.
 
+## Change-log retention
+
+Sirannon records every change to a watched table in the `_sirannon_changes` table, which subscriptions, live queries, replication, and device sync all read. It deletes a change once the change is older than `cdcRetention`, which is one hour by default, whether or not anybody subscribes to the database:
+
+```ts
+const db = await sirannon.open('orders', './orders.db', { cdcRetention: 15 * 60_000 })
+```
+
+Sirannon deletes the oldest changes first, in short transactions that let other writes commit between them. A log that already contains millions of changes therefore empties in the background after you open the database. With the default window, Sirannon looks for expired changes at most once a minute, and it sets no timer while the log is empty.
+
+Sirannon keeps an expired change for as long as a reader needs it:
+
+- A subscriber in this process holds each change that it has yet to receive.
+- A replica holds each change that it has yet to confirm, as the [replication guide](replication.md#how-long-does-the-primary-keep-changes-for-an-offline-replica) explains.
+- A device holds each change above the position that it last acknowledged, up to the limits that `deviceCursorRetention` and `maxChangesHeldForDevice` set.
+- On a device, each local change stays in the log until the device pushes it to the server.
+
+SQLite puts the pages of the deleted changes on the file's list of free pages and uses them for later writes, so the file keeps its size. Call `compact()` to shrink a file after a large log empties.
+
 ## Compaction
 
 `compact()` shrinks the database file to the pages that contain data, while your application goes on reading and writing:

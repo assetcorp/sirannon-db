@@ -1,7 +1,6 @@
-import { type ChangeFeed, startChangeFeed } from '../core/cdc/change-feed.js'
-import { pruneChangeLog } from '../core/cdc/change-log-prune.js'
-import { ChangeTracker, DEFAULT_CHANGE_LOG_RETENTION_MS } from '../core/cdc/change-tracker.js'
-import { type ChangeRetentionOptions, resolveDeviceRetentionPolicy } from '../core/cdc/device-retention.js'
+import { startChangeFeed } from '../core/cdc/change-feed.js'
+import { ChangeTracker } from '../core/cdc/change-tracker.js'
+import type { ChangeRetentionOptions } from '../core/cdc/device-retention.js'
 import { SubscriptionManager } from '../core/cdc/subscription.js'
 import type { Database } from '../core/database.js'
 import type { SQLiteConnection } from '../core/driver/types.js'
@@ -54,15 +53,13 @@ interface DatabaseFeed {
 
 export class CdcContextRegistry {
   private readonly sirannon: Sirannon
-  private readonly retentionMs: number | undefined
-  private readonly serverDeviceRetention: ChangeRetentionOptions
+  private readonly removeRetention: () => void
   private readonly feeds = new Map<string, DatabaseFeed>()
   private closed = false
 
-  constructor(sirannon: Sirannon, serverRetention: ChangeRetentionOptions = {}) {
+  constructor(sirannon: Sirannon, retention: ChangeRetentionOptions = {}) {
     this.sirannon = sirannon
-    this.retentionMs = serverRetention.cdcRetention
-    this.serverDeviceRetention = serverRetention
+    this.removeRetention = sirannon.serverRetention.register(retention)
   }
 
   async subscribe(database: Database, attach: (ctx: CDCContext) => Promise<void>): Promise<void> {
@@ -105,6 +102,7 @@ export class CdcContextRegistry {
   closeAll(): void {
     this.closed = true
     for (const id of this.feeds.keys()) this.closeDatabase(id)
+    this.removeRetention()
   }
 
   private assertOpen(database: Database): void {
@@ -114,35 +112,31 @@ export class CdcContextRegistry {
 
   private async createContext(entry: DatabaseFeed): Promise<CDCContext> {
     const { database } = entry
-    const retention = database.changeRetention.cdcRetention ?? this.retentionMs
-    const deviceRetention = resolveDeviceRetentionPolicy(database.changeRetention, this.serverDeviceRetention)
-    const retentionMs = retention ?? DEFAULT_CHANGE_LOG_RETENTION_MS
-    const tracker = new ChangeTracker({ retention: retentionMs })
+    const tracker = new ChangeTracker()
     const manager = new SubscriptionManager(this.sirannon.metrics?.observeDispatch(database.id))
     const read = <T>(fn: (conn: SQLiteConnection) => Promise<T>): Promise<T> => database.readChangeLog(fn)
-    await read(conn => tracker.seekToLatest(conn))
-    const epoch = await database.changeLogEpoch()
-    this.assertOpen(database)
+    let readUpTo = (): bigint | null => tracker.cursor
+    const releaseLog = await database.holdChangeLog(() => readUpTo())
+    let epoch: string
+    try {
+      await read(conn => tracker.seekToLatest(conn))
+      epoch = await database.changeLogEpoch()
+      this.assertOpen(database)
+    } catch (error) {
+      releaseLog()
+      throw error
+    }
 
-    const feed: ChangeFeed = startChangeFeed({
+    const feed = startChangeFeed({
       tracker,
       manager,
       signal: database.changeSignal,
       intervalMs: database.cdcPollInterval,
       readChanges: () => read(conn => tracker.poll(conn)),
-      prune: async () => {
-        let next: number | null = null
-        await database
-          .runCdcMaintenance(async writer => {
-            next = await pruneChangeLog(writer, tracker, deviceRetention, retentionMs)
-          }, true)
-          .catch(() => {
-            feed.requestPrune()
-          })
-        return next
-      },
+      onChangesRead: () => database.noteChangeLogProgress(),
       onFailure: (_error, consecutiveFailures) => consecutiveFailures < MAX_CONSECUTIVE_POLL_FAILURES,
     })
+    readUpTo = () => feed.position
     const releaseHold = database.holdFileConnection({
       release: () => feed.pause(),
       reopen: async () => {
@@ -158,10 +152,11 @@ export class CdcContextRegistry {
       read,
       tracker,
       manager,
-      acks: new DeviceAckWriter(database, () => feed.requestPrune()),
+      acks: new DeviceAckWriter(database, () => database.noteDeviceAcknowledgements()),
       pollIntervalMs: database.cdcPollInterval,
       close: () => {
         feed.stop()
+        releaseLog()
         releaseHold()
         stopFollowing()
       },

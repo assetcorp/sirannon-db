@@ -1,7 +1,9 @@
+import { toError } from './caller-callbacks.js'
+import { ChangeLogRetention } from './cdc/change-log-retention.js'
 import { DatabaseChangeSignal } from './cdc/change-signal.js'
 import { executeAllowingColumnDrop } from './cdc/column-drop.js'
 import { applyDdlSideEffectsIfRelevant } from './cdc/ddl-handler.js'
-import { resolveDeviceRetentionPolicy } from './cdc/device-retention.js'
+import { ServerChangeRetention } from './cdc/server-retention.js'
 import { ConnectionPool } from './connection-pool.js'
 import { configuredDriver, connectionPolicy } from './connection-settings.js'
 import { assertChangeLogCaptureSupported, DatabaseBackupController } from './database-backup.js'
@@ -48,6 +50,8 @@ export interface DatabaseInternals {
   metrics?: MetricsCollector
   onEncryptionChanged?: (key: EncryptionKeySource | null) => void
   rowExpiry?: RowExpiry
+  /** The retention settings of the servers that serve the registry. */
+  serverRetention?: ServerChangeRetention
 }
 
 export interface DatabaseRuntime {
@@ -62,6 +66,7 @@ export interface DatabaseRuntime {
   observer: DatabaseObserver
   backups: DatabaseBackupController
   cdc: DatabaseCdcController
+  retention: ChangeLogRetention
   sync: DatabaseSyncController
   groupCommitter: GroupCommitter
   writes: DatabaseWriteController
@@ -135,6 +140,7 @@ export async function createDatabaseRuntime(
       .catch(() => undefined)
   }
   let opening = true
+  let retention: ChangeLogRetention | undefined
   let pool: ConnectionPool
   const writerLock = new WriterLock(
     driver.createWriterContext?.(),
@@ -198,23 +204,37 @@ export async function createDatabaseRuntime(
       pool.readerCount > 0 && !pool.suspended
         ? pool.withReader(read)
         : writerLock.runWithoutChangeSignal(() => read(pool.acquireWriter()))
-    const cdc = new DatabaseCdcController({
+    const pollInterval = options?.cdcPollInterval ?? DEFAULT_CDC_POLL_INTERVAL_MS
+    retention = new ChangeLogRetention({
+      engines: replicationEngines,
+      servers: internals?.serverRetention ?? new ServerChangeRetention(),
+      options: options ?? {},
+      replicated: options?.replicated === true,
+      pollIntervalMs: pollInterval,
+      readChangeLog,
+      acquireWriter: () => pool.acquireWriter(),
+      runWithoutChangeSignal: op => writerLock.runWithoutChangeSignal(op),
+      detached: op => writerLock.detached(op),
+      onFailing: error => cdc.subscriptions?.reportError(toError(error)),
+    })
+    if (readOnly) retention.stop()
+    writerLock.onRelease(retention.noteWrite)
+    const cdc: DatabaseCdcController = new DatabaseCdcController({
       replicationEngines,
       runExclusive: op => writerLock.run(op),
-      runWithoutChangeSignal: op => writerLock.runWithoutChangeSignal(op),
       readChangeLog,
       acquireWriter: () => pool.acquireWriter(),
       signal: changeSignal,
-      pollInterval: options?.cdcPollInterval ?? DEFAULT_CDC_POLL_INTERVAL_MS,
-      retention: options?.cdcRetention ?? 3_600_000,
+      pollInterval,
+      retention,
       openSnapshotConnection: canOpenSnapshotConnection ? openSnapshotConnection : null,
-      deviceRetention: resolveDeviceRetentionPolicy(options),
       onDispatched: internals?.metrics?.observeDispatch(id),
     })
     const sync = new DatabaseSyncController(
       op => writeGate.run(() => writerLock.run(op)),
       () => pool.acquireWriter(),
       cdc,
+      retention,
     )
     if (!readOnly && (await snapshotLoadPending(pool.acquireWriter()))) {
       sync.seedSnapshotGate()
@@ -279,6 +299,7 @@ export async function createDatabaseRuntime(
       writes,
       replicationEngines,
     })
+    if (!readOnly) await retention.open(pool.acquireWriter())
     opening = false
     return {
       driver,
@@ -292,6 +313,7 @@ export async function createDatabaseRuntime(
       observer,
       backups,
       cdc,
+      retention,
       sync,
       groupCommitter,
       writes,
@@ -309,6 +331,7 @@ export async function createDatabaseRuntime(
         writerLock.run(() => pool.whileConnectionsOpen(() => extensions.load(() => pool.connections(), extensionPath))),
     }
   } catch (error) {
+    retention?.stop()
     await backups.stopCycle().catch(() => undefined)
     await pool.close().catch(() => undefined)
     throw error
@@ -320,6 +343,7 @@ export async function closeDatabaseRuntime(
   closeListeners: readonly (() => void | Promise<void>)[],
 ): Promise<void> {
   runtime.cdc.stop()
+  runtime.retention.stop()
   runtime.backups.cancelAll()
 
   const releaseSteps = [
@@ -333,6 +357,7 @@ export async function closeDatabaseRuntime(
     () => runtime.cdc.closeLiveConnection(),
     () => runtime.writes.drain(),
     () => runtime.writerLock.settle(),
+    () => runtime.retention.close(),
     () => runtime.backups.stopCycle(),
     () => runtime.pool.close(),
   ]

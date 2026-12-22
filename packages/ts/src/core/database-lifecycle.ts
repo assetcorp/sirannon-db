@@ -1,4 +1,3 @@
-import type { ChangeRetentionOptions } from './cdc/device-retention.js'
 import { closeDatabaseRuntime, type DatabaseRuntime } from './database-create.js'
 import { ReadOnlyError, SirannonError } from './errors.js'
 import type { DatabaseOptions } from './types.js'
@@ -22,13 +21,6 @@ export class DatabaseLifecycle {
   readonly readOnly: boolean
 
   /**
-   * The retention settings that this database was opened with, which form an empty object when the caller set none.
-   *
-   * @internal
-   */
-  readonly changeRetention: ChangeRetentionOptions
-
-  /**
    * The pool, locks, and controllers that this database sends its work through.
    *
    * @internal
@@ -47,13 +39,6 @@ export class DatabaseLifecycle {
     this.path = path
     this.runtime = runtime
     this.readOnly = options?.readOnly ?? false
-    this.changeRetention = {
-      ...(options?.cdcRetention === undefined ? {} : { cdcRetention: options.cdcRetention }),
-      ...(options?.deviceCursorRetention === undefined ? {} : { deviceCursorRetention: options.deviceCursorRetention }),
-      ...(options?.maxChangesHeldForDevice === undefined
-        ? {}
-        : { maxChangesHeldForDevice: options.maxChangesHeldForDevice }),
-    }
   }
 
   /**

@@ -46,7 +46,9 @@ const db = await sirannon.open('orders', './orders.db', { cdcRetention: 15 * 60_
 
 Sirannon deletes the oldest changes first, in short transactions that let other writes commit between them. A log that already contains millions of changes therefore empties in the background after you open the database. With the default window, Sirannon looks for expired changes at most once a minute, and it sets no timer while the log is empty.
 
-A server's `cdcRetentionMs` applies to each database that you open without a `cdcRetention`, and it goes on applying after the server closes, until the registry shuts down. When you open such a database before you create the server, Sirannon waits for a minute before it deletes anything, so that your server can start first. A second process that opens the same file cannot see the server's settings, so give that process the same `cdcRetention` when your server keeps changes for longer than an hour.
+A server's `cdcRetentionMs`, `deviceCursorRetentionMs`, and `maxChangesHeldForDevice` apply to each database that you open without the matching option. When any of them differs from its default, or when the server accepts device sync, Sirannon also stores them in the database file. They therefore apply after the server closes, after a restart, and in a second process that opens the same file without a server, until a server with other settings serves the file.
+
+When the file holds no settings from a server and you open it without `cdcRetention`, Sirannon waits for a minute before it deletes anything, so that your server can start first. It waits in the same way when the file holds device cursors and you leave out `deviceCursorRetention` or `maxChangesHeldForDevice`. When you close the database within that minute, Sirannon deletes expired changes only if an earlier close, at least an hour before, already found some.
 
 Sirannon keeps an expired change for as long as a reader needs it:
 

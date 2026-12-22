@@ -1,22 +1,33 @@
+import { join } from 'node:path'
 import { afterEach, describe, expect, it } from 'vitest'
 import type { ServerOptions } from '../../../core/types.js'
 import { encodeHlc } from '../lib/device-sync-oracle.js'
 import type { RawDeviceClient } from '../lib/raw-device-client.js'
-import { releaseServedRegistries, scratchDirectory, waitUntil } from '../lib/served-registry.js'
 import {
+  releaseServedRegistries,
+  scratchDirectory,
+  serveRegistry,
+  trackedRegistry,
+  waitUntil,
+} from '../lib/served-registry.js'
+import {
+  DATABASE_ID,
   DEVICE,
   type DeviceServer,
   destroyClients,
   deviceChange,
   deviceCursors,
+  openNotesDatabase,
   pause,
   push,
   serverChangeLog,
   startDeviceServer,
   storedNotes,
   wireBatch,
+  writeAroundSirannon,
 } from './harness.js'
 
+const HOUR_MS = 3_600_000
 const RESUME_WINDOW_MS = 4_000
 
 const servers: DeviceServer[] = []
@@ -146,6 +157,76 @@ describe('retention without later application writes', () => {
     })
     expect((await push(served.base, wireBatch([older]))).status).toBe(200)
     expect(storedNotes(served.path)).toEqual([{ id: 1, body: 'newer server edit' }])
+  })
+
+  it('keeps a newer server edit that a job without a server made and pruned while the server was down', async () => {
+    const directory = scratchDirectory('edited-by-a-job')
+    const served = await serve(directory, HOUR_MS)
+    await served.db.execute("INSERT INTO notes VALUES (1, 'original')")
+    const madeOffline = encodeHlc(Date.now(), 0, DEVICE)
+    await served.server.close()
+    await served.sirannon.shutdown()
+
+    const registry = trackedRegistry()
+    const job = await openNotesDatabase(registry, served.path, { cdcPollInterval: 5, cdcRetention: 0 })
+    await job.execute("UPDATE notes SET body = 'newer server edit' WHERE id = 1")
+    await waitUntil(() => serverChangeLog(served.path).length === 0, 'the changes of the job to expire')
+    await registry.shutdown()
+
+    const reopened = await serve(directory, HOUR_MS)
+    const older = deviceChange({
+      operation: 'update',
+      id: 1,
+      hlc: madeOffline,
+      oldData: { id: 1, body: 'original' },
+      newData: { id: 1, body: 'older device edit' },
+    })
+    expect((await push(reopened.base, wireBatch([older]))).status).toBe(200)
+    expect(storedNotes(served.path)).toEqual([{ id: 1, body: 'newer server edit' }])
+  })
+
+  it.each([
+    { file: 'a server has served before', servedBefore: true },
+    { file: 'no server has served yet', servedBefore: false },
+  ])('keeps the changes of a file that $file when the process stops before its server starts', async ({
+    servedBefore,
+  }) => {
+    const directory = scratchDirectory('stopped-before-serving')
+    const window: ServerOptions = { cdcRetentionMs: 24 * HOUR_MS }
+    const path = join(directory, `${DATABASE_ID}.db`)
+    const registry = trackedRegistry()
+    const db = await openNotesDatabase(registry, path)
+    if (servedBefore) await serveRegistry(registry, window)
+    await db.execute("INSERT INTO notes VALUES (1, 'kept for a day')")
+    await registry.shutdown()
+    writeAroundSirannon(path, 'UPDATE _sirannon_changes SET changed_at = changed_at - 7200')
+
+    for (let start = 0; start < 2; start++) {
+      const stopped = trackedRegistry()
+      await openNotesDatabase(stopped, path)
+      await stopped.shutdown()
+    }
+    expect(serverChangeLog(path).map(row => row.row_id)).toEqual(['1'])
+  })
+
+  it('prunes a file that only processes without a server open, each for a moment', async () => {
+    const path = join(scratchDirectory('never-served'), `${DATABASE_ID}.db`)
+    const openForAMoment = async () => {
+      const registry = trackedRegistry()
+      const db = await openNotesDatabase(registry, path)
+      await db.execute("INSERT INTO notes (body) VALUES ('note')")
+      await registry.shutdown()
+    }
+    await openForAMoment()
+    writeAroundSirannon(path, 'UPDATE _sirannon_changes SET changed_at = changed_at - 7200')
+    await openForAMoment()
+    expect(serverChangeLog(path)).toHaveLength(2)
+    writeAroundSirannon(
+      path,
+      "UPDATE _sirannon_meta SET value = CAST(value AS INTEGER) - 3600000 WHERE key = 'change_log_unserved_since'",
+    )
+    await openForAMoment()
+    expect(serverChangeLog(path).map(row => row.row_id)).toEqual(['2', '3'])
   })
 
   it('prunes expired changes after reopening when the subscriber starts at the end of the log', async () => {

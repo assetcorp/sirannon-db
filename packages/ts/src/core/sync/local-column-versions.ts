@@ -5,6 +5,7 @@ import {
   ensureColumnVersionsTable,
   selectMaxChangeSeq,
   selectMetaValue,
+  selectServerSettings,
   selectTableExists,
   upsertMetaValue,
 } from '../system-catalog/index.js'
@@ -36,7 +37,8 @@ export async function catchUpLocalColumnVersions(tx: SQLiteConnection, localNode
 /**
  * Records the column versions of the local changes that a transaction is about to delete from the log, which
  * {@link catchUpLocalColumnVersions} could not read afterwards. A database that takes no part in device sync keeps
- * none, which it shows by a server that accepts no pushes and by a file that holds no trace of an earlier sync.
+ * none, which it shows by a server that accepts no pushes and by a file that holds no trace of an earlier sync or of a
+ * server that accepted pushes.
  *
  * @param tx - The connection of the transaction that deletes the changes, in a database that holds a change log.
  * @param options - The ID that this node stamps on its changes, or `null` to read it from the database, whether a
@@ -62,7 +64,10 @@ export async function keepColumnVersionsOfDeletedChanges(
 }
 
 async function hasSynced(conn: SQLiteConnection): Promise<boolean> {
-  return (await selectDurablePushCursor(conn)) !== null || (await selectTableExists(conn, DEVICE_CURSORS_TABLE))
+  if ((await selectDurablePushCursor(conn)) !== null || (await selectTableExists(conn, DEVICE_CURSORS_TABLE))) {
+    return true
+  }
+  return (await selectServerSettings(conn))?.acceptsDeviceSync === true
 }
 
 async function selectVersionedSeq(conn: SQLiteConnection): Promise<bigint | null> {

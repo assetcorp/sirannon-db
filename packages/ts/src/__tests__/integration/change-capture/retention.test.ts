@@ -126,7 +126,12 @@ describe('change-log retention', () => {
       )
     }
 
-    const db = await registry.open('backlog', path, { cdcRetention: HOUR_MS, cdcPollInterval: 1 })
+    const db = await registry.open('backlog', path, {
+      cdcRetention: HOUR_MS,
+      deviceCursorRetention: 24 * HOUR_MS,
+      maxChangesHeldForDevice: 0,
+      cdcPollInterval: 1,
+    })
     await db.watch('orders')
     const oldestBetweenWrites = new Set<number>()
     const deadline = Date.now() + BACKLOG_DRAIN_MS

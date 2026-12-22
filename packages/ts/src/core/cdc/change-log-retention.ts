@@ -7,6 +7,7 @@ import { startBackgroundTimer } from './change-log-pacing.js'
 import { ChangeLogPruner, type ChangeLogPrunerDeps } from './change-log-pruner.js'
 import type { ChangeRetentionOptions } from './device-retention.js'
 import type { ChangeRetentionPolicy, ServerChangeRetention } from './server-retention.js'
+import { goesUnserved, type RunInTransaction, ServerSettingsRecord } from './server-settings-record.js'
 
 const POLLS_PER_PASS = 100
 const SHORTEST_SPACING_MS = 100
@@ -42,20 +43,23 @@ export interface ChangeLogRetentionDeps extends ChangeLogPrunerDeps {
  *
  * The database sets one timer for the moment at which its oldest change or device cursor passes its window, and sets
  * none while the log is empty, so an idle database costs nothing. A pass starts no sooner than 100 poll intervals
- * after the one before, and no sooner than a sixtieth of the window, up to one minute. The first pass of a database
- * that sets no window waits for a minute, so that a server that keeps changes for longer than the default can start
- * first. A pass that a reader or another node holds back tries again after a wait that doubles up to the length of the
- * window, and at once when the holder reports progress.
+ * after the one before, and no sooner than a sixtieth of the window, up to one minute. While neither the options, a
+ * server, nor the file says how long to keep changes and device cursors, the first pass waits for a minute, so that a
+ * server that keeps them for longer than the default can start first. A pass that a reader or another node holds back
+ * tries again after a wait that doubles up to the length of the window, and at once when the holder reports progress.
  *
  * @internal
  */
 export class ChangeLogRetention {
   private readonly pruner: ChangeLogPruner
+  private readonly record: ServerSettingsRecord
   private readonly removeListeners: (() => void)[]
   private readonly openedAt = performance.now()
   private policy: ChangeRetentionPolicy
   private expiry: ChangeLogExpiry = { changes: null, cursors: null }
   private recording = false
+  private hasCursors = false
+  private saving: Promise<void> | null = null
   private passStartedAt = Number.NEGATIVE_INFINITY
   private notBefore: number
   private held = false
@@ -70,7 +74,8 @@ export class ChangeLogRetention {
 
   constructor(private readonly deps: ChangeLogRetentionDeps) {
     this.pruner = new ChangeLogPruner(deps)
-    this.policy = deps.servers.resolve(deps.options)
+    this.record = new ServerSettingsRecord(deps.servers, deps.options)
+    this.policy = this.record.policy()
     this.notBefore = this.firstPassAt()
     this.removeListeners = [
       deps.servers.onChange(() => this.applyServerSettings()),
@@ -88,18 +93,24 @@ export class ChangeLogRetention {
     try {
       if (!(await selectTableExists(conn, CHANGES_TABLE))) return
       this.recording = true
-      const cursors = (await selectTableExists(conn, DEVICE_CURSORS_TABLE)) ? DUE_NOW : null
+      this.hasCursors = await selectTableExists(conn, DEVICE_CURSORS_TABLE)
+      await this.record.read(conn)
+      this.policy = this.record.policy()
+      const cursors = this.hasCursors ? DUE_NOW : null
       this.expiry = { changes: await readOldestChangeExpiry(conn, this.policy), cursors }
     } catch {
       this.recording = true
       this.expiry = { changes: DUE_NOW, cursors: null }
     }
+    this.notBefore = this.firstPassAt()
+    this.saveServerSettings()
     this.schedule()
   }
 
   /** Records that this process has started to record changes in this database. */
   recordsChanges(): void {
     this.recording = true
+    this.saveServerSettings()
   }
 
   /** Records that a write may have added a change to the log, for the writer lock to call each time a hold ends. */
@@ -155,27 +166,39 @@ export class ChangeLogRetention {
   }
 
   /**
-   * Stops, waits for the pass under way, and prunes for a quarter of the time that the database was open, up to one
+   * Stops, waits for the work under way, and prunes for a quarter of the time that the database was open, up to one
    * second, when expired changes remain and no pass has finished, so that a process that opens the database for only
-   * a few seconds at a time still bounds its log.
+   * a few seconds at a time bounds its log too. While nothing says how long to keep the changes, it prunes only a file
+   * that has gone without a server for an hour, because a server with a longer window may be about to start.
    */
   async close(): Promise<void> {
     this.stop()
     await this.passing
-    if (this.passed || !isDue(this.expiry) || this.deps.engines.registered || this.pruner.access !== 'ready') return
+    await this.saving
+    if (!this.recording || this.deps.engines.registered || this.pruner.access !== 'ready') return
+    try {
+      if (this.record.unsaved) await this.record.save(this.writeNow)
+      if (!this.passed && isDue(this.expiry)) await this.pruneBeforeClose()
+    } catch {}
+  }
+
+  private async pruneBeforeClose(): Promise<void> {
+    await this.readRecord()
+    if (!this.windowsKnown && !(await goesUnserved(this.deps.readChangeLog, this.writeNow))) return
     const share = (performance.now() - this.openedAt) * CLOSE_BUDGET_SHARE
     const budgetMs = Math.min(LONGEST_CLOSE_BUDGET_MS, Math.max(SHORTEST_CLOSE_BUDGET_MS, share))
-    await this.pruner.pruneBeforeClose(this.policy, budgetMs).catch(() => undefined)
+    await this.pruner.pruneBeforeClose(this.policy, budgetMs)
   }
 
   private applyServerSettings(): void {
     const previous = this.policy
-    this.policy = this.deps.servers.resolve(this.deps.options)
+    this.policy = this.record.policy()
     this.expiry = {
       changes: movedExpiry(this.expiry.changes, previous.retentionMs, this.policy.retentionMs),
       cursors: movedExpiry(this.expiry.cursors, previous.cursorRetentionMs, this.policy.cursorRetentionMs),
     }
     if (this.passStartedAt === Number.NEGATIVE_INFINITY) this.notBefore = this.firstPassAt()
+    this.saveServerSettings()
     this.noteProgress()
     this.schedule()
   }
@@ -184,8 +207,29 @@ export class ChangeLogRetention {
     const { engines } = this.deps
     if (engines.registered) this.recording = true
     if (this.recording && !engines.pooled) this.expiry.changes = DUE_NOW
+    this.saveServerSettings()
     this.noteProgress()
     this.schedule()
+  }
+
+  private saveServerSettings(): void {
+    if (!this.recording || this.stopped || this.saving !== null || !this.record.unsaved) return
+    if (this.pruner.access !== 'ready') return
+    this.saving = this.deps
+      .detached(() => this.record.save(work => this.pruner.writeInTurn(work)))
+      .catch(() => false)
+      .then(saved => {
+        this.saving = null
+        if (saved) this.saveServerSettings()
+      })
+  }
+
+  private readonly writeNow: RunInTransaction = work => this.pruner.write(work)
+
+  private async readRecord(): Promise<void> {
+    if (this.deps.servers.configured) return
+    await this.deps.readChangeLog(conn => this.record.read(conn))
+    this.policy = this.record.policy()
   }
 
   private schedule(): void {
@@ -232,6 +276,7 @@ export class ChangeLogRetention {
       .detached(() => this.pass())
       .finally(() => {
         this.passing = null
+        this.saveServerSettings()
         this.schedule()
       })
   }
@@ -242,6 +287,7 @@ export class ChangeLogRetention {
     this.expiry = { changes: null, cursors: null }
     try {
       let deleted = 0
+      await this.readRecord()
       let next = await this.readExpiry()
       if (isDue(next)) {
         deleted = await this.pruner.prune(this.policy)
@@ -271,8 +317,14 @@ export class ChangeLogRetention {
   }
 
   private firstPassAt(): number {
-    const windowIsSet = this.deps.options.cdcRetention !== undefined || this.deps.servers.configured
-    return this.openedAt + (windowIsSet ? this.pollSpacing() : LONGEST_SPACING_MS)
+    return this.openedAt + (this.windowsKnown ? this.pollSpacing() : LONGEST_SPACING_MS)
+  }
+
+  private get windowsKnown(): boolean {
+    if (this.record.known) return true
+    const { cdcRetention, deviceCursorRetention, maxChangesHeldForDevice } = this.deps.options
+    if (cdcRetention === undefined) return false
+    return !this.hasCursors || (deviceCursorRetention !== undefined && maxChangesHeldForDevice !== undefined)
   }
 
   private writesUnseen(): boolean {

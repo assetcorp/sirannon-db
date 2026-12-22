@@ -102,6 +102,40 @@ export class ChangeLogPruner {
     while (outcome.more && performance.now() < deadline) outcome = await this.runBatch(policy, false)
   }
 
+  /**
+   * Writes to an internal table in a transaction once the background work of the process leaves a turn free.
+   *
+   * @param work - The writes, which the pruner leaves out when it stops first or when this node cannot write.
+   */
+  async writeInTurn(work: (tx: SQLiteConnection) => Promise<void>): Promise<void> {
+    const turn = reserveTurn(SHORT_BATCH_MS)
+    let elapsedMs = 0
+    try {
+      await this.pauses.wait(turn.waitMs)
+      if (this.stopped) return
+      let startedAt = Number.POSITIVE_INFINITY
+      await this.write(tx => {
+        startedAt = performance.now()
+        return work(tx)
+      })
+      elapsedMs = Math.max(0, performance.now() - startedAt)
+    } finally {
+      turn.finished(elapsedMs)
+    }
+  }
+
+  /**
+   * Writes to an internal table in a transaction without waiting for a turn.
+   *
+   * @param work - The writes, which the pruner leaves out when this node cannot write.
+   */
+  write(work: (tx: SQLiteConnection) => Promise<void>): Promise<void> {
+    const { writes } = this.deps.engines
+    return this.transact(writes, async tx => {
+      if (this.access === 'ready' && this.deps.engines.writes === writes) await work(tx)
+    })
+  }
+
   /** Waits for the batch that is deleting changes now, if any, which may have read the bounds before the caller changed one. */
   async settle(): Promise<void> {
     await this.underway

@@ -164,6 +164,13 @@ export {
   selectUserViewsAndTriggers,
 } from './schema-objects.js'
 export {
+  type StoredServerSettings,
+  selectServerSettings,
+  selectUnservedSince,
+  upsertServerSettings,
+  upsertUnservedSince,
+} from './server-settings-meta.js'
+export {
   type ForeignKeyViolationRow,
   foreignKeysEnabled,
   foreignKeyViolations,

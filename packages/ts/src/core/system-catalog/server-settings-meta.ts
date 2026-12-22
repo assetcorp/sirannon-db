@@ -1,6 +1,6 @@
 import type { SQLiteConnection } from '../driver/types.js'
 import { META_TABLE } from '../internal-tables.js'
-import { ensureMetaTable, selectMetaValue, upsertMetaValue } from './meta-table.js'
+import { selectMetaValue, upsertMetaValue } from './meta-table.js'
 import { selectTableExists } from './sqlite-catalog.js'
 
 const SERVER_SETTINGS_META_KEY = 'change_log_server_settings'
@@ -51,13 +51,12 @@ export async function selectServerSettings(conn: SQLiteConnection): Promise<Stor
  * Stores the change-log settings of the server that serves a database. The function stores each number as text,
  * because a setting can be `Infinity`, which JSON cannot hold.
  *
- * @param conn - The connection to write through.
+ * @param conn - The connection of a transaction that has locked the key and value table.
  * @param settings - The settings, which replace any stored ones.
  * @returns A promise that settles once SQLite has written the settings.
  * @internal
  */
 export async function upsertServerSettings(conn: SQLiteConnection, settings: StoredServerSettings): Promise<void> {
-  await ensureMetaTable(conn)
   await upsertMetaValue(
     conn,
     SERVER_SETTINGS_META_KEY,
@@ -85,13 +84,12 @@ export async function selectUnservedSince(conn: SQLiteConnection): Promise<numbe
 /**
  * Stores when a process first closed a database that held expired changes and that no server had served.
  *
- * @param conn - The connection to write through.
+ * @param conn - The connection of a transaction that has locked the key and value table.
  * @param sinceMs - The time in milliseconds since the Unix epoch.
  * @returns A promise that settles once SQLite has written the time.
  * @internal
  */
 export async function upsertUnservedSince(conn: SQLiteConnection, sinceMs: number): Promise<void> {
-  await ensureMetaTable(conn)
   await upsertMetaValue(conn, UNSERVED_SINCE_META_KEY, String(sinceMs))
 }
 

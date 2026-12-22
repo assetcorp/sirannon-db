@@ -1,3 +1,6 @@
+import { spawn } from 'node:child_process'
+import { once } from 'node:events'
+import { createRequire } from 'node:module'
 import { join } from 'node:path'
 import { afterEach, describe, expect, it } from 'vitest'
 import type { ServerOptions } from '../../../core/types.js'
@@ -21,6 +24,7 @@ import {
   pause,
   push,
   serverChangeLog,
+  serverMeta,
   startDeviceServer,
   storedNotes,
   wireBatch,
@@ -45,6 +49,24 @@ async function serve(directory: string, cdcRetention: number, options: ServerOpt
   })
   servers.push(served)
   return served
+}
+
+const HOLD_WRITE_LOCK = `
+  const [module, path, holdMs] = process.argv.slice(1)
+  const db = new (require(module))(path)
+  db.exec('BEGIN IMMEDIATE; CREATE TABLE job_runs (id INTEGER PRIMARY KEY)')
+  console.log('writing')
+  setTimeout(() => { db.exec('COMMIT'); db.close() }, Number(holdMs))
+`
+
+async function writeFromAnotherProcess(path: string, holdMs: number): Promise<{ finished: Promise<unknown> }> {
+  const sqlite = createRequire(import.meta.url).resolve('better-sqlite3')
+  const child = spawn(process.execPath, ['-e', HOLD_WRITE_LOCK, sqlite, path, String(holdMs)], {
+    stdio: ['ignore', 'pipe', 'inherit'],
+  })
+  const finished = once(child, 'exit')
+  await once(child.stdout, 'data')
+  return { finished }
 }
 
 async function openServer(directory: string, cdcRetention: number, options: ServerOptions = {}) {
@@ -207,6 +229,45 @@ describe('retention without later application writes', () => {
       await stopped.shutdown()
     }
     expect(serverChangeLog(path).map(row => row.row_id)).toEqual(['1'])
+  })
+
+  it('keeps the changes of the longer window when that server closes first, and when it has yet to start again', async () => {
+    const path = join(scratchDirectory('two-servers'), `${DATABASE_ID}.db`)
+    const registry = trackedRegistry()
+    const db = await openNotesDatabase(registry, path, { cdcPollInterval: 1 })
+    const longer = await serveRegistry(registry, { cdcRetentionMs: 24 * HOUR_MS })
+    const shorter = await serveRegistry(registry)
+    await db.execute("INSERT INTO notes VALUES (1, 'kept for a day')")
+    writeAroundSirannon(path, 'UPDATE _sirannon_changes SET changed_at = changed_at - 7200')
+    await longer.server.close()
+    await shorter.server.close()
+    await registry.shutdown()
+    expect(serverChangeLog(path)).toHaveLength(1)
+
+    const restarted = trackedRegistry()
+    await openNotesDatabase(restarted, path, { cdcPollInterval: 1 })
+    await serveRegistry(restarted)
+    await pause(500)
+    await restarted.shutdown()
+    expect(serverChangeLog(path)).toHaveLength(1)
+  })
+
+  it('stores the window of a server that starts while another process writes to the file', async () => {
+    const path = join(scratchDirectory('locked-at-start'), `${DATABASE_ID}.db`)
+    const registry = trackedRegistry()
+    const db = await openNotesDatabase(registry, path)
+    await db.execute("INSERT INTO notes VALUES (1, 'kept for a day')")
+    const { finished } = await writeFromAnotherProcess(path, 300)
+    await serveRegistry(registry, { cdcRetentionMs: 24 * HOUR_MS })
+    await finished
+    await waitUntil(() => serverMeta(path, 'change_log_server_settings') !== null, 'the settings in the file')
+    writeAroundSirannon(path, 'UPDATE _sirannon_changes SET changed_at = changed_at - 7200')
+
+    const job = trackedRegistry()
+    await openNotesDatabase(job, path, { cdcPollInterval: 1 })
+    await pause(500)
+    await job.shutdown()
+    expect(serverChangeLog(path)).toHaveLength(1)
   })
 
   it('prunes a file that only processes without a server open, each for a moment', async () => {

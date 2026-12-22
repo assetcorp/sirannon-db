@@ -6,6 +6,8 @@ import {
   type DeviceRetentionPolicy,
 } from './device-retention.js'
 
+const SERVERS_START_WITHIN_MS = 60_000
+
 /**
  * Says how long a database's change log keeps a change, and how much of the log a device can hold back.
  *
@@ -29,52 +31,51 @@ export interface ServerRetentionOptions extends ChangeRetentionOptions {
 /**
  * Holds the retention settings of every server that serves one registry, which apply to each database that sets none.
  * When several servers serve the registry, the longest window and the highest limit apply, so that no server loses a
- * change that its settings keep. The settings of the last server to close go on applying, because the databases can
- * stay open until another server serves them.
+ * change that its settings keep. The settings go on applying while the servers close, whatever the order, until the
+ * next server starts, because the databases can stay open until another server serves them.
  *
  * @internal
  */
 export class ServerChangeRetention {
-  private readonly servers = new Set<{ options: ServerRetentionOptions }>()
+  private readonly servers = new Set<{ settings: StoredServerSettings }>()
   private readonly listeners = new Set<() => void>()
-  private lastClosed: ServerRetentionOptions | null = null
-  private lastRegistered: StoredServerSettings | null = null
+  private combined: StoredServerSettings | null = null
+  private settlesAt = 0
 
-  /** Says whether a server serves the registry, or has served it. */
-  get configured(): boolean {
-    return this.lastRegistered !== null
+  /** The settings that apply, or `null` before the first server of the registry starts. */
+  get settings(): StoredServerSettings | null {
+    return this.combined
   }
 
   /**
-   * The settings that applied once the latest server started, or `null` before any server starts. They stay the same
-   * while the servers close, so that a shutdown that closes the servers one by one leaves the settings of them all.
+   * How long, in milliseconds, a further server of the application can take to start, which is a minute from the start
+   * of the first one, and zero after that.
    */
-  get registered(): StoredServerSettings | null {
-    return this.lastRegistered
+  get settlesInMs(): number {
+    return Math.max(0, this.settlesAt - performance.now())
   }
 
   /**
    * Adds the settings of one server.
    *
    * @param options - The server's settings, where a missing setting stands for its default.
-   * @returns A function that removes the settings once the server closes.
+   * @returns A function to call once the server closes, so that the settings of a later server replace them.
    */
   register(options: ServerRetentionOptions): () => void {
-    const entry = { options }
+    const entry = { settings: withDefaults(options) }
     this.servers.add(entry)
-    this.lastRegistered = combined([...this.servers].map(server => server.options))
-    this.notify()
+    if (this.combined === null) this.settlesAt = performance.now() + SERVERS_START_WITHIN_MS
+    this.combined = [...this.servers].map(server => server.settings).reduce(widest)
+    for (const listener of [...this.listeners]) listener()
     return () => {
-      if (!this.servers.delete(entry)) return
-      this.lastClosed = options
-      if (this.servers.size > 0) this.notify()
+      this.servers.delete(entry)
     }
   }
 
   /**
    * Registers a function to call after a server changes the settings that apply.
    *
-   * @param listener - The function, which reads the new policy through {@link ServerChangeRetention.resolve}.
+   * @param listener - The function, which reads the new settings through {@link ServerChangeRetention.settings}.
    * @returns A function that removes the registration.
    */
   onChange(listener: () => void): () => void {
@@ -83,55 +84,38 @@ export class ServerChangeRetention {
       this.listeners.delete(listener)
     }
   }
-
-  /**
-   * Returns the policy of one database.
-   *
-   * @param database - The settings that the database was opened with.
-   * @param stored - The settings that the database file holds from a server of another process, or `null`.
-   * @returns Each of the database's settings, or the setting of this registry's servers where the database has none, or
-   * the stored setting where the registry has had no server, or the default.
-   */
-  resolve(database: ChangeRetentionOptions, stored: StoredServerSettings | null): ChangeRetentionPolicy {
-    const applicable = this.applicableSettings()
-    const settings = applicable.length === 0 && stored !== null ? stored : combined(applicable)
-    return {
-      retentionMs: database.cdcRetention ?? settings.cdcRetention,
-      cursorRetentionMs: database.deviceCursorRetention ?? settings.deviceCursorRetention,
-      maxChangesHeldForDevice: database.maxChangesHeldForDevice ?? settings.maxChangesHeldForDevice,
-      acceptsDeviceSync: settings.acceptsDeviceSync,
-    }
-  }
-
-  private applicableSettings(): ServerRetentionOptions[] {
-    if (this.servers.size > 0) return [...this.servers].map(server => server.options)
-    return this.lastClosed === null ? [] : [this.lastClosed]
-  }
-
-  private notify(): void {
-    for (const listener of [...this.listeners]) listener()
-  }
 }
 
-function combined(servers: readonly ServerRetentionOptions[]): StoredServerSettings {
+/**
+ * Fills in the default of every setting that a server leaves out.
+ *
+ * @param options - The settings of the server.
+ * @returns The settings, with every one of them set.
+ * @internal
+ */
+export function withDefaults(options: ServerRetentionOptions): StoredServerSettings {
   return {
-    cdcRetention: highest(
-      servers.map(server => server.cdcRetention),
-      DEFAULT_CHANGE_LOG_RETENTION_MS,
-    ),
-    deviceCursorRetention: highest(
-      servers.map(server => server.deviceCursorRetention),
-      DEFAULT_DEVICE_CURSOR_RETENTION_MS,
-    ),
-    maxChangesHeldForDevice: highestLimit(servers.map(server => server.maxChangesHeldForDevice ?? 0)),
-    acceptsDeviceSync: servers.some(server => server.acceptsDeviceSync === true),
+    cdcRetention: options.cdcRetention ?? DEFAULT_CHANGE_LOG_RETENTION_MS,
+    deviceCursorRetention: options.deviceCursorRetention ?? DEFAULT_DEVICE_CURSOR_RETENTION_MS,
+    maxChangesHeldForDevice: Math.max(0, options.maxChangesHeldForDevice ?? 0),
+    acceptsDeviceSync: options.acceptsDeviceSync === true,
   }
 }
 
-function highest(settings: readonly (number | undefined)[], fallback: number): number {
-  return settings.length === 0 ? fallback : Math.max(...settings.map(setting => setting ?? fallback))
-}
-
-function highestLimit(limits: readonly number[]): number {
-  return limits.length === 0 || limits.some(limit => limit <= 0) ? 0 : Math.max(...limits)
+/**
+ * Combines the settings of two servers, so that the result keeps every change that either of them keeps.
+ *
+ * @param a - The settings of one server.
+ * @param b - The settings of the other server.
+ * @returns The longer windows and the higher limit, where a limit of zero or less counts as the highest.
+ * @internal
+ */
+export function widest(a: StoredServerSettings, b: StoredServerSettings): StoredServerSettings {
+  const unlimited = a.maxChangesHeldForDevice <= 0 || b.maxChangesHeldForDevice <= 0
+  return {
+    cdcRetention: Math.max(a.cdcRetention, b.cdcRetention),
+    deviceCursorRetention: Math.max(a.deviceCursorRetention, b.deviceCursorRetention),
+    maxChangesHeldForDevice: unlimited ? 0 : Math.max(a.maxChangesHeldForDevice, b.maxChangesHeldForDevice),
+    acceptsDeviceSync: a.acceptsDeviceSync || b.acceptsDeviceSync,
+  }
 }

@@ -98,6 +98,7 @@ export {
   deleteMetaValuesExcept,
   ensureMetaTable,
   insertMetaValueIfAbsent,
+  lockMetaTable,
   selectMetaValue,
   UPSERT_META_VALUE_SQL,
   upsertMetaMaxChangeSeqSql,

@@ -59,7 +59,6 @@ export class ChangeLogRetention {
   private expiry: ChangeLogExpiry = { changes: null, cursors: null }
   private recording = false
   private hasCursors = false
-  private saving: Promise<void> | null = null
   private passStartedAt = Number.NEGATIVE_INFINITY
   private notBefore: number
   private held = false
@@ -74,7 +73,11 @@ export class ChangeLogRetention {
 
   constructor(private readonly deps: ChangeLogRetentionDeps) {
     this.pruner = new ChangeLogPruner(deps)
-    this.record = new ServerSettingsRecord(deps.servers, deps.options)
+    this.record = new ServerSettingsRecord({
+      ...deps,
+      pruner: this.pruner,
+      refresh: () => this.applyServerSettings(),
+    })
     this.policy = this.record.policy()
     this.notBefore = this.firstPassAt()
     this.removeListeners = [
@@ -103,19 +106,20 @@ export class ChangeLogRetention {
       this.expiry = { changes: DUE_NOW, cursors: null }
     }
     this.notBefore = this.firstPassAt()
-    this.saveServerSettings()
+    this.keepServerSettings()
     this.schedule()
   }
 
   /** Records that this process has started to record changes in this database. */
   recordsChanges(): void {
     this.recording = true
-    this.saveServerSettings()
+    this.keepServerSettings()
   }
 
   /** Records that a write may have added a change to the log, for the writer lock to call each time a hold ends. */
   readonly noteWrite = (): void => {
     if (!this.recording || this.stopped) return
+    this.record.noteWrite()
     const latest = expiryFromNow(this.policy.retentionMs)
     if (this.expiry.changes !== null && this.expiry.changes <= latest) return
     this.expiry.changes = latest
@@ -162,6 +166,7 @@ export class ChangeLogRetention {
     this.stopped = true
     this.cancelTimer()
     this.pruner.stop()
+    this.record.stop()
     for (const remove of this.removeListeners) remove()
   }
 
@@ -174,17 +179,18 @@ export class ChangeLogRetention {
   async close(): Promise<void> {
     this.stop()
     await this.passing
-    await this.saving
+    await this.record.settle()
     if (!this.recording || this.deps.engines.registered || this.pruner.access !== 'ready') return
     try {
-      if (this.record.unsaved) await this.record.save(this.writeNow)
+      await this.record.close()
       if (!this.passed && isDue(this.expiry)) await this.pruneBeforeClose()
     } catch {}
   }
 
   private async pruneBeforeClose(): Promise<void> {
     await this.readRecord()
-    if (!this.windowsKnown && !(await goesUnserved(this.deps.readChangeLog, this.writeNow))) return
+    const write: RunInTransaction = work => this.pruner.write(work)
+    if (!this.windowsKnown && !(await goesUnserved(this.deps.readChangeLog, write))) return
     const share = (performance.now() - this.openedAt) * CLOSE_BUDGET_SHARE
     const budgetMs = Math.min(LONGEST_CLOSE_BUDGET_MS, Math.max(SHORTEST_CLOSE_BUDGET_MS, share))
     await this.pruner.pruneBeforeClose(this.policy, budgetMs)
@@ -198,7 +204,7 @@ export class ChangeLogRetention {
       cursors: movedExpiry(this.expiry.cursors, previous.cursorRetentionMs, this.policy.cursorRetentionMs),
     }
     if (this.passStartedAt === Number.NEGATIVE_INFINITY) this.notBefore = this.firstPassAt()
-    this.saveServerSettings()
+    this.keepServerSettings()
     this.noteProgress()
     this.schedule()
   }
@@ -207,27 +213,17 @@ export class ChangeLogRetention {
     const { engines } = this.deps
     if (engines.registered) this.recording = true
     if (this.recording && !engines.pooled) this.expiry.changes = DUE_NOW
-    this.saveServerSettings()
+    this.keepServerSettings()
     this.noteProgress()
     this.schedule()
   }
 
-  private saveServerSettings(): void {
-    if (!this.recording || this.stopped || this.saving !== null || !this.record.unsaved) return
-    if (this.pruner.access !== 'ready') return
-    this.saving = this.deps
-      .detached(() => this.record.save(work => this.pruner.writeInTurn(work)))
-      .catch(() => false)
-      .then(saved => {
-        this.saving = null
-        if (saved) this.saveServerSettings()
-      })
+  private keepServerSettings(): void {
+    if (this.recording) this.record.keep()
   }
 
-  private readonly writeNow: RunInTransaction = work => this.pruner.write(work)
-
   private async readRecord(): Promise<void> {
-    if (this.deps.servers.configured) return
+    if (this.deps.servers.settings !== null) return
     await this.deps.readChangeLog(conn => this.record.read(conn))
     this.policy = this.record.policy()
   }
@@ -276,7 +272,7 @@ export class ChangeLogRetention {
       .detached(() => this.pass())
       .finally(() => {
         this.passing = null
-        this.saveServerSettings()
+        this.keepServerSettings()
         this.schedule()
       })
   }
@@ -363,6 +359,7 @@ function earlierOf(a: number | null, b: number | null): number | null {
 
 function movedExpiry(expiry: number | null, previousWindowMs: number, windowMs: number): number | null {
   if (expiry === null) return null
+  if (windowMs === Number.POSITIVE_INFINITY) return windowMs
   const moved = expiry - previousWindowMs + windowMs
-  return Number.isFinite(moved) || windowMs === Number.POSITIVE_INFINITY ? moved : DUE_NOW
+  return Number.isFinite(moved) ? moved : DUE_NOW
 }

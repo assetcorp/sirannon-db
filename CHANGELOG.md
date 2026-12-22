@@ -1,3 +1,18 @@
+## 0.5.5 (2026-12-22)
+
+### 🩹 Fixes
+
+- **core:** keep the change log within its retention without a subscriber ([daa24e6c](https://github.com/assetcorp/sirannon-db/commit/daa24e6c))
+- **core:** keep every change that a device or a replica needs while the log is pruned ([6c26d2fe](https://github.com/assetcorp/sirannon-db/commit/6c26d2fe))
+- **core:** keep a server's retention settings in the database file ([682f0581](https://github.com/assetcorp/sirannon-db/commit/682f0581))
+- **core:** keep the longest retention window while servers start and stop ([09314ef9](https://github.com/assetcorp/sirannon-db/commit/09314ef9))
+- **core:** read the change log before the backup cycle starts ([f29052c8](https://github.com/assetcorp/sirannon-db/commit/f29052c8))
+- **deps:** move vite, minimatch and semver to versions without known vulnerabilities ([736f926e](https://github.com/assetcorp/sirannon-db/commit/736f926e))
+
+### ❤️ Thank You
+
+- assetcorp @assetcorp
+
 ## 0.5.4 (2026-12-19)
 
 ### 🚀 Features

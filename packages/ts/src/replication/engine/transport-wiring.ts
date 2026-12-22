@@ -9,8 +9,10 @@ import { handleCoordinatorAckProgress } from './coordinator-membership.js'
 import { creditsAcknowledgement } from './copy-proof.js'
 import { forgetPeerRefusal } from './encryption-refusal.js'
 import type { ReplicationEngine } from './engine.js'
+import { noteFormerSourceRole } from './former-source.js'
 import { acceptsBatchTerm, ensureAnchoredToCurrentTerm, isAnchoredToCurrentTerm } from './history-anchor.js'
 import { servesItsData } from './internal-types.js'
+import { receiveMissedHistory } from './missed-history.js'
 import { acknowledgement, isPositionReport, positionReport } from './position-report.js'
 import { reportEngineError } from './report-error.js'
 import { noteRestartReport } from './restart-proof.js'
@@ -29,14 +31,13 @@ function replicatesFrom(engine: ReplicationEngine, peer: NodeInfo): boolean {
   return engine.config.topology.shouldAcceptFrom(peer.id, peer.role)
 }
 
-async function reportAppliedPosition(engine: ReplicationEngine, peer: NodeInfo, appliedSeq: bigint): Promise<void> {
-  if ((appliedSeq === 0n && !engine.isCoordinatorMode()) || !replicatesFrom(engine, peer)) return
+async function reportAppliedPosition(engine: ReplicationEngine, peer: NodeInfo): Promise<void> {
+  if (!replicatesFrom(engine, peer)) return
   if (!servesItsData(engine.syncState.phase) || !isAnchoredToCurrentTerm(engine)) return
   const term = engine.coordinatorState?.primaryTerm
-  if (engine.isCoordinatorMode()) {
-    if (engine.history.anchoredTerm !== term) return
-    appliedSeq = await engine.log.getLastAppliedSeq(peer.id)
-  }
+  if (engine.isCoordinatorMode() && engine.history.anchoredTerm !== term) return
+  const appliedSeq = await engine.log.getLastAppliedSeq(peer.id)
+  if (appliedSeq === 0n && !engine.isCoordinatorMode()) return
   if (!servesItsData((await engine.log.getSyncState()).phase)) return
   if (!engine.running || !servesItsData(engine.syncState.phase) || term !== engine.coordinatorState?.primaryTerm) return
   if (engine.host && engine.config.transport.peers().get(peer.id) !== peer) return
@@ -53,6 +54,7 @@ function persistAckProgress(
   engine.log
     .setLastAppliedSeq(nodeId, ackedSeq)
     .then(() => {
+      engine.database.noteChangeLogProgress()
       if (!credited) return
       releaseResume?.()
       return handleCoordinatorAckProgress(engine, nodeId, ackedSeq)
@@ -107,6 +109,11 @@ export function wireTransportHandlers(engine: ReplicationEngine): void {
         throw new BatchValidationError(
           `Peer ${fromPeerId} stamped this batch ${lead}ms ahead of the local clock, and this node refuses a lead above its maxClockDriftMs of ${engine.maxClockDriftMs}ms`,
         )
+      }
+
+      if (batch.changes.length === 0 && !engine.isCoordinatorMode()) {
+        await receiveMissedHistory(engine, batch, fromPeerId)
+        return
       }
 
       const applyResult = await applyReceivedBatch(engine, batch)
@@ -286,15 +293,16 @@ export function wireTransportHandlers(engine: ReplicationEngine): void {
     engine.peerTracker.addPeer(peer.id)
     if (pageGroups.get(engine)?.changed()) return
     if (engine.host) engine.senderLoop.connected(peer.id)
-    engine.log
-      .getPeerAckedSeq(peer.id)
+    engine.senderLoop.missedHistory.forget(peer.id)
+    noteFormerSourceRole(engine, peer)
+      .then(() => engine.log.getPeerAckedSeq(peer.id))
       .then(async ackedSeq => {
         if (!engine.running || stream !== streams.get(peer.id)) return
         if (!engine.isCoordinatorMode()) engine.peerTracker.onAckReceived(peer.id, ackedSeq)
         if (!engine.isCoordinatorMode() || (!replicatesFrom(engine, peer) && ackedSeq === 0n))
           await engine.log.setLastAppliedSeq(peer.id, ackedSeq)
         if (stream !== streams.get(peer.id)) return
-        await reportAppliedPosition(engine, peer, ackedSeq)
+        await reportAppliedPosition(engine, peer)
         if (
           engine.host &&
           engine.running &&

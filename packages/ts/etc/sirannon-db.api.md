@@ -393,6 +393,12 @@ export interface ChangeEvent<T = Record<string, unknown>> {
 }
 
 // @public
+export interface ChangeLogFailureMetrics {
+    databaseId: string;
+    error: Error;
+}
+
+// @public
 export type ChangeOperation = 'insert' | 'update' | 'delete';
 
 // @public
@@ -402,10 +408,6 @@ export class ChangeTracker {
     adoptTable(conn: SQLiteConnection, table: string): Promise<CaptureShape>;
     // @internal (undocumented)
     get changeLogTable(): string;
-    // @internal (undocumented)
-    cleanup(conn: SQLiteConnection): Promise<number>;
-    // @internal (undocumented)
-    clearPruneBoundary(source: PruneBoundarySource): void;
     // @internal
     get cursor(): bigint;
     // @internal
@@ -414,8 +416,6 @@ export class ChangeTracker {
     forgetDroppedTable(conn: SQLiteConnection, table: string): Promise<(() => void) | null>;
     // @internal
     getMinSeq(conn: SQLiteConnection): Promise<bigint | null>;
-    // @internal
-    onPruneBoundaryChange(listener: () => void): () => void;
     // @internal (undocumented)
     poll(conn: SQLiteConnection): Promise<ChangeEvent[]>;
     // @internal (undocumented)
@@ -428,8 +428,6 @@ export class ChangeTracker {
     refreshAllTriggersUsingConnection(conn: SQLiteConnection, rebuilt?: ReadonlySet<string>): Promise<void>;
     // @internal (undocumented)
     seekToLatest(conn: SQLiteConnection): Promise<void>;
-    // @internal (undocumented)
-    setPruneBoundary(source: PruneBoundarySource, seq: bigint): void;
     // @internal
     stopCapturing(conn: SQLiteConnection, table: string): Promise<void>;
     unwatch(conn: SQLiteConnection, table: string): Promise<void>;
@@ -446,6 +444,7 @@ export class ChangeTracker {
 export interface ChangeTrackerOptions {
     changesTable?: string;
     pollBatchSize?: number;
+    // @deprecated
     retention?: number;
 }
 
@@ -697,11 +696,17 @@ export class DatabaseChangeFeeds extends DatabaseBackups {
     // @internal
     followChangeLog(follower: ChangeLogFollower): () => void;
     // @internal
-    holdChangeLogPruning(source: PruneBoundarySource, seq: bigint | null): void;
+    holdChangeLog(bound: ChangeLogBound): Promise<() => void>;
+    // @internal
+    noteChangeLogProgress(): void;
+    // @internal
+    noteDeviceAcknowledgements(): void;
     // @internal
     readChangeLog<T>(read: (conn: SQLiteConnection) => Promise<T>): Promise<T>;
     // @internal
-    runCdcMaintenance(op: (writer: SQLiteConnection) => Promise<unknown>, prune?: boolean): Promise<void>;
+    runCdcMaintenance(op: (writer: SQLiteConnection) => Promise<unknown>): Promise<void>;
+    // @internal
+    settleChangeLogPruning(): Promise<void>;
 }
 
 // @public
@@ -778,8 +783,6 @@ export class DatabaseLifecycle {
     protected constructor(id: string, path: string, runtime: DatabaseRuntime, options?: DatabaseOptions);
     // @internal
     addCloseListener(fn: () => void | Promise<void>): () => void;
-    // @internal
-    readonly changeRetention: ChangeRetentionOptions;
     close(): Promise<void>;
     get closed(): boolean;
     // @internal
@@ -1123,6 +1126,8 @@ export class MetricsCollector {
     // (undocumented)
     trackCDCEvent(metrics: CDCMetrics): void;
     // (undocumented)
+    trackChangeLogFailure(metrics: ChangeLogFailureMetrics): void;
+    // (undocumented)
     trackConnection(metrics: ConnectionMetrics): void;
     // (undocumented)
     trackQuery<T>(fn: () => Promise<T>, context: Omit<QueryMetrics, 'durationMs' | 'error'>, measure?: QueryOutcomeMeasure<T>, measureFailure?: QueryFailureMeasure, measureLate?: LateOutcomeMeasure): Promise<T>;
@@ -1133,6 +1138,7 @@ export class MetricsCollector {
 // @public
 export interface MetricsConfig {
     onCDCEvent?: (metrics: CDCMetrics) => void;
+    onChangeLogFailure?: (metrics: ChangeLogFailureMetrics) => void;
     onConnectionClose?: (metrics: ConnectionMetrics) => void;
     onConnectionOpen?: (metrics: ConnectionMetrics) => void;
     onQueryComplete?: (metrics: QueryMetrics) => void;
@@ -1522,6 +1528,8 @@ export class Sirannon {
     readonly options: SirannonOptions;
     registryMigrations(): Promise<Migration[]>;
     resolve(id: string): Promise<Database | undefined>;
+    // @internal
+    readonly serverRetention: ServerChangeRetention;
     shutdown(): Promise<void>;
     // @internal
     withDatabaseOffline<T>(id: string, action: (path: string, encryption?: EncryptionOptions) => Promise<T>): Promise<OfflineOutcome<T>>;

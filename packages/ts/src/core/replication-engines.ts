@@ -1,3 +1,4 @@
+import type { ReplicatedChangeLog } from './cdc/change-log-guard.js'
 import type { Database } from './database.js'
 import type { SQLiteConnection } from './driver/types.js'
 import type { SirannonError } from './errors.js'
@@ -39,7 +40,8 @@ export type ReplicatedWrites = Pick<
   readonly compaction?: PageCompaction
   maintenance?: PageMaintenance
   authorizeMaintenance?: () => Promise<void>
-  skipPrune?: boolean
+  /** Says which changes the other nodes need, for the database to prune its change log around them. */
+  readonly changeLog: ReplicatedChangeLog
   sweep?: (sql: string, params: unknown[]) => Promise<ExecuteResult | null>
   authorizeRead?: (level?: string) => Promise<TransactionReader | undefined>
 }
@@ -56,8 +58,32 @@ export class RegisteredReplicationEngines {
   pooled = false
   deferred?: () => Promise<void>
   private readonly replacements = new Set<() => SirannonError>()
+  private readonly listeners = new Set<() => void>()
 
   constructor(private readonly databaseId: string) {}
+
+  /** Returns `true` while at least one engine is registered. */
+  get registered(): boolean {
+    return this.count > 0
+  }
+
+  /** Returns `true` while an operation replaces the database file. */
+  get replacing(): boolean {
+    return this.replacements.size > 0
+  }
+
+  /**
+   * Registers a function to call after an engine registers or stops, and after an operation has replaced the file.
+   *
+   * @param listener - The function to call, which must return at once.
+   * @returns A function that removes the registration.
+   */
+  onChange(listener: () => void): () => void {
+    this.listeners.add(listener)
+    return () => {
+      this.listeners.delete(listener)
+    }
+  }
 
   get keepsWriterOpen(): boolean {
     return this.replacements.size > 0 || (this.count > 0 && !this.pooled)
@@ -83,6 +109,7 @@ export class RegisteredReplicationEngines {
     this.count++
     this.writes = writes
     this.pooled = pooled
+    this.notify()
     let registered = true
     return () => {
       if (!registered) return
@@ -92,7 +119,12 @@ export class RegisteredReplicationEngines {
         this.writes = undefined
         this.pooled = false
       }
+      this.notify()
     }
+  }
+
+  private notify(): void {
+    for (const listener of [...this.listeners]) listener()
   }
 
   /**
@@ -125,6 +157,11 @@ export class RegisteredReplicationEngines {
     if (!pages) this.assertNone(operation)
     const refusal = () => refuseEngine()
     this.replacements.add(refusal)
-    return { pages, end: () => this.replacements.delete(refusal) }
+    return {
+      pages,
+      end: () => {
+        if (this.replacements.delete(refusal)) this.notify()
+      },
+    }
   }
 }

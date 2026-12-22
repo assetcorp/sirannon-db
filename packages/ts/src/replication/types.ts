@@ -262,7 +262,7 @@ export interface ReplicationConfig {
   maxSyncLagBeforeReady?: number
   /** Sets how many milliseconds the source waits for the acknowledgement of one first-sync page. */
   syncAckTimeoutMs?: number
-  /** Sets how many milliseconds a joining node spends catching up before it marks itself ready anyway. */
+  /** Sets how many milliseconds a joining node spends catching up before it marks itself ready anyway. On the primary of a static topology, it also sets how long the primary keeps its change log for a replica that needs a change that the primary has already deleted. */
   catchUpDeadlineMs?: number
   /** Limits the bytes per second that a primary sends to each replica in a full page copy. A full copy has no limit by default, so that a replica regains its redundancy as fast as the disks allow. */
   maxCopyBytesPerSecond?: number

@@ -55,7 +55,7 @@ compare(a, b): lexicographic string comparison, returns -1, 0, or 1
 decode(s):     split on '-'; needs at least 3 parts; nodeId is every part from the third onward
 ```
 
-The clock is persisted in `_sirannon_meta` under `hlc_clock`. On start, a node seeds its clock from the persisted value and from the highest `hlc` observed in the change log and per-column version table, so it never moves backwards. See [test-vectors/hlc.json](test-vectors/hlc.json).
+The clock is persisted in `_sirannon_meta` under `hlc_clock`. On start, a node seeds its clock from the persisted value and from the highest `hlc` observed in the change log, the per-column version table, and the [history base](09-failover.md#history-reconciliation), so it never moves backwards. See [test-vectors/hlc.json](test-vectors/hlc.json).
 
 ---
 
@@ -383,9 +383,29 @@ When a start fails, an implementation must leave the engine stopped, release wha
 - The sender must send from `lastSentSeq` until it reaches `maxPendingBatches`, exhausts the log, or the transport blocks.
 - A hosted sender must measure `ackTimeoutMs` from the time the transport accepts the batch.
 
+### Change-Log Holds
+
+[Change-Log Retention](02-core.md#change-log-retention) must keep these changes for other nodes:
+
+- A primary must keep each change that a replica has yet to confirm, once that replica is connected or has confirmed a position, and each change that an unfinished sync has to send after its copy.
+- A coordinator-mode primary must keep no change for a faulted member, and must keep its whole log while a member that is in sync, live, or connected has confirmed no position.
+- A coordinator-mode replica must keep no change for another node, and must delete changes only while it is connected to a primary whose history it has reconciled.
+- From feature level 6, only the primary must delete changes, and it must keep none for a replica.
+- A database that holds a replication group's history must keep that history while its engine is stopped, until the database records a change without the group.
+- Before a coordinator-mode node below feature level 6 deletes history, it must record the last deleted transaction as its [history base](09-failover.md#history-reconciliation).
+
+In static mode, a node must store the highest sequence that it has deleted from its changes in `_sirannon_meta` under `replication_static_log`, as the JSON object `{ nodeId, deletedThrough }` with `deletedThrough` as a decimal string and with `nodeId` null until an engine first starts on the file. It must store the IDs of the nodes that once sent it changes and now replicate from it under `replication_former_source_replicas`, as a JSON array.
+
+When a static-mode replica needs a deleted change:
+
+- The primary must send that replica no changes, and must send it a batch with an empty `changes` list and `afterSeq`, `fromSeq`, and `toSeq` equal to `deletedThrough`, at most once per `ackTimeoutMs` on one connection.
+- A receiver that has applied the sender's log up to `toSeq` or further must answer with its applied sequence in a `ReplicationAck` with an empty `batchId`.
+- Any other receiver must take a full copy when it is a replica with `initialSync` on, and must otherwise report a `ReplicationError`.
+- The primary must keep the changes that follow the replica's copy for up to `catchUpDeadlineMs` while the replica has confirmed no position at or above `deletedThrough`, and must keep none for it after that.
+
 ### Batch Reception
 
-A receiver accepts a batch only while it is `ready` or `catching-up`, and it processes the batches from one sender one at a time, in the order in which they arrive. The receiver checks that `sourceNodeId` matches the sending peer, that the peer is known, that static-mode topology allows the sender, that the coordinator term is current, that `changes` does not exceed `maxBatchChanges`, and that the wall-clock milliseconds of `hlcRange.max` are no more than `maxClockDriftMs` ahead of the local physical clock. A batch whose `hlcRange.max` is earlier than the local physical clock passes the clock check whatever its age. In coordinator mode a replica that has not reconciled its history with the history of the batch's term discards the batch without applying or acknowledging it and starts that reconciliation, while a repairing node that is copying processes the batch, and a faulted node or a repairing node that has not finished its full copy discards it (see [History Reconciliation](09-failover.md#history-reconciliation)). When `afterSeq` exceeds the highest sequence that the receiver has applied from the sender, the receiver discards the batch without applying it and sends that applied sequence as a `ReplicationAck` with an empty `batchId`. Otherwise the receiver applies the batch, prunes tables dropped by replicated DDL, records the applied sequence, and returns a `ReplicationAck`.
+A receiver accepts a batch only while it is `ready` or `catching-up`, and it processes the batches from one sender one at a time, in the order in which they arrive. The receiver checks that `sourceNodeId` matches the sending peer, that the peer is known, that static-mode topology allows the sender, that the coordinator term is current, that `changes` does not exceed `maxBatchChanges`, and that the wall-clock milliseconds of `hlcRange.max` are no more than `maxClockDriftMs` ahead of the local physical clock. A batch whose `hlcRange.max` is earlier than the local physical clock passes the clock check whatever its age. In coordinator mode a replica that has not reconciled its history with the history of the batch's term discards the batch without applying or acknowledging it and starts that reconciliation, while a repairing node that is copying processes the batch, and a faulted node or a repairing node that has not finished its full copy discards it (see [History Reconciliation](09-failover.md#history-reconciliation)). When `afterSeq` exceeds the highest sequence that the receiver has applied from the sender, the receiver discards the batch without applying it and sends that applied sequence as a `ReplicationAck` with an empty `batchId`. A static-mode receiver must answer a batch with an empty `changes` list as [Change-Log Holds](#change-log-holds) requires, whatever its `afterSeq`. Otherwise the receiver applies the batch, prunes tables dropped by replicated DDL, records the applied sequence, and returns a `ReplicationAck`.
 
 - A receiver without a custom conflict resolver may apply a batch in one SQLite transaction when the batch holds more than one whole transaction and no schema change or migration.
 - The receiver must apply each transaction separately when a table declares a foreign key.

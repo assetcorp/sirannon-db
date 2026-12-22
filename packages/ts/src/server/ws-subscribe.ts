@@ -182,7 +182,7 @@ export async function handleSubscribeMessage(
   }
 
   try {
-    await deps.cdc.subscribe(state.database, ctx => {
+    await deps.cdc.subscribe(state.database, async ctx => {
       if (deviceId !== undefined) {
         return subscribeDevice(ctx, deps, conn, state, {
           id,
@@ -196,7 +196,13 @@ export async function handleSubscribeMessage(
       }
       const table = tables[0]
       if (sinceSeq === undefined) return subscribeLive(ctx, deps, conn, state, id, table, filter)
-      return subscribeResuming(ctx, deps, conn, state, id, table, filter, sinceSeq, clientEpoch)
+      const resumeAfter = sinceSeq
+      const releaseLog = await state.database.holdChangeLog(() => resumeAfter)
+      try {
+        await subscribeResuming(ctx, deps, conn, state, id, table, filter, resumeAfter, clientEpoch)
+      } finally {
+        releaseLog()
+      }
     })
   } catch (err) {
     deps.sendSirannonError(conn, id, err)

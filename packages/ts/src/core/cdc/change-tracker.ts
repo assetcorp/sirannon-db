@@ -1,9 +1,7 @@
 import type { SQLiteConnection } from '../driver/types.js'
 import { CDCError } from '../errors.js'
-import { CHANGES_TABLE } from '../internal-tables.js'
+import { CHANGES_TABLE, REPLACED_ROWS_TABLE } from '../internal-tables.js'
 import {
-  deleteAllReplacedRows,
-  deleteChangesBeforeUpToSeqSql,
   deleteReplacedRowsOfTable,
   ensureChangesTable,
   ensureReplacedRowsTable,
@@ -15,7 +13,6 @@ import {
 import type { ChangeEvent } from '../types.js'
 import { assertCaptureIdentifier, type CaptureShape, readCaptureShape, sameCaptureShape } from './capture-shape.js'
 import { pollChanges, readSinceTables } from './change-log-reader.js'
-import { PruneBoundaries, type PruneBoundarySource, seqBoundFor } from './prune-boundaries.js'
 import { StatementCache } from './statement-cache.js'
 import { triggerMixedByWatchChange } from './trigger-guards.js'
 import { dropCdcTriggers, installCdcTriggers } from './trigger-sql.js'
@@ -23,8 +20,6 @@ import type { ChangeTrackerOptions } from './types.js'
 import { watchTableInTransaction } from './watch-table.js'
 import { WatchedSet } from './watched-set.js'
 
-/** How long the change log keeps a change when the tracker's options set no retention, which is one hour. @internal */
-export const DEFAULT_CHANGE_LOG_RETENTION_MS = 3_600_000
 const DEFAULT_POLL_BATCH_SIZE = 1000
 
 /**
@@ -37,18 +32,15 @@ const DEFAULT_POLL_BATCH_SIZE = 1000
 export class ChangeTracker {
   private readonly watched = new WatchedSet()
   private lastSeq = 0n
-  private readonly retentionMs: number
   private readonly changesTable: string
   private readonly pollBatchSize: number
   private changesTableReady = false
   private changesTableEnsured = false
   private readonly stmtCache = new StatementCache()
-  private readonly pruneBoundaries = new PruneBoundaries()
   private lastPollAtTxBoundary = true
   private watchQueue: Promise<void> = Promise.resolve()
 
   constructor(options?: ChangeTrackerOptions) {
-    this.retentionMs = options?.retention ?? DEFAULT_CHANGE_LOG_RETENTION_MS
     this.changesTable = options?.changesTable ?? CHANGES_TABLE
     this.pollBatchSize = options?.pollBatchSize ?? DEFAULT_POLL_BATCH_SIZE
 
@@ -110,18 +102,20 @@ export class ChangeTracker {
 
   /**
    * Drops a table's change-capture triggers and removes it from the watched set, as {@link ChangeTracker.unwatch} does,
-   * for a caller that reloads the table's rows and watches it again afterwards.
+   * for a caller that reloads the table's rows and watches it again afterwards. It also drops the triggers that an
+   * earlier process left on a table that this tracker has yet to watch.
    *
    * @param conn - The writer connection on which the tracker drops the triggers.
    * @param table - The name of the table, in any letter case.
+   * @throws {@link CDCError} when the name has a form that trigger SQL cannot hold.
    * @internal
    */
   async stopCapturing(conn: SQLiteConnection, table: string): Promise<void> {
-    const watched = this.watchedTableNamed(table)
-    if (watched === undefined) return
-    await dropCdcTriggers(conn, watched)
-    await deleteReplacedRowsOfTable(conn, watched)
-    this.watched.remove(watched)
+    assertCaptureIdentifier(table, 'table name')
+    const stored = this.watchedTableNamed(table) ?? (await selectOrdinaryTableName(conn, table)) ?? table
+    await dropCdcTriggers(conn, stored)
+    if (await selectTableExists(conn, REPLACED_ROWS_TABLE)) await deleteReplacedRowsOfTable(conn, stored)
+    this.watched.remove(stored)
   }
 
   /**
@@ -327,37 +321,6 @@ export class ChangeTracker {
   }
 
   /** @internal */
-  async cleanup(conn: SQLiteConnection): Promise<number> {
-    if (!(await this.changeLogReady(conn))) return 0
-
-    const cutoff = Date.now() / 1000 - this.retentionMs / 1000
-    const seqBound = this.computeSeqBound()
-    const stmt = await this.stmtCache.get(conn, 'cleanup_coordinated', deleteChangesBeforeUpToSeqSql(this.changesTable))
-    const result = await stmt.run(cutoff, seqBound.toString())
-    if (this.watched.size > 0) await deleteAllReplacedRows(conn)
-    return result.changes
-  }
-
-  /** @internal */
-  setPruneBoundary(source: PruneBoundarySource, seq: bigint): void {
-    this.pruneBoundaries.set(source, seq)
-  }
-
-  /** @internal */
-  clearPruneBoundary(source: PruneBoundarySource): void {
-    this.pruneBoundaries.clear(source)
-  }
-
-  /**
-   * Registers a function that the tracker calls when a prune boundary moves, so that a change feed prunes again.
-   *
-   * @internal
-   */
-  onPruneBoundaryChange(listener: () => void): () => void {
-    return this.pruneBoundaries.onChange(listener)
-  }
-
-  /** @internal */
   get changeLogTable(): string {
     return this.changesTable
   }
@@ -365,10 +328,6 @@ export class ChangeTracker {
   /** @internal */
   get watchedTables(): ReadonlySet<string> {
     return this.watched.names
-  }
-
-  private computeSeqBound(): bigint {
-    return seqBoundFor(this.pruneBoundaries.lowest(), this.lastSeq)
   }
 
   private async changeLogReady(conn: SQLiteConnection): Promise<boolean> {

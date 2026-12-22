@@ -14,6 +14,20 @@ export async function ensureMetaTable(conn: SQLiteConnection): Promise<void> {
 }
 
 /**
+ * Takes SQLite's write lock for the open transaction, and creates the key and value table where it is missing. The
+ * transaction then waits for a write of another process here, up to the busy timeout. A transaction that reads first
+ * fails at once on its first write while another process writes.
+ *
+ * @param conn - The writer connection, whose transaction has read nothing yet.
+ * @returns A promise that settles once the transaction holds the lock and the table exists.
+ * @internal
+ */
+export async function lockMetaTable(conn: SQLiteConnection): Promise<void> {
+  const lock = await conn.prepare(`DELETE FROM "${META_TABLE}" WHERE 0`).catch(() => null)
+  await (lock === null ? ensureMetaTable(conn) : lock.run())
+}
+
+/**
  * Returns the value stored under a key.
  *
  * @param conn - The connection to read the table through.

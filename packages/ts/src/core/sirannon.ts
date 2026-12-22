@@ -1,3 +1,4 @@
+import { ServerChangeRetention } from './cdc/server-retention.js'
 import { Database } from './database.js'
 import type { SQLiteDriver } from './driver/types.js'
 import type { EncryptionOptions } from './encryption/types.js'
@@ -43,6 +44,8 @@ export class Sirannon {
   private readonly metricsCollector: MetricsCollector | null
   private readonly lifecycleManager: LifecycleManager | null
   private readonly migrations: RegistryMigrationSet
+  /** The change-retention settings of the servers that serve this registry. @internal */
+  readonly serverRetention = new ServerChangeRetention()
 
   /** The driver, hooks, metrics, lifecycle, migrations, and writer-worker and retention defaults that this registry was constructed with. */
   readonly options: SirannonOptions
@@ -116,6 +119,7 @@ export class Sirannon {
         metrics: this.metricsCollector ?? undefined,
         onEncryptionChanged: key => rememberEncryptionKey(this.openedWith.get(id), key),
         rowExpiry: this.options.rowExpiry,
+        serverRetention: this.serverRetention,
       })
     } catch (err) {
       this.opening.delete(id)
@@ -251,12 +255,8 @@ export class Sirannon {
    */
   get(id: string): Database | undefined {
     const db = this.dbs.get(id)
-    if (db) {
-      this.lifecycleManager?.markActive(id)
-      return db
-    }
-    if (this._shutdown) return undefined
-    return undefined
+    if (db) this.lifecycleManager?.markActive(id)
+    return db
   }
 
   /**

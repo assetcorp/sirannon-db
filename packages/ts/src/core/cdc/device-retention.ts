@@ -7,7 +7,9 @@ import {
   selectMinDeviceCursorBoundary,
   selectTableExists,
 } from '../system-catalog/index.js'
-import type { ChangeTracker } from './change-tracker.js'
+
+/** How long the change log keeps a change when no setting says otherwise, which is one hour. @internal */
+export const DEFAULT_CHANGE_LOG_RETENTION_MS = 3_600_000
 
 export const DEFAULT_DEVICE_CURSOR_RETENTION_MS = 30 * 24 * 3_600_000
 
@@ -18,92 +20,56 @@ export interface DeviceRetentionPolicy {
   maxChangesHeldForDevice: number
 }
 
-export interface DeviceRetentionOptions {
+export interface ChangeRetentionOptions {
+  cdcRetention?: number
   deviceCursorRetention?: number
   maxChangesHeldForDevice?: number
 }
 
-export interface ChangeRetentionOptions extends DeviceRetentionOptions {
-  cdcRetention?: number
-}
-
-export function resolveDeviceRetentionPolicy(
-  options: DeviceRetentionOptions | undefined,
-  fallback?: DeviceRetentionOptions,
-): DeviceRetentionPolicy {
-  return {
-    cursorRetentionMs:
-      options?.deviceCursorRetention ?? fallback?.deviceCursorRetention ?? DEFAULT_DEVICE_CURSOR_RETENTION_MS,
-    maxChangesHeldForDevice: options?.maxChangesHeldForDevice ?? fallback?.maxChangesHeldForDevice ?? 0,
-  }
-}
-
-async function bothTablesExist(conn: SQLiteConnection, changesTable: string): Promise<boolean> {
-  if (!(await selectTableExists(conn, DEVICE_CURSORS_TABLE))) return false
-  return selectTableExists(conn, changesTable)
-}
-
-export async function dropExpiredDeviceCursors(
-  conn: SQLiteConnection,
-  policy: DeviceRetentionPolicy,
-  changesTable: string = CHANGES_TABLE,
-): Promise<number> {
-  if (!(await bothTablesExist(conn, changesTable))) return 0
+/**
+ * Deletes the cursor of every device that has passed one of the policy's limits, so that the device holds back no
+ * change and downloads a snapshot when it returns.
+ *
+ * @param conn - The writer connection.
+ * @param policy - How long and how many changes a device cursor can hold back.
+ * @returns The number of cursors deleted, which is zero when no device has ever acknowledged a change.
+ * @internal
+ */
+export async function dropExpiredDeviceCursors(conn: SQLiteConnection, policy: DeviceRetentionPolicy): Promise<number> {
+  if (!(await selectTableExists(conn, DEVICE_CURSORS_TABLE))) return 0
 
   const cutoff = Date.now() / 1000 - policy.cursorRetentionMs / 1000
-  return deleteExpiredDeviceCursors(conn, changesTable, {
+  return deleteExpiredDeviceCursors(conn, CHANGES_TABLE, {
     idleCutoff: cutoff,
     changeAgeCutoff: cutoff,
     maxChangesHeldForDevice: policy.maxChangesHeldForDevice,
   })
 }
 
-export async function resolveMinDeviceCursorBoundary(
-  conn: SQLiteConnection,
-  changesTable: string = CHANGES_TABLE,
-): Promise<bigint | null> {
-  if (!(await bothTablesExist(conn, changesTable))) return null
-  return selectMinDeviceCursorBoundary(conn, changesTable)
-}
-
-async function selectDurablePushCursor(conn: SQLiteConnection): Promise<bigint | null> {
-  if (!(await selectTableExists(conn, META_TABLE))) return null
-  const value = await selectMetaValue(conn, DEVICE_SYNC_PUSHED_SEQ_META_KEY)
-  return value !== null && SEQ_STRING_RE.test(value) ? BigInt(value) : null
+/**
+ * Returns the highest sequence up to a limit that pruning can delete without taking a change from a device that syncs
+ * with this server, which is the sequence below the first change that waits for a device.
+ *
+ * @param conn - The connection to read the tables through, in a database that holds a change log.
+ * @param throughSeq - The highest sequence that the caller would delete.
+ * @returns That sequence, or `throughSeq` when no change up to it waits for a device.
+ * @internal
+ */
+export async function selectAcknowledgedByDevices(conn: SQLiteConnection, throughSeq: bigint): Promise<bigint> {
+  if (!(await selectTableExists(conn, DEVICE_CURSORS_TABLE))) return throughSeq
+  return selectMinDeviceCursorBoundary(conn, CHANGES_TABLE, throughSeq)
 }
 
 /**
- * Sets the prune boundaries that device sync needs before a pruning pass
- * deletes old changes.
+ * Returns the position up to which this device has pushed its local changes, as the file records it, so that a process
+ * that restarts keeps every local change that the device has yet to push, even before its sync loop starts.
  *
- * On a server, the function drops each device cursor that the policy has
- * expired, then sets a boundary below every change that a remaining device has
- * yet to acknowledge. On a device, it sets a boundary at the push position
- * stored in the file, so that a process that restarts before its sync loop
- * starts still holds every local change that the device has yet to push.
- *
- * @param conn - The writer connection that the pruning pass uses.
- * @param tracker - The change tracker whose boundaries the function sets.
- * @param policy - How long and how many changes a device cursor can hold back.
+ * @param conn - The connection to read the table through.
+ * @returns That position, or `null` when the database has never synced as a device or the stored value is malformed.
+ * @internal
  */
-export async function applyDeviceCursorBoundary(
-  conn: SQLiteConnection,
-  tracker: ChangeTracker,
-  policy: DeviceRetentionPolicy,
-): Promise<void> {
-  const changesTable = tracker.changeLogTable
-  await dropExpiredDeviceCursors(conn, policy, changesTable)
-  const boundary = await resolveMinDeviceCursorBoundary(conn, changesTable)
-  if (boundary === null) {
-    tracker.clearPruneBoundary('device-cursors')
-  } else {
-    tracker.setPruneBoundary('device-cursors', boundary)
-  }
-
-  const pushed = await selectDurablePushCursor(conn)
-  if (pushed === null) {
-    tracker.clearPruneBoundary('device-push-cursor')
-  } else {
-    tracker.setPruneBoundary('device-push-cursor', pushed)
-  }
+export async function selectDurablePushCursor(conn: SQLiteConnection): Promise<bigint | null> {
+  if (!(await selectTableExists(conn, META_TABLE))) return null
+  const value = await selectMetaValue(conn, DEVICE_SYNC_PUSHED_SEQ_META_KEY)
+  return value !== null && SEQ_STRING_RE.test(value) ? BigInt(value) : null
 }

@@ -151,7 +151,6 @@ describe('the device outbox', () => {
   it('keeps every change above the pushed position through change-log pruning', async () => {
     const db = await openFiles('retention', { cdcRetention: -HOUR_MS, cdcPollInterval: FAST_POLL_MS })
     const file = workspace.path('retention')
-    db.on('files').subscribe(() => {})
     const port = db.deviceSync()
     await db.execute("INSERT INTO files (id, label) VALUES (1, 'pushed')")
     const pushed = await port.readOutboxBatch(0n, 1)
@@ -186,10 +185,7 @@ describe('the device outbox', () => {
 
     const reopened = await registry.open('reopened', file, options)
     await reopened.watch('files')
-    const seen: unknown[] = []
-    reopened.on('files').subscribe(event => seen.push(event))
     await reopened.execute("INSERT INTO files (id, label) VALUES (3, 'written after the restart')")
-    await waitFor(() => seen.length >= 1, 'the change after the restart')
     await waitFor(() => changeLog(file).every(row => row.seq > pushed.toSeq), 'the pruning pass')
 
     expect(changeLog(file).map(row => row.row_id)).toEqual(['2', '3'])

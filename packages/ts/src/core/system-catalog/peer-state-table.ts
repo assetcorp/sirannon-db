@@ -89,16 +89,14 @@ export async function selectPeerAckedSeq(conn: SQLiteConnection, peerNodeId: str
 }
 
 /**
- * Returns the lowest of the sequences that the peers have acknowledged, which is the point up to which every peer
- * holds the change log.
+ * Returns the highest sequence that each peer has acknowledged.
  *
  * @param conn - The connection to read the table through.
- * @returns That sequence, or `null` when the table holds no peer.
+ * @returns One entry per peer that the table holds, keyed by its node ID.
  * @internal
  */
-export async function selectMinPeerAckedSeq(conn: SQLiteConnection): Promise<bigint | null> {
-  const stmt = await conn.prepare(`SELECT MIN(last_acked_seq) AS min_seq, COUNT(*) AS cnt FROM ${PEER_STATE_TABLE}`)
-  const row = (await stmt.get()) as { min_seq?: unknown; cnt?: number | bigint } | undefined
-  if (row === undefined || Number(row.cnt ?? 0) === 0) return null
-  return seqFromColumn(row.min_seq)
+export async function selectPeerAckedSeqs(conn: SQLiteConnection): Promise<Map<string, bigint>> {
+  const stmt = await conn.prepare(`SELECT peer_node_id, last_acked_seq FROM ${PEER_STATE_TABLE}`)
+  const rows = await stmt.all<{ peer_node_id: string; last_acked_seq: unknown }>()
+  return new Map(rows.map(row => [row.peer_node_id, seqFromColumn(row.last_acked_seq)]))
 }

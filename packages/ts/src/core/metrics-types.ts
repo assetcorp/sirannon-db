@@ -70,6 +70,16 @@ export interface CDCMetrics {
   subscriberCount: number
 }
 
+/** The report that Sirannon makes when it keeps failing to delete the expired changes of one database.
+ * @public
+ */
+export interface ChangeLogFailureMetrics {
+  /** The identifier of the database whose change log grows. */
+  databaseId: string
+  /** The error of the last try. */
+  error: Error
+}
+
 /** The callbacks that receive Sirannon's metrics. Sirannon ignores an error that a callback throws and a promise that it returns, so a failing callback leaves the database's work unaffected.
  * @public
  */
@@ -82,4 +92,6 @@ export interface MetricsConfig {
   onConnectionClose?: (metrics: ConnectionMetrics) => void
   /** The callback for each change event that Sirannon dispatches to a database's subscribers, both those of `Database.on` and those of a server's WebSocket connections. */
   onCDCEvent?: (metrics: CDCMetrics) => void
+  /** Sirannon calls this when five tries in a row to delete a database's expired changes have failed, for example because another process holds the write lock, so that you learn that the change log grows. It keeps trying, and calls this again only after a try has succeeded in between. */
+  onChangeLogFailure?: (metrics: ChangeLogFailureMetrics) => void
 }

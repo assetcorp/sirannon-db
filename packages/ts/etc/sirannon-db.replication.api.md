@@ -765,9 +765,11 @@ export class ReplicationLog {
     // (undocumented)
     getLocalWriteSeq(): Promise<bigint>;
     // (undocumented)
-    getMinAckedSeq(): Promise<bigint | null>;
+    getLowestActiveSyncSeq(): bigint | null;
     // (undocumented)
     getPeerAckedSeq(peerNodeId: string): Promise<bigint>;
+    // (undocumented)
+    getPosition(): Promise<bigint>;
     // (undocumented)
     getSyncState(): Promise<{
         phase: SyncPhase;

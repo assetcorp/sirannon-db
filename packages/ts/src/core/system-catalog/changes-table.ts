@@ -233,17 +233,6 @@ export function selectMinChangeSeqSql(tableName: string): string {
 }
 
 /**
- * Returns the statement that deletes the changes recorded before a time, at or below a sequence.
- *
- * @param tableName - The change log table.
- * @returns The statement, which binds the time in seconds since the Unix epoch, then the highest sequence to delete.
- * @internal
- */
-export function deleteChangesBeforeUpToSeqSql(tableName: string): string {
-  return `DELETE FROM "${tableName}" WHERE changed_at < ? AND seq <= ?`
-}
-
-/**
  * Returns the latest timestamp among the stamped changes to one row.
  *
  * @param conn - The connection to read the change log through.
@@ -267,8 +256,8 @@ export async function selectMaxRowChangeHlc(
 }
 
 /**
- * Returns when the oldest change in the log was recorded, so that a change feed can prune again once that change
- * passes the retention window.
+ * Returns when the oldest change in the log was recorded, so that the database can prune once that change passes the
+ * retention window.
  *
  * @param conn - The connection to read the change log through.
  * @param tableName - The change log table, which has to be a safe identifier.

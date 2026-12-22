@@ -136,8 +136,12 @@ export class ReplicationLog {
     return this.state.recoverMaxObservedHlc(this.changesTable)
   }
 
-  getMinAckedSeq(): Promise<bigint | null> {
-    return this.state.getMinAckedSeq()
+  getPosition(): Promise<bigint> {
+    return this.state.getPosition(this.changesTable)
+  }
+
+  getLowestActiveSyncSeq(): bigint | null {
+    return this.state.getLowestActiveSyncSeq()
   }
 
   registerActiveSyncSeq(seq: bigint): void {

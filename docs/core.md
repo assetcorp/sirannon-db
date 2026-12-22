@@ -36,6 +36,31 @@ On a database opened with the `backups` option, `checkpoint()` takes a turn of t
 
 `query` and `execute` refuse `PRAGMA wal_checkpoint` with `FORBIDDEN_SQL`. A checkpoint on a reader connection can return a backup copy to its first page, and on a database with backups, a checkpoint outside the cycle can discard log frames that no backup contains yet.
 
+## Change-log retention
+
+Sirannon records every change to a watched table in the `_sirannon_changes` table, which subscriptions, live queries, replication, and device sync all read. It deletes a change once the change is older than `cdcRetention`, which is one hour by default, whether or not anybody subscribes to the database:
+
+```ts
+const db = await sirannon.open('orders', './orders.db', { cdcRetention: 15 * 60_000 })
+```
+
+Sirannon deletes the oldest changes first, in short transactions that let other writes commit between them. A log that already contains millions of changes therefore empties in the background after you open the database. With the default window, Sirannon looks for expired changes at most once a minute, and it sets no timer while the log is empty.
+
+A server's `cdcRetentionMs`, `deviceCursorRetentionMs`, and `maxChangesHeldForDevice` apply to each database that you open without the matching option. When any of them differs from its default, or when the server accepts device sync, Sirannon also stores them in the database file. They therefore apply after the server closes, after a restart, and in a second process that opens the same file without a server, until a server with other settings serves the file. For the first minute after a process starts its first server, the longer of the stored window and the new window applies, so that a second server with a longer window can start too.
+
+When the file holds no settings from a server and you open it without `cdcRetention`, Sirannon waits for a minute before it deletes anything, so that your server can start first. It waits in the same way when the file holds device cursors and you leave out `deviceCursorRetention` or `maxChangesHeldForDevice`. When you close the database within that minute, Sirannon deletes expired changes only if an earlier close, at least an hour before, already found some.
+
+Sirannon keeps an expired change for as long as a reader needs it:
+
+- A subscriber in this process holds each change that it has yet to receive.
+- A replica holds each change that it has yet to confirm, as the [replication guide](replication.md#how-long-does-the-primary-keep-changes-for-an-offline-replica) explains.
+- A device holds each change above the position that it last acknowledged, up to the limits that `deviceCursorRetention` and `maxChangesHeldForDevice` set.
+- On a device, each local change stays in the log until the device pushes it to the server.
+
+When five tries in a row to delete expired changes fail, for example because another process holds the write lock, Sirannon calls the `onChangeLogFailure` [metrics callback](#hooks-and-metrics) with the error, so that you learn that the log grows. It goes on trying after that.
+
+SQLite puts the pages of the deleted changes on the file's list of free pages and uses them for later writes, so the file keeps its size. Call `compact()` to shrink a file after a large log empties.
+
 ## Compaction
 
 `compact()` shrinks the database file to the pages that contain data, while your application goes on reading and writing:
@@ -283,6 +308,7 @@ const withMetrics = new Sirannon({
     onQueryComplete: m => histogram.observe(m.durationMs),
     onConnectionOpen: m => gauge.inc({ db: m.databaseId }),
     onCDCEvent: m => counter.inc({ table: m.table, op: m.operation }),
+    onChangeLogFailure: m => console.error(`The change log of ${m.databaseId} grows`, m.error),
   },
 })
 ```

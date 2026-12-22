@@ -98,8 +98,10 @@ export class SyncServer {
     const reservation = { peer: fromPeerId }
     this.opening.set(request.requestId, reservation)
     let snapshot: Awaited<ReturnType<typeof openCopySnapshot>>
+    engine.log.registerActiveSyncSeq(0n)
     try {
       snapshot = await openCopySnapshot(engine, engine.snapshotConnectionFactory)
+      engine.log.registerActiveSyncSeq(snapshot.snapshotSeq)
     } catch (err) {
       if (this.opening.get(request.requestId) !== reservation) return
       this.opening.delete(request.requestId)
@@ -109,15 +111,17 @@ export class SyncServer {
         `Failed to open snapshot connection: ${err instanceof Error ? err.message : String(err)}`,
       )
       return
+    } finally {
+      engine.log.unregisterActiveSyncSeq(0n)
     }
 
+    const { snapshotSeq, readConn, historyPoint, allTables } = snapshot
     if (this.opening.get(request.requestId) !== reservation) {
-      await snapshot.readConn.close()
+      engine.log.unregisterActiveSyncSeq(snapshotSeq)
+      await readConn.close()
       return
     }
     this.opening.delete(request.requestId)
-    const { snapshotSeq, readConn, historyPoint, allTables } = snapshot
-    engine.log.registerActiveSyncSeq(snapshotSeq)
     const completedSet = new Set((engine.coordinatorState?.featureLevel ?? 0) >= 4 ? [] : request.completedTables)
     const tables = allTables.filter(t => !completedSet.has(t))
 
@@ -352,6 +356,7 @@ export class SyncServer {
         recoverable: true,
       })
     }
+    engine.senderLoop.missedHistory.copied(session.joinerNodeId, session.snapshotSeq)
     engine.log.unregisterActiveSyncSeq(session.snapshotSeq)
     clearTimeout(session.timeoutTimer)
     this.activeSyncs.delete(session.requestId)

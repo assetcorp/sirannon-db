@@ -3,6 +3,7 @@ export {
   ensureAppliedChangesTable,
   insertAppliedChangesFromStagedPush,
   prepareInsertAppliedChange,
+  selectAppliedSourceExists,
   selectAppliedSourceSeqsInRange,
   selectMaxAppliedSourceSeq,
   selectMaxAppliedSourceSeqByNode,
@@ -15,12 +16,23 @@ export {
   type HistoryChangeRow,
   selectHistoryChangesAfterHlc,
   selectHistoryTransaction,
+  selectLastHistoryChange,
   selectMaxHistoryChangeSeq,
   selectNewestHistoryChange,
   selectOutboundHistoryChangesSql,
 } from './changes-history.js'
 export {
-  deleteChangesBeforeUpToSeqSql,
+  deleteChangesUpToSeq,
+  lockChangesForDelete,
+  type RecordedChange,
+  selectMaxNodeChangeSeqThrough,
+  selectMinNodeChangeSeqAfter,
+  selectNewestChangeBefore,
+  selectOldestChangesEnd,
+  selectSeqBeforeOldestChange,
+  selectStampedChangeExists,
+} from './changes-retention.js'
+export {
   ensureChangesTable,
   insertDdlChange,
   selectChangesAfterSeqSql,
@@ -62,7 +74,7 @@ export {
   ensureDeviceCursorsTable,
   prepareUpdateDeviceCursor,
   prepareUpsertDeviceCursor,
-  selectDeviceCursorExists,
+  selectDeviceCursorSeq,
   selectDeviceCursors,
   selectMinDeviceCursorBoundary,
   selectMinDeviceCursorWindowStart,
@@ -86,6 +98,7 @@ export {
   deleteMetaValuesExcept,
   ensureMetaTable,
   insertMetaValueIfAbsent,
+  lockMetaTable,
   selectMetaValue,
   UPSERT_META_VALUE_SQL,
   upsertMetaMaxChangeSeqSql,
@@ -108,8 +121,8 @@ export {
   deletePeerState,
   deletePeerStates,
   ensurePeerStateTable,
-  selectMinPeerAckedSeq,
   selectPeerAckedSeq,
+  selectPeerAckedSeqs,
   upsertPeerAckedSeq,
 } from './peer-state-table.js'
 export { deleteAllReplacedRows, deleteReplacedRowsOfTable, ensureReplacedRowsTable } from './replaced-rows-table.js'
@@ -119,15 +132,19 @@ export {
   type StoredTermStart,
   selectAnchoredTerm,
   selectCopyRequestId,
+  selectFormerSourceReplicas,
   selectHistoryBase,
+  selectHoldsGroupHistory,
   selectPrimaryTermStart,
   selectQuarantined,
   upsertAnchoredTerm,
   upsertCopyRequestId,
+  upsertFormerSourceReplicas,
   upsertHistoryBase,
   upsertPrimaryTermStart,
   upsertQuarantined,
 } from './replication-history-meta.js'
+export { type StaticLogRecord, selectStaticLogRecord, upsertStaticLogRecord } from './replication-static-meta.js'
 export { ensureBatchApplyTables, ensureReplicationStateTables } from './replication-tables.js'
 export {
   deleteRolledBackChanges,
@@ -147,6 +164,13 @@ export {
   selectUserTriggers,
   selectUserViewsAndTriggers,
 } from './schema-objects.js'
+export {
+  type StoredServerSettings,
+  selectServerSettings,
+  selectUnservedSince,
+  upsertServerSettings,
+  upsertUnservedSince,
+} from './server-settings-meta.js'
 export {
   type ForeignKeyViolationRow,
   foreignKeysEnabled,

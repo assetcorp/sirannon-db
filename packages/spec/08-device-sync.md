@@ -15,7 +15,8 @@ A device has a stable identity: a 32-character lowercase hexadecimal string, hel
 | `node_id` | The device identity. |
 | `hlc_clock` | The persisted HLC. |
 | `stamp_floor_seq` | Highest local `seq` that the write paths have accounted for (see [Write-Time Stamping](#write-time-stamping)). |
-| `device_sync_pushed_seq` | Highest local `seq` acknowledged by the server on push. |
+| `device_sync_pushed_seq` | Highest local `seq` acknowledged by the server on push, stored as 0 when the first sync starts. |
+| `device_sync_column_versions_seq` | Highest local `seq` whose column versions the implementation has recorded. |
 | `device_sync_pull_seq` | Highest server `seq` applied locally. |
 | `device_sync_pull_epoch` | The epoch the pull cursor belongs to. |
 | `device_sync_resync_required` | Set when the server signals a resync, cleared when a snapshot completes. |
@@ -93,7 +94,11 @@ CREATE TABLE _sirannon_device_cursors (
 )
 ```
 
-An acknowledgement upserts the cursor and moves `acked_seq` forward only (`max(current, incoming)`). An implementation bounds change-log retention so a device can still resume: the prune boundary is the minimum, across live devices, of the sequence immediately before each device's next unacknowledged foreign change (a change whose `node_id` differs from the device), or the current maximum sequence when the device has no foreign change ahead of its cursor. A device that only writes, and has acknowledged no foreign change, therefore pins retention no lower than the writes that it made. Every deletion of old changes applies that boundary, whichever part of an implementation starts it. The server deletes a device's cursor on any of three conditions: that device's last acknowledgement is older than the device-cursor retention window (default 2,592,000,000 ms, 30 days), the oldest change the cursor holds back is older than that window, or the changes the cursor holds back outnumber the configured maximum (default unlimited). A device whose cursor the server deleted must resync from a snapshot. The options of each database carry both limits, and each one falls back to the server-wide value (see [02-core.md](02-core.md#database) and [05-server.md](05-server.md#server-configuration)).
+An acknowledgement upserts the cursor and moves `acked_seq` forward only (`max(current, incoming)`). An implementation bounds change-log retention so a device can still resume: the prune boundary is the minimum, across live devices, of the sequence immediately before each device's next unacknowledged foreign change (a change whose `node_id` differs from the device), or the current maximum sequence when the device has no foreign change ahead of its cursor. A device that only writes, and has acknowledged no foreign change, therefore pins retention no lower than the writes that it made. Every deletion of old changes applies that boundary, whichever part of an implementation starts it. The server deletes a device's cursor on any of three conditions: that device's last acknowledgement is older than the device-cursor retention window (default 2,592,000,000 ms, 30 days), the oldest change the cursor holds back is older than that window, or the changes the cursor holds back outnumber the configured maximum (default unlimited). A device whose cursor the server deleted must resync from a snapshot. [Change-Log Retention](02-core.md#change-log-retention) sets where a database takes both limits from.
+
+- When a device resumes below its stored cursor, the server must keep each change after the resume position until it has sent that change.
+- A device must keep each local change above `device_sync_pushed_seq` in its change log.
+- Before an implementation deletes a change from a database that takes part in device sync, it must record the change's column versions.
 
 ---
 

@@ -287,12 +287,13 @@ export class SyncJoiner {
 
       engine.syncState.phase = 'catching-up'
       engine.syncState.snapshotSeq = complete.snapshotSeq
+      const loggedBeforeCatchUp = await engine.log.getLocalSeq()
       if (!engine.running) return
       if (!engine.isCoordinatorMode() || engine.coordinatorState?.primaryTerm === complete.primaryTerm)
         await reportSnapshotPosition(engine, fromPeerId, complete.snapshotSeq)
       if (!engine.running) return
       engine.senderLoop.start()
-      this.startCatchUpCheck()
+      this.startCatchUpCheck(loggedBeforeCatchUp)
     } catch (error) {
       try {
         await setForeignKeysEnabled(engine.writerConn, true)
@@ -309,7 +310,7 @@ export class SyncJoiner {
     }
   }
 
-  startCatchUpCheck(): void {
+  startCatchUpCheck(loggedBeforeCatchUp = 0n): void {
     this.stopCatchUpCheck()
     const engine = this.engine
     const catchUpStartedAt = Date.now()
@@ -329,15 +330,8 @@ export class SyncJoiner {
 
       if (engine.highestSourceSeqSeen === 0n) {
         const snapshotSeq = engine.syncState.snapshotSeq ?? 0n
-        if (snapshotSeq === 0n) {
+        if (snapshotSeq === 0n || (await engine.log.getLocalSeq()) <= loggedBeforeCatchUp)
           await this.finishCatchUpAsReady()
-          return
-        }
-        const localSeq = await engine.log.getLocalSeq()
-        if (localSeq === 0n) {
-          await this.finishCatchUpAsReady()
-          return
-        }
         return
       }
 

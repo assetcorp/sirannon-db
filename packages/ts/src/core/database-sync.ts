@@ -1,4 +1,5 @@
-import { DEVICE_SYNC_PUSHED_SEQ_META_KEY } from './cdc/device-retention.js'
+import type { ChangeLogRetention } from './cdc/change-log-retention.js'
+import { DEVICE_SYNC_PUSHED_SEQ_META_KEY, selectDurablePushCursor } from './cdc/device-retention.js'
 import type { DatabaseCdcController } from './database-cdc.js'
 import type { DeviceSyncPort, DeviceSyncPullState } from './device-sync-port.js'
 import type { SQLiteConnection } from './driver/types.js'
@@ -8,6 +9,7 @@ import type { PageMaintenance } from './replication-engines.js'
 import { BatchApplier } from './sync/batch-applier.js'
 import { BatchReader } from './sync/batch-reader.js'
 import { LWWResolver } from './sync/conflict/lww.js'
+import { catchUpLocalColumnVersions } from './sync/local-column-versions.js'
 import { REMOTE_ORIGIN_NODE_ID } from './sync/origins.js'
 import { PkResolver } from './sync/pk.js'
 import {
@@ -24,7 +26,6 @@ import {
   type StagedRecovery,
   stagePulledChanges,
 } from './sync/staged-pull.js'
-import { recordLocalColumnVersions } from './sync/stamp-ops.js'
 import type { ApplyResult, ConflictResolver, ReplicationBatch, ReplicationChange } from './sync/types.js'
 import { SEQ_STRING_RE } from './sync/validators.js'
 import {
@@ -37,7 +38,6 @@ import {
   replaceMigrationHistory,
   selectCountOutboundChanges,
   selectMaxAppliedSourceSeq,
-  selectMaxChangeSeq,
   selectMetaValue,
   upsertMetaValue,
 } from './system-catalog/index.js'
@@ -48,7 +48,6 @@ type RunExclusive = <T>(op: () => Promise<T>) => Promise<T>
 const PULL_SEQ_META_KEY = 'device_sync_pull_seq'
 const PULL_EPOCH_META_KEY = 'device_sync_pull_epoch'
 const RESYNC_REQUIRED_META_KEY = 'device_sync_resync_required'
-const COLUMN_VERSIONS_SEQ_META_KEY = 'device_sync_column_versions_seq'
 
 export type { DeviceSyncPort, DeviceSyncPullState } from './device-sync-port.js'
 
@@ -58,7 +57,7 @@ export class DatabaseSyncController {
   private tablesReady = false
   private metaReady = false
   private outboxReader: BatchReader | null = null
-  private localPruneBoundary: bigint | null = null
+  private unpushedAfterSeq: bigint | null = null
   private snapshotGate = false
   private readonly defaultResolver = new LWWResolver()
 
@@ -66,7 +65,10 @@ export class DatabaseSyncController {
     private readonly runExclusive: RunExclusive,
     private readonly acquireWriter: () => SQLiteConnection,
     private readonly cdc: DatabaseCdcController,
-  ) {}
+    private readonly retention: ChangeLogRetention,
+  ) {
+    retention.hold(() => this.unpushedAfterSeq)
+  }
 
   applyChanges(
     batch: ReplicationBatch,
@@ -95,7 +97,7 @@ export class DatabaseSyncController {
       const tracker = this.cdc.changeTracker ?? undefined
       const applier = new BatchApplier(writer, source.nodeId, source.hlc, id => selectMaxAppliedSourceSeq(writer, id), {
         tracker,
-        beforeApply: tx => this.catchUpLocalColumnVersions(tx, source.nodeId),
+        beforeApply: tx => catchUpLocalColumnVersions(tx, source.nodeId),
       })
       const result = await applier.applyBatch(batch, resolver ?? this.defaultResolver)
       if (result.droppedTables.length) await tracker?.pruneDroppedTables(writer, result.droppedTables)
@@ -114,16 +116,13 @@ export class DatabaseSyncController {
       recoverStagedPull: (resolver, onChange) => this.recoverStagedPullState(resolver, onChange),
       readOutboxBatch: (afterSeq, limit) => this.readOutboxBatch(afterSeq, limit),
       countOutboxPending: afterSeq => this.countOutboxPending(afterSeq),
-      getPushCursor: () => this.getMetaSeq(DEVICE_SYNC_PUSHED_SEQ_META_KEY).then(seq => seq ?? 0n),
-      setPushCursor: seq => this.setMetaSeq(DEVICE_SYNC_PUSHED_SEQ_META_KEY, seq),
+      getPushCursor: () => this.getPushCursor(),
+      setPushCursor: seq => this.setPushCursor(seq),
       getPullState: () => this.getPullState(),
       getResyncRequired: () => this.getResyncRequired(),
       setResyncRequired: required => this.setResyncRequired(required),
       setPullState: (seq, epoch) => this.setPullState(seq, epoch),
-      protectUnpushedChanges: pushedSeq => {
-        this.localPruneBoundary = pushedSeq
-        this.applyLocalPruneBoundary()
-      },
+      protectUnpushedChanges: pushedSeq => this.protectUnpushedChanges(pushedSeq),
       snapshotLoadPending: () => this.runExclusive(() => snapshotLoadPending(this.acquireWriter())),
       beginSnapshotLoad: tables => this.beginSnapshotLoad(tables),
       applySnapshotSchema: schema => this.runExclusive(() => applySnapshotSchema(this.acquireWriter(), schema)),
@@ -249,15 +248,8 @@ export class DatabaseSyncController {
     this.snapshotGate = false
   }
 
-  private applyLocalPruneBoundary(): void {
-    if (this.localPruneBoundary !== null) {
-      this.cdc.changeTracker?.setPruneBoundary('device-sync', this.localPruneBoundary)
-    }
-  }
-
   private readOutboxBatch(afterSeq: bigint, limit: number): Promise<ReplicationBatch | null> {
     return this.runExclusive(async () => {
-      this.applyLocalPruneBoundary()
       const reader = await this.ensureOutboxReader()
       return reader.readBatch(afterSeq, limit)
     })
@@ -265,7 +257,6 @@ export class DatabaseSyncController {
 
   private countOutboxPending(afterSeq: bigint): Promise<number> {
     return this.runExclusive(async () => {
-      this.applyLocalPruneBoundary()
       const writer = this.acquireWriter()
       await this.ensureSyncTables(writer)
       const stamper = await this.cdc.ensureStamper()
@@ -307,20 +298,26 @@ export class DatabaseSyncController {
     })
   }
 
-  private getMetaSeq(key: string): Promise<bigint | null> {
+  private getPushCursor(): Promise<bigint> {
     return this.runExclusive(async () => {
       const writer = await this.ensureMeta()
-      const value = await selectMetaValue(writer, key)
-      if (value === null || !SEQ_STRING_RE.test(value)) return null
-      return BigInt(value)
+      const pushed = await selectDurablePushCursor(writer)
+      if (pushed !== null) return pushed
+      await upsertMetaValue(writer, DEVICE_SYNC_PUSHED_SEQ_META_KEY, '0')
+      return 0n
     })
   }
 
-  private setMetaSeq(key: string, seq: bigint): Promise<void> {
+  private setPushCursor(seq: bigint): Promise<void> {
     return this.runExclusive(async () => {
       const writer = await this.ensureMeta()
-      await upsertMetaValue(writer, key, seq.toString())
+      await upsertMetaValue(writer, DEVICE_SYNC_PUSHED_SEQ_META_KEY, seq.toString())
     })
+  }
+
+  private protectUnpushedChanges(pushedSeq: bigint): void {
+    this.unpushedAfterSeq = pushedSeq
+    this.retention.noteProgress()
   }
 
   private async ensureMeta(): Promise<SQLiteConnection> {
@@ -365,17 +362,8 @@ export class DatabaseSyncController {
     return new BatchApplier(writer, stamper.nodeId, stamper.hlc, fromNodeId => this.lastAppliedSeq(fromNodeId), {
       tracker: this.cdc.changeTracker ?? undefined,
       changesTable: CHANGES_TABLE,
-      beforeApply: tx => this.catchUpLocalColumnVersions(tx, stamper.nodeId),
+      beforeApply: tx => catchUpLocalColumnVersions(tx, stamper.nodeId),
     })
-  }
-
-  private async catchUpLocalColumnVersions(tx: SQLiteConnection, localNodeId: string): Promise<void> {
-    const recorded = await selectMetaValue(tx, COLUMN_VERSIONS_SEQ_META_KEY)
-    const afterSeq = recorded !== null && SEQ_STRING_RE.test(recorded) ? BigInt(recorded) : 0n
-    const latestSeq = await selectMaxChangeSeq(tx, CHANGES_TABLE)
-    if (latestSeq <= afterSeq) return
-    await recordLocalColumnVersions(tx, CHANGES_TABLE, localNodeId, afterSeq)
-    await upsertMetaValue(tx, COLUMN_VERSIONS_SEQ_META_KEY, latestSeq.toString())
   }
 
   private lastAppliedSeq(fromNodeId: string): Promise<bigint> {

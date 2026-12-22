@@ -2,10 +2,9 @@ import { toError } from './caller-callbacks.js'
 import { CdcAwareTransaction, type CdcTransactionState } from './cdc/cdc-aware-transaction.js'
 import { type ChangeFeed, startChangeFeed } from './cdc/change-feed.js'
 import { type ChangeLogFollower, ChangeLogFollowers, rewindToInstalledLog } from './cdc/change-log-followers.js'
-import { pruneChangeLog } from './cdc/change-log-prune.js'
+import type { ChangeLogRetention } from './cdc/change-log-retention.js'
 import type { DatabaseChangeSignal } from './cdc/change-signal.js'
 import { ChangeTracker } from './cdc/change-tracker.js'
-import type { DeviceRetentionPolicy } from './cdc/device-retention.js'
 import { ensureCdcEpoch, readCdcEpoch } from './cdc/epoch.js'
 import { readAtPosition } from './cdc/read-position.js'
 import { type ChangeDispatchObserver, SubscriptionBuilderImpl, SubscriptionManager } from './cdc/subscription.js'
@@ -34,8 +33,6 @@ export interface DatabaseCdcDeps {
   replicationEngines: RegisteredReplicationEngines
   /** Holds the writer for an operation that can commit a write, and fires the change signal once it ends. */
   runExclusive: RunExclusive
-  /** Holds the writer for a read of the change log or a prune, without firing the change signal. */
-  runWithoutChangeSignal: RunExclusive
   /**
    * Runs a read of the change log on a reader connection, or on the writer under the lock while the database has no
    * reader or a key change has closed its readers, so that a read never contends with a write for the writer.
@@ -44,9 +41,9 @@ export interface DatabaseCdcDeps {
   acquireWriter: () => SQLiteConnection
   signal: DatabaseChangeSignal
   pollInterval: number
-  retention: number
+  /** Prunes the change log around the changes that this controller's subscriptions have yet to receive. */
+  retention: ChangeLogRetention
   openSnapshotConnection: (() => Promise<SQLiteConnection>) | null
-  deviceRetention: DeviceRetentionPolicy
   onDispatched?: ChangeDispatchObserver
 }
 
@@ -71,6 +68,7 @@ export class DatabaseCdcController {
     this.runExclusive = deps.runExclusive
     this.acquireWriter = deps.acquireWriter
     this.openSnapshotConnection = deps.openSnapshotConnection
+    deps.retention.hold(() => this.unreadPosition())
   }
 
   /** The signal that fires when this database may hold changes that a change poller has not read yet. */
@@ -240,6 +238,7 @@ export class DatabaseCdcController {
   }
 
   async ensureStamper(): Promise<SyncStamper> {
+    this.deps.retention.recordsChanges()
     this.stamper ??= await SyncStamper.init(this.acquireWriter())
     return this.stamper
   }
@@ -341,11 +340,19 @@ export class DatabaseCdcController {
   }
 
   ensure(): { tracker: ChangeTracker; subscriptions: SubscriptionManager } {
-    const tracker = this.tracker ?? new ChangeTracker({ retention: this.deps.retention })
+    const tracker = this.tracker ?? new ChangeTracker()
     const subscriptions = this.subscriptionManager ?? new SubscriptionManager(this.deps.onDispatched)
     this.tracker = tracker
     this.subscriptionManager = subscriptions
+    this.deps.retention.recordsChanges()
     return { tracker, subscriptions }
+  }
+
+  private unreadPosition(): bigint | null {
+    const { tracker, subscriptionManager, feed } = this
+    if (tracker === null || subscriptionManager === null || subscriptionManager.size === 0) return null
+    if (feed !== null) return feed.position
+    return this.startsWhenFeedSettles || this.pollsAfterInstall ? tracker.cursor : null
   }
 
   private ensurePolling(): void {
@@ -362,20 +369,16 @@ export class DatabaseCdcController {
     const manager = this.subscriptionManager
     if (!tracker || !manager) return
 
-    const { runWithoutChangeSignal, readChangeLog, deviceRetention, retention } = this.deps
+    const { readChangeLog, retention } = this.deps
     this.feed = startChangeFeed({
       tracker,
       manager,
       signal: this.deps.signal,
       intervalMs: this.deps.pollInterval,
       readChanges: () => readChangeLog(conn => tracker.poll(conn)),
-      prune: async () => {
-        const writes = this.deps.replicationEngines.writes
-        if (writes?.skipPrune) return null
-        const prune = (conn: SQLiteConnection) => pruneChangeLog(conn, tracker, deviceRetention, retention)
-        return writes?.maintenance
-          ? writes.maintenance(prune)
-          : runWithoutChangeSignal(() => prune(this.acquireWriter()))
+      onChangesRead: () => {
+        retention.noteWrite()
+        retention.noteProgress()
       },
       onFailure: (error, consecutiveFailures) => {
         if (consecutiveFailures < MAX_CONSECUTIVE_POLL_FAILURES) return true

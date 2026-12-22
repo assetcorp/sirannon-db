@@ -1,10 +1,8 @@
 import { stat } from 'node:fs/promises'
 import type { Database } from '../../core/database.js'
-import { CHANGES_TABLE } from '../../core/internal-tables.js'
 import {
   deletePeerStates,
   selectAnchoredTerm,
-  selectMaxHistoryChangeSeq,
   selectPrimaryTermStart,
   selectSyncMetaRow,
   upsertPrimaryTermStart,
@@ -15,6 +13,7 @@ import { replicatesPages } from '../coordinator/page-record.js'
 import type { ReplicationGroupState } from '../coordinator/types.js'
 import type { ReplicationEngine } from '../engine/engine.js'
 import type { CopyProof } from '../engine/in-sync-state.js'
+import { selectHistoryPosition } from '../engine/shared-history.js'
 import { ensurePrimaryTermStart } from '../engine/term-history.js'
 import { pageGroups } from '../pages/registry.js'
 
@@ -153,7 +152,7 @@ export class IdleGroup {
           if ((await selectSyncMetaRow(tx))?.status !== 'ready' || (await selectAnchoredTerm(tx)) !== this.term) return
           const previous = await selectPrimaryTermStart(tx)
           if (previous && previous.term >= state.primaryTerm) return
-          const seq = await selectMaxHistoryChangeSeq(tx, CHANGES_TABLE, state.votingDataBearingNodeIds)
+          const seq = await selectHistoryPosition(tx, state.votingDataBearingNodeIds)
           if (current() !== state) return
           await deletePeerStates(tx)
           await upsertPrimaryTermStart(tx, { term: state.primaryTerm, seq })

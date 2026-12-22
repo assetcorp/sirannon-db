@@ -1,7 +1,7 @@
 import type { SQLiteConnection } from '../driver/types.js'
 import { CDCError } from '../errors.js'
 import { CHANGES_TABLE } from '../internal-tables.js'
-import { selectMaxChangeSeq, selectTableExists } from '../system-catalog/index.js'
+import { selectMaxAssignedChangeSeq, selectTableExists } from '../system-catalog/index.js'
 
 const TOKEN_VERSION = '1'
 const HEX_RE = /^[0-9a-f]+$/
@@ -42,7 +42,7 @@ export async function readAtPosition<T>(
 ): Promise<{ value: T; position: string; seq: bigint }> {
   return conn.transaction(async txConn => {
     const value = await read(txConn)
-    const seq = (await selectTableExists(txConn, CHANGES_TABLE)) ? await selectMaxChangeSeq(txConn) : 0n
+    const seq = (await selectTableExists(txConn, CHANGES_TABLE)) ? await selectMaxAssignedChangeSeq(txConn) : 0n
     return { value, position: encodeReadPosition({ epoch, seq }), seq }
   })
 }

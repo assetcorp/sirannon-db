@@ -14,6 +14,8 @@ import {
 
 const HOUR_MS = 3_600_000
 const SLOW_POLL_MS = 700
+const BACKLOG_CHANGES = 200_000
+const BACKLOG_DRAIN_MS = 45_000
 
 let workspace: Workspace
 
@@ -63,10 +65,88 @@ describe('change-log retention', () => {
     await db.execute('CREATE TABLE orders (id INTEGER PRIMARY KEY, note TEXT)')
     await db.watch('orders')
     const seen = collect(db.on('orders'))
+    await db.execute("INSERT INTO orders VALUES (0, 'committed before the prune')")
 
-    await waitForCount(seen, 1)
-    expect(seen.events.map(event => event.row)).toEqual([{ id: 1, note: 'committed while the log was pruned' }])
+    await waitForCount(seen, 2)
+    expect(seen.events.map(event => event.row)).toEqual([
+      { id: 0, note: 'committed before the prune' },
+      { id: 1, note: 'committed while the log was pruned' },
+    ])
   })
+
+  it('prunes a database that nobody subscribes to, in the process that wrote the changes and after a restart', async () => {
+    const registry = workspace.registry()
+    const path = workspace.path('unsubscribed')
+    const options = { cdcRetention: 400, cdcPollInterval: 1 }
+    const db = await registry.open('unsubscribed', path, options)
+    const kept = await workspace.open('unsubscribed-hour', { cdcRetention: HOUR_MS, cdcPollInterval: 1 })
+    for (const target of [db, kept]) {
+      await target.execute('CREATE TABLE orders (id INTEGER PRIMARY KEY)')
+      await target.watch('orders')
+      await target.executeBatch(
+        'INSERT INTO orders VALUES (?)',
+        Array.from({ length: 1_000 }, (_, index) => [index + 1]),
+      )
+    }
+
+    await waitFor(() => changeLogSize(path) === 0, 'the expired changes to leave the log without a subscriber')
+    await db.execute('INSERT INTO orders VALUES (1001)')
+    await registry.close('unsubscribed')
+    expect(changeLogSize(path)).toBe(1)
+
+    await registry.open('unsubscribed', path, options)
+    await waitFor(() => changeLogSize(path) === 0, 'the change from before the restart to leave the log')
+    expect(readRaw(path, 'SELECT count(*) AS n FROM orders')).toEqual([{ n: 1_001n }])
+    expect(changeLogSize(workspace.path('unsubscribed-hour'))).toBe(1_000)
+  })
+
+  it.each([
+    { maker: 'the application', nodeId: '' },
+    { maker: 'one device that has acknowledged nothing', nodeId: 'd0'.repeat(16) },
+  ])('drains 200,000 expired changes that $maker made while writes keep committing between the deletes', async ({
+    nodeId,
+  }) => {
+    const path = workspace.path('backlog')
+    const registry = workspace.registry()
+    const first = await registry.open('backlog', path, { cdcRetention: HOUR_MS })
+    await first.execute('CREATE TABLE orders (id INTEGER PRIMARY KEY)')
+    await first.watch('orders')
+    await registry.close('backlog')
+    writeRaw(
+      path,
+      `WITH RECURSIVE n(id) AS (SELECT 1 UNION ALL SELECT id + 1 FROM n WHERE id < ${BACKLOG_CHANGES})
+       INSERT INTO _sirannon_changes (table_name, operation, row_id, new_data, changed_at, node_id)
+       SELECT 'orders', 'INSERT', id, printf('{"id":%d,"note":"%.*c"}', id, 200, 'x'), unixepoch() - 7200, '${nodeId}' FROM n`,
+    )
+    if (nodeId !== '') {
+      writeRaw(
+        path,
+        `CREATE TABLE _sirannon_device_cursors (device_id TEXT PRIMARY KEY, acked_seq INTEGER NOT NULL DEFAULT 0, updated_at REAL NOT NULL);
+         INSERT INTO _sirannon_device_cursors VALUES ('${nodeId}', 0, unixepoch())`,
+      )
+    }
+
+    const db = await registry.open('backlog', path, {
+      cdcRetention: HOUR_MS,
+      deviceCursorRetention: 24 * HOUR_MS,
+      maxChangesHeldForDevice: 0,
+      cdcPollInterval: 1,
+    })
+    await db.watch('orders')
+    const oldestBetweenWrites = new Set<number>()
+    const deadline = Date.now() + BACKLOG_DRAIN_MS
+    let written = 0
+    for (let oldest = 1; oldest <= BACKLOG_CHANGES; ) {
+      if (Date.now() > deadline) throw new Error(`Timed out with change ${oldest} in the log`)
+      await pause(1)
+      await db.execute('INSERT INTO orders VALUES (?)', [++written])
+      oldest = Number(readRaw<{ seq: bigint }>(path, 'SELECT min(seq) AS seq FROM _sirannon_changes')[0].seq)
+      if (oldest > 1 && oldest <= BACKLOG_CHANGES) oldestBetweenWrites.add(oldest)
+    }
+
+    expect(oldestBetweenWrites.size).toBeGreaterThanOrEqual(5)
+    expect(changeLogSize(path)).toBe(written)
+  }, 60_000)
 })
 
 describe('the poll interval', () => {

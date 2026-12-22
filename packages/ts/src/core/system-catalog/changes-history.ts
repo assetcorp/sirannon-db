@@ -118,6 +118,33 @@ export async function selectHistoryChangesBeforeSeq(
 }
 
 /**
+ * Returns the last history change at or below a sequence, in the order in which this node's change log recorded them.
+ *
+ * @param conn - The connection to read the change log through.
+ * @param tableName - The change log table.
+ * @param throughSeq - The highest sequence to consider.
+ * @param origins - The IDs of the group members whose changes form the history, or `null` to consider every stamped
+ * change.
+ * @returns That change, or `null` when the log holds no history change at or below the sequence.
+ * @internal
+ */
+export async function selectLastHistoryChange(
+  conn: SQLiteConnection,
+  tableName: string,
+  throughSeq: bigint,
+  origins: readonly string[] | null,
+): Promise<HistoryChangeRef | null> {
+  const madeByMember = origins === null ? '' : `AND +node_id IN (${originPlaceholders(origins.length)})`
+  const stmt = await conn.prepare(
+    `SELECT seq, hlc, tx_id FROM "${tableName}"
+     WHERE seq <= ? AND +hlc != '' ${madeByMember}
+     ORDER BY seq DESC LIMIT 1`,
+  )
+  const row = await stmt.get<{ seq: unknown; hlc: string; tx_id: string }>(throughSeq.toString(), ...(origins ?? []))
+  return row === undefined ? null : { seq: seqFromColumn(row.seq), hlc: row.hlc, txId: row.tx_id }
+}
+
+/**
  * Returns the transaction ID that the change log records at each of a set of sequences.
  *
  * @param conn - The connection to read the change log through.

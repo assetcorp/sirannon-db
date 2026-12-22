@@ -161,7 +161,9 @@ describe('taking a database offline to replace its file', () => {
     })
     let secondActionRan = false
 
+    const started = gate()
     const first = sirannon.withDatabaseOffline('orders', async () => {
+      started.open()
       await held.opened
       reopening = true
     })
@@ -172,6 +174,7 @@ describe('taking a database offline to replace its file', () => {
         secondActionRan = true
       }),
     ).rejects.toMatchObject({ code: 'DATABASE_NOT_FOUND' })
+    await started.opened
     const heldDuringAction = connectionsHeldOn(path)
     held.open()
     const outcome = await first

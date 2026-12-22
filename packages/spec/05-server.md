@@ -39,7 +39,7 @@ CorsOptions { origin?: string or List<string>, methods?: List<string>, headers?:
 
 With a `replicationNode`, the server must take each hosted database's execution target and cluster status from that node and add the node's status to `GET /health/ready`. A configured `resolveExecutionTarget` or `getClusterStatus` replaces only that part.
 
-`cdcRetentionMs`, `deviceCursorRetentionMs`, and `maxChangesHeldForDevice` govern the subscriptions this server serves, and the matching field in the options of one database overrides the server-wide value for that database. A database that an application also polls inside the application process takes those limits from the options of that database and from the registry default alone (see [02-core.md](02-core.md#database)).
+`cdcRetentionMs`, `deviceCursorRetentionMs`, and `maxChangesHeldForDevice` must apply to every database of the registry that this server serves, unless the options of the database or of the registry set the matching field (see [Change-Log Retention](02-core.md#change-log-retention)). When several servers serve one registry, an implementation must apply the longest windows and the highest limit, where 0 is the highest limit. After the servers close, an implementation must keep applying their settings until the next server starts.
 
 ### Closing the Server
 

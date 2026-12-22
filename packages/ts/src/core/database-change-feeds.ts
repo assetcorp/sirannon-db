@@ -1,6 +1,6 @@
 import type { ChangeLogFollower } from './cdc/change-log-followers.js'
+import type { ChangeLogBound } from './cdc/change-log-holds.js'
 import type { DatabaseChangeSignal } from './cdc/change-signal.js'
-import type { PruneBoundarySource } from './cdc/prune-boundaries.js'
 import { DatabaseBackups } from './database-backups.js'
 import type { SQLiteConnection } from './driver/types.js'
 
@@ -14,18 +14,17 @@ import type { SQLiteConnection } from './driver/types.js'
  */
 export class DatabaseChangeFeeds extends DatabaseBackups {
   /**
-   * Executes a change-log maintenance write, such as pruning, on the shared
-   * writer connection under the writer lock, so that it queues behind
+   * Executes a change-log maintenance write, such as storing device cursors, on
+   * the shared writer connection under the writer lock, so that it queues behind
    * application writes and never contends with them for SQLite's write lock,
    * which would block the event loop for the `busy_timeout`. The write must add
    * nothing to the change log, because it does not fire the change signal.
    *
    * @internal
    */
-  async runCdcMaintenance(op: (writer: SQLiteConnection) => Promise<unknown>, prune = false): Promise<void> {
+  async runCdcMaintenance(op: (writer: SQLiteConnection) => Promise<unknown>): Promise<void> {
     if (this.closed) return
     const writes = this.runtime.replicationEngines.writes
-    if (prune && writes?.skipPrune) return
     if (writes?.maintenance) {
       await writes.maintenance(op)
       return
@@ -109,16 +108,44 @@ export class DatabaseChangeFeeds extends DatabaseBackups {
   }
 
   /**
-   * Keeps the change-log entries that a component outside this database still needs, such as the changes that the replication engine's peers have yet to acknowledge, out of reach of this database's pruning.
+   * Keeps the changes that a reader outside this database has yet to read out of reach of pruning, and resolves once
+   * no batch that started earlier can delete one of them.
    *
-   * @param source - The component that holds the entries back.
-   * @param seq - The highest change-log sequence that pruning can remove for this component, or `null` to release the hold.
+   * @param bound - Returns the highest sequence that pruning can delete, or `null` while the reader needs nothing kept.
+   * @returns A function that releases the changes, which the reader calls once it has finished.
    * @internal
    */
-  holdChangeLogPruning(source: PruneBoundarySource, seq: bigint | null): void {
-    const tracker = this.runtime.cdc.changeTracker
-    if (tracker === null) return
-    if (seq === null) tracker.clearPruneBoundary(source)
-    else tracker.setPruneBoundary(source, seq)
+  async holdChangeLog(bound: ChangeLogBound): Promise<() => void> {
+    const release = this.runtime.retention.hold(bound)
+    await this.runtime.retention.settle()
+    return release
+  }
+
+  /**
+   * Records that a reader or another node has read further in the change log, so that pruning can delete what it held.
+   *
+   * @internal
+   */
+  noteChangeLogProgress(): void {
+    this.runtime.retention.noteProgress()
+  }
+
+  /**
+   * Records that a device acknowledged changes, so that pruning can delete what the device held and the retention of
+   * the device's cursor starts.
+   *
+   * @internal
+   */
+  noteDeviceAcknowledgements(): void {
+    this.runtime.retention.noteDeviceAcknowledgements()
+  }
+
+  /**
+   * Waits for the batch of changes that pruning is deleting now, if any.
+   *
+   * @internal
+   */
+  settleChangeLogPruning(): Promise<void> {
+    return this.runtime.retention.settle()
   }
 }

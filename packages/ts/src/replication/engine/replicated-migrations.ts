@@ -21,6 +21,7 @@ const SWEEP_OPTIONS: QueryOptions = { writeConcern: { level: 'majority' } }
 
 import { withReplicationLease } from '../node/pooled-writer.js'
 import { pageGroups } from '../pages/registry.js'
+import { replicatedChangeLog } from './change-log-retention.js'
 import { assertReadConcern, canAcceptLocalWrite, throwNotCurrentPrimary } from './coordinator-authority.js'
 import { assertReadyPhase } from './data-api.js'
 import type { ReplicationEngine } from './engine.js'
@@ -239,12 +240,7 @@ export function databaseWrites(engine: ReplicationEngine): ReplicatedWrites {
     authorizeMaintenance: async () => {
       if (copiesPages(engine)) await maintenanceGroup(engine)
     },
-    get skipPrune() {
-      return (
-        !!engine.coordinatorState?.pageUpgrade ||
-        (replicatesPages(engine.coordinatorState) && !engine.coordinatorAuthority)
-      )
-    },
+    changeLog: replicatedChangeLog(engine),
     sweep: async (sql, params) => {
       if (!engine.running || activeTransaction(engine)) return null
       try {

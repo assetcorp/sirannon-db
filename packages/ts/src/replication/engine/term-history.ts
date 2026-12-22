@@ -1,14 +1,11 @@
-import type { SQLiteConnection } from '../../core/driver/types.js'
 import { CHANGES_TABLE } from '../../core/internal-tables.js'
 import {
   deletePeerStates,
   deletePrimaryTermStart,
   selectAnchoredTerm,
   selectCopyRequestId,
-  selectHistoryTransaction,
   selectMaxAssignedChangeSeq,
   selectMaxHistoryChangeSeq,
-  selectNewestHistoryChange,
   selectPrimaryTermStart,
   selectSyncMetaRow,
   upsertAnchoredTerm,
@@ -25,6 +22,7 @@ import type { ReplicationEngine } from './engine.js'
 import { restartLagClock } from './in-sync-lag.js'
 import { updateInSyncSetFromCurrent } from './in-sync-updates.js'
 import { ResumeRequest } from './resume-request.js'
+import { selectHistoryPosition, selectSharedHistoryPoint } from './shared-history.js'
 import { unrefTimer } from './timers.js'
 
 /**
@@ -240,7 +238,7 @@ async function recordPrimaryTermStart(engine: ReplicationEngine, state: Replicat
   } else {
     const start = await conn.transaction(async tx => {
       const assigned = engine.host ? await selectMaxAssignedChangeSeq(tx) : undefined
-      const position = await selectMaxHistoryChangeSeq(tx, CHANGES_TABLE, historyOrigins(engine))
+      const position = await selectHistoryPosition(tx, historyOrigins(engine))
       await deletePeerStates(tx)
       await upsertPrimaryTermStart(tx, { term, seq: position })
       return { assigned, position }
@@ -282,39 +280,26 @@ async function raiseDurabilityPoint(engine: ReplicationEngine, term: bigint, seq
   }
 }
 
-/**
- * Returns the newest history transaction that a connection sees, which a full copy names so that the joiner can later
- * resume its history from the copy.
- *
- * @param engine - The engine whose group membership names the history's nodes.
- * @param conn - The connection that holds the copy's read snapshot.
- * @returns That transaction, or undefined outside coordinator mode or when the log holds no history.
- *
- * @internal
- */
-export async function selectCopyHistoryPoint(
-  engine: ReplicationEngine,
-  conn: SQLiteConnection,
-): Promise<SyncHistoryPoint | undefined> {
-  if (!engine.isCoordinatorMode()) return undefined
-  const newest = await selectNewestHistoryChange(conn, CHANGES_TABLE, historyOrigins(engine))
-  return newest ? { hlc: newest.hlc, txId: newest.txId } : undefined
-}
-
-async function selectSharedHistoryPoint(
+async function holdSharedHistory(
   engine: ReplicationEngine,
   tail: SyncHistoryPoint | undefined,
-): Promise<{ point: SyncHistoryPoint; seq: bigint } | null> {
+  peer: string,
+): Promise<{ shared: Awaited<ReturnType<typeof selectSharedHistoryPoint>>; current: boolean }> {
+  const { history, log } = engine
+  const holds = history.resumeHolds
   const state = engine.coordinatorState
-  if (!tail || !state || engine.history.termStartTerm !== state.primaryTerm) return null
-  const conn = engine.writerConn
-  const held = await selectHistoryTransaction(conn, CHANGES_TABLE, tail.txId)
-  if (held !== null) return { point: { hlc: held.hlc, txId: held.txId }, seq: held.seq }
-  const shared = await selectNewestHistoryChange(conn, CHANGES_TABLE, historyOrigins(engine), {
-    maxSeq: engine.history.termStartSeq,
-    beforeHlc: tail.hlc,
-  })
-  return shared ? { point: { hlc: shared.hlc, txId: shared.txId }, seq: shared.seq } : null
+  if (!tail || !state || history.termStartTerm !== state.primaryTerm) return { shared: null, current: engine.running }
+  log.registerActiveSyncSeq(0n)
+  try {
+    const shared = await engine.writerConn.transaction(tx =>
+      selectSharedHistoryPoint(tx, historyOrigins(engine), tail, history.termStartSeq),
+    )
+    const current = engine.running && holds === history.resumeHolds
+    if (shared !== null && current) history.holdForResume(engine, peer, shared.seq)
+    return { shared, current }
+  } finally {
+    log.unregisterActiveSyncSeq(0n)
+  }
 }
 
 async function removeJoinerFromInSyncSet(engine: ReplicationEngine, joinerNodeId: string): Promise<void> {
@@ -333,10 +318,10 @@ async function removeJoinerFromInSyncSet(engine: ReplicationEngine, joinerNodeId
 /**
  * Answers a sync request that names the joiner's newest history transaction without streaming a copy.
  *
- * When this primary's log holds that transaction or an earlier transaction from before this node's term, the answer
- * is resumed. It names the last transaction that both nodes hold and the position after which this node resends its
- * history, and this node keeps that history from pruning until the joiner reports its position or the sync deadline
- * passes. Otherwise the answer tells the joiner to ask for a full copy.
+ * When this primary's log or its history base holds that transaction or an earlier transaction from before this node's
+ * term, the answer is resumed. It names the last transaction that both nodes hold and the position after which this
+ * node resends its history, and this node keeps that history from pruning from the moment it looks for it until the
+ * joiner reports its position or the sync deadline passes. Otherwise the answer tells the joiner to ask for a full copy.
  *
  * Before it tells a joiner to copy, and before it streams a copy for a request that names no transaction, this node
  * removes the joiner from the in-sync set, because the copy replaces the joiner's rows and the group must not promote
@@ -359,9 +344,8 @@ export async function answerSyncFromHistory(
   fromPeerId: string,
 ): Promise<boolean> {
   if (request.historyTail && engine.history.termStartTerm !== engine.coordinatorState?.primaryTerm) return true
-  const holds = engine.history.resumeHolds
-  const shared = await selectSharedHistoryPoint(engine, request.historyTail)
-  if (!engine.running || holds !== engine.history.resumeHolds) return true
+  const { shared, current } = await holdSharedHistory(engine, request.historyTail, fromPeerId)
+  if (!current) return true
   if (shared === null) {
     await resetJoinerForCopy(engine, fromPeerId, request)
     await removeJoinerFromInSyncSet(engine, fromPeerId)
@@ -372,16 +356,13 @@ export async function answerSyncFromHistory(
     )
     return true
   }
-  const heldSeq = shared.seq
-  const point = shared.point
-  engine.history.holdForResume(engine, fromPeerId, heldSeq)
   await engine.config.transport.sendSyncComplete(
     fromPeerId,
     engine.decorate({
       requestId: request.requestId,
-      snapshotSeq: heldSeq,
+      snapshotSeq: shared.seq,
       manifests: [],
-      historyPoint: point,
+      historyPoint: shared.point,
       resumed: true,
     }),
   )

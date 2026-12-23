@@ -163,6 +163,9 @@ export class NodeTransport {
   legacyPeer(id: string): boolean {
     return this.peers.get(id)?.legacy === true
   }
+  linked(id: string): boolean {
+    return !this.stopped && !!this.lease() && !!this.peers.get(id)?.link
+  }
   client(id: string): ReplicationClient {
     const p = this.peers.get(id)
     if (!p) throw new TransportError('The peer machine has no live session')
@@ -355,6 +358,7 @@ export class NodeTransport {
     this.copies.closeGroup(group.group)
   }
   disconnectGroup(group: GroupTransport, id: string): void {
+    group.cancelRetry(id)
     if (group.remoteIds.has(id)) this.peerLost?.(group.group, id)
     group.forget(id)
   }

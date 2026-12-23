@@ -123,7 +123,8 @@ export class PageGroup {
       this.engine.syncState.phase = 'pending'
       this.engine.history.termStartTerm = null
       this.term = state?.primaryTerm
-      this.transport.localPrimaryTerm = this.term
+      this.transport.pageTerm(this.term)
+      this.copies.resetProgress()
     }
     if (this.engine.history.active) this.tick()
     return true
@@ -179,6 +180,7 @@ export class PageGroup {
 
   tick() {
     if (!this.engine.running) return
+    this.copies.checkProgress()
     if (this.busy) {
       this.scheduled = true
       return
@@ -306,6 +308,7 @@ export class PageGroup {
     engine.history.termStartSeq = engine.history.assignedBeforeTerm = current.sequence
     engine.inSync.acknowledgedSeq = current.sequence
     history.bind(state.primaryTerm)
+    this.copies.resetProgress()
     engine.syncState.phase = 'ready'
   }
 
@@ -351,14 +354,6 @@ export class PageGroup {
     this.replaced = false
     this.installed(image)
     this.engine.history.copyRequestId = requestId
-  }
-
-  snapshot(peer: string, part: PagePart) {
-    return this.copies.receive(peer, part)
-  }
-
-  closed(peer: string, id: string, interrupted: boolean) {
-    this.copies.close(peer, id, interrupted)
   }
 
   async commit(peer: string, part: PagePart, compact: boolean) {

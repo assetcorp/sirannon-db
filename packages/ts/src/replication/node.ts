@@ -213,6 +213,7 @@ export class ReplicationNode {
       id => !!engine.coordinatorState && isGroupMember(engine.coordinatorState, id),
       positive(group.maxPendingBatches ?? DEFAULT_MAX_PENDING_BATCHES, 'maxPendingBatches'),
       size,
+      () => !this.closed && engine.running && (session.needsGroup?.(group.groupId) ?? true),
     )
     const engine: ReplicationEngine = new ReplicationEngine(
       db,

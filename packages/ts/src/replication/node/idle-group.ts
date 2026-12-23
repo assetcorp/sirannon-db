@@ -119,6 +119,23 @@ export class IdleGroup {
     return path === this.path && this.identity !== undefined && this.identity === (await fileIdentity(path))
   }
 
+  displaced(state: ReplicationGroupState, node: string, lease: string | null): boolean {
+    return (
+      !!lease &&
+      this.lease === lease &&
+      this.store === state.storeId &&
+      state.retiredToClusterId === undefined &&
+      state.primaryTerm > this.term &&
+      !!state.currentPrimary &&
+      state.currentPrimary.nodeId !== node &&
+      state.votingDataBearingNodeIds.includes(node) &&
+      !state.inSyncNodeIds.includes(node) &&
+      (this.primary || state.inSyncSessionLeases?.[node] === lease) &&
+      !state.faultedNodeIds.includes(node) &&
+      !state.repairingNodeIds.includes(node)
+    )
+  }
+
   observe(state: ReplicationGroupState | undefined, node: string, lease: string | null): boolean {
     if (
       state &&

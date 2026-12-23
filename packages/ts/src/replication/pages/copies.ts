@@ -2,6 +2,7 @@ import { randomUUID } from 'node:crypto'
 import type { PageLayout, PagePosition } from '../../core/driver/pages.js'
 import type { PagePart } from '../../transport/grpc/generated/replication.js'
 import { PageEncoder } from '../../transport/grpc/page-transfer.js'
+import { assertInboundCoordinatorMessage } from '../engine/coordinator-authority.js'
 import { markCoordinatorSyncReady } from '../engine/coordinator-membership.js'
 import { resetJoinerForCopy } from '../engine/copy-proof.js'
 import { markRepairingBeforeCopy } from '../engine/local-membership.js'
@@ -11,6 +12,8 @@ import type { SyncAck, SyncComplete, SyncRequest } from '../types.js'
 import type { PageGroup } from './group.js'
 import { SnapshotWindow } from './snapshot-window.js'
 import { IncomingPages, PageFile, readSnapshot, SnapshotBlocks } from './staging.js'
+
+const REJOIN_RETRY_MS = 100
 
 interface Copy {
   id: string
@@ -22,17 +25,70 @@ interface Copy {
 
 export class PageCopies {
   private request?: Copy
+  private retry?: ReturnType<typeof setTimeout>
+  private retryDelay = REJOIN_RETRY_MS
+  private lastProgress = 0
   private readonly progress = new Map<string, SnapshotWindow>()
   private readonly blocks = new Map<string, { readers: number; blocks: SnapshotBlocks }>()
   private readonly serial = new Set<string>()
 
   constructor(private readonly group: PageGroup) {}
 
+  newerTerm(peer: string, part: PagePart) {
+    const { engine } = this.group
+    if (!engine.running || engine.groupStateRefresh.pending) return
+    void assertInboundCoordinatorMessage(engine, part, peer, 'sync-data').catch(error =>
+      reportEngineError(engine, error, 'refresh-page-term', true),
+    )
+  }
+
+  resetProgress() {
+    this.retryDelay = REJOIN_RETRY_MS
+    this.lastProgress = performance.now()
+    this.group.engine.syncState.error = null
+  }
+
+  checkProgress() {
+    const { engine, transport } = this.group
+    const state = engine.coordinatorState
+    if (!state || !this.group.active() || engine.syncState.phase !== 'pending' || engine.syncState.error) return
+    if (performance.now() - this.lastProgress < engine.syncAckTimeoutMs) return
+    const peer = state.currentPrimary?.nodeId
+    const reason = !peer
+      ? 'waiting for a primary'
+      : peer === engine.nodeId
+        ? 'waiting for primary authority'
+        : !transport.admitted(peer)
+          ? `no open connection to primary '${peer}'`
+          : this.request
+            ? `waiting for a page copy from '${peer}'`
+            : `unable to start a page copy from '${peer}'`
+    const message = `Group '${state.groupId}' made no progress in term ${state.primaryTerm} for ${engine.syncAckTimeoutMs}ms, ${reason}`
+    engine.syncState.error = message
+    const error = new ReplicationError(message)
+    reportEngineError(engine, error, 'page-replication', true)
+    try {
+      engine.host?.report(error)
+    } catch {}
+  }
+
   close(peer: string, id?: string, interrupted = true) {
+    if (!id) clearTimeout(this.retry)
     const current = this.request
     if (interrupted && current?.peer === peer && (!id || id === current.id)) {
       this.request = undefined
       void current.incoming?.cancel()
+      if (
+        id &&
+        !current.upgrade &&
+        this.group.history.current &&
+        this.group.transport.admitted(peer) &&
+        this.retryDelay < 1000
+      ) {
+        this.retry = setTimeout(() => this.group.tick(), this.retryDelay * (1 + Math.random()))
+        this.retryDelay *= 2
+        this.retry.unref()
+      }
       if (current.upgrade)
         void this.group.upgrade
           .abortUpgrade(current.id)
@@ -47,6 +103,7 @@ export class PageCopies {
     const state = this.group.check(peer)
     const upgrade = state.pageUpgrade
     if (this.request || (upgrade && !upgrade.saved.includes(peer))) return
+    clearTimeout(this.retry)
     const resume =
       !upgrade && !full && !this.group.replaced && !state.repairingNodeIds.includes(engine.nodeId)
         ? history.current
@@ -96,6 +153,7 @@ export class PageCopies {
     await copy.incoming.accept(part)
     if (this.request !== copy) return
     this.group.check(peer, part.primaryTerm)
+    this.resetProgress()
     await transport.sendSyncAck(peer, {
       groupId: state.groupId,
       primaryTerm: state.primaryTerm,
@@ -149,6 +207,7 @@ export class PageCopies {
       this.group.check(peer, state.primaryTerm)
       engine.history.anchoredTerm = state.primaryTerm
       engine.syncState.sourcePeerId = peer
+      this.resetProgress()
       engine.syncState.phase = 'ready'
       await markCoordinatorSyncReady(engine)
       if (this.request !== copy) return

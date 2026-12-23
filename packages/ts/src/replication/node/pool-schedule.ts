@@ -90,6 +90,21 @@ export class PoolSchedule {
     )
   }
 
+  needsGroup(id: string): boolean {
+    const entry = this.entries.get(id)
+    if (!entry) return true
+    if (this.stopped || entry.closing) return false
+    const engine = entry.engine
+    const state = engine?.coordinatorState
+    return (
+      !engine ||
+      !!entry.users ||
+      engine.syncState.phase !== 'ready' ||
+      state?.currentPrimary?.nodeId === engine.nodeId ||
+      !state?.inSyncNodeIds.includes(engine.nodeId)
+    )
+  }
+
   changed(id: string): void {
     const entry = this.entries.get(id)
     if (this.stopped || !entry || entry.closing || entry.reconnect) return
@@ -98,13 +113,7 @@ export class PoolSchedule {
       entry.reconnect = undefined
       const engine = entry.engine
       if (!engine || entry.closing) return
-      const state = engine.coordinatorState
-      if (
-        entry.users ||
-        state?.currentPrimary?.nodeId === engine.nodeId ||
-        !state?.inSyncNodeIds.includes(engine.nodeId)
-      )
-        this.options.node.connectGroup(id)
+      if (this.needsGroup(id)) this.options.node.connectGroup(id)
       if (!entry.deadline && !entry.users && !entry.maintenance) this.check(id, entry, engine)
     }, delay)
     entry.reconnect.unref()

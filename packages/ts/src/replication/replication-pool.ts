@@ -111,6 +111,7 @@ export class ReplicationPool {
         }
         this.disconnect = disconnect
         session.poolChanged = id => (id === undefined ? this.fill() : this.schedule.changed(id))
+        session.needsGroup = id => this.schedule.needsGroup(id)
         this.fill()
       })
       .catch(error => {
@@ -360,6 +361,7 @@ export class ReplicationPool {
     if (this.session) {
       this.session.peerLost = undefined
       this.session.poolChanged = undefined
+      this.session.needsGroup = undefined
     }
     this.disconnect?.()
     this.schedule.stop()

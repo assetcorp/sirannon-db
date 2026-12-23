@@ -12,7 +12,7 @@ import { loopbackEndpoint } from '../e2e/lib/loopback.js'
 import { closeListener, listenOnLoopback } from '../e2e/lib/tcp-relay.js'
 import { builtSirannonSqliteBindingPath } from '../helpers/sirannon-sqlite.js'
 import { cleanupRunResources, failoverRunPrefix, startEtcdCluster } from './docker.js'
-import { clusterId, ids, pageCluster } from './page-cluster.js'
+import { clusterId, ids, onEtcd, pageCluster } from './page-cluster.js'
 
 const binding = builtSirannonSqliteBindingPath()
 const groupId = DATABASE_ID
@@ -45,6 +45,52 @@ function readItems(path: string) {
     connection.close()
   }
 }
+
+it.skipIf(!binding)('rejoins after pages from the previous primary arrive during a planned transfer', () =>
+  onEtcd(async (directory, hosts) => {
+    const { openNode, stop, nodes, engines, coordinators, until, route } = pageCluster(
+      hosts,
+      randomUUID(),
+      groupId,
+      directory,
+    )
+    const port = await freePort()
+    const link = await startFaultProxy(port)
+    route(0, port, loopbackEndpoint(link.port))
+    const settled = (term: bigint) =>
+      engines.every(engine => {
+        const { coordinator, health } = engine.status()
+        return (
+          health.reason === 'in-sync' && coordinator?.primaryTerm === term && coordinator.inSyncNodeIds.length === 3
+        )
+      })
+    try {
+      await openNode(0, 6)
+      await openNode(1)
+      await openNode(2)
+      await until(() => settled(1n))
+      await engines[0].execute('CREATE TABLE items (id INTEGER, label TEXT)', [], all)
+      await engines[0].execute('INSERT INTO items VALUES (1, ?)', [SHARED_ROWS[0].label], majority)
+      link.stall()
+      const inFlight = engines[0].execute('INSERT INTO items VALUES (50, ?)', [LOCAL_ROWS[0].label], majority).then(
+        () => true,
+        () => false,
+      )
+      await until(() => readItems(join(directory, `${ids[0]}.db`)).length === 2)
+      await coordinators[0].promoteEligibleReplica({ clusterId, groupId, excludeNodeIds: [ids[0]] })
+      await until(() => engines.every(engine => engine.status().coordinator?.primaryTerm === 2n))
+      link.resume()
+      await expect.poll(() => settled(3n), { timeout: 8000 }).toBe(true)
+      expect(await inFlight).toBe(false)
+      await engines[0].execute('INSERT INTO items VALUES (3, ?)', [AFTER_PROMOTION.label], all)
+      for (const id of ids) expect(readItems(join(directory, `${id}.db`))).toEqual([SHARED_ROWS[0], AFTER_PROMOTION])
+    } finally {
+      link.resume()
+      await Promise.allSettled(nodes.map((_, i) => stop(i)))
+      await link.close()
+    }
+  }),
+)
 
 it.skipIf(!binding)(
   'keeps the writes that only a level 6 former primary held when a full copy replaces its file, and leaves no database image behind',

@@ -1,6 +1,7 @@
 import { randomUUID } from 'node:crypto'
 import type { SirannonError } from '../../core/errors.js'
 import { ReplicationError, TransportError } from '../../replication/errors.js'
+import type { PageGroup } from '../../replication/pages/group.js'
 import type {
   ForwardedTransaction,
   ReplicationAck,
@@ -28,17 +29,15 @@ import type { NodeTransport } from './node-transport.js'
 import { DEFAULT_FORWARD_DEADLINE_MS } from './options.js'
 import { GrpcReplicationTransport } from './transport.js'
 
+const FIRST_RETRY_MS = 250
+const MAX_RETRY_MS = 8000
+
 export class GroupTransport extends GrpcReplicationTransport {
-  pages?: {
-    active(): boolean
-    snapshot(peer: string, part: PagePart): Promise<void>
-    commit(peer: string, part: PagePart, compact: boolean): Promise<void>
-    compaction: { receive(peer: string, message: ReplicationMessage): void }
-    closed(peer: string, requestId: string, interrupted: boolean): void
-  }
+  pages?: Pick<PageGroup, 'active' | 'copies' | 'commit' | 'compaction' | 'history'>
   readonly compactPeers = new Set<string>()
   readonly remoteIds = new Map<string, string>()
   readonly offers = new Map<string, string>()
+  private readonly retries = new Map<string, { delay: number; timer?: ReturnType<typeof setTimeout> }>()
   private readonly pending = new Map<string, { count: number; draining: boolean }>()
   constructor(
     private readonly host: NodeTransport,
@@ -46,6 +45,7 @@ export class GroupTransport extends GrpcReplicationTransport {
     readonly member: (id: string) => boolean,
     private readonly window: number,
     readonly sizeLimit: number,
+    private readonly needsGroup: () => boolean,
   ) {
     super(host.options)
   }
@@ -63,14 +63,42 @@ export class GroupTransport extends GrpcReplicationTransport {
   override async disconnect(): Promise<void> {
     if (!this.connected) return
     this.connected = false
+    for (const peer of this.retries.keys()) this.cancelRetry(peer)
     await this.host.detach(this)
   }
   override setPeerEndpoints(): void {
     this.host.refreshGroup(this)
   }
+  cancelRetry(peer: string): void {
+    clearTimeout(this.retries.get(peer)?.timer)
+    this.retries.delete(peer)
+  }
+  private retry(peer: string): void {
+    if (!this.connected || !this.host.linked(peer) || !this.member(peer)) return
+    const previous = this.retries.get(peer)
+    if (previous?.timer) return
+    const delay = previous ? Math.min(MAX_RETRY_MS, previous.delay * 2) : FIRST_RETRY_MS
+    const timer = setTimeout(
+      () => {
+        this.retries.set(peer, { delay })
+        if (this.needsGroup()) this.offer(peer)
+      },
+      delay * (0.75 + Math.random() * 0.25),
+    )
+    timer.unref()
+    this.retries.set(peer, { delay, timer })
+  }
   offer(peer: string): void {
     const lease = this.host.lease()
-    if (!this.connected || !lease || !this.member(peer) || this.offers.has(peer) || this.pending.get(peer)?.draining)
+    if (
+      !this.connected ||
+      !lease ||
+      !this.host.linked(peer) ||
+      !this.member(peer) ||
+      this.offers.has(peer) ||
+      this.pending.get(peer)?.draining ||
+      this.retries.get(peer)?.timer
+    )
       return
     const openId = lease + '/' + randomUUID()
     this.offers.set(peer, openId)
@@ -90,12 +118,11 @@ export class GroupTransport extends GrpcReplicationTransport {
       .catch(() => {
         if (this.offers.get(peer) !== openId) return
         this.offers.delete(peer)
-        this.host.groupChanged?.(this.group)
+        this.retry(peer)
       })
   }
   opened(peer: string, frame: GroupOpen, offer = true): void {
     const opening = this.host.validateOpening(peer, frame)
-    if (this.remoteIds.has(peer) && this.remoteIds.get(peer) !== frame.openId) this.forget(peer, false)
     if (!this.member(peer) || !opening) {
       this.host.reject(
         peer,
@@ -122,7 +149,14 @@ export class GroupTransport extends GrpcReplicationTransport {
       return
     }
     this.forget(peer, false)
-    if (offer) this.offer(peer)
+    if (offer) {
+      const retry = this.retries.get(peer)
+      if (retry?.timer) {
+        clearTimeout(retry.timer)
+        retry.timer = undefined
+      }
+      this.offer(peer)
+    }
     this.remoteIds.set(peer, frame.openId)
     if (frame.liveCompaction) this.compactPeers.add(peer)
     const now = Date.now()
@@ -143,6 +177,8 @@ export class GroupTransport extends GrpcReplicationTransport {
     this.peerConnectedHandler?.(info)
   }
   forget(peer: string, clearOffer = true): void {
+    const connected = this.connectedPeers.get(peer)
+    if (connected && Date.now() - connected.joinedAt >= MAX_RETRY_MS) this.cancelRetry(peer)
     if (this.pages?.active()) this.pending.delete(peer)
     if (clearOffer) this.offers.delete(peer)
     this.remoteIds.delete(peer)
@@ -151,7 +187,15 @@ export class GroupTransport extends GrpcReplicationTransport {
     if (pending) pending.draining = false
     this.host.copies?.closeGroup(this.group, peer)
     if (this.connectedPeers.delete(peer)) this.peerDisconnectedHandler?.(peer)
-    if (clearOffer && this.connected) this.host.groupChanged?.(this.group)
+    if (clearOffer && this.connected) {
+      this.retry(peer)
+      if (connected) this.host.groupChanged?.(this.group)
+    }
+  }
+  pageTerm(term?: bigint): void {
+    if (this.localPrimaryTerm !== term) this.host.copies.closeGroup(this.group)
+    this.localPrimaryTerm = term
+    this.pending.clear()
   }
   admitted(peer: string): boolean {
     const info = this.connectedPeers.get(peer)
@@ -168,6 +212,12 @@ export class GroupTransport extends GrpcReplicationTransport {
     const active = this.pages?.active() ?? false
     const compact = message.compactPart ?? message.compactAck ?? message.compactCancel ?? message.compactCommit
     if (compact || message.pagePart) {
+      const frame = message.pagePart ?? compact
+      if (frame && this.localPrimaryTerm !== undefined && frame.primaryTerm !== this.localPrimaryTerm) {
+        const part = message.pagePart ?? message.compactCommit ?? message.compactPart
+        if (part && part.primaryTerm > this.localPrimaryTerm) this.pages?.copies.newerTerm(peer, part)
+        return
+      }
       if (!active || this.host.legacyPeer(peer) || (compact && !this.compactPeers.has(peer)))
         return void this.refusePeer(peer, new ReplicationError('Unexpected page transfer'))
       const part = message.pagePart ?? message.compactCommit
@@ -234,7 +284,7 @@ export class GroupTransport extends GrpcReplicationTransport {
           if (part.last && --pending.count === 0 && this.pending.get(peer) === pending) this.pending.delete(peer)
         })
         .catch(() => {
-          if (opening === this.remoteIds.get(peer))
+          if (opening === this.remoteIds.get(peer) && part.primaryTerm === this.localPrimaryTerm)
             void this.refusePeer(peer, new ReplicationError('Page transfer failed'))
         })
       if (!part.last) return saved

@@ -31,7 +31,7 @@ export class IdlePromotions {
     private readonly context: AsyncLocalStorage<string>,
     private readonly entries: ReadonlyMap<string, unknown>,
     private readonly waiting: ReadonlyMap<string, unknown>,
-    private readonly attach: (id: string, opened: OpenGroup) => boolean,
+    private readonly attach: (id: string, opened?: OpenGroup) => boolean,
     private readonly report: (error: unknown) => void,
   ) {
     session.idleChanged = id => {
@@ -53,9 +53,17 @@ export class IdlePromotions {
   }
 
   changed(id: string): void {
+    if (this.stopped) return
     const idle = this.idle.get(id)
     const state = this.session.records?.groups.get(id)
     const nodeId = this.options.node.options.nodeId
+    if (state && idle?.displaced(state, nodeId, this.session.liveLease)) {
+      if (!this.retries.has(id)) {
+        this.attach(id)
+        this.retry(id)
+      }
+      return
+    }
     if (!idle?.observe(state?.groupId === id ? state : undefined, nodeId, this.session.liveLease)) {
       this.pending.delete(id)
       this.retries.delete(id)
@@ -96,7 +104,7 @@ export class IdlePromotions {
     if (this.retryTimer) return
     this.retryTimer = setTimeout(() => {
       this.retryTimer = undefined
-      for (const group of this.retries) {
+      for (const group of [...this.retries]) {
         this.retries.delete(group)
         this.changed(group)
       }

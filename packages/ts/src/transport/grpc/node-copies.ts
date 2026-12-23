@@ -20,7 +20,16 @@ interface Copy {
   receiving: boolean
   timer: ReturnType<typeof setTimeout>
 }
+
 const COPY_IDLE_MS = 60_000
+
+interface Waiting {
+  group: GroupTransport
+  peer: string
+  start: () => void
+  cancel: () => void
+}
+
 function key(group: string, peer: string, id: string) {
   return JSON.stringify([group, peer, id])
 }
@@ -29,29 +38,35 @@ export class NodeCopies {
   private readonly copies = new Map<string, Copy>()
   private incoming = 0
   private readonly legacy = new Map<string, { group: GroupTransport; peer: string; stream: Duplex<SyncMessage> }>()
-  private readonly waiting = new Map<
-    string,
-    { group: GroupTransport; peer: string; start: () => void; cancel: () => void }
-  >()
+  private readonly waiting = new Map<string, Waiting>()
+  private readonly rejoining = new Map<string, Waiting>()
+  private readonly resumes = new Map<string, Waiting>()
+  private readonly resuming = new Set<Copy>()
   constructor(
     private readonly host: NodeTransport,
     private readonly capacity: number,
   ) {}
 
+  private full(resume: boolean) {
+    return (resume ? this.resuming.size : this.copies.size - this.resuming.size) >= this.capacity
+  }
+
   async request(group: GroupTransport, peer: string, request: SyncRequestPayload): Promise<void> {
     if (!group.admitted(peer)) throw new TransportError('Cannot copy a database from a closed group')
-    if (this.copies.size >= this.capacity) {
+    const resume = request.commitId !== undefined
+    if (this.full(resume)) {
+      const waiting = resume ? this.resumes : group.pages?.history.current ? this.rejoining : this.waiting
       const id = key(group.group, peer, request.requestId)
       return new Promise<void>((resolve, reject) => {
-        this.waiting.set(id, {
+        waiting.set(id, {
           group,
           peer,
           start: () => {
-            this.waiting.delete(id)
+            waiting.delete(id)
             this.request(group, peer, request).then(resolve, reject)
           },
           cancel: () => {
-            this.waiting.delete(id)
+            waiting.delete(id)
             reject(new TransportError('The group closed before its first sync started'))
           },
         })
@@ -67,6 +82,7 @@ export class NodeCopies {
     }
     const stream = this.host.client(peer).sync()
     const copy = this.register(group, peer, request.requestId, stream, true)
+    if (resume) this.resuming.add(copy)
     let welcomed = false
     stream.on('data', (msg: SyncMessage) => {
       if (!welcomed) {
@@ -153,7 +169,8 @@ export class NodeCopies {
         }
         clearTimeout(timer)
         release()
-        if (this.copies.size >= this.capacity || this.copies.has(key(group.group, peer, request.requestId))) {
+        const resume = request.commitId !== undefined
+        if (this.full(resume) || this.copies.has(key(group.group, peer, request.requestId))) {
           call.write({
             syncAck: {
               requestId: request.requestId,
@@ -170,6 +187,7 @@ export class NodeCopies {
           return
         }
         copy = this.register(group, peer, request.requestId, call, false)
+        if (resume) this.resuming.add(copy)
         const current = copy
         void group.syncRequestHandler?.(fromSyncRequestPayload(request), peer).catch(() => this.close(current))
         return
@@ -220,7 +238,7 @@ export class NodeCopies {
     }
     const copy = this.copies.get(key(group.group, peer, frame.requestId))
     if (msg.syncRequest) {
-      if (copy || msg.syncRequest.joinerNodeId !== peer || this.copies.size >= this.capacity) {
+      if (copy || msg.syncRequest.joinerNodeId !== peer || this.full(false)) {
         stream.write({
           syncAck: {
             requestId: frame.requestId,
@@ -279,7 +297,7 @@ export class NodeCopies {
       copy.receiving = true
       copy.stream.pause()
       try {
-        await group.pages.snapshot(peer, msg.pagePart)
+        await group.pages.copies.receive(peer, msg.pagePart)
       } finally {
         copy.receiving = false
       }
@@ -316,10 +334,11 @@ export class NodeCopies {
     const id = key(copy.group.group, copy.peer, copy.id)
     if (this.copies.get(id) !== copy) return
     this.copies.delete(id)
+    const resume = this.resuming.delete(copy)
     clearTimeout(copy.timer)
     const interrupted = copy.client && !copy.ended
     copy.ended = true
-    copy.group.pages?.closed(copy.peer, copy.id, interrupted)
+    copy.group.pages?.copies.close(copy.peer, copy.id, interrupted)
     if (!copy.persistent) copy.stream.end()
     if (interrupted)
       copy.group.syncAckHandler?.(
@@ -335,7 +354,10 @@ export class NodeCopies {
         },
         copy.peer,
       )
-    this.waiting.values().next().value?.start()
+    const pending = resume
+      ? this.resumes.values().next().value
+      : (this.rejoining.values().next().value ?? this.waiting.values().next().value)
+    pending?.start()
   }
   closeGroup(group: string, peer?: string): void {
     for (const [id, channel] of this.legacy) {
@@ -344,8 +366,9 @@ export class NodeCopies {
         channel.stream.end()
       }
     }
-    for (const pending of this.waiting.values())
-      if (pending.group.group === group && (!peer || pending.peer === peer)) pending.cancel()
+    for (const waiting of [this.waiting, this.rejoining, this.resumes])
+      for (const pending of waiting.values())
+        if (pending.group.group === group && (!peer || pending.peer === peer)) pending.cancel()
     for (const copy of this.copies.values())
       if (copy.group.group === group && (!peer || copy.peer === peer)) this.close(copy)
   }

@@ -27,6 +27,7 @@ export class NodeSession {
   readonly controller: ClusterController
   peerLost?: (groupId: string, peer: string) => void
   poolChanged?: (groupId?: string) => void
+  needsGroup?: (groupId: string) => boolean
   idleChanged?: (groupId?: string) => void
   records: ClusterRecords | null = null
   lease: string | null = null
@@ -51,7 +52,7 @@ export class NodeSession {
     readonly coordinator: EtcdClusterCoordinator,
     private readonly registration: RegisterNodeSessionInput,
     controller: CoordinatorControllerConfig,
-    private readonly report: (error: unknown) => void,
+    readonly report: (error: unknown) => void,
     private readonly updatePeers: (sessions: ClusterRecords) => void,
     readonly writes: WriteGate,
     readonly backups: BackupLimit,

@@ -162,7 +162,8 @@ export class NodeCopies {
           request.groupId !== group.group ||
           request.joinerNodeId !== peer ||
           !request.requestId ||
-          request.requestId.length > 256
+          request.requestId.length > 256 ||
+          group.newerTerm(peer, request, 'sync-request')
         ) {
           call.end()
           return
@@ -285,6 +286,7 @@ export class NodeCopies {
       this.close(copy)
       return
     }
+    if (group.newerTerm(peer, frame, copy.client ? 'sync-data' : 'ack')) return this.close(copy)
     copy.timer.refresh()
     if (copy.receiving) {
       this.close(copy)

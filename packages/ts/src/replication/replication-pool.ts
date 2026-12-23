@@ -276,7 +276,7 @@ export class ReplicationPool {
     if (typeof group.path !== 'string' || group.path === ':memory:' || !group.path || group.path.startsWith('file:'))
       throw new TopologyError('A pooled group requires a persistent file')
     if (this.waiting.has(id)) {
-      await this.schedule.makeRoom(() => {
+      await this.schedule.makeRoom(id, () => {
         if (this.entries.get(id) === entry) return true
         if (this.stopping || this.size >= this.options.maxOpen) return false
         this.waiting.delete(id)
@@ -289,12 +289,14 @@ export class ReplicationPool {
     const resume = opened || (await idle?.unchanged(group.path))
     const db = opened?.db ?? (await this.options.registry.open(id, group.path, { ...group.options, replicated: true }))
     try {
-      this.idle.delete(id)
       if (resume && idle) {
         await idle.recordPromotion(db, () => this.session?.records?.groups.get(id))
         idle.resume(db)
       }
       const engine = await this.node.attach(db, { ...group.replication, groupId: id })
+      this.idle.delete(id)
+      const state = engine.coordinatorState
+      if (state && idle?.displaced(state, engine.nodeId, this.session?.liveLease ?? null)) entry.displaced = idle
       db.addCloseListener(() => {
         if (!entry.closing && this.entries.get(id) === entry) {
           this.remove(id, entry)
@@ -328,8 +330,8 @@ export class ReplicationPool {
 
   private async close(id: string, engine: ReplicationEngine, idle?: IdleGroup, claim?: () => boolean): Promise<void> {
     await engine.database.close()
-    if (idle && (await idle.remember())) this.idle.set(id, idle)
     const entry = this.entries.get(id)
+    if (idle && (entry?.displaced === idle || (await idle.remember()))) this.idle.set(id, idle)
     if (entry) this.remove(id, entry)
     claim?.()
     if (idle) this.promotions?.changed(id)

@@ -207,17 +207,23 @@ export class GroupTransport extends GrpcReplicationTransport {
       (!this.localEncrypted || info.encrypted)
     )
   }
+  newerTerm(
+    peer: string,
+    frame: { groupId: string; primaryTerm: bigint },
+    direction: 'sync-request' | 'ack' | 'sync-data',
+  ) {
+    if (!this.pages || this.localPrimaryTerm === undefined || frame.primaryTerm <= this.localPrimaryTerm) return false
+    this.pages.copies.newerTerm(peer, frame, direction)
+    return true
+  }
   receive(peer: string, message: ReplicationMessage): Promise<void> | void {
     if (!this.admitted(peer)) return
     const active = this.pages?.active() ?? false
     const compact = message.compactPart ?? message.compactAck ?? message.compactCancel ?? message.compactCommit
     if (compact || message.pagePart) {
       const frame = message.pagePart ?? compact
-      if (frame && this.localPrimaryTerm !== undefined && frame.primaryTerm !== this.localPrimaryTerm) {
-        const part = message.pagePart ?? message.compactCommit ?? message.compactPart
-        if (part && part.primaryTerm > this.localPrimaryTerm) this.pages?.copies.newerTerm(peer, part)
-        return
-      }
+      if (frame && this.newerTerm(peer, frame, message.compactAck ? 'ack' : 'sync-data')) return
+      if (frame && this.localPrimaryTerm !== undefined && frame.primaryTerm < this.localPrimaryTerm) return
       if (!active || this.host.legacyPeer(peer) || (compact && !this.compactPeers.has(peer)))
         return void this.refusePeer(peer, new ReplicationError('Unexpected page transfer'))
       const part = message.pagePart ?? message.compactCommit
@@ -231,6 +237,7 @@ export class GroupTransport extends GrpcReplicationTransport {
       return
     }
     if (message.ack) {
+      if (active && this.newerTerm(peer, message.ack, 'ack')) return
       if (active !== (message.ack.commitId !== undefined)) return
       this.ackHandler?.(fromAckPayload(message.ack), peer)
       return

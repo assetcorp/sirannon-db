@@ -161,7 +161,10 @@ export class IdlePromotions {
   async stop(): Promise<void> {
     this.stopped = true
     clearTimeout(this.retryTimer)
-    for (const id of this.retries) this.pending.add(id)
+    for (const id of this.retries) {
+      const state = this.session.records?.groups.get(id)
+      if (state?.currentPrimary?.nodeId === this.options.node.options.nodeId) this.pending.add(id)
+    }
     this.retries.clear()
     for (const work of this.active.values()) work.wake.abort()
     this.session.idleChanged = undefined

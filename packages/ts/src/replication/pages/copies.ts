@@ -34,15 +34,21 @@ export class PageCopies {
 
   constructor(private readonly group: PageGroup) {}
 
-  newerTerm(peer: string, part: PagePart) {
+  newerTerm(
+    peer: string,
+    frame: { groupId: string; primaryTerm: bigint },
+    direction: 'sync-request' | 'ack' | 'sync-data',
+  ) {
     const { engine } = this.group
     if (!engine.running || engine.groupStateRefresh.pending) return
-    void assertInboundCoordinatorMessage(engine, part, peer, 'sync-data').catch(error =>
+    void assertInboundCoordinatorMessage(engine, frame, peer, direction).catch(error =>
       reportEngineError(engine, error, 'refresh-page-term', true),
     )
   }
 
   resetProgress() {
+    clearTimeout(this.retry)
+    this.retry = undefined
     this.retryDelay = REJOIN_RETRY_MS
     this.lastProgress = performance.now()
     this.group.engine.syncState.error = null
@@ -73,20 +79,23 @@ export class PageCopies {
   }
 
   close(peer: string, id?: string, interrupted = true) {
-    if (!id) clearTimeout(this.retry)
+    if (!id && this.group.engine.coordinatorState?.currentPrimary?.nodeId === peer) {
+      clearTimeout(this.retry)
+      this.retry = undefined
+    }
     const current = this.request
     if (interrupted && current?.peer === peer && (!id || id === current.id)) {
       this.request = undefined
       void current.incoming?.cancel()
-      if (
-        id &&
-        !current.upgrade &&
-        this.group.history.current &&
-        this.group.transport.admitted(peer) &&
-        this.retryDelay < 1000
-      ) {
-        this.retry = setTimeout(() => this.group.tick(), this.retryDelay * (1 + Math.random()))
-        this.retryDelay *= 2
+      if (id && !current.upgrade && this.group.transport.admitted(peer)) {
+        this.retry = setTimeout(
+          () => {
+            this.retry = undefined
+            this.group.tick()
+          },
+          this.retryDelay * (1 + Math.random()),
+        )
+        this.retryDelay = Math.min(1000, this.retryDelay * 2)
         this.retry.unref()
       }
       if (current.upgrade)
@@ -102,8 +111,7 @@ export class PageCopies {
     const { engine, history, transport } = this.group
     const state = this.group.check(peer)
     const upgrade = state.pageUpgrade
-    if (this.request || (upgrade && !upgrade.saved.includes(peer))) return
-    clearTimeout(this.retry)
+    if (this.request || this.retry || (upgrade && !upgrade.saved.includes(peer))) return
     const resume =
       !upgrade && !full && !this.group.replaced && !state.repairingNodeIds.includes(engine.nodeId)
         ? history.current

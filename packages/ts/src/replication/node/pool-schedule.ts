@@ -9,6 +9,7 @@ const OFFER_RETRY_MS = 250
 
 export interface PoolEntry {
   opening: Promise<ReplicationEngine>
+  displaced?: IdleGroup
   engine?: ReplicationEngine
   users: number
   idleAt: number
@@ -49,14 +50,16 @@ export class PoolSchedule {
     this.arm(id, entry)
   }
 
-  async makeRoom(claim: () => boolean): Promise<void> {
+  async makeRoom(requested: string, claim: () => boolean): Promise<void> {
     if (claim()) return
     const started = this.uses
     for (const [id, entry] of this.entries) {
       if (this.stopped || entry.lastUse > started) break
       const engine = entry.engine
-      if (!this.available(entry) || !engine || !IdleGroup.settled(engine)) continue
-      await this.maintain(id, entry, engine, claim)
+      if (!this.available(entry) || !engine) continue
+      const displaced = id > requested ? entry.displaced : undefined
+      if (!IdleGroup.settled(engine) && !this.canPause(engine, displaced)) continue
+      await this.maintain(id, entry, engine, claim, displaced)
       if (claim()) return
     }
     throw this.overloaded()
@@ -64,6 +67,20 @@ export class PoolSchedule {
 
   private available(entry: PoolEntry): boolean {
     return !!entry.engine && !entry.engine.database.closed && !entry.users && !entry.closing && !entry.maintenance
+  }
+
+  private canPause(engine: ReplicationEngine, idle?: IdleGroup): boolean {
+    const state = engine.coordinatorState
+    const primary = state?.currentPrimary?.nodeId
+    return (
+      !!idle &&
+      !!state &&
+      !!primary &&
+      !engine.backgroundWrites &&
+      !engine.database.rowExpiryEnabled &&
+      !engine.config.transport.peers().has(primary) &&
+      idle.displaced(state, engine.nodeId, engine.host?.liveLease ?? null)
+    )
   }
 
   private overloaded(): SirannonError {
@@ -158,9 +175,15 @@ export class PoolSchedule {
     else if (idle && !due) this.arm(id, entry)
   }
 
-  private maintain(id: string, entry: PoolEntry, engine: ReplicationEngine, claim?: () => boolean): Promise<void> {
+  private maintain(
+    id: string,
+    entry: PoolEntry,
+    engine: ReplicationEngine,
+    claim?: () => boolean,
+    displaced?: IdleGroup,
+  ): Promise<void> {
     entry.maintenance = this.context
-      .run(id, () => this.release(id, entry, engine, claim))
+      .run(id, () => this.release(id, entry, engine, claim, displaced))
       .catch(this.report)
       .finally(() => {
         entry.maintenance = undefined
@@ -169,7 +192,13 @@ export class PoolSchedule {
     return entry.maintenance
   }
 
-  private async release(id: string, entry: PoolEntry, engine: ReplicationEngine, claim?: () => boolean): Promise<void> {
+  private async release(
+    id: string,
+    entry: PoolEntry,
+    engine: ReplicationEngine,
+    claim?: () => boolean,
+    displaced?: IdleGroup,
+  ): Promise<void> {
     const state = engine.coordinatorState
     if (!state) return
     const lease = engine.host?.liveLease
@@ -185,7 +214,7 @@ export class PoolSchedule {
       state.storeId === engine.coordinatorState?.storeId &&
       state.primaryTerm === engine.coordinatorState.primaryTerm &&
       state.currentPrimary?.nodeId === engine.coordinatorState.currentPrimary?.nodeId &&
-      IdleGroup.settled(engine)
+      (IdleGroup.settled(engine) || this.canPause(engine, displaced))
     if (entry.backups) {
       try {
         if (!(await engine.database.backupSettled())) {
@@ -205,7 +234,8 @@ export class PoolSchedule {
     if (!unchanged() || claim?.()) return
     entry.closing = true
     try {
-      await this.close(id, engine, new IdleGroup(engine, state), claim)
+      const idle = displaced && this.canPause(engine, displaced) ? displaced : new IdleGroup(engine, state)
+      await this.close(id, engine, idle, claim)
     } finally {
       entry.closing = false
     }

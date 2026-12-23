@@ -9,7 +9,7 @@ const OFFER_RETRY_MS = 250
 
 export interface PoolEntry {
   opening: Promise<ReplicationEngine>
-  displaced?: IdleGroup
+  previous?: IdleGroup
   engine?: ReplicationEngine
   users: number
   idleAt: number
@@ -57,7 +57,7 @@ export class PoolSchedule {
       if (this.stopped || entry.lastUse > started) break
       const engine = entry.engine
       if (!this.available(entry) || !engine) continue
-      const displaced = id > requested ? entry.displaced : undefined
+      const displaced = id > requested ? entry.previous : undefined
       if (!IdleGroup.settled(engine) && !this.canPause(engine, displaced)) continue
       await this.maintain(id, entry, engine, claim, displaced)
       if (claim()) return
@@ -76,6 +76,7 @@ export class PoolSchedule {
       !!idle &&
       !!state &&
       !!primary &&
+      engine.running &&
       !engine.backgroundWrites &&
       !engine.database.rowExpiryEnabled &&
       !engine.config.transport.peers().has(primary) &&

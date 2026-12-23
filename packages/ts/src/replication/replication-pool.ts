@@ -295,8 +295,7 @@ export class ReplicationPool {
       }
       const engine = await this.node.attach(db, { ...group.replication, groupId: id })
       this.idle.delete(id)
-      const state = engine.coordinatorState
-      if (state && idle?.displaced(state, engine.nodeId, this.session?.liveLease ?? null)) entry.displaced = idle
+      entry.previous = idle
       db.addCloseListener(() => {
         if (!entry.closing && this.entries.get(id) === entry) {
           this.remove(id, entry)
@@ -331,7 +330,7 @@ export class ReplicationPool {
   private async close(id: string, engine: ReplicationEngine, idle?: IdleGroup, claim?: () => boolean): Promise<void> {
     await engine.database.close()
     const entry = this.entries.get(id)
-    if (idle && (entry?.displaced === idle || (await idle.remember()))) this.idle.set(id, idle)
+    if (idle && (entry?.previous === idle || (await idle.remember()))) this.idle.set(id, idle)
     if (entry) this.remove(id, entry)
     claim?.()
     if (idle) this.promotions?.changed(id)

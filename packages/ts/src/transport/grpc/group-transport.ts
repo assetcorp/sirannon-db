@@ -123,6 +123,7 @@ export class GroupTransport extends GrpcReplicationTransport {
   }
   opened(peer: string, frame: GroupOpen, offer = true): void {
     const opening = this.host.validateOpening(peer, frame)
+    if (this.remoteIds.has(peer) && this.remoteIds.get(peer) !== frame.openId) this.forget(peer, false)
     if (!this.member(peer) || !opening) {
       this.host.reject(
         peer,

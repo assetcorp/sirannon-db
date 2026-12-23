@@ -80,7 +80,7 @@ export class PoolSchedule {
       !engine.backgroundWrites &&
       !engine.database.rowExpiryEnabled &&
       !engine.config.transport.peers().has(primary) &&
-      idle.displaced(state, engine.nodeId, engine.host?.liveLease ?? null)
+      idle.transferred(state, engine.nodeId, engine.host?.liveLease ?? null)
     )
   }
 
@@ -235,7 +235,7 @@ export class PoolSchedule {
     if (!unchanged() || claim?.()) return
     entry.closing = true
     try {
-      const idle = displaced && this.canPause(engine, displaced) ? displaced : new IdleGroup(engine, state)
+      const idle = displaced && !IdleGroup.settled(engine) ? displaced : new IdleGroup(engine, state)
       await this.close(id, engine, idle, claim)
     } finally {
       entry.closing = false

@@ -120,6 +120,10 @@ export class IdleGroup {
   }
 
   displaced(state: ReplicationGroupState, node: string, lease: string | null): boolean {
+    return !state.inSyncNodeIds.includes(node) && this.transferred(state, node, lease)
+  }
+
+  transferred(state: ReplicationGroupState, node: string, lease: string | null): boolean {
     return (
       !!lease &&
       this.lease === lease &&
@@ -129,7 +133,6 @@ export class IdleGroup {
       !!state.currentPrimary &&
       state.currentPrimary.nodeId !== node &&
       state.votingDataBearingNodeIds.includes(node) &&
-      !state.inSyncNodeIds.includes(node) &&
       (this.primary || state.inSyncSessionLeases?.[node] === lease) &&
       !state.faultedNodeIds.includes(node) &&
       !state.repairingNodeIds.includes(node)

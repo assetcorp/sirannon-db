@@ -1,3 +1,14 @@
+## 0.5.6 (2026-12-24)
+
+### 🩹 Fixes
+
+- **replication:** resume writes when replicas reconnect before the primary's restart proof ([532390ec](https://github.com/assetcorp/sirannon-db/commit/532390ec))
+- **replication:** keep an owed restart proof while the session view catches up ([ac774d38](https://github.com/assetcorp/sirannon-db/commit/ac774d38))
+
+### ❤️ Thank You
+
+- assetcorp @assetcorp
+
 ## 0.5.5 (2026-12-22)
 
 ### 🩹 Fixes

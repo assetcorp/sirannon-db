@@ -169,15 +169,20 @@ export class NodeSession {
       const group = this.groups.get(id)
       if (!group) continue
       const current = () => !this.stopped && this.liveLease === lease && this.groups.get(id) === group
+      const awaitSessionView = () => {
+        if (!this.stopped && this.lease === lease && this.groups.get(id) === group) this.pendingProofs.add(id)
+      }
       const proof = this.authority
         .read(id)
         .then(async state => {
-          if (!current() || !state) return
+          if (!current()) return awaitSessionView()
+          if (!state || state.inSyncSessionLeases?.[this.registration.nodeId] === lease) return
           const next = await applyCoordinatorRestartRules(group.engine, state)
-          if (current()) await beginRestartProof(group.engine, next)
+          if (!current()) return awaitSessionView()
+          await beginRestartProof(group.engine, next)
         })
         .catch(error => {
-          if (!current()) return
+          if (!current()) return awaitSessionView()
           this.retryProofs.add(id)
           this.report(error)
         })
@@ -187,6 +192,11 @@ export class NodeSession {
         })
       this.proving.set(id, proof)
     }
+  }
+
+  owesRestartProof(engine: ReplicationEngine): boolean {
+    const id = engine.config.coordinator?.groupId
+    return id !== undefined && (this.pendingProofs.has(id) || this.proving.has(id) || this.retryProofs.has(id))
   }
 
   private lose(id: string): void {

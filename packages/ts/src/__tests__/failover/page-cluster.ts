@@ -2,6 +2,7 @@ import { mkdtemp, rm } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { setTimeout as delay } from 'node:timers/promises'
+import type { Interceptor } from '@grpc/grpc-js'
 import { Sirannon } from '../../core/sirannon.js'
 import type { DatabaseOptions } from '../../core/types.js'
 import { betterSqlite3 } from '../../drivers/better-sqlite3/index.js'
@@ -54,6 +55,10 @@ export function pageCluster(
   function route(i: number, port: number, replicationEndpoint: string) {
     routes.set(i, { port, replicationEndpoint })
   }
+  const interceptors = new Map<number, Interceptor>()
+  function interceptCoordinator(i: number, interceptor: Interceptor) {
+    interceptors.set(i, interceptor)
+  }
   async function stop(i: number) {
     await nodes[i]?.stop()
     await registries[i]?.shutdown()
@@ -74,7 +79,13 @@ export function pageCluster(
   }
   async function startNode(i: number) {
     const nodeId = ids[i]
-    const coordinator = createEtcdCoordinator({ hosts, keyPrefix, allowInsecure: true })
+    const interceptor = interceptors.get(i)
+    const coordinator = createEtcdCoordinator({
+      hosts,
+      keyPrefix,
+      allowInsecure: true,
+      grpcOptions: interceptor && { interceptors: [interceptor] },
+    })
     coordinators[i] = coordinator
     const driver = drivers[i]
     const registry = new Sirannon({ driver, writerPoolSize: 1 })
@@ -123,7 +134,20 @@ export function pageCluster(
     engines[i] = engine
   }
 
-  return { registries, coordinators, nodes, engines, errors, drivers, startNode, openNode, stop, until, route }
+  return {
+    registries,
+    coordinators,
+    nodes,
+    engines,
+    errors,
+    drivers,
+    startNode,
+    openNode,
+    stop,
+    until,
+    route,
+    interceptCoordinator,
+  }
 }
 
 /**

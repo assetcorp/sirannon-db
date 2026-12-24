@@ -197,7 +197,11 @@ export class PageCopies {
       request.historyTail ||
       (commitId === undefined) !== (sequence === undefined) ||
       (upgrade && (requestId !== upgrade.id || commitId !== undefined || !upgrade.inSync.includes(peer))) ||
-      (!upgrade && (!history.current || engine.inSync.restartProof || engine.history.termStartTerm !== primaryTerm))
+      (!upgrade &&
+        (!history.current ||
+          engine.inSync.restartProof ||
+          engine.host?.owesRestartProof(engine) ||
+          engine.history.termStartTerm !== primaryTerm))
     )
       throw new ReplicationError('Invalid request for a page copy')
     const epoch = this.group.epoch

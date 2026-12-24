@@ -189,6 +189,11 @@ export class NodeSession {
     }
   }
 
+  owesRestartProof(engine: ReplicationEngine): boolean {
+    const id = engine.config.coordinator?.groupId
+    return id !== undefined && (this.pendingProofs.has(id) || this.proving.has(id) || this.retryProofs.has(id))
+  }
+
   private lose(id: string): void {
     if (this.lease !== id) return
     this.lease = null

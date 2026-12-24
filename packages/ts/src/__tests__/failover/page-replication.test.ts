@@ -1,8 +1,9 @@
 import { spawnSync } from 'node:child_process'
 import { randomBytes, randomUUID } from 'node:crypto'
-import { readdir, rm, stat } from 'node:fs/promises'
+import { copyFile, readdir, rm, stat } from 'node:fs/promises'
 import { join } from 'node:path'
-import { DatabaseSync } from 'node:sqlite'
+import { backup, DatabaseSync } from 'node:sqlite'
+import { setTimeout as delay } from 'node:timers/promises'
 import { fileURLToPath } from 'node:url'
 import { expect, it } from 'vitest'
 import { Sirannon } from '../../core/sirannon.js'
@@ -14,12 +15,14 @@ import { authenticateSession, DATABASE_ID, deviceChange, push, wireBatch } from 
 import { listenOnLoopback } from '../e2e/lib/listening-server.js'
 import { readWithIndependentAegis } from '../helpers/independent-aegis.js'
 import { builtSirannonSqliteBindingPath } from '../helpers/sirannon-sqlite.js'
-import { clusterId, ids, onEtcd, pageCluster } from './page-cluster.js'
+import { AuthorityReadHold } from './authority-read-hold.js'
+import { clusterId, ids, onEtcd, pageCluster, preferredVoter } from './page-cluster.js'
 
 const binding = builtSirannonSqliteBindingPath()
 const all = { writeConcern: { level: 'all', timeoutMs: 8000 } } as const
 const groupId = DATABASE_ID
 const slowCopyBytesPerSecond = 4 * 1024 * 1024
+const REPLICA_RESUME_ROUNDS_MS = 2500
 
 it.skipIf(!binding)('keeps confirmed writes after failover and a crash with a voter offline', () => onEtcd(replicate))
 
@@ -64,6 +67,90 @@ it.skipIf(!binding)('repairs a restarted primary whose file lost its pages and s
 )
 
 it.skipIf(!binding)('keeps a group at level 5 while one member lacks Sirannon SQLite', () => onEtcd(unpatchedMember))
+
+it.skipIf(!binding)(
+  'accepts writes again after every session lapses and both replicas reconnect before the primary reads its group',
+  () => onEtcd(reconnectBeforeProof),
+)
+
+it.skipIf(!binding)(
+  'keeps a confirmed write that the primary lost when both replicas reconnect before the primary reads its group',
+  () => onEtcd((directory, hosts) => reconnectBeforeProof(directory, hosts, true)),
+)
+
+async function reconnectBeforeProof(directory: string, hosts: string[], losesWrite = false) {
+  const keyPrefix = randomUUID()
+  const { coordinators, engines, nodes, interceptCoordinator, openNode, stop, until } = pageCluster(
+    hosts,
+    keyPrefix,
+    groupId,
+    directory,
+  )
+  const home = ids.indexOf(preferredVoter(groupId))
+  const replicas = [...ids.keys()].filter(i => i !== home)
+  const homeFile = join(directory, `${ids[home]}.db`)
+  const olderFile = join(directory, 'older-copy.db')
+  const reads = new AuthorityReadHold(`${keyPrefix}/clusters/${clusterId}`, groupId)
+  interceptCoordinator(home, reads.intercept)
+  const lapse = (i: number) => coordinators[i].deregisterNodeSession(clusterId, ids[i])
+  const inSync = () =>
+    engines.every(e => e.status().health.canRead && e.status().coordinator?.inSyncNodeIds.length === ids.length)
+  const homeWrites = () => engines[home].status().health.canWrite
+  const primary = () => engines.find(e => e.status().health.canWrite)
+  try {
+    await openNode(0, 6)
+    await openNode(1)
+    await openNode(2)
+    await until(() => inSync() && homeWrites())
+    await engines[home].execute('CREATE TABLE deliveries (id INTEGER PRIMARY KEY)', undefined, all)
+    await engines[home].execute('INSERT INTO deliveries VALUES (1)', undefined, all)
+    if (losesWrite) {
+      const source = new DatabaseSync(homeFile, { readOnly: true })
+      await backup(source, olderFile).finally(() => source.close())
+    }
+    await engines[home].execute('INSERT INTO deliveries VALUES (2)', undefined, all)
+
+    if (losesWrite) {
+      await Promise.all(replicas.map(stop))
+      await stop(home)
+      for (const suffix of ['-wal', '-shm']) await rm(homeFile + suffix, { force: true })
+      await copyFile(olderFile, homeFile)
+      await openNode(home)
+      await reads.configure('hold')
+    } else {
+      await reads.configure('hold')
+      await Promise.all(replicas.map(lapse))
+    }
+    await lapse(home)
+    await until(async () => (await reads.configure('count')) === 1)
+    if (losesWrite) await Promise.all(replicas.map(i => openNode(i)))
+    await until(() => engines[home].status().peers.filter(peer => peer.connected).length === replicas.length)
+    await delay(REPLICA_RESUME_ROUNDS_MS)
+    const group = await coordinators[home].getReplicationGroupState(clusterId, groupId)
+    expect([group?.currentPrimary?.nodeId, group?.repairingNodeIds]).toEqual([ids[home], []])
+    expect(primary()).toBeUndefined()
+
+    await reads.configure('release')
+    await until(() => {
+      if (losesWrite && homeWrites()) throw new Error('The primary accepts writes without a confirmed write')
+      return primary() !== undefined
+    })
+    expect(homeWrites()).toBe(!losesWrite)
+    await until(() => inSync() && homeWrites())
+    await engines[home].execute('INSERT INTO deliveries VALUES (3)', undefined, all)
+    for (const id of ids) {
+      const file = new DatabaseSync(join(directory, `${id}.db`), { readOnly: true })
+      try {
+        expect(file.prepare('SELECT id FROM deliveries ORDER BY id').all()).toEqual([{ id: 1 }, { id: 2 }, { id: 3 }])
+      } finally {
+        file.close()
+      }
+    }
+  } finally {
+    await reads.configure('release')
+    await Promise.allSettled(nodes.map((_, i) => stop(i)))
+  }
+}
 
 async function restartEngine(directory: string, hosts: string[]) {
   const key = randomBytes(32)

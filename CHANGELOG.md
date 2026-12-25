@@ -1,3 +1,17 @@
+## 0.5.7 (2026-12-25)
+
+### 🚀 Features
+
+- **client:** let a cookie-authenticated browser client opt back into sending cookies ([fcb949c7](https://github.com/assetcorp/sirannon-db/commit/fcb949c7))
+
+### 🩹 Fixes
+
+- **client:** send no cookies with client requests ([28740491](https://github.com/assetcorp/sirannon-db/commit/28740491))
+
+### ❤️ Thank You
+
+- assetcorp @assetcorp
+
 ## 0.5.6 (2026-12-24)
 
 ### 🩹 Fixes

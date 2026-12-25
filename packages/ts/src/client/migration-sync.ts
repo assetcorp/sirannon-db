@@ -5,13 +5,12 @@ import { MIGRATION_NAME_RE, type Migration } from '../core/migrations/types.js'
 import { highestMigrationVersion } from '../core/system-catalog/index.js'
 import type { MigrationListEntry, MigrationListRequest, MigrationListResponse } from '../server/http-migrations.js'
 import { isValidSchemaVersion } from '../server/sync-protocol.js'
-import { postJson } from './http-json.js'
+import { postJson, type RequestIdentity } from './http-json.js'
 import { RemoteError } from './types.js'
 
-export interface MigrationSyncOptions {
+export interface MigrationSyncOptions extends RequestIdentity {
   url: string
   databaseId: string
-  headers?: Record<string, string>
   requestTimeoutMs?: number
 }
 
@@ -57,7 +56,7 @@ export async function fetchServerMigrations(
 ): Promise<MigrationListResponse> {
   const url = `${options.url}/db/${encodeURIComponent(options.databaseId)}/migrations`
   const body: MigrationListRequest = { after }
-  return validateMigrationList(await postJson(url, body, options.headers, options.requestTimeoutMs))
+  return validateMigrationList(await postJson(url, body, options, options.requestTimeoutMs))
 }
 
 function historiesDiverge(

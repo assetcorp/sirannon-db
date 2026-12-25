@@ -350,6 +350,11 @@ export interface WSHandlerOptions<Identity = unknown> {
   resolveExecutionTarget?: ServerExecutionTargetResolver
 }
 
+/** The `credentials` mode of `fetch`, which decides whether a browser sends cookies with a request.
+ * @public
+ */
+export type RequestCredentialsMode = 'omit' | 'same-origin' | 'include'
+
 /** The options for the client SDK.
  * @public
  */
@@ -373,6 +378,13 @@ export interface ClientOptions {
    * handshake response names `sirannon.v1` and leaves the credential out.
    */
   webSocketProtocols?: string | string[]
+  /**
+   * Whether a browser sends cookies with the client's HTTP requests; the
+   * default is `'omit'`. Choose `'same-origin'` or `'include'` only when the
+   * server's `authenticate` hook reads a session cookie. A browser always sends
+   * cookies with the WebSocket handshake, whatever this setting says.
+   */
+  credentials?: RequestCredentialsMode
   /** Whether the client reconnects when the WebSocket disconnects; the default is true. */
   autoReconnect?: boolean
   /** The delay before each reconnection attempt, in milliseconds; the default is 1000. */

@@ -1,7 +1,7 @@
 import { encodeTaggedValues } from '../core/cdc/encoding.js'
 import type { ReplicationBatch } from '../core/sync/types.js'
 import type { ChangesRequest, ChangesResponse } from '../server/sync-protocol.js'
-import { postJson } from './http-json.js'
+import { postJson, type RequestIdentity } from './http-json.js'
 import { RemoteError } from './types.js'
 
 /**
@@ -43,7 +43,7 @@ export async function pushSyncBatch(
   baseUrl: string,
   databaseId: string,
   batch: ReplicationBatch,
-  headers?: Record<string, string>,
+  identity?: RequestIdentity,
   timeoutMs?: number,
   schemaVersion?: number,
 ): Promise<ChangesResponse> {
@@ -52,7 +52,7 @@ export async function pushSyncBatch(
     batch: encodeSyncBatch(batch),
     ...(schemaVersion !== undefined ? { schemaVersion } : {}),
   }
-  const data = await postJson(url, body, headers, timeoutMs)
+  const data = await postJson(url, body, identity, timeoutMs)
 
   const result = data as Partial<ChangesResponse>
   if (

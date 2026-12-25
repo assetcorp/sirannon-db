@@ -46,7 +46,7 @@ export class FieldMergeResolver implements ConflictResolver {
 
 // @public
 export class HttpTransport implements Transport {
-    constructor(baseUrl: string, headers?: Record<string, string>, checkpointTimeout?: number);
+    constructor(baseUrl: string, headers?: Record<string, string>, checkpointTimeout?: number, credentials?: RequestCredentialsMode);
     batch(sql: string, paramsBatch: Params[], writeConcern?: WriteConcern): Promise<BatchResponse>;
     // @internal (undocumented)
     readonly carriesReadConcern = true;
@@ -92,7 +92,7 @@ export class PrimaryWinsResolver implements ConflictResolver {
 }
 
 // @internal
-export function pushSyncBatch(baseUrl: string, databaseId: string, batch: ReplicationBatch, headers?: Record<string, string>, timeoutMs?: number, schemaVersion?: number): Promise<ChangesResponse>;
+export function pushSyncBatch(baseUrl: string, databaseId: string, batch: ReplicationBatch, identity?: RequestIdentity, timeoutMs?: number, schemaVersion?: number): Promise<ChangesResponse>;
 
 // @public
 export type RegistryDigestSource = (refresh: boolean) => Promise<string | undefined>;
@@ -156,9 +156,18 @@ export class RemoteSubscriptionBuilderImpl implements RemoteSubscriptionBuilder 
     subscribe<T = Record<string, unknown>>(callback: (event: ChangeEvent<T>) => void, options?: SubscribeOptions): Promise<RemoteSubscription>;
 }
 
+// @public
+export type RequestCredentialsMode = 'omit' | 'same-origin' | 'include';
+
+// @public
+export interface RequestIdentity {
+    credentials?: RequestCredentialsMode;
+    headers?: Record<string, string>;
+}
+
 // @internal
 export class ServerCapabilities implements ServerCapabilityCheck {
-    constructor(resolveUrl: () => string | Promise<string>, headers: Record<string, string> | undefined, requestTimeoutMs?: number);
+    constructor(resolveUrl: () => string | Promise<string>, identity: RequestIdentity, requestTimeoutMs?: number);
     // (undocumented)
     assertSqlAccepted(): Promise<void>;
     close(): void;
@@ -184,6 +193,7 @@ export class SirannonClient extends DatabaseClient {
 
 // @public
 export interface SnapshotDownloadOptions {
+    credentials?: RequestCredentialsMode;
     databaseId: string;
     headers?: Record<string, string>;
     onProgress?: (progress: SnapshotProgress) => void;
@@ -270,6 +280,7 @@ export interface SyncControllerOptions {
     ackIntervalMs?: number;
     autoResync?: boolean;
     batchSize?: number;
+    credentials?: RequestCredentialsMode;
     databaseId: string;
     headers?: Record<string, string>;
     immediateAckAfterChanges?: number;
@@ -337,8 +348,7 @@ export class WebSocketTransport implements Transport {
         reconnectInterval?: number;
         requestTimeout?: number;
         protocols?: string | string[];
-        headers?: Record<string, string>;
-    });
+    } & RequestIdentity);
     // @internal (undocumented)
     ack(deviceId: string, seq: bigint): Promise<AckResponse>;
     batch(sql: string, paramsBatch: Params[], writeConcern?: WriteConcern): Promise<BatchResponse>;

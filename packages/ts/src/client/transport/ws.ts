@@ -14,6 +14,7 @@ import type {
 } from '../../server/protocol.js'
 import { type ColumnQueryRequest, columnQueryBody, columnsAnswerFrom } from '../column-answers.js'
 import { toHttpUrl } from '../endpoint-urls.js'
+import type { RequestIdentity } from '../http-json.js'
 import type { LiveHandlers, RegistryDigestSource, RemoteSubscription, SubscribeOptions, Transport } from '../types.js'
 import { RemoteError } from '../types.js'
 import { checkpointOverHttp } from './http-checkpoint.js'
@@ -31,8 +32,11 @@ import {
   queryFrame,
   transactionFrame,
 } from './ws-request-frames.js'
-import type { ActiveSubscription } from './ws-subscription-state.js'
-import { markSubscriptionsDisconnected, restoreSubscriptions } from './ws-subscription-state.js'
+import {
+  type ActiveSubscription,
+  markSubscriptionsDisconnected,
+  restoreSubscriptions,
+} from './ws-subscription-state.js'
 
 const DEFAULT_REQUEST_TIMEOUT = 30_000
 
@@ -56,7 +60,7 @@ export class WebSocketTransport implements Transport {
   private readonly reconnectInterval: number
   private readonly requestTimeout: number
   private readonly protocols: string[] | undefined
-  private readonly headers: Record<string, string> | undefined
+  private readonly identity: RequestIdentity
   private refusal: RemoteError | null = null
   private readonly httpRequests = new Set<AbortController>()
 
@@ -81,15 +85,14 @@ export class WebSocketTransport implements Transport {
       reconnectInterval?: number
       requestTimeout?: number
       protocols?: string | string[]
-      headers?: Record<string, string>
-    },
+    } & RequestIdentity,
   ) {
     this.url = url
     this.autoReconnect = options?.autoReconnect ?? true
     this.reconnectInterval = options?.reconnectInterval ?? 1000
     this.requestTimeout = options?.requestTimeout ?? DEFAULT_REQUEST_TIMEOUT
     this.protocols = withSirannonSubprotocol(options?.protocols)
-    this.headers = options?.headers
+    this.identity = { headers: options?.headers, credentials: options?.credentials }
     this.pending = new PendingRequests(this.requestTimeout)
   }
 
@@ -244,7 +247,7 @@ export class WebSocketTransport implements Transport {
     if (this.closed) throw new RemoteError('TRANSPORT_ERROR', 'Transport is closed')
     return checkpointOverHttp(
       toHttpUrl(this.url),
-      this.headers,
+      this.identity,
       this.requestTimeout,
       this.httpRequests,
       () => this.closed,
@@ -298,7 +301,7 @@ export class WebSocketTransport implements Transport {
   private connect(): Promise<void> {
     return openWebSocket(
       this.url,
-      { protocols: this.protocols, headers: this.headers, timeoutMs: this.requestTimeout },
+      { protocols: this.protocols, headers: this.identity.headers, timeoutMs: this.requestTimeout },
       {
         onConnected: ws => {
           this.ws = ws

@@ -1,11 +1,10 @@
 import type { CapabilitiesResponse } from '../server/capabilities.js'
 import { REQUIRED_DEVICE_SYNC_CAPABILITIES } from '../server/capabilities.js'
-import { getJson } from './http-json.js'
+import { getJson, type RequestIdentity } from './http-json.js'
 import { RemoteError } from './types.js'
 
-export interface CapabilityCheckOptions {
+export interface CapabilityCheckOptions extends RequestIdentity {
   url: string
-  headers?: Record<string, string>
   requestTimeoutMs?: number
   cancel?: AbortSignal
 }
@@ -35,7 +34,7 @@ function validateCapabilities(raw: unknown): CapabilityReport {
 
 export async function fetchCapabilityReport(options: CapabilityCheckOptions): Promise<CapabilityReport> {
   return validateCapabilities(
-    await getJson(`${options.url}/capabilities`, options.headers, options.requestTimeoutMs, options.cancel),
+    await getJson(`${options.url}/capabilities`, options, options.requestTimeoutMs, options.cancel),
   )
 }
 

@@ -1,15 +1,14 @@
 import type { DeviceSyncPort } from '../core/database-sync.js'
-import { unrefTimer } from './http-json.js'
+import { type RequestIdentity, unrefTimer } from './http-json.js'
 import type { MigrationSyncStatus } from './migration-sync.js'
 import type { NetworkSignal } from './network-signal.js'
 import { pushSyncBatch } from './sync-push.js'
 import { jitteredBackoff } from './sync-reconnect.js'
 import { RemoteError } from './types.js'
 
-export interface PushLoopConfig {
+export interface PushLoopConfig extends RequestIdentity {
   baseUrl: string
   databaseId: string
-  headers?: Record<string, string>
   requestTimeout?: number
   batchSize: number
   intervalMs: number
@@ -134,7 +133,7 @@ export class PushLoop {
       this.config.baseUrl,
       this.config.databaseId,
       batch,
-      this.config.headers,
+      this.config,
       this.config.requestTimeout,
       this.hooks.schemaVersion(),
     )

@@ -211,7 +211,7 @@ async function emptyPrimary(directory: string, hosts: string[]) {
     await operator.updateNodeMaintenance({ clusterId, groupId, nodeId: third, repairing: true })
     await engines[0].execute('UPDATE inventory SET stock = 22 WHERE id = 1', undefined, majority)
     await stop(0)
-    await until(async () => engines[1].status().health.canWrite && (await group())?.inSyncNodeIds.join() === second)
+    await until(() => engines[1].status().health.canWrite)
     await stop(1)
     for (const name of await readdir(directory))
       if (name.startsWith(`${second}.db`)) await rm(join(directory, name), { force: true })

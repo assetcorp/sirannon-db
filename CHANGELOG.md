@@ -1,3 +1,14 @@
+## 0.5.8 (2026-12-25)
+
+### 🩹 Fixes
+
+- **replication:** reconnect an attached database after a peer refuses it ([33ca9add](https://github.com/assetcorp/sirannon-db/commit/33ca9add))
+- **replication:** reconnect attached databases on nodes that also run a pool ([e8587b9b](https://github.com/assetcorp/sirannon-db/commit/e8587b9b))
+
+### ❤️ Thank You
+
+- assetcorp @assetcorp
+
 ## 0.5.7 (2026-12-25)
 
 ### 🚀 Features

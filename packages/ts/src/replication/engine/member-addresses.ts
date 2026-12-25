@@ -121,6 +121,8 @@ export function keepAddressesCurrent(engine: ReplicationEngine): void {
       void refreshMemberAddresses(engine).catch(err =>
         reportEngineError(engine, err, 'coordinator-member-addresses', true),
       )
+    else if (state.currentPrimary?.nodeId === engine.nodeId || !state.inSyncNodeIds.includes(engine.nodeId))
+      engine.config.transport.setPeerEndpoints?.(addresses.replicationEndpoints)
     return
   }
   const refreshDue = Date.now() - addresses.refreshedAtMs >= MEMBER_ADDRESS_REFRESH_INTERVAL_MS

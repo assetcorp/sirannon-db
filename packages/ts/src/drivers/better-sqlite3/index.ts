@@ -2,7 +2,7 @@ import { defineDriver } from '../../core/driver/define.js'
 import { loadThroughRuntime } from '../../core/driver/extension.js'
 import { createStatementCache } from '../../core/driver/statement-cache.js'
 import { synchronousPragmaValue } from '../../core/driver/synchronous.js'
-import type { SQLiteConnection, SQLiteDriver, SQLiteStatement } from '../../core/driver/types.js'
+import type { OpenOptions, SQLiteConnection, SQLiteDriver, SQLiteStatement } from '../../core/driver/types.js'
 import { bindableParams, narrowRowIntegers, narrowRowsIntegers, narrowSafeBigInt } from '../../core/driver/values.js'
 import { EncryptionError } from '../../core/encryption/errors.js'
 import { reportEncryptedPageFailures } from '../../core/encryption/page-errors.js'
@@ -23,6 +23,12 @@ import {
   keyConnection,
   probeDatabaseFile,
 } from './encryption.js'
+import {
+  bindStoredPages,
+  OBJECT_STORAGE_FEATURE,
+  type StoredPagesDatabase,
+  storageEngineFactory,
+} from './object-storage.js'
 import { bindDatabasePages } from './pages.js'
 import {
   countingStatement,
@@ -92,6 +98,13 @@ export interface BetterSqlite3Options {
    * throws `EXECUTION_TIMEOUT_UNSUPPORTED` when that package or this platform's build is missing.
    */
   executionTimeouts?: boolean
+  /**
+   * Set it to `true` so that a database can open with the `storage` option, which keeps the whole database in an object
+   * store and only the pages in use on disk. The driver then opens every database through `@delali/sirannon-sqlite`,
+   * whose SQLite can wait for a page from the store. `open` throws `STORAGE_UNSUPPORTED` when that package or the build
+   * for this platform is missing.
+   */
+  objectStorage?: boolean
 }
 
 type BetterSqlite3Database = import('better-sqlite3').Database
@@ -227,15 +240,17 @@ function sirannonSqliteFeatures(driverOptions: BetterSqlite3Options | undefined)
   if (driverOptions?.encryption === true) features.push(ENCRYPTION_FEATURE)
   if (driverOptions?.rowCounts === true) features.push(ROW_COUNTS_FEATURE)
   if (driverOptions?.executionTimeouts === true) features.push(EXECUTION_TIMEOUTS_FEATURE)
+  if (driverOptions?.objectStorage === true) features.push(OBJECT_STORAGE_FEATURE)
   return features
 }
 
 async function openDatabase(
   path: string,
-  readonly: boolean,
+  options: OpenOptions | undefined,
   driverOptions: BetterSqlite3Options | undefined,
   rawKey: Uint8Array | undefined,
 ): Promise<OpenedDatabase> {
+  const readonly = options?.readonly ?? false
   const [first, ...rest] = sirannonSqliteFeatures(driverOptions)
   if (first === undefined) {
     const Database = (await import('better-sqlite3')).default
@@ -256,6 +271,9 @@ async function openDatabase(
     if (rawKey !== undefined && encrypting) keyConnection(encrypting, path, rawKey)
     else {
       db.pragma('temp_store = FILE')
+    }
+    if (driverOptions?.objectStorage === true) {
+      bindStoredPages(db as unknown as StoredPagesDatabase, options?.localPagesOnly === true)
     }
   } catch (err) {
     db.close()
@@ -282,6 +300,7 @@ export function betterSqlite3(driverOptions?: BetterSqlite3Options): SQLiteDrive
   const rowCounts = driverOptions?.rowCounts === true
   const encryption = driverOptions?.encryption === true
   const executionTimeouts = driverOptions?.executionTimeouts === true
+  const objectStorage = driverOptions?.objectStorage === true
   return defineDriver({
     capabilities: {
       multipleConnections: true,
@@ -313,6 +332,7 @@ export function betterSqlite3(driverOptions?: BetterSqlite3Options): SQLiteDrive
         }),
       ),
     resolveExtensionPath: nodeResolveExtensionPath,
+    ...(objectStorage ? { createStorageEngine: storageEngineFactory(driverOptions?.sqliteBindingPath) } : {}),
     async open(path, options) {
       const rawKey = options?.encryption?.key
       if (rawKey !== undefined && !encryption) {
@@ -321,7 +341,7 @@ export function betterSqlite3(driverOptions?: BetterSqlite3Options): SQLiteDrive
           'ENCRYPTION_UNSUPPORTED',
         )
       }
-      const opened = await openDatabase(path, options?.readonly ?? false, driverOptions, rawKey)
+      const opened = await openDatabase(path, options, driverOptions, rawKey)
       const { db } = opened
       try {
         db.defaultSafeIntegers(true)

@@ -2,6 +2,7 @@ import type { BackupCycle } from '../backup/cycle.js'
 import type { BackupCycleRequest } from '../backup/cycle-options.js'
 import type { BackupFileCopy, BackupRunReport, BackupRunRequest } from '../backup/report.js'
 import type { BackupScheduleRequest } from '../backup/schedule-request.js'
+import type { StorageEngineFactory } from '../storage/engine.js'
 import type { WorkerHostOptions } from '../worker/host.js'
 import type { ColumnRead, ColumnReadLimits } from './column-reads.js'
 import type { DatabaseCopyRequest, DatabaseCopyStep } from './database-copy.js'
@@ -273,6 +274,13 @@ export interface OpenOptions {
    * fails such an open with `ENCRYPTION_UNSUPPORTED`.
    */
   encryption?: { key: Uint8Array }
+  /**
+   * `true` to fail a read with `STORAGE_PAGE_ABSENT` when it needs a page that is only in the object store. Sirannon
+   * sets it for a database in object storage mode, when a query asks for the pages on disk alone.
+   *
+   * @internal
+   */
+  localPagesOnly?: boolean
 }
 
 /** Describes what a driver's runtime supports.
@@ -375,4 +383,11 @@ export interface SQLiteDriver {
    * @returns The function that stops the watch, or `null` when the runtime cannot watch this file.
    */
   watchDatabaseFile?(path: string, onChange: () => void, onLost: () => void): (() => void) | null
+  /**
+   * Returns the engine that keeps whole databases in an object store. Only a driver whose SQLite can wait for a page
+   * from the store implements this method.
+   *
+   * @internal
+   */
+  createStorageEngine?: StorageEngineFactory
 }

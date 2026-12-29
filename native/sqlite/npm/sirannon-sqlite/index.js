@@ -65,6 +65,14 @@ Database.prototype.replicationPages = function replicationPages(operation, data,
   this[cppdb].replicationPages(operation, data, pages)
 }
 
+Database.prototype.bindStoredPages = function bindStoredPages() {
+  return this[cppdb].bindStoredPages()
+}
+
+Database.prototype.readLocalPagesOnly = function readLocalPagesOnly(localOnly) {
+  return this[cppdb].readLocalPagesOnly(localOnly)
+}
+
 Database.prototype.key = function key(rawKey) {
   this[cppdb].key(rawKey)
   return this

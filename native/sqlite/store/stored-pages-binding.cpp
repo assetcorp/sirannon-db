@@ -55,6 +55,7 @@ static Napi::Value ToBuffer(Napi::Env env, std::vector<uint8_t>& bytes) {
 class StoredPages : public Napi::ObjectWrap<StoredPages> {
 public:
   static Napi::Function Init(Napi::Env env);
+  static Napi::Value IsStored(const Napi::CallbackInfo& info);
   explicit StoredPages(const Napi::CallbackInfo& info);
   ~StoredPages() { Stop(); }
 
@@ -87,6 +88,7 @@ private:
 
 Napi::Function StoredPages::Init(Napi::Env env) {
   return DefineClass(env, "StoredPages", {
+    StaticMethod<&StoredPages::IsStored>("isStored"),
     InstanceMethod<&StoredPages::TakeRequests>("takeRequests"),
     InstanceMethod<&StoredPages::Install>("install"),
     InstanceMethod<&StoredPages::Fail>("fail"),
@@ -184,27 +186,36 @@ Napi::Value StoredPages::Install(const Napi::CallbackInfo& info) {
   if (!PagesAt(info, 0, &pages)) return info.Env().Undefined();
   size_t count = pages.ElementLength();
   size_t page_size = store->Status().page_size;
-  if (info.Length() != 4 || !info[1].IsBuffer() || !info[2].IsBuffer() || !info[3].IsBuffer() ||
+  if (info.Length() != 4 || !info[1].IsBuffer() || !info[2].IsBuffer() ||
       info[1].As<Napi::Buffer<uint8_t>>().Length() != count * page_size ||
-      info[2].As<Napi::Buffer<uint8_t>>().Length() != count * SIRANNON_DIGEST_BYTES ||
-      info[3].As<Napi::Buffer<uint8_t>>().Length() != count) {
-    Napi::TypeError::New(info.Env(), "Expected the bytes, the digest, and the kind of each page")
-        .ThrowAsJavaScriptException();
+      info[2].As<Napi::Buffer<uint8_t>>().Length() != count * SIRANNON_DIGEST_BYTES) {
+    Napi::TypeError::New(info.Env(), "Expected the bytes and the digest of each page").ThrowAsJavaScriptException();
     return info.Env().Undefined();
   }
   const uint32_t* numbers = pages.Data();
   const uint8_t* data = info[1].As<Napi::Buffer<uint8_t>>().Data();
   const uint8_t* digests = info[2].As<Napi::Buffer<uint8_t>>().Data();
-  const uint8_t* interior = info[3].As<Napi::Buffer<uint8_t>>().Data();
+  bool all_interior = info[3].ToBoolean();
   auto* task = new StoredFileTask<std::vector<uint8_t>>(
       info.Env(), store,
-      [numbers, count, data, digests, interior](StoredFile& file, std::vector<uint8_t>& failed) {
+      [numbers, count, data, digests, all_interior](StoredFile& file, std::vector<uint8_t>& failed) {
         failed.resize(count);
-        return file.Install(numbers, count, data, digests, interior, failed.data());
+        return file.Install(numbers, count, data, digests, all_interior, failed.data());
       },
       [](Napi::Env env, std::vector<uint8_t>& failed) { return ToBuffer(env, failed); });
-  for (size_t i = 0; i < 4; i++) task->Keep(info[i]);
+  for (size_t i = 0; i < 3; i++) task->Keep(info[i]);
   return task->Start();
+}
+
+Napi::Value StoredPages::IsStored(const Napi::CallbackInfo& info) {
+  sqlite3_vfs* vfs = nullptr;
+  std::string path;
+  bool stored = false;
+  int rc = UseStoredFileLayer(&vfs);
+  if (rc == SQLITE_OK) rc = CanonicalPath(vfs, info[0].ToString().Utf8Value(), &path);
+  if (rc == SQLITE_OK) rc = IsStoredFile(vfs, path, &stored);
+  if (rc != SQLITE_OK) StoredFileError(info.Env(), rc).ThrowAsJavaScriptException();
+  return Napi::Boolean::New(info.Env(), stored);
 }
 
 Napi::Value StoredPages::Fail(const Napi::CallbackInfo& info) {

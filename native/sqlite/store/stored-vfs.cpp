@@ -152,6 +152,32 @@ int CanonicalPath(sqlite3_vfs* vfs, const std::string& path, std::string* result
   return SQLITE_OK;
 }
 
+int IsStoredFile(sqlite3_vfs* vfs, const std::string& path, bool* stored) {
+  *stored = false;
+  int exists = 0;
+  int rc = vfs->xAccess(vfs, path.c_str(), SQLITE_ACCESS_EXISTS, &exists);
+  if (rc != SQLITE_OK || !exists) return rc;
+  sqlite3_filename name = sqlite3_create_filename(path.c_str(), "", "", 0, nullptr);
+  sqlite3_file* file = static_cast<sqlite3_file*>(sqlite3_malloc(vfs->szOsFile));
+  if (!name || !file) {
+    sqlite3_free(file);
+    if (name) sqlite3_free_filename(name);
+    return SQLITE_NOMEM;
+  }
+  memset(file, 0, vfs->szOsFile);
+  rc = vfs->xOpen(vfs, name, file, SQLITE_OPEN_READONLY | SQLITE_OPEN_MAIN_DB, nullptr);
+  if (rc == SQLITE_OK) {
+    char start[kFileStartBytes] = {0};
+    rc = file->pMethods->xRead(file, start, kFileStartBytes, 0);
+    if (rc == SQLITE_IOERR_SHORT_READ) rc = SQLITE_OK;
+    *stored = rc == SQLITE_OK && memcmp(start, kStoredFileMagic, kFileStartBytes) == 0;
+  }
+  if (file->pMethods) file->pMethods->xClose(file);
+  sqlite3_free(file);
+  sqlite3_free_filename(name);
+  return rc;
+}
+
 StoredConnection* StoredConnectionOf(sqlite3* db) {
   sqlite3_file* file = sirannon_store_main_file(db);
   if (!file || file->pMethods != &kStoredMethods) return nullptr;

@@ -54,12 +54,21 @@ int StoredFile::Open(OpenMode mode, uint32_t page_size, uint32_t pages) {
   if (mode == kOpenRecorded) {
     rc = map.Open(path + "-pages", false);
     if (rc == SQLITE_OK) rc = map.Load(0);
-    if (rc == SQLITE_OK && map.PageSize() == 0) return SQLITE_CORRUPT;
-    if (rc == SQLITE_OK) rc = map.Load(uint32_t(size / map.PageSize()));
+    if (rc == SQLITE_OK && map.PageSize() == 0) {
+      if (size > 0) rc = main->pMethods->xTruncate(main, 0);
+      size = 0;
+    } else if (rc == SQLITE_OK) {
+      rc = map.Load(uint32_t(size / map.PageSize()));
+    }
   } else if (mode == kOpenRoot) {
-    rc = main->pMethods->xTruncate(main, sqlite3_int64(pages) * page_size);
-    if (rc == SQLITE_OK) rc = CreateMap(page_size, pages, kAbsent);
+    rc = CreateMap(page_size, pages, kAbsent);
+    if (rc == SQLITE_OK) rc = main->pMethods->xTruncate(main, 0);
+    if (rc == SQLITE_OK) rc = main->pMethods->xTruncate(main, sqlite3_int64(pages) * page_size);
+  } else if (mode == kOpenEmpty) {
+    if (size > 0) return SQLITE_MISUSE;
+    rc = CreateMap(0, 0, kPending);
   } else {
+    if (page_size == 0) return SQLITE_MISUSE;
     pages = uint32_t(size / page_size);
     rc = CreateMap(page_size, pages, kPending | kBacklog);
   }

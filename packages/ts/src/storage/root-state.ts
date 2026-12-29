@@ -1,0 +1,201 @@
+import { StorageError } from '../core/storage/errors.js'
+import { decodeRoot, type RootProof, type StoredRoot } from './format.js'
+import { type LocalState, writeLocalState } from './local-state.js'
+import { type BlockCache, PageIndex } from './page-index.js'
+import { encodePieceEnd } from './piece-format.js'
+import { PieceTable } from './piece-table.js'
+import { type PieceAuthor, PieceTaken, storePiece } from './piece-writer.js'
+import { type FoundRoot, readTrailer } from './root-discovery.js'
+import type { StoreClient } from './store-client.js'
+
+const INDEX_CHECK_TRIES = 5
+
+/**
+ * The newest root that a node verifies, in memory and in the state file next to the database, with the pieces that the
+ * store holds for it.
+ *
+ * @internal
+ */
+export class RootState {
+  private current: PageIndex
+  private pieces: PieceTable
+  private highestTried = -1
+  private indicesChecked = false
+
+  /**
+   * @param client - The client of the database.
+   * @param cache - The cache of index blocks.
+   * @param path - The path of the database file.
+   * @param proof - The function that checks and proves roots.
+   * @param local - The recorded state, which holds a root.
+   */
+  constructor(
+    private readonly client: StoreClient,
+    private readonly cache: BlockCache,
+    private readonly path: string,
+    readonly proof: RootProof,
+    private local: LocalState,
+  ) {
+    if (local.root === null) {
+      throw new StorageError(`The state file of ${path} holds no root`, 'STORAGE_CORRUPT')
+    }
+    const root = decodeRoot(local.root, proof)
+    this.current = new PageIndex(client, cache, root)
+    this.pieces = new PieceTable(root.pieces)
+  }
+
+  /** The index of the newest root. */
+  get index(): PageIndex {
+    return this.current
+  }
+
+  /** The newest root. */
+  get root(): StoredRoot {
+    return this.current.root
+  }
+
+  /** The piece that holds the newest root. */
+  get rootPiece(): number {
+    return this.local.rootPiece ?? 0
+  }
+
+  /** The bytes of each piece that the newest root uses. */
+  get table(): PieceTable {
+    return this.pieces
+  }
+
+  /** The first index that this node can write to. */
+  get nextPiece(): number {
+    return this.local.nextPiece
+  }
+
+  /** The term of this writer. */
+  get term(): bigint {
+    return this.local.term
+  }
+
+  /** Whether the database is moving into the mode, is in it, or is moving out of it. */
+  get phase(): LocalState['phase'] {
+    return this.local.phase
+  }
+
+  /** The random identifier of the stored database. */
+  get databaseId(): string {
+    return this.local.databaseId
+  }
+
+  /**
+   * Records a new phase or a new term durably.
+   *
+   * @param change - The fields to replace.
+   */
+  async record(change: Partial<Pick<LocalState, 'phase' | 'term'>>): Promise<void> {
+    const next = { ...this.local, ...change }
+    await writeLocalState(this.path, next)
+    this.local = next
+    if (change.term !== undefined) this.indicesChecked = false
+  }
+
+  /**
+   * Records a writer before its first request to the store, so that this node recognises the pieces of an upload that a
+   * crash stops.
+   *
+   * @param writerId - The identifier of the writer.
+   */
+  async addWriter(writerId: string): Promise<void> {
+    if (this.local.writers.includes(writerId)) return
+    const next = { ...this.local, writers: [...this.local.writers, writerId] }
+    await writeLocalState(this.path, next)
+    this.local = next
+  }
+
+  /**
+   * Makes every index up to {@link RootState.nextPiece} hold a piece, after a stopped upload or a restart. An index
+   * without a piece takes an empty one, so a late request of the stopped upload cannot store its piece there.
+   *
+   * @param author - The term and the identifier of this writer.
+   * @throws A `StorageError` with `STORAGE_CONFLICT` when another node writes to the database.
+   */
+  async checkIndices(author: PieceAuthor): Promise<void> {
+    if (this.indicesChecked) return
+    for (let attempt = 1; ; attempt++) {
+      try {
+        await this.fillIndices(author)
+        this.indicesChecked = true
+        return
+      } catch (err) {
+        if (!(err instanceof PieceTaken)) throw err
+        if (attempt === INDEX_CHECK_TRIES) throw this.conflict(err)
+      }
+    }
+  }
+
+  private conflict(cause?: unknown): StorageError {
+    return new StorageError(
+      `Another node writes to '${this.client.name}' in the object store, so this node refuses writes to it`,
+      'STORAGE_CONFLICT',
+      cause,
+    )
+  }
+
+  private async fillIndices(author: PieceAuthor): Promise<void> {
+    const listed = await this.client.list()
+    const later = listed.filter(({ index }) => index >= this.local.nextPiece)
+    for (const piece of later) {
+      const { term, writerId } = await readTrailer(this.client, piece)
+      const isOwn = this.local.writers.includes(writerId)
+      if (!isOwn && term >= author.term) throw this.conflict()
+    }
+    if (!listed.some(({ index }) => index === this.rootPiece)) {
+      throw new StorageError(
+        `The object store lacks piece ${this.rootPiece} of '${this.client.name}', which holds the newest root of this node`,
+        'STORAGE_CORRUPT',
+      )
+    }
+    const taken = new Set(later.map(({ index }) => index))
+    const highest = Math.max(this.highestTried, later.at(-1)?.index ?? -1)
+    for (let index = this.local.nextPiece; index <= highest; index++) {
+      if (taken.has(index)) continue
+      const empty = encodePieceEnd([], null, author.term, author.writerId)
+      await storePiece(this.client, index, empty)
+      this.pieces.setLength(index, empty.length)
+    }
+    for (const { index, byteLength } of later) this.pieces.setLength(index, byteLength)
+    this.local = { ...this.local, nextPiece: Math.max(this.local.nextPiece, highest + 1) }
+  }
+
+  /**
+   * Makes the next upload check the pieces in the store, after a stopped upload or a new client of the store.
+   *
+   * @param highestPiece - The highest index of the stopped upload, or `-1` when no upload stops.
+   */
+  noteStopped(highestPiece = -1): void {
+    this.highestTried = Math.max(this.highestTried, highestPiece)
+    this.indicesChecked = false
+  }
+
+  /**
+   * Makes a root the newest one.
+   *
+   * @param found - The root, its piece, and its encoded bytes.
+   * @param table - The bytes of each piece that the root uses.
+   * @param writerId - The identifier of this writer.
+   * @throws The error of the disk when the state file cannot take the root. The root in memory is the new one even
+   * then, so the caller must keep every page and every piece.
+   */
+  async advance(found: FoundRoot, table: PieceTable, writerId: string): Promise<void> {
+    this.current = new PageIndex(this.client, this.cache, found.root)
+    this.pieces = table
+    const phase = this.local.phase === 'entering' && found.root.complete ? 'active' : this.local.phase
+    this.local = {
+      ...this.local,
+      databaseId: found.root.databaseId,
+      phase,
+      writers: [writerId],
+      nextPiece: Math.max(this.local.nextPiece, found.piece + 1),
+      rootPiece: found.piece,
+      root: found.bytes,
+    }
+    await writeLocalState(this.path, this.local)
+  }
+}

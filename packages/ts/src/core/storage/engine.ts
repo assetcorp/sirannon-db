@@ -1,0 +1,149 @@
+import type { SQLiteConnection, SQLiteDriver } from '../driver/types.js'
+import type { StorageHold, StorageLimits, StorageOptions, StorageStatus } from './types.js'
+
+/**
+ * What the storage engine needs from an open database.
+ *
+ * @internal
+ */
+export interface StorageHost {
+  /**
+   * Holds the writer for an operation that leaves the change log as it is.
+   *
+   * @param operation - Receives the writer.
+   * @returns What `operation` returns.
+   */
+  withWriter<T>(operation: (writer: SQLiteConnection) => Promise<T>): Promise<T>
+  /** Opens a separate reader, which the caller closes. */
+  openReader(): Promise<SQLiteConnection>
+  /**
+   * Captures the write-ahead log for a continuous backup and empties it, on a database with such a backup.
+   *
+   * @param whenEmptied - Receives the writer while the log is empty.
+   * @returns What `whenEmptied` returns, or `null` when the log holds frames that no capture includes.
+   */
+  captureLog?<T>(whenEmptied: (writer: SQLiteConnection) => Promise<T | null>): Promise<T | null>
+  /**
+   * Registers a function that the database calls after each hold of the writer.
+   *
+   * @param listener - The function to call.
+   * @returns A function that removes the registration.
+   */
+  onWrite(listener: () => void): () => void
+  /** Confirms that this node can upload, on a database that a replication group shares. */
+  authorizeUpload?(): Promise<void>
+  /** Returns the pieces of the older roots that other nodes read from. */
+  rootsInUse?(): readonly number[]
+}
+
+/**
+ * The settings with which {@link StorageEngine.open} opens a database.
+ *
+ * @internal
+ */
+export interface StoredDatabaseRequest {
+  /** The identifier of the database, which is the default name in the store. */
+  id: string
+  /** The path of the database file. */
+  path: string
+  /** The storage options from the caller. */
+  options: StorageOptions
+  /** The driver that opens the database. */
+  driver: SQLiteDriver
+  /** Returns a copy of the key of an encrypted database, which the engine wipes. */
+  encryptionKey?: () => Promise<Uint8Array>
+}
+
+/**
+ * One database that the storage engine keeps in an object store.
+ *
+ * @internal
+ */
+export interface StoredDatabase {
+  /** The driver whose connections fetch absent pages from the store. */
+  readonly driver: SQLiteDriver
+  /**
+   * Starts the uploads of the database.
+   *
+   * @param host - The open database.
+   */
+  attach(host: StorageHost): void
+  /**
+   * Refuses a write when too many bytes wait for an upload, or when another node writes to the same database.
+   *
+   * @throws A `StorageError` with `STORAGE_PENDING_LIMIT` or `STORAGE_CONFLICT`.
+   */
+  admitWrite(): void
+  /** Resolves once the store holds every committed write, when the options ask for it, and at once otherwise. */
+  confirmWrite(): Promise<void>
+  /** Resolves once no upload keeps SQLite from emptying the write-ahead log. */
+  checkpointsFree(): Promise<void>
+  /** Uploads every committed write. */
+  upload(): Promise<void>
+  /**
+   * Uploads every committed write, and keeps the pieces that hold that state in the store.
+   *
+   * @param expiresAt - The time at which the hold ends, in milliseconds since the epoch.
+   * @returns The hold with its pieces.
+   */
+  hold(expiresAt: number): Promise<StorageHold>
+  /**
+   * Ends a hold.
+   *
+   * @param holdId - The identifier of the hold.
+   */
+  releaseHold(holdId: string): Promise<void>
+  /**
+   * Removes the uploaded pages that no statement uses from disk.
+   *
+   * @returns The number of bytes that the removal frees.
+   */
+  clearCache(): Promise<number>
+  /** Returns how much of the database is in the store and how much is on disk. */
+  status(): StorageStatus
+  /**
+   * Changes the limits and the schedule of the open database.
+   *
+   * @param options - The new options, with the same store and the same name.
+   */
+  change(options: StorageOptions): void
+  /** Ends the uploads, after a last one when the options ask for it. The connections stay open. */
+  finish(): Promise<void>
+  /** Releases the files once every connection is closed. */
+  close(): Promise<void>
+}
+
+/**
+ * Keeps the databases of one registry in object stores.
+ *
+ * @internal
+ */
+export interface StorageEngine {
+  /**
+   * Prepares a database file for connections that fetch its absent pages from the store.
+   *
+   * @param request - The settings of the database.
+   * @returns The database.
+   */
+  open(request: StoredDatabaseRequest): Promise<StoredDatabase>
+  /**
+   * Removes the uploaded pages of a closed database from disk.
+   *
+   * @param path - The path of the database file.
+   * @returns The number of bytes that the removal frees.
+   */
+  clearCache(path: string): Promise<number>
+  /** Uploads the pages that wait in closed databases, then releases every file. */
+  close(): Promise<void>
+}
+
+/**
+ * Creates the storage engine of a registry, from the limits that the caller sets and the number of threads that its
+ * writers share. The engine has a default for each.
+ *
+ * @internal
+ */
+export type StorageEngineFactory = (
+  limits: StorageLimits | undefined,
+  writerThreads: number | undefined,
+) => Promise<StorageEngine>

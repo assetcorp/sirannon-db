@@ -51,8 +51,8 @@ public:
   void Abandon();
 
   std::vector<uint32_t> TakeRequests();
-  int Install(const uint32_t* pages, size_t count, const uint8_t* data, const uint8_t* digests,
-              const uint8_t* interior, uint8_t* failed);
+  int Install(const uint32_t* pages, size_t count, const uint8_t* data, const uint8_t* digests, bool all_interior,
+              uint8_t* failed);
   void Fail(const uint32_t* pages, size_t count, int code);
   int Collect(uint32_t limit, bool with_data, bool with_backlog, CollectedPages* result);
   void Settle(const uint32_t* pages, size_t count, bool stored);
@@ -131,6 +131,7 @@ bool RegisterStoredFile(const std::shared_ptr<StoredFile>& store);
 void UnregisterStoredFile(const std::string& path);
 int UseStoredFileLayer(sqlite3_vfs** real);
 int CanonicalPath(sqlite3_vfs* vfs, const std::string& path, std::string* result);
+int IsStoredFile(sqlite3_vfs* vfs, const std::string& path, bool* stored);
 StoredConnection* StoredConnectionOf(sqlite3* db);
 
 }  // namespace sirannon

@@ -20,8 +20,8 @@ const uint8_t kUnverified = 0x80;
 
 const uint32_t kMapHeaderBytes = 4096;
 const uint32_t kMapBlockPages = 4096;
-const uint32_t kChunkPages = 1u << 20;
-const uint32_t kMaxChunks = 1u << 12;
+const uint32_t kChunks = 21;
+const uint32_t kMaxPages = 0xfffff000u;
 const uint32_t kFileStartBytes = 16;
 const uint32_t kLockByteOffset = 0x40000000;
 
@@ -80,7 +80,16 @@ public:
   int Sync();
 
 private:
+  struct Place {
+    uint32_t chunk;
+    uint32_t offset;
+  };
+
+  static uint32_t ChunkStart(uint32_t chunk) { return ((1u << chunk) - 1) * kMapBlockPages; }
+  static Place PlaceOf(uint32_t index);
   std::atomic<uint8_t>* Slot(uint32_t page) const;
+  std::atomic<uint8_t>& ChangedBlock(uint32_t index) const;
+  int CreateDurably();
   int EnsureChunks(uint32_t pages);
   void Count(uint8_t before, uint8_t after);
   void MarkChanged(uint32_t page);
@@ -92,8 +101,8 @@ private:
   std::atomic<uint32_t> page_size{0};
   std::atomic<uint32_t> page_count{0};
   uint8_t file_start[kFileStartBytes] = {0};
-  std::atomic<std::atomic<uint8_t>*> chunks[kMaxChunks] = {};
-  std::atomic<uint8_t>* changed[kMaxChunks] = {};
+  std::atomic<std::atomic<uint8_t>*> chunks[kChunks] = {};
+  std::atomic<uint8_t>* changed[kChunks] = {};
   std::atomic<int64_t> counts[8] = {};
   std::atomic<int64_t> backlog{0};
 };

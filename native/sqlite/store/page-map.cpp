@@ -2,6 +2,7 @@ namespace sirannon {
 
 static const uint8_t kMapMagic[8] = {'S', 'I', 'R', 'M', 'A', 'P', '0', '1'};
 static const uint32_t kMapVersion = 1;
+static const uint32_t kLoadPages = 1u << 20;
 
 static void PutInteger(uint8_t* out, uint32_t value) {
   out[0] = value >> 24;
@@ -29,10 +30,20 @@ static uint8_t RecordedValue(uint8_t value) {
 
 PageMap::~PageMap() {
   Close();
-  for (uint32_t i = 0; i < kMaxChunks; i++) {
+  for (uint32_t i = 0; i < kChunks; i++) {
     free(chunks[i].load());
     free(changed[i]);
   }
+}
+
+int PageMap::CreateDurably() {
+  int flags = SQLITE_OPEN_READWRITE | SQLITE_OPEN_CREATE | SQLITE_OPEN_SUPER_JOURNAL;
+  int opened = 0;
+  int rc = vfs->xOpen(vfs, name, file, flags, &opened);
+  if (rc == SQLITE_OK) rc = Sync();
+  if (file->pMethods) file->pMethods->xClose(file);
+  memset(file, 0, vfs->szOsFile);
+  return rc;
 }
 
 int PageMap::Open(const std::string& path, bool create) {
@@ -40,10 +51,13 @@ int PageMap::Open(const std::string& path, bool create) {
   file = static_cast<sqlite3_file*>(sqlite3_malloc(vfs->szOsFile));
   if (!name || !file) return SQLITE_NOMEM;
   memset(file, 0, vfs->szOsFile);
-  int flags = SQLITE_OPEN_READWRITE | SQLITE_OPEN_SUPER_JOURNAL | (create ? SQLITE_OPEN_CREATE : 0);
+  int rc = create ? CreateDurably() : SQLITE_OK;
+  if (rc != SQLITE_OK) return rc;
   int opened = 0;
-  int rc = vfs->xOpen(vfs, name, file, flags, &opened);
+  rc = vfs->xOpen(vfs, name, file, SQLITE_OPEN_READWRITE | SQLITE_OPEN_MAIN_DB, &opened);
   if (rc == SQLITE_OK && (opened & SQLITE_OPEN_READONLY)) rc = SQLITE_READONLY;
+  if (rc == SQLITE_OK) rc = file->pMethods->xLock(file, SQLITE_LOCK_SHARED);
+  if (rc == SQLITE_OK) rc = file->pMethods->xLock(file, SQLITE_LOCK_EXCLUSIVE);
   if (rc == SQLITE_OK && create) rc = file->pMethods->xTruncate(file, 0);
   return rc;
 }
@@ -65,17 +79,28 @@ int PageMap::Delete() {
   return vfs->xDelete(vfs, path.c_str(), 1);
 }
 
+PageMap::Place PageMap::PlaceOf(uint32_t index) {
+  uint32_t chunk = uint32_t(std::bit_width(index / kMapBlockPages + 1)) - 1;
+  return {chunk, index - ChunkStart(chunk)};
+}
+
 std::atomic<uint8_t>* PageMap::Slot(uint32_t page) const {
-  uint32_t index = page - 1;
-  std::atomic<uint8_t>* chunk = chunks[index / kChunkPages].load(std::memory_order_acquire);
-  return chunk ? chunk + index % kChunkPages : nullptr;
+  Place place = PlaceOf(page - 1);
+  std::atomic<uint8_t>* chunk = chunks[place.chunk].load(std::memory_order_acquire);
+  return chunk ? chunk + place.offset : nullptr;
+}
+
+std::atomic<uint8_t>& PageMap::ChangedBlock(uint32_t index) const {
+  Place place = PlaceOf(index);
+  return changed[place.chunk][place.offset / kMapBlockPages];
 }
 
 int PageMap::EnsureChunks(uint32_t pages) {
-  for (uint32_t i = 0; uint64_t(i) * kChunkPages < pages; i++) {
+  for (uint32_t i = 0; i < kChunks && ChunkStart(i) < pages; i++) {
     if (chunks[i].load(std::memory_order_acquire)) continue;
-    changed[i] = static_cast<std::atomic<uint8_t>*>(calloc(kChunkPages / kMapBlockPages, 1));
-    void* chunk = calloc(kChunkPages, 1);
+    free(changed[i]);
+    changed[i] = static_cast<std::atomic<uint8_t>*>(calloc(size_t(1) << i, 1));
+    void* chunk = calloc(size_t(kMapBlockPages) << i, 1);
     if (!changed[i] || !chunk) {
       free(chunk);
       return SQLITE_NOMEM;
@@ -94,8 +119,7 @@ void PageMap::Count(uint8_t before, uint8_t after) {
 }
 
 void PageMap::MarkChanged(uint32_t page) {
-  uint32_t index = page - 1;
-  changed[index / kChunkPages][index % kChunkPages / kMapBlockPages].store(1, std::memory_order_release);
+  ChangedBlock(page - 1).store(1, std::memory_order_release);
 }
 
 uint8_t PageMap::Get(uint32_t page) const {
@@ -134,7 +158,7 @@ int PageMap::CanFreeSpace() {
 }
 
 int PageMap::Resize(uint32_t pages, uint8_t value) {
-  if (uint64_t(pages) > uint64_t(kMaxChunks) * kChunkPages) return SQLITE_FULL;
+  if (pages > kMaxPages) return SQLITE_FULL;
   int rc = EnsureChunks(pages);
   if (rc != SQLITE_OK) return rc;
   uint32_t current = PageCount();
@@ -177,9 +201,9 @@ int PageMap::Load(uint32_t pages) {
   if (rc != SQLITE_OK) return rc;
   sqlite3_int64 held = size > kMapHeaderBytes ? size - kMapHeaderBytes : 0;
   uint32_t recorded = held < pages ? uint32_t(held) : pages;
-  std::vector<uint8_t> values(kChunkPages < recorded ? kChunkPages : recorded);
-  for (uint32_t start = 0; start < recorded; start += kChunkPages) {
-    uint32_t length = recorded - start < kChunkPages ? recorded - start : kChunkPages;
+  std::vector<uint8_t> values(kLoadPages < recorded ? kLoadPages : recorded);
+  for (uint32_t length = 0, start = 0; start < recorded; start += length) {
+    length = recorded - start < kLoadPages ? recorded - start : kLoadPages;
     rc = file->pMethods->xRead(file, values.data(), int(length), sqlite3_int64(kMapHeaderBytes) + start);
     if (rc != SQLITE_OK) return rc;
     for (uint32_t i = 0; i < length; i++) {
@@ -212,8 +236,7 @@ PageCounts PageMap::Counts() const {
 void PageMap::TakeChanges(MapBlocks* blocks) {
   uint32_t pages = PageCount();
   for (uint32_t start = 0; start < pages; start += kMapBlockPages) {
-    std::atomic<uint8_t>& flag = changed[start / kChunkPages][start % kChunkPages / kMapBlockPages];
-    if (flag.exchange(0, std::memory_order_seq_cst) == 0) continue;
+    if (ChangedBlock(start).exchange(0, std::memory_order_seq_cst) == 0) continue;
     uint32_t length = pages - start < kMapBlockPages ? pages - start : kMapBlockPages;
     std::vector<uint8_t> values(length);
     for (uint32_t i = 0; i < length; i++) values[i] = RecordedValue(Get(start + i + 1));

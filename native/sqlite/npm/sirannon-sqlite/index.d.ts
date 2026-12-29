@@ -8,6 +8,19 @@ declare namespace Database {
      * @returns The header bytes, or `null` for a database without a file handle.
      */
     readFileHeader(): Buffer | null
+    /**
+     * Connects this connection to the stored pages of its file, so that a read of an absent page waits for its fetch.
+     *
+     * @returns `true` for a file in object storage mode that this process holds open, and `false` for any other file.
+     */
+    bindStoredPages(): boolean
+    /**
+     * Chooses whether a statement on this connection fails with `SQLITE_IOERR_VNODE` at a page that the disk lacks.
+     *
+     * @param localOnly - `true` to fail, and `false` to wait for the page.
+     * @returns `true` for a file in object storage mode, and `false` for any other file.
+     */
+    readLocalPagesOnly(localOnly: boolean): boolean
     key(rawKey: Uint8Array): this
     startChangeCapture(): this
     takeCapturedChanges(): Buffer

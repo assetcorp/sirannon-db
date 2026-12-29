@@ -120,12 +120,16 @@ bool StoredFile::Awaited(uint32_t page) {
 }
 
 int StoredFile::Install(const uint32_t* pages, size_t count, const uint8_t* data, const uint8_t* digests,
-                        const uint8_t* interior, uint8_t* failed) {
+                        bool all_interior, uint8_t* failed) {
   uint32_t page_size = map.PageSize();
+  std::vector<uint8_t> scratch;
+  std::vector<uint8_t> interior(count);
   for (size_t i = 0; i < count; i++) {
     uint8_t digest[SIRANNON_DIGEST_BYTES];
-    sirannon_store_digest(pages[i], data + i * page_size, int(page_size), digest);
+    const uint8_t* image = data + i * page_size;
+    sirannon_store_digest(pages[i], image, int(page_size), digest);
     failed[i] = memcmp(digest, digests + i * SIRANNON_DIGEST_BYTES, SIRANNON_DIGEST_BYTES) != 0;
+    interior[i] = all_interior || (!failed[i] && IsInteriorPage(pages[i], image, &scratch));
   }
   int rc = SQLITE_OK;
   {

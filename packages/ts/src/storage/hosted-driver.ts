@@ -1,0 +1,157 @@
+import { type ErrorTranslation, mapConnectionErrors } from '../core/driver/error-mapping.js'
+import type { OpenOptions, SQLiteConnection, SQLiteDriver, SynchronousLevel } from '../core/driver/types.js'
+import { SirannonError } from '../core/errors.js'
+import { StorageError } from '../core/storage/errors.js'
+import type { WorkerHostOptions } from '../core/worker/host.js'
+import { watchNodeWriteAheadLog } from '../drivers/node-file-watch.js'
+import { PAGE_ABSENT_CODE, STORE_UNAVAILABLE_CODE, STORED_PAGE_CORRUPT_CODE } from './native-pages.js'
+import { RoamingReader } from './roaming-reader.js'
+import type { ThreadSet } from './worker-threads.js'
+
+type WriterHostStart = NonNullable<SQLiteDriver['startWriterHost']>
+type KeySource = () => Promise<Uint8Array>
+
+/**
+ * What the hosted driver needs from the database whose connections it opens.
+ *
+ * @internal
+ */
+export interface HostedDatabase {
+  base: SQLiteDriver
+  startHost: WriterHostStart
+  path: string
+  readers: ThreadSet
+  writers: ThreadSet
+  encryptionKey: KeySource | undefined
+  /** Returns the last failure of a fetch, or `null` when the last fetch succeeds. */
+  lastFailure: () => string | null
+}
+
+function storageFailures(path: string, lastFailure: () => string | null): ErrorTranslation {
+  return failure => {
+    if (failure instanceof SirannonError || typeof failure !== 'object' || failure === null) return null
+    const { code } = failure as { code?: unknown }
+    if (code === PAGE_ABSENT_CODE) {
+      return new StorageError(
+        'The disk of this node lacks a page that the query needs, and the query reads only the pages on disk',
+        'STORAGE_PAGE_ABSENT',
+        failure,
+      )
+    }
+    const reason = lastFailure()
+    const detail = reason === null ? '' : `: ${reason}`
+    if (code === STORE_UNAVAILABLE_CODE) {
+      return new StorageError(
+        `Sirannon cannot fetch a page of ${path} that the statement needs${detail}`,
+        'STORAGE_UNAVAILABLE',
+        failure,
+      )
+    }
+    if (code === STORED_PAGE_CORRUPT_CODE) {
+      return new StorageError(`A stored page of ${path} fails its check${detail}`, 'STORAGE_CORRUPT', failure)
+    }
+    return null
+  }
+}
+
+function keysFrom(first: Uint8Array | undefined, later: KeySource | undefined): KeySource | undefined {
+  if (first === undefined) return later
+  let held: Uint8Array | null = Uint8Array.from(first)
+  return async () => {
+    if (held !== null) {
+      const key = held
+      held = null
+      return key
+    }
+    if (later === undefined) throw new SirannonError('The database has no key function', 'INVALID_ENCRYPTION_KEY')
+    return later()
+  }
+}
+
+function durableLevel(level: SynchronousLevel | undefined): SynchronousLevel {
+  return level === 'extra' ? 'extra' : 'full'
+}
+
+/**
+ * Returns a driver whose connections to one database execute on worker threads and fetch absent pages from the store. A
+ * statement that waits for a page blocks its thread, and the thread that serves the application stays free. The driver
+ * opens every other path as the base driver does.
+ *
+ * @param database - The base driver, the threads, and the path.
+ * @returns The driver.
+ * @internal
+ */
+export function hostedDriver(database: HostedDatabase): SQLiteDriver {
+  const { base, startHost, path, readers, writers } = database
+  const translate = storageFailures(path, database.lastFailure)
+  const features = {
+    limitsTime: base.capabilities.executionTimeouts === true,
+    countsRows: base.capabilities.rowCounts,
+  }
+
+  async function openWriter(options: OpenOptions, hostOptions: WorkerHostOptions): Promise<SQLiteConnection> {
+    const thread = writers.pick()
+    thread.connections++
+    thread.pending++
+    const release = () => {
+      thread.connections--
+      thread.pending--
+    }
+    let connection: SQLiteConnection
+    try {
+      connection = await startHost(
+        path,
+        { ...options, walMode: true, synchronous: durableLevel(options.synchronous) },
+        { ...hostOptions, pool: thread.pool },
+      )
+    } catch (err) {
+      release()
+      throw translate(err) ?? err
+    }
+    const close = connection.close
+    let released = false
+    connection.close = async () => {
+      try {
+        await close.call(connection)
+      } finally {
+        if (!released) release()
+        released = true
+      }
+    }
+    return mapConnectionErrors(connection, translate)
+  }
+
+  async function openReader(options: OpenOptions, hostOptions: WorkerHostOptions): Promise<SQLiteConnection> {
+    try {
+      const reader = await RoamingReader.open(
+        readers,
+        thread => startHost(path, options, { ...hostOptions, pool: thread.pool, writeTimeoutMs: 0, maxRestarts: 0 }),
+        features,
+      )
+      return mapConnectionErrors(reader, translate)
+    } catch (err) {
+      throw translate(err) ?? err
+    }
+  }
+
+  const driver: SQLiteDriver = {
+    ...base,
+    open(openedPath, options = {}) {
+      if (openedPath !== path) return base.open(openedPath, options)
+      const { encryption, ...settings } = options
+      const encryptionKey = keysFrom(encryption?.key, database.encryptionKey)
+      if (settings.readonly) return openReader(settings, { encryptionKey })
+      return openWriter(settings, { writeTimeoutMs: 0, encryptionKey })
+    },
+    startWriterHost(openedPath, options, hostOptions = {}) {
+      if (openedPath !== path) return startHost(openedPath, options, hostOptions)
+      const keyed = { encryptionKey: database.encryptionKey, ...hostOptions }
+      return options.readonly ? openReader(options, keyed) : openWriter(options, keyed)
+    },
+    watchDatabaseFile: (openedPath, onChange, onLost) =>
+      openedPath === path
+        ? watchNodeWriteAheadLog(openedPath, onChange, onLost)
+        : (base.watchDatabaseFile?.(openedPath, onChange, onLost) ?? null),
+  }
+  return driver
+}

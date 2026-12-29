@@ -138,7 +138,7 @@ export class ReplicationNode {
    * @internal
    */
   async acceptGroups(activate: (id: string) => void, driver: SQLiteDriver) {
-    if (this.session) await settleFeatureLevel(this.session, this.hosted(), driver)
+    if (this.session) await settleFeatureLevel(this.session, this.options.driver ?? driver)
     const network = this.network
     if (!network || !this.session || network.activate || this.closed)
       throw new TopologyError('A pool needs a started node without another pool')

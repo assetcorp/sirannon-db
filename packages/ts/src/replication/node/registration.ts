@@ -88,34 +88,30 @@ function hostsPages(records: ClusterRecords, { nodeId, attached }: HostedNode): 
   )
 }
 
-async function settle(session: NodeSession, node: HostedNode, driver: SQLiteDriver): Promise<boolean> {
-  if (settledSessions.has(session)) return true
-  const level = await hostedFeatureLevel(node.driver ?? driver)
-  if (!node.driver && level < PAGE_FEATURE_LEVEL && hostsPages(await session.store.list(), node)) return false
-  await session.supportFeatureLevel(level)
+async function settle(session: NodeSession, driver: SQLiteDriver): Promise<void> {
+  if (settledSessions.has(session)) return
+  await session.supportFeatureLevel(await hostedFeatureLevel(driver))
   settledSessions.add(session)
-  return true
 }
 
 /**
  * Registers the feature level that a node's driver supports as the level of its session. The first driver settles the
- * level, which {@link assertHostsPages} can lower later. The level stays open for the next call when this one fails, and
- * when the driver lacks Sirannon SQLite on a node that hosts a group with page replication.
+ * level, which {@link assertHostsPages} can lower later. The level stays open for the next call when this one fails.
  *
  * @param session - The node's session.
- * @param node - The node's ID, its groups, and the driver from its settings.
- * @param driver - The driver that opens the node's databases, which settles the level when the settings hold none.
+ * @param driver - The driver from the node's settings, or the driver that opens the node's databases when the settings
+ * hold none.
  * @returns A promise that settles once the coordinator stores the level.
  * @throws The driver's error when it cannot open an in-memory database, and CoordinatorError when the coordinator
  * cannot store the level.
  * @internal
  */
-export async function settleFeatureLevel(session: NodeSession, node: HostedNode, driver: SQLiteDriver): Promise<void> {
-  await inTurn(session, () => settle(session, node, driver))
+export function settleFeatureLevel(session: NodeSession, driver: SQLiteDriver): Promise<void> {
+  return inTurn(session, () => settle(session, driver))
 }
 
 async function acceptsDriver(session: NodeSession, node: HostedNode, driver: SQLiteDriver): Promise<boolean> {
-  if (!(await settle(session, node, driver))) return false
+  await settle(session, node.driver ?? driver)
   if (session.featureLevel < PAGE_FEATURE_LEVEL || (await supportsPages(driver))) return true
   if (node.driver || (session.records && hostsPages(session.records, node))) return false
   return session.lowerFeatureLevel(ROW_EXPIRY_FEATURE_LEVEL, async () => !hostsPages(await session.store.list(), node))
@@ -124,8 +120,9 @@ async function acceptsDriver(session: NodeSession, node: HostedNode, driver: SQL
 /**
  * Settles the node's feature level, and refuses a database that cannot read and install pages on a node that registers
  * page replication. When the node's settings hold no driver and the node hosts no group with page replication, the
- * function lowers the node to level 5 and accepts the database. Each session settles or lowers its level for one
- * database at a time, so that every database meets the final level.
+ * function lowers the node to level 5 and accepts the database. A node that registers level 5 accepts every driver,
+ * because its engine refuses each group at a higher level. Each session settles or lowers its level for one database at
+ * a time, so that every database meets the final level.
  *
  * @param db - The database to attach.
  * @param session - The node's session.
@@ -133,7 +130,7 @@ async function acceptsDriver(session: NodeSession, node: HostedNode, driver: SQL
  * settles the level.
  * @returns A promise that settles once the node can host the database.
  * @throws ReplicationError with `REPLICATION_ERROR` when the database's driver lacks Sirannon SQLite, and either the
- * driver from the node's settings has it or the node hosts a group with page replication.
+ * driver from the node's settings has it or the node registers level 6 and hosts a group with page replication.
  * @internal
  */
 export async function assertHostsPages(db: Database, session: NodeSession, node: HostedNode): Promise<void> {

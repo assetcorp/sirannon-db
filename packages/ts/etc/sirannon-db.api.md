@@ -703,6 +703,8 @@ export class DatabaseChangeFeeds extends DatabaseBackups {
     // @internal
     noteDeviceAcknowledgements(): void;
     // @internal
+    noteRowVersionsAllowed(): void;
+    // @internal
     readChangeLog<T>(read: (conn: SQLiteConnection) => Promise<T>): Promise<T>;
     // @internal
     runCdcMaintenance(op: (writer: SQLiteConnection) => Promise<unknown>): Promise<void>;

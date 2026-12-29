@@ -33,6 +33,8 @@ From feature level 4, a process that hosts several groups must register one node
 - When the operator selects no level, a node must create a hosted group at the lowest level that any live shared session in the cluster registers, or at level 5 when that level is lower or when the database has no file on disk.
 - When a node creates a group below level 6 without an operator's choice, it must log a warning that contains the ID of each node whose shared session registers a level below 6.
 - When the operator selects level 6 or higher, the coordinator must refuse the creation while a live shared session registers a lower level.
+- When the operator selects no level, a node must refuse to create a group from a database that holds the page history of a group that the coordinator has no record of.
+- When a database holds a first page commit from a creation that the coordinator never recorded, a node must remove that commit before the database starts or joins the same group.
 - A hosted node must refuse to start a group below level 4.
 - A group must record the session lease under which each in-sync node joined the set, and a recorded node counts towards a majority only while its live session holds that lease.
 - A node with a new session must prove its position before the primary admits that session.

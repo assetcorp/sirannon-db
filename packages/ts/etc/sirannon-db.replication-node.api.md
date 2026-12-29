@@ -11,7 +11,7 @@ import { Watcher } from 'etcd3';
 
 // @public
 export interface ReplicationGroupConfig extends Omit<ReplicationConfig, 'nodeId' | 'coordinator' | 'topology' | 'transport' | 'transportConfig' | 'maxConcurrentSyncs'> {
-    featureLevel?: 5 | 6;
+    featureLevel?: 5 | 6 | 7;
     groupId: string;
     maxReplicaLagMs?: number;
     role: TopologyRole;

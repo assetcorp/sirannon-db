@@ -95,7 +95,8 @@ export async function registerEtcdNodeSession(
 
 /**
  * Records the feature level that a node supports once it has checked its driver. The function removes the metadata that
- * marked the driver as unchecked, and keeps the session's lease.
+ * marked the driver as unchecked, and keeps the session's lease. When two calls overlap, etcd keeps the level of the
+ * later call.
  *
  * @param namespace - The etcd namespace that holds the coordinator's keys.
  * @param leases - The registry of leases that this coordinator granted.
@@ -118,15 +119,11 @@ export async function updateEtcdSessionFeatureLevel(
   for (let attempt = 0; attempt < SESSION_REGISTRATION_ATTEMPTS; attempt++) {
     const stored = await namespace.get(entry.key).string()
     if (stored === null || parseNodeSession(stored).lease.id !== leaseId) return false
+    const latest = { ...JSON.parse(stored), featureLevel: entry.nodeSession.featureLevel, metadata: undefined }
     const result = await namespace
       .if(entry.key, 'Value', '==', stored)
       .and(entry.key, 'Lease', '==', leaseId)
-      .then(
-        namespace
-          .put(entry.key)
-          .value(JSON.stringify({ ...JSON.parse(stored), featureLevel, metadata: undefined }))
-          .ignoreLease(),
-      )
+      .then(namespace.put(entry.key).value(JSON.stringify(latest)).ignoreLease())
       .commit()
     if (result.succeeded) return true
   }

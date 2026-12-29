@@ -71,10 +71,8 @@ export class PageGroup {
     pageGroups.set(engine, this)
   }
 
-  async createBase(level: number) {
-    const position = await createBase(this.engine, level)
-    await this.installation.record(position.commitId, position.commitId)
-    return position
+  createBase(clusterId: string, level: number) {
+    return createBase(this.engine, this.installation, clusterId, level)
   }
 
   active() {

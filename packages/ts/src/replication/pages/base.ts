@@ -71,14 +71,23 @@ export async function commitBase(tx: SQLiteConnection, id: string, level: number
 }
 
 /**
- * Starts page replication in the primary's file before the coordinator publishes the group.
+ * Starts page replication in the primary's file before the coordinator publishes the group. The receipt marks the
+ * creation as unfinished before the commit, so that the next start can tell this commit from the history of a group.
  * @param engine - The first primary of the new group.
+ * @param installation - The receipt that this node keeps for its page history.
+ * @param clusterId - The cluster of the new group.
  * @param level - The feature level of the new group.
  * @returns The commit ID and sequence that the coordinator records together.
  * @internal
  */
-export async function createBase(engine: ReplicationEngine, level: number) {
+export async function createBase(
+  engine: ReplicationEngine,
+  installation: Installation,
+  clusterId: string,
+  level: number,
+) {
   const commitId = randomBytes(16).toString('hex')
+  await installation.record(commitId, commitId, clusterId)
   const sequence = await withReplicationLease(engine.writerConn, async conn => {
     await replicationPages(conn, { kind: 'enable' })
     await keepRolledBackChanges(engine, conn)
@@ -88,19 +97,20 @@ export async function createBase(engine: ReplicationEngine, level: number) {
 }
 
 /**
- * Removes the page history that {@link createBase} committed, once the coordinator has refused the group with page
- * replication, so that the file can start a group with row replication.
- * @param engine - The first primary of the group that the coordinator refused.
+ * Removes the page history that {@link createBase} committed for a group that the coordinator never recorded, so that
+ * the file can start or join a group at any level. The receipt goes last, so that the next start can finish a removal
+ * that a crash cut off.
+ * @param engine - The engine of the database that holds the commit.
  * @param installation - The receipt that this node keeps for its page history.
  * @returns A promise that settles once the file holds no page history.
  * @internal
  */
 export async function removeBase(engine: ReplicationEngine, installation: Installation): Promise<void> {
-  await installation.invalidate()
   await withReplicationLease(engine.writerConn, conn =>
     conn.transaction(async tx => {
       await deleteMetaValue(tx, PAGE_BASE)
       await dropPageCommits(tx)
     }),
   )
+  await installation.invalidate()
 }

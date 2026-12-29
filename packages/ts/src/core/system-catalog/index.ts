@@ -33,6 +33,7 @@ export {
   selectNewestChangeBefore,
   selectOldestChangesEnd,
   selectRowDeletesUpToSeq,
+  selectRowDeletesWithOlderVersions,
   selectSeqBeforeOldestChange,
   selectStampedChangeExists,
 } from './changes-retention.js'
@@ -283,6 +284,7 @@ export {
   type VersionName,
 } from './version-names-table.js'
 export {
+  deleteVersionsBeforeLoggedDeletes,
   deleteVersionsOfMissingTables,
   selectDeletedRowIdsWithVersions,
   selectDeletedRowsWithVersions,

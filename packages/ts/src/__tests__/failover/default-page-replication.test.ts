@@ -419,7 +419,7 @@ describe.skipIf(!builtSirannonSqliteBindingPath())('creating a replication group
         await stop(2)
         await Promise.all([0, 1].map(i => attach(i, groupId)))
         expect(await oracle.groupRecord('returns')).toMatchObject({ featureLevel: 5 })
-        expect(await oracle.groupRecord(groupId)).toMatchObject({ featureLevel: 6 })
+        expect(await oracle.groupRecord(groupId)).toMatchObject({ featureLevel: 7 })
 
         await startNode(2)
         returns[2] = await attach(2, 'returns')

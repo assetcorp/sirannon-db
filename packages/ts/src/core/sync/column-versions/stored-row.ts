@@ -81,6 +81,7 @@ export class StoredRow implements VersionedRow {
       for (const column of this.tableColumns.slice(known.length)) this.versions.columns.set(column, NO_VERSION)
     }
     this.versions.write(written, this.tableColumns, version, mode)
+    this.versions.forgetUnsharedRow(this.tableColumns)
   }
 
   /**
@@ -137,6 +138,7 @@ export class StoredRow implements VersionedRow {
   /** Applies the separate changes to the versions, once the store has read every entry of the row. */
   complete(): void {
     this.readFrom = null
+    this.versions.forgetUnsharedRow(this.tableColumns)
     for (const { write, mode } of this.writes) this.write(write, mode)
     if (this.latestDelete !== null) this.versions.recordDelete(this.latestDelete)
     this.writes = []

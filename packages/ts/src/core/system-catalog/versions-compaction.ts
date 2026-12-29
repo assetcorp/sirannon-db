@@ -1,5 +1,6 @@
 import type { SQLiteConnection } from '../driver/types.js'
 import { VERSION_NAMES_TABLE, VERSIONS_TABLE } from '../internal-tables.js'
+import { assertSafeIdentifier } from './columns.js'
 import { DELETE_ENTRY, hlcNodeSql, hlcTextSql, ROW_ENTRY } from './versions-table.js'
 
 /**
@@ -30,6 +31,62 @@ const IN_MISSING_TABLE = `version.table_id NOT IN (
          JOIN main.sqlite_schema AS stored ON stored.type = 'table' AND stored.name = versioned.name COLLATE NOCASE
          WHERE versioned.kind = 'table'
        )`
+
+const LOGGED_AT = `substr(change.hlc, 1, 12) || substr(change.hlc, 14, 4)`
+const LOGGED_AT_IS_WHOLE = `substr(change.hlc, 13, 1) = '-'`
+const ROW_OF_CHANGE = `versioned.kind = 'table' AND versioned.table_id = 0 AND versioned.name = change.table_name`
+
+const DELETE_IS_RECORDED = `deleted.table_id = versioned.id AND deleted.row_id = change.row_id
+         AND deleted.column_id = ${DELETE_ENTRY} AND ${hlcTextSql('deleted', hlcNodeSql('deleted'))} >= change.hlc`
+
+/**
+ * The SQL condition for a logged delete whose row holds a version from the time of the delete or before, or for which
+ * the versions hold no delete under the row ID of the log. The log keeps the bytes of a binary key, while the versions
+ * hold the text into which JavaScript turns them.
+ *
+ * @internal
+ */
+export const ROW_HOLDS_OLDER_VERSION = `(NOT EXISTS (
+       SELECT 1 FROM ${VERSION_NAMES_TABLE} AS versioned CROSS JOIN ${VERSIONS_TABLE} AS deleted
+       WHERE ${ROW_OF_CHANGE} AND ${DELETE_IS_RECORDED}
+     ) OR EXISTS (
+       SELECT 1 FROM ${VERSION_NAMES_TABLE} AS versioned CROSS JOIN ${VERSIONS_TABLE} AS entry
+       WHERE ${ROW_OF_CHANGE} AND entry.table_id = versioned.id AND entry.row_id = change.row_id
+         AND entry.column_id >= ${ROW_ENTRY}
+         AND NOT (${LOGGED_AT_IS_WHOLE} AND typeof(entry.hlc) = 'blob' AND lower(hex(entry.hlc)) > ${LOGGED_AT})
+     ))`
+
+/**
+ * Deletes every column version of each row whose delete is among the oldest changes in the log, where each of those
+ * versions is from an earlier millisecond or counter than the delete. The entry with the version of the latest delete
+ * stays, and a row without such an entry keeps every version.
+ *
+ * @param conn - The writer connection.
+ * @param changesTable - The change log table, which has to be a safe identifier.
+ * @param throughSeq - The highest sequence to consider.
+ * @returns A promise that settles after the delete.
+ * @internal
+ */
+export async function deleteVersionsBeforeLoggedDeletes(
+  conn: SQLiteConnection,
+  changesTable: string,
+  throughSeq: bigint,
+): Promise<void> {
+  assertSafeIdentifier(changesTable)
+  const stmt = await conn.prepare(
+    `DELETE FROM ${VERSIONS_TABLE} WHERE column_id >= ${ROW_ENTRY} AND (table_id, row_id) IN (
+       SELECT deleted.table_id, deleted.row_id FROM "${changesTable}" AS change
+         CROSS JOIN ${VERSION_NAMES_TABLE} AS versioned CROSS JOIN ${VERSIONS_TABLE} AS deleted
+       WHERE change.seq <= ? AND change.operation = 'DELETE' AND ${LOGGED_AT_IS_WHOLE} AND ${ROW_OF_CHANGE}
+         AND ${DELETE_IS_RECORDED} AND NOT EXISTS (
+           SELECT 1 FROM ${VERSIONS_TABLE} AS entry
+           WHERE entry.table_id = deleted.table_id AND entry.row_id = deleted.row_id AND entry.column_id >= ${ROW_ENTRY}
+             AND NOT (typeof(entry.hlc) = 'blob' AND lower(hex(entry.hlc)) < ${LOGGED_AT})
+         )
+     )`,
+  )
+  await stmt.run(throughSeq.toString())
+}
 
 /**
  * Returns the last row among the next entries in key order, so that a caller can go through the table in ranges of a

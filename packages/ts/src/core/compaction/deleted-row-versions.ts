@@ -3,18 +3,18 @@ import type { ConnectionPool } from '../connection-pool.js'
 import type { SQLiteConnection } from '../driver/types.js'
 import { CHANGES_TABLE, COLUMN_VERSIONS_TABLE, PAGE_COMMITS_TABLE } from '../internal-tables.js'
 import type { PageMaintenance } from '../replication-engines.js'
-import { deleteVersionsOfAbsentRows } from '../sync/deleted-row-versions.js'
 import {
+  deleteObsoleteColumnVersions,
   selectColumnVersionRangeEnd,
   selectMinChangeHlc,
+  selectObsoleteColumnVersionExists,
   selectTableExists,
-  selectVersionedDeletesInRange,
   type VersionedRow,
 } from '../system-catalog/index.js'
 import type { WriterLock } from '../writer-lock.js'
 import { CompactionError } from './errors.js'
 
-const FIRST_RANGE_ENTRIES = 4_096
+const FIRST_RANGE_ENTRIES = 1_024
 const LARGEST_RANGE_ENTRIES = 32_768
 const SMALLEST_RANGE_ENTRIES = 64
 const SHORT_RANGE_MS = 5
@@ -35,8 +35,8 @@ export interface DeletedRowVersionsDeps {
 }
 
 /**
- * Deletes the column versions that earlier writes left behind for deleted rows, so that the compaction that follows
- * leaves them out of the new file.
+ * Deletes the column versions that earlier writes left behind for deleted rows and dropped tables, so that the
+ * compaction that follows leaves them out of the new file.
  *
  * Each transaction covers one range of the table, and writes commit between the transactions. A row whose delete is
  * no older than the oldest change in the log keeps its versions until the log loses that change. The file of a group
@@ -69,10 +69,11 @@ export async function deleteVersionsOfDeletedRows(deps: DeletedRowVersionsDeps):
       const range = await read(conn => readRange(conn, after, entries))
       if (range === null) return
       workingMs = performance.now() - startedAt
-      if (range.holdsDeletedRows) {
+      if (range.holdsObsoleteVersions) {
         await write(async tx => {
           const writingSince = performance.now()
-          await deleteVersionsOfAbsentRows(tx, await selectDeletedRows(tx, after, range.through))
+          const oldestLoggedHlc = await selectOldestLoggedHlc(tx)
+          await deleteObsoleteColumnVersions(tx, { after, through: range.through, oldestLoggedHlc })
           workingMs += performance.now() - writingSince
         })
       }
@@ -96,19 +97,16 @@ async function readRange(
   conn: SQLiteConnection,
   after: VersionedRow,
   entries: number,
-): Promise<{ through: VersionedRow; holdsDeletedRows: boolean } | null> {
+): Promise<{ through: VersionedRow; holdsObsoleteVersions: boolean } | null> {
   const through = await selectColumnVersionRangeEnd(conn, after, entries)
   if (through === null) return null
-  return { through, holdsDeletedRows: (await selectDeletedRows(conn, after, through)).length > 0 }
+  const oldestLoggedHlc = await selectOldestLoggedHlc(conn)
+  const holdsObsoleteVersions = await selectObsoleteColumnVersionExists(conn, { after, through, oldestLoggedHlc })
+  return { through, holdsObsoleteVersions }
 }
 
-async function selectDeletedRows(
-  conn: SQLiteConnection,
-  after: VersionedRow,
-  through: VersionedRow,
-): Promise<VersionedRow[]> {
-  const logged = (await selectTableExists(conn, CHANGES_TABLE)) ? await selectMinChangeHlc(conn, CHANGES_TABLE) : null
-  return selectVersionedDeletesInRange(conn, { after, through }, logged)
+async function selectOldestLoggedHlc(conn: SQLiteConnection): Promise<string | null> {
+  return (await selectTableExists(conn, CHANGES_TABLE)) ? selectMinChangeHlc(conn, CHANGES_TABLE) : null
 }
 
 function closedDuringCompaction(): CompactionError {

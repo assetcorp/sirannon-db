@@ -17,20 +17,43 @@ export interface VersionedRow {
 }
 
 /**
+ * Identifies one deleted row with the timestamp of its delete.
+ *
+ * @internal
+ */
+export interface RowDelete extends VersionedRow {
+  hlc: string
+}
+
+/**
+ * Describes one row delete to record.
+ *
+ * @internal
+ */
+export interface RecordedRowDelete extends RowDelete {
+  /** The node that deleted the row. */
+  nodeId: string
+  /** Whether the transaction can have written to the row before it deleted the row. */
+  followsWrites: boolean
+}
+
+/**
  * The column name of the entry that records a row's latest delete.
  *
  * @internal
  */
 export const ROW_TOMBSTONE_COLUMN = ''
 
-const MAX_DELETED_ROW_ID_LENGTH = 1024
-
-const COLUMNS_PRECEDE_DELETE = `length(deleted.row_id) <= ${MAX_DELETED_ROW_ID_LENGTH} AND (
-         SELECT MAX(version.hlc) FROM ${COLUMN_VERSIONS_TABLE} AS version
-         WHERE version.table_name = deleted.table_name AND version.row_id = deleted.row_id
-           AND version.column_name > '${ROW_TOMBSTONE_COLUMN}'
-       ) <= deleted.hlc`
-
+const ROW_DELETES_PER_BATCH = 256
+const DELETE_ROW_VERSIONS_AT_HLC = `DELETE FROM ${COLUMN_VERSIONS_TABLE}
+       WHERE table_name = ? AND row_id = ? AND column_name > '${ROW_TOMBSTONE_COLUMN}' AND hlc = ?`
+const DELETE_ROW_VERSIONS_BEFORE_DELETE = `DELETE FROM ${COLUMN_VERSIONS_TABLE} AS version
+       WHERE version.table_name = ? AND version.row_id = ? AND version.column_name > '${ROW_TOMBSTONE_COLUMN}'
+         AND version.hlc < ? AND EXISTS (
+           SELECT 1 FROM ${COLUMN_VERSIONS_TABLE} AS deleted
+           WHERE deleted.table_name = version.table_name AND deleted.row_id = version.row_id
+             AND deleted.column_name = '${ROW_TOMBSTONE_COLUMN}' AND deleted.hlc >= ?
+         )`
 const UPSERT_COLUMN_VERSION = `INSERT INTO ${COLUMN_VERSIONS_TABLE} (table_name, row_id, column_name, hlc, node_id)
        VALUES (?, ?, ?, ?, ?)
        ON CONFLICT(table_name, row_id, column_name)
@@ -178,104 +201,88 @@ export function prepareDeleteRowColumnVersionsUpToHlc(conn: SQLiteConnection): P
 }
 
 /**
- * Deletes the version of every column of some deleted rows, and keeps the entry that records the delete of each row.
+ * Records the deletes of some rows, and deletes the versions that earlier writes of the same transactions recorded for
+ * the columns of those rows. The versions from before those transactions stay.
  *
  * @param conn - The writer connection.
- * @param table - The table that held the rows.
- * @param rowIds - The IDs of the rows, as the change log records them.
+ * @param deletes - The deleted rows.
+ * @returns A promise that settles once SQLite has recorded the deletes.
+ * @internal
+ */
+export async function recordRowDeletes(conn: SQLiteConnection, deletes: readonly RecordedRowDelete[]): Promise<void> {
+  await runForEach(
+    conn,
+    UPSERT_NEWER_COLUMN_VERSION,
+    deletes.map(row => [row.tableName, row.rowId, ROW_TOMBSTONE_COLUMN, row.hlc, row.nodeId]),
+  )
+  await runForEach(
+    conn,
+    DELETE_ROW_VERSIONS_AT_HLC,
+    deletes.filter(row => row.followsWrites).map(row => [row.tableName, row.rowId, row.hlc]),
+  )
+}
+
+/**
+ * Deletes the column versions from before the deletes of some rows, and keeps the entry that records the latest delete
+ * of each row. A row without such an entry keeps every version.
+ *
+ * @param conn - The writer connection.
+ * @param deletes - The deleted rows, any of which a later write can have inserted again.
  * @returns A promise that settles once SQLite has deleted the versions.
  * @internal
  */
-export async function deleteColumnVersionsOfDeletedRows(
+export async function deleteColumnVersionsBeforeRowDeletes(
   conn: SQLiteConnection,
-  table: string,
-  rowIds: readonly string[],
+  deletes: readonly RowDelete[],
 ): Promise<void> {
-  const stmt = await conn.prepare(
-    `DELETE FROM ${COLUMN_VERSIONS_TABLE} WHERE rowid IN (
-       SELECT version.rowid FROM json_each(?) AS deleted CROSS JOIN ${COLUMN_VERSIONS_TABLE} AS version
-       WHERE version.table_name = ? AND version.row_id = deleted.value
-         AND version.column_name > '${ROW_TOMBSTONE_COLUMN}'
-     )`,
+  await runForEach(
+    conn,
+    DELETE_ROW_VERSIONS_BEFORE_DELETE,
+    deletes.map(row => [row.tableName, row.rowId, row.hlc, row.hlc]),
   )
-  await stmt.run(JSON.stringify(rowIds), table)
 }
 
 /**
- * Returns the rows whose latest delete is among the oldest changes in the log and whose columns have versions from
- * before that delete.
+ * Deletes the column versions from before each delete among the oldest changes in the log, and keeps the entry that
+ * records the latest delete of each row. A row without such an entry keeps every version, and so does a row with a
+ * binary key, which {@link deleteColumnVersionsBeforeRowDeletes} covers.
  *
- * @param conn - The connection to read through.
+ * @param conn - The writer connection.
  * @param changesTable - The change log table, which has to be a safe identifier.
  * @param throughSeq - The highest sequence to consider.
- * @returns Those rows, any of which the table can hold again when a later write inserted it with an earlier timestamp.
+ * @returns A promise that settles once SQLite has deleted the versions.
  * @internal
  */
-export async function selectVersionedDeletesUpToSeq(
+export async function deleteColumnVersionsBeforeLoggedDeletes(
   conn: SQLiteConnection,
   changesTable: string,
   throughSeq: bigint,
-): Promise<VersionedRow[]> {
+): Promise<void> {
   assertSafeIdentifier(changesTable)
   const stmt = await conn.prepare(
-    `SELECT deleted.table_name AS tableName, deleted.row_id AS rowId
-     FROM "${changesTable}" AS change CROSS JOIN ${COLUMN_VERSIONS_TABLE} AS deleted
-     WHERE change.seq <= ? AND change.operation = 'DELETE'
-       AND deleted.table_name = change.table_name AND deleted.row_id = change.row_id
-       AND deleted.column_name = '${ROW_TOMBSTONE_COLUMN}' AND deleted.hlc = change.hlc
-       AND ${COLUMNS_PRECEDE_DELETE}`,
+    `DELETE FROM ${COLUMN_VERSIONS_TABLE} WHERE rowid IN (
+       SELECT version.rowid FROM "${changesTable}" AS change
+         CROSS JOIN ${COLUMN_VERSIONS_TABLE} AS deleted CROSS JOIN ${COLUMN_VERSIONS_TABLE} AS version
+       WHERE change.seq <= ? AND change.operation = 'DELETE' AND change.hlc > ''
+         AND deleted.table_name = change.table_name AND deleted.row_id = change.row_id
+         AND deleted.column_name = '${ROW_TOMBSTONE_COLUMN}' AND deleted.hlc >= change.hlc
+         AND version.table_name = change.table_name AND version.row_id = change.row_id
+         AND version.column_name > '${ROW_TOMBSTONE_COLUMN}' AND version.hlc < change.hlc
+     )`,
   )
-  return stmt.all<VersionedRow>(throughSeq.toString())
+  await stmt.run(throughSeq.toString())
 }
 
-/**
- * Returns the last row among the next entries in key order, so that a caller can go through the table in ranges of a
- * bounded size.
- *
- * @param conn - The connection to read the table through.
- * @param after - The row that ended the previous range.
- * @param entries - The most entries to include.
- * @returns The row that ends the range, or `null` when the table holds no row after `after`.
- * @internal
- */
-export async function selectColumnVersionRangeEnd(
-  conn: SQLiteConnection,
-  after: VersionedRow,
-  entries: number,
-): Promise<VersionedRow | null> {
-  const stmt = await conn.prepare(
-    `SELECT tableName, rowId FROM (
-       SELECT table_name AS tableName, row_id AS rowId FROM ${COLUMN_VERSIONS_TABLE}
-       WHERE (table_name, row_id) > (?, ?) ORDER BY table_name, row_id LIMIT ?
-     ) ORDER BY tableName DESC, rowId DESC LIMIT 1`,
-  )
-  return (await stmt.get<VersionedRow>(after.tableName, after.rowId, entries)) ?? null
-}
-
-/**
- * Returns the rows of one range whose columns have versions from before the row's latest delete, once the change log
- * holds no change as early as that delete.
- *
- * @param conn - The connection to read through.
- * @param range - The row before the range, and the last row in it.
- * @param oldestLoggedHlc - The earliest timestamp in the change log, or `null` when the log holds no stamped change.
- * @returns Those rows, any of which the table can hold again when a later write inserted it with an earlier timestamp.
- * @internal
- */
-export async function selectVersionedDeletesInRange(
-  conn: SQLiteConnection,
-  range: { after: VersionedRow; through: VersionedRow },
-  oldestLoggedHlc: string | null,
-): Promise<VersionedRow[]> {
-  const { after, through } = range
-  const stmt = await conn.prepare(
-    `SELECT deleted.table_name AS tableName, deleted.row_id AS rowId FROM ${COLUMN_VERSIONS_TABLE} AS deleted
-     WHERE (deleted.table_name, deleted.row_id) > (?, ?) AND (deleted.table_name, deleted.row_id) <= (?, ?)
-       AND deleted.column_name = '${ROW_TOMBSTONE_COLUMN}' AND ${COLUMNS_PRECEDE_DELETE}
-       ${oldestLoggedHlc === null ? '' : 'AND deleted.hlc < ?'}`,
-  )
-  const bounds = [after.tableName, after.rowId, through.tableName, through.rowId]
-  return stmt.all<VersionedRow>(...bounds, ...(oldestLoggedHlc === null ? [] : [oldestLoggedHlc]))
+async function runForEach(conn: SQLiteConnection, sql: string, rows: readonly unknown[][]): Promise<void> {
+  if (rows.length === 0) return
+  if (conn.runBatchSummary) {
+    for (let from = 0; from < rows.length; from += ROW_DELETES_PER_BATCH) {
+      await conn.runBatchSummary(sql, rows.slice(from, from + ROW_DELETES_PER_BATCH))
+    }
+    return
+  }
+  const statement = await conn.prepare(sql)
+  for (const row of rows) await statement.run(...row)
 }
 
 /**

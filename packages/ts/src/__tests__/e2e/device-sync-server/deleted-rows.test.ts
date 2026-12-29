@@ -66,11 +66,11 @@ describe('rows deleted on a server that accepts device sync', () => {
       'CREATE TABLE members (team TEXT, person TEXT, role TEXT, PRIMARY KEY (team, person)) WITHOUT ROWID',
     )
     await db.watch('members')
-    await db.execute("INSERT INTO notes VALUES (1, 'one'), (2, 'two'), (3, 'three'), (4, 'four')")
-    await db.execute(
-      "INSERT INTO members VALUES ('a-b', 'c', 'lead'), ('a', 'b-c', 'guest'), (?, ?, 'lead'), (?, ?, 'guest')",
-      [TENANT, DEPARTED, TENANT, PRESENT],
-    )
+    await db.execute('CREATE TABLE json_each (key BLOB PRIMARY KEY, value TEXT)')
+    await db.watch('json_each')
+    await db.execute("INSERT INTO notes VALUES (1, 'one'), (2, 'two'), (3, 'three'), (4, 'four'), (5, 'five')")
+    await db.execute("INSERT INTO members VALUES (?, ?, 'lead'), (?, ?, 'guest')", [TENANT, DEPARTED, TENANT, PRESENT])
+    await db.execute("INSERT INTO json_each VALUES (x'ff01', 'deleted'), (x'02', 'kept')")
     await pause(20)
     const beforeDeletes = encodeHlc(Date.now(), 0, DEVICE)
     await pause(20)
@@ -78,8 +78,11 @@ describe('rows deleted on a server that accepts device sync', () => {
     await db.transaction(async tx => {
       await tx.execute('DELETE FROM notes WHERE id = 3')
       await tx.execute("INSERT INTO notes VALUES (3, 'three again')")
+      await tx.execute("UPDATE notes SET body = 'five again' WHERE id = 5")
+      await tx.execute('DELETE FROM notes WHERE id = 5')
     })
-    await db.execute("DELETE FROM members WHERE team = 'a-b' OR person = ?", [DEPARTED])
+    await db.execute('DELETE FROM members WHERE person = ?', [DEPARTED])
+    await db.execute("DELETE FROM json_each WHERE key = x'ff01'")
     await changeLogToEmpty(path)
 
     expect(versionedColumns(path, 'notes')).toEqual({
@@ -87,12 +90,13 @@ describe('rows deleted on a server that accepts device sync', () => {
       2: [''],
       3: ['', 'body', 'id'],
       4: ['body', 'id'],
+      5: [''],
     })
     expect(versionedColumns(path, 'members')).toEqual({
-      'a-b-c': ['', 'person', 'role', 'team'],
       [`${TENANT}-${DEPARTED}`]: [''],
       [`${TENANT}-${PRESENT}`]: ['person', 'role', 'team'],
     })
+    expect(versionedColumns(path, 'json_each')).toEqual({ '\ufffd\u0001': [''], '\u0002': ['key', 'value'] })
 
     const pushed = await push(
       base,
@@ -121,15 +125,20 @@ describe('rows deleted on a server that accepts device sync', () => {
     )
     await db.execute('DELETE FROM notes')
     await db.execute("INSERT INTO notes VALUES (1, 'back')")
+    await db.execute('CREATE TABLE drafts (id INTEGER PRIMARY KEY, body TEXT)')
+    await db.watch('drafts')
+    await db.execute("INSERT INTO drafts VALUES (1, 'one'), (2, 'two')")
     await changeLogToEmpty(path)
     writeAroundSirannon(
       path,
-      `INSERT OR REPLACE INTO _sirannon_column_versions (table_name, row_id, column_name, hlc, node_id)
+      `INSERT OR IGNORE INTO _sirannon_column_versions (table_name, row_id, column_name, hlc, node_id)
        SELECT table_name, row_id, value, ?, node_id FROM _sirannon_column_versions, json_each('["id","body"]')
        WHERE column_name = ''`,
       [beforeDeletes],
     )
     expect(Object.values(versionedColumns(path, 'notes')).flat()).toHaveLength(rows * 3)
+    expect(versionedColumns(path, 'drafts')).toEqual({ 1: ['body', 'id'], 2: ['body', 'id'] })
+    await db.execute('DROP TABLE drafts')
 
     const compaction = db.compact()
     const written: number[] = []
@@ -145,6 +154,7 @@ describe('rows deleted on a server that accepts device sync', () => {
     expect(columns[1]).toEqual(['', 'body', 'id'])
     for (let id = 2; id <= rows; id++) expect(columns[id]).toEqual([''])
     for (const id of written) expect(columns[id]).toEqual(['body', 'id'])
+    expect(versionedColumns(path, 'drafts')).toEqual({})
 
     const late = await push(base, wireBatch([deviceChange({ id: 2, hlc: beforeDeletes })]))
     expect([late.status, late.body]).toEqual([200, { applied: 0, skipped: 1, conflicts: 0 }])

@@ -1,5 +1,6 @@
 import type { SQLiteConnection } from '../driver/types.js'
 import { selectMaxAssignedChangeSeq, selectMinChangeSeqSql, seqFromColumn } from './changes-table.js'
+import type { RowDelete } from './column-versions-table.js'
 import { assertSafeIdentifier } from './columns.js'
 
 /**
@@ -135,6 +136,49 @@ export async function selectMinChangeHlc(conn: SQLiteConnection, tableName: stri
   const stmt = await conn.prepare(`SELECT MIN(hlc) AS hlc FROM "${tableName}" WHERE hlc > ''`)
   const row = (await stmt.get()) as { hlc?: string | null } | undefined
   return row?.hlc ?? null
+}
+
+/**
+ * Returns the timestamp of the last change before a sequence.
+ *
+ * @param conn - The connection to read the change log through.
+ * @param tableName - The change log table, which has to be a safe identifier.
+ * @param seq - The sequence to look before.
+ * @returns That timestamp, which is empty for an unstamped change, or `null` when the log holds no earlier change.
+ * @internal
+ */
+export async function selectChangeHlcBeforeSeq(
+  conn: SQLiteConnection,
+  tableName: string,
+  seq: bigint,
+): Promise<string | null> {
+  assertSafeIdentifier(tableName)
+  const stmt = await conn.prepare(`SELECT hlc AS hlc FROM "${tableName}" WHERE seq < ? ORDER BY seq DESC LIMIT 1`)
+  return (await stmt.get<{ hlc: string }>(seq.toString()))?.hlc ?? null
+}
+
+/**
+ * Returns the stamped deletes of rows with a binary key among the oldest changes in the log. SQL can't match these
+ * rows with their column versions, because the log holds the bytes of the key while the versions hold their text.
+ *
+ * @param conn - The connection to read the change log through.
+ * @param tableName - The change log table, which has to be a safe identifier.
+ * @param throughSeq - The highest sequence to consider.
+ * @returns The table, the row ID as text, and the timestamp of each delete.
+ * @internal
+ */
+export async function selectBinaryRowDeletesUpToSeq(
+  conn: SQLiteConnection,
+  tableName: string,
+  throughSeq: bigint,
+): Promise<RowDelete[]> {
+  assertSafeIdentifier(tableName)
+  const stmt = await conn.prepare(
+    `SELECT table_name AS tableName, row_id AS rowId, hlc AS hlc FROM "${tableName}"
+     WHERE seq <= ? AND operation = 'DELETE' AND hlc > '' AND typeof(row_id) = 'blob'`,
+  )
+  const rows = await stmt.all<Omit<RowDelete, 'rowId'> & { rowId: unknown }>(throughSeq.toString())
+  return rows.map(row => ({ ...row, rowId: String(row.rowId) }))
 }
 
 /**

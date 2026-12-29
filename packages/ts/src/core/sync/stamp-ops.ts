@@ -5,7 +5,10 @@ import { selectChangePageSql } from '../system-catalog/changes-table.js'
 import {
   prepareDeleteRowColumnVersionsUpToHlc,
   prepareUpsertColumnVersions,
+  type RecordedRowDelete,
   ROW_TOMBSTONE_COLUMN,
+  recordRowDeletes,
+  selectChangeHlcBeforeSeq,
   selectNodeChangesAfterSeqSql,
   updateChangeStampsAfterSeqSql,
   upsertMetaValue,
@@ -31,6 +34,8 @@ export async function recordLocalColumnVersions(
   const upsert = prepareUpsertColumnVersions(tx, 'newer')
   const keys = new Map<string, RowKey>()
   let cursor = afterSeq
+  let transactionHlc: string | undefined
+  let followsWrites: boolean | undefined
   while (through === undefined || cursor < through) {
     const limit = through === undefined || through - cursor > chunkSize ? chunkSize : Number(through - cursor)
     const rows = await stmt.all<ChangeRow & { lookahead?: number | bigint }>(
@@ -38,17 +43,36 @@ export async function recordLocalColumnVersions(
       localNodeId,
       ...(bounded ? [limit, 4 * 1024 * 1024] : []),
     )
+    let deletes: RecordedRowDelete[] = []
+    let passedEnd = false
     for (const row of rows) {
       if (row.lookahead) break
       const seq = BigInt(row.seq)
-      if (through !== undefined && seq > through) return
+      if (through !== undefined && seq > through) {
+        passedEnd = true
+        break
+      }
       cursor = seq
       const checked = check?.(row)
       if (checked) await checked
       if (row.operation === 'DDL' || row.operation === 'MIGRATION' || row.operation === 'EXPIRY') continue
+      if (row.hlc !== transactionHlc) {
+        followsWrites = transactionHlc === undefined ? undefined : false
+        transactionHlc = row.hlc
+      }
       if (row.operation === 'DELETE') {
-        await upsert(row.table_name, String(row.row_id), [ROW_TOMBSTONE_COLUMN], row.hlc, row.node_id)
+        if (followsWrites === undefined) {
+          const previousHlc = await selectChangeHlcBeforeSeq(tx, changesTable, seq)
+          followsWrites = previousHlc === null || previousHlc === row.hlc
+        }
+        const { table_name: tableName, hlc, node_id: nodeId } = row
+        deletes.push({ tableName, rowId: String(row.row_id), hlc, nodeId, followsWrites })
         continue
+      }
+      followsWrites = true
+      if (deletes.length > 0) {
+        await recordRowDeletes(tx, deletes)
+        deletes = []
       }
 
       const oldData = row.old_data ? (decodeTaggedValues(JSON.parse(row.old_data)) as Record<string, unknown>) : {}
@@ -78,7 +102,8 @@ export async function recordLocalColumnVersions(
 
       await upsert(row.table_name, String(row.row_id), changedCols, row.hlc, row.node_id)
     }
-    if (!bounded || (!rows.at(-1)?.lookahead && rows.length < limit)) break
+    await recordRowDeletes(tx, deletes)
+    if (!bounded || passedEnd || (!rows.at(-1)?.lookahead && rows.length < limit)) break
   }
 }
 

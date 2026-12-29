@@ -25,8 +25,9 @@ export {
   deleteChangesUpToSeq,
   lockChangesForDelete,
   type RecordedChange,
-  selectBinaryRowDeletesUpToSeq,
   selectChangeHlcBeforeSeq,
+  selectConvertedRowDeletesUpToSeq,
+  selectDdlChangesUpToSeq,
   selectMaxNodeChangeSeqThrough,
   selectMinChangeHlc,
   selectMinNodeChangeSeqAfter,
@@ -54,6 +55,7 @@ export {
   updateChangeStampsAfterSeqSql,
 } from './changes-table.js'
 export {
+  deleteColumnVersionsBeforeTableRename,
   deleteObsoleteColumnVersions,
   selectColumnVersionRangeEnd,
   selectObsoleteColumnVersionExists,

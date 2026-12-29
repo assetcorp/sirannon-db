@@ -26,6 +26,16 @@ export interface RowDelete extends VersionedRow {
 }
 
 /**
+ * Identifies one deleted row by each text into which JavaScript can turn its ID.
+ *
+ * @internal
+ */
+export interface ConvertedRowDelete extends RowDelete {
+  /** The bytes of a binary key as decimal numbers with commas between them, or `null` for a key of another type. */
+  listedRowId: string | null
+}
+
+/**
  * Describes one row delete to record.
  *
  * @internal
@@ -59,6 +69,18 @@ const UPSERT_COLUMN_VERSION = `INSERT INTO ${COLUMN_VERSIONS_TABLE} (table_name,
        ON CONFLICT(table_name, row_id, column_name)
        DO UPDATE SET hlc = excluded.hlc, node_id = excluded.node_id`
 const UPSERT_NEWER_COLUMN_VERSION = `${UPSERT_COLUMN_VERSION}
+       WHERE excluded.hlc > ${COLUMN_VERSIONS_TABLE}.hlc`
+const COPY_ROW_DELETE = `INSERT INTO ${COLUMN_VERSIONS_TABLE} (table_name, row_id, column_name, hlc, node_id)
+       SELECT deleted.table_name, ?, deleted.column_name, deleted.hlc, deleted.node_id
+       FROM ${COLUMN_VERSIONS_TABLE} AS deleted
+       WHERE deleted.table_name = ? AND deleted.row_id = ? AND deleted.column_name = '${ROW_TOMBSTONE_COLUMN}'
+         AND deleted.hlc >= ? AND EXISTS (
+           SELECT 1 FROM ${COLUMN_VERSIONS_TABLE} AS version
+           WHERE version.table_name = ? AND version.row_id = ? AND version.column_name > '${ROW_TOMBSTONE_COLUMN}'
+             AND version.hlc < ?
+         )
+       ON CONFLICT(table_name, row_id, column_name)
+       DO UPDATE SET hlc = excluded.hlc, node_id = excluded.node_id
        WHERE excluded.hlc > ${COLUMN_VERSIONS_TABLE}.hlc`
 const MAX_REPEATED_KEY_BYTES = 1024 * 1024
 
@@ -226,6 +248,9 @@ export async function recordRowDeletes(conn: SQLiteConnection, deletes: readonly
  * Deletes the column versions from before the deletes of some rows, and keeps the entry that records the latest delete
  * of each row. A row without such an entry keeps every version.
  *
+ * When the versions hold one row under both forms of its binary key, and only one form records the delete, the function
+ * first copies that record to the other form, so that an older change from a device loses under either form.
+ *
  * @param conn - The writer connection.
  * @param deletes - The deleted rows, any of which a later write can have inserted again.
  * @returns A promise that settles once SQLite has deleted the versions.
@@ -233,19 +258,34 @@ export async function recordRowDeletes(conn: SQLiteConnection, deletes: readonly
  */
 export async function deleteColumnVersionsBeforeRowDeletes(
   conn: SQLiteConnection,
-  deletes: readonly RowDelete[],
+  deletes: readonly ConvertedRowDelete[],
 ): Promise<void> {
+  const forms = deletes.flatMap(({ listedRowId, ...row }) =>
+    listedRowId === null || listedRowId === row.rowId ? [row] : [row, { ...row, rowId: listedRowId }],
+  )
+  await runForEach(
+    conn,
+    COPY_ROW_DELETE,
+    deletes.flatMap(({ tableName, rowId, listedRowId, hlc }) =>
+      listedRowId === null || listedRowId === rowId
+        ? []
+        : [
+            [listedRowId, tableName, rowId, hlc, tableName, listedRowId, hlc],
+            [rowId, tableName, listedRowId, hlc, tableName, rowId, hlc],
+          ],
+    ),
+  )
   await runForEach(
     conn,
     DELETE_ROW_VERSIONS_BEFORE_DELETE,
-    deletes.map(row => [row.tableName, row.rowId, row.hlc, row.hlc]),
+    forms.map(row => [row.tableName, row.rowId, row.hlc, row.hlc]),
   )
 }
 
 /**
  * Deletes the column versions from before each delete among the oldest changes in the log, and keeps the entry that
- * records the latest delete of each row. A row without such an entry keeps every version, and so does a row with a
- * binary key, which {@link deleteColumnVersionsBeforeRowDeletes} covers.
+ * records the latest delete of each row. A row without such an entry keeps every version, and so does a row whose ID
+ * the versions hold in another form, which {@link deleteColumnVersionsBeforeRowDeletes} covers.
  *
  * @param conn - The writer connection.
  * @param changesTable - The change log table, which has to be a safe identifier.

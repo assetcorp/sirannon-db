@@ -1,4 +1,4 @@
-import { randomUUID } from 'node:crypto'
+import { randomBytes, randomUUID } from 'node:crypto'
 import net from 'node:net'
 import { join } from 'node:path'
 import { setTimeout as delay } from 'node:timers/promises'
@@ -46,10 +46,11 @@ function query<T>(path: string, sql: string): T[] {
   }
 }
 
-function versionedColumns(path: string): Map<string, string> {
+function versionedColumns(path: string, table = 'notes'): Map<string, string> {
   const rows = query<{ row_id: string; column_name: string }>(
     path,
-    'SELECT row_id, column_name FROM _sirannon_column_versions ORDER BY row_id, column_name',
+    `SELECT row_id, column_name FROM _sirannon_column_versions
+     WHERE table_name = '${table}' ORDER BY row_id, column_name`,
   )
   const columns = new Map<string, string>()
   for (const row of rows) {
@@ -94,11 +95,24 @@ it.skipIf(!binding).each([{ featureLevel: 5 }, { featureLevel: 6 }] as const)(
           [],
           majority,
         )
+        await engines[home].execute('CREATE TABLE drafts (id INTEGER PRIMARY KEY, body TEXT)', [], majority)
+        await engines[home].execute("INSERT INTO drafts VALUES (1, 'one'), (2, 'two')", [], majority)
         await delay(20)
         const beforeDeletes = encodeHlc(Date.now(), 0, DEVICE)
         await delay(20)
         await engines[home].execute('DELETE FROM notes WHERE id <= ?', [DELETED_NOTES], majority)
+        await engines[home].execute('DELETE FROM drafts WHERE id = 1', [], majority)
+        await engines[home].execute('ALTER TABLE drafts RENAME TO memos', [], majority)
         await until(() => files.every(logIsEmpty))
+        for (const file of files) {
+          expect(versionedColumns(file, 'memos')).toEqual(
+            new Map([
+              ['1', ''],
+              ['2', 'body,id'],
+            ]),
+          )
+          expect(versionedColumns(file, 'drafts')).toEqual(new Map())
+        }
 
         const expected = new Map<string, string>()
         for (let id = 1; id <= NOTES; id++) expected.set(String(id), id <= DELETED_NOTES ? '' : 'body,id')
@@ -132,6 +146,39 @@ it.skipIf(!binding).each([{ featureLevel: 5 }, { featureLevel: 6 }] as const)(
         for (let i = 0; i < ids.length; i++) await stop(i)
       }
     }),
+)
+
+it.skipIf(!binding)('frees the versions of deleted rows with binary keys in a group without device sync', () =>
+  onEtcd(async (directory, hosts) => {
+    const { engines, openNode, stop, until } = pageCluster(hosts, randomUUID(), DATABASE_ID, directory)
+    const files = ids.map(id => join(directory, `${id}.db`))
+    const primary = () => engines.findIndex(engine => engine.status().health.canWrite)
+    try {
+      await openNode(0, 6, {}, RETENTION)
+      await openNode(1, undefined, {}, RETENTION)
+      await openNode(2, undefined, {}, RETENTION)
+      await until(
+        () => primary() >= 0 && engines.every(engine => engine.status().coordinator?.inSyncNodeIds.length === 3),
+      )
+      const engine = engines[primary()]
+      await engine.execute('CREATE TABLE orders (id BLOB PRIMARY KEY, item TEXT)', [], majority)
+      await engine.transaction(async tx => {
+        for (let order = 0; order < 40; order++) {
+          await tx.execute('INSERT INTO orders VALUES (?, ?)', [randomBytes(16), `item ${order}`])
+        }
+      }, majority)
+      await engine.execute("DELETE FROM orders WHERE item <> 'item 0'", [], majority)
+      await until(() => files.every(logIsEmpty))
+
+      for (const file of files) {
+        const columns = [...versionedColumns(file, 'orders').values()]
+        expect(columns.filter(recorded => recorded !== '')).toEqual(['id,item'])
+        expect(columns.length).toBeGreaterThanOrEqual(40)
+      }
+    } finally {
+      for (let i = 0; i < ids.length; i++) await stop(i)
+    }
+  }),
 )
 
 it.skipIf(!binding)(

@@ -68,6 +68,9 @@ describe('rows deleted on a server that accepts device sync', () => {
     await db.watch('members')
     await db.execute('CREATE TABLE json_each (key BLOB PRIMARY KEY, value TEXT)')
     await db.watch('json_each')
+    await db.execute('CREATE TABLE devices (serial BLOB, slot INTEGER, PRIMARY KEY (serial, slot))')
+    await db.watch('devices')
+    await db.execute("INSERT INTO devices VALUES (x'ff80c3', 1), (x'c3ff80', 2)")
     await db.execute("INSERT INTO notes VALUES (1, 'one'), (2, 'two'), (3, 'three'), (4, 'four'), (5, 'five')")
     await db.execute("INSERT INTO members VALUES (?, ?, 'lead'), (?, ?, 'guest')", [TENANT, DEPARTED, TENANT, PRESENT])
     await db.execute("INSERT INTO json_each VALUES (x'ff01', 'deleted'), (x'02', 'kept')")
@@ -83,7 +86,12 @@ describe('rows deleted on a server that accepts device sync', () => {
     })
     await db.execute('DELETE FROM members WHERE person = ?', [DEPARTED])
     await db.execute("DELETE FROM json_each WHERE key = x'ff01'")
+    await db.execute('DELETE FROM devices WHERE slot = 1')
     await changeLogToEmpty(path)
+    expect(versionedColumns(path, 'devices')).toEqual({
+      '\ufffd\ufffd\ufffd-1': [''],
+      '\ufffd\ufffd\ufffd-2': ['serial', 'slot'],
+    })
 
     expect(versionedColumns(path, 'notes')).toEqual({
       1: [''],

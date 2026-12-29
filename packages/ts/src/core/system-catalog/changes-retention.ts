@@ -1,6 +1,7 @@
 import type { SQLiteConnection } from '../driver/types.js'
+import { COLUMN_VERSIONS_TABLE } from '../internal-tables.js'
 import { selectMaxAssignedChangeSeq, selectMinChangeSeqSql, seqFromColumn } from './changes-table.js'
-import type { RowDelete } from './column-versions-table.js'
+import { type ConvertedRowDelete, ROW_TOMBSTONE_COLUMN, type RowDelete } from './column-versions-table.js'
 import { assertSafeIdentifier } from './columns.js'
 
 /**
@@ -158,27 +159,55 @@ export async function selectChangeHlcBeforeSeq(
 }
 
 /**
- * Returns the stamped deletes of rows with a binary key among the oldest changes in the log. SQL can't match these
- * rows with their column versions, because the log holds the bytes of the key while the versions hold their text.
+ * Returns the stamped deletes among the oldest changes in the log whose row ID the column versions hold in another
+ * form. The log keeps the bytes of a binary key, while the versions hold the text into which JavaScript turned them.
  *
  * @param conn - The connection to read the change log through.
  * @param tableName - The change log table, which has to be a safe identifier.
  * @param throughSeq - The highest sequence to consider.
- * @returns The table, the row ID as text, and the timestamp of each delete.
+ * @returns The deletes, with each row ID as the text that the versions can hold.
  * @internal
  */
-export async function selectBinaryRowDeletesUpToSeq(
+export async function selectConvertedRowDeletesUpToSeq(
   conn: SQLiteConnection,
   tableName: string,
   throughSeq: bigint,
-): Promise<RowDelete[]> {
+): Promise<ConvertedRowDelete[]> {
   assertSafeIdentifier(tableName)
   const stmt = await conn.prepare(
-    `SELECT table_name AS tableName, row_id AS rowId, hlc AS hlc FROM "${tableName}"
-     WHERE seq <= ? AND operation = 'DELETE' AND hlc > '' AND typeof(row_id) = 'blob'`,
+    `SELECT change.table_name AS tableName, CAST(change.row_id AS TEXT) AS rowId, change.hlc AS hlc,
+       CASE WHEN typeof(change.row_id) = 'blob' THEN change.row_id END AS bytes
+     FROM "${tableName}" AS change
+     WHERE change.seq <= ? AND change.operation = 'DELETE' AND change.hlc > '' AND NOT EXISTS (
+       SELECT 1 FROM ${COLUMN_VERSIONS_TABLE} AS deleted
+       WHERE deleted.table_name = change.table_name AND deleted.row_id = change.row_id
+         AND deleted.column_name = '${ROW_TOMBSTONE_COLUMN}' AND deleted.hlc >= change.hlc
+     )`,
   )
-  const rows = await stmt.all<Omit<RowDelete, 'rowId'> & { rowId: unknown }>(throughSeq.toString())
-  return rows.map(row => ({ ...row, rowId: String(row.rowId) }))
+  const rows = await stmt.all<RowDelete & { bytes: Uint8Array | null }>(throughSeq.toString())
+  return rows.map(({ bytes, ...row }) => ({ ...row, listedRowId: bytes === null ? null : Array.from(bytes).join() }))
+}
+
+/**
+ * Returns the schema changes among the oldest changes in the log, oldest first.
+ *
+ * @param conn - The connection to read the change log through.
+ * @param tableName - The change log table, which has to be a safe identifier.
+ * @param throughSeq - The highest sequence to consider.
+ * @returns The statement and the timestamp of each schema change.
+ * @internal
+ */
+export async function selectDdlChangesUpToSeq(
+  conn: SQLiteConnection,
+  tableName: string,
+  throughSeq: bigint,
+): Promise<{ statement: string; hlc: string }[]> {
+  assertSafeIdentifier(tableName)
+  const stmt = await conn.prepare(
+    `SELECT json_extract(new_data, '$.ddlStatement') AS statement, hlc AS hlc FROM "${tableName}"
+     WHERE seq <= ? AND operation = 'DDL' ORDER BY seq`,
+  )
+  return stmt.all<{ statement: string; hlc: string }>(throughSeq.toString())
 }
 
 /**

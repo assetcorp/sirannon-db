@@ -4,6 +4,7 @@ import { trustedStatement } from '../prepared-statements.js'
 import { selectChangePageSql } from '../system-catalog/changes-table.js'
 import {
   type RecordedRowDelete,
+  selectChangeHlcAfterSeq,
   selectChangeHlcBeforeSeq,
   selectNodeChangesAfterSeqSql,
   selectTableExists,
@@ -42,6 +43,7 @@ export async function recordLocalColumnVersions(
   let cursor = afterSeq
   let transactionHlc: string | undefined
   let followsWrites: boolean | undefined
+  let hlcAfterEnd: string | null | undefined
   while (through === undefined || cursor < through) {
     const limit = through === undefined || through - cursor > ROWS_PER_READ ? ROWS_PER_READ : Number(through - cursor)
     const rows = await stmt.all<ChangeRow & { lookahead?: number | bigint }>(
@@ -83,8 +85,18 @@ export async function recordLocalColumnVersions(
           const previousHlc = await selectChangeHlcBeforeSeq(tx, changesTable, seq)
           followsWrites = previousHlc === null || previousHlc === row.hlc
         }
+        if (followsWrites && through !== undefined && hlcAfterEnd === undefined) {
+          hlcAfterEnd = await selectChangeHlcAfterSeq(tx, changesTable, through)
+        }
         const { table_name: tableName, hlc, node_id: nodeId } = row
-        deletes.push({ tableName, rowId: String(row.row_id), hlc, nodeId, followsWrites })
+        const seesWholeTransaction = hlc !== hlcAfterEnd
+        deletes.push({
+          tableName,
+          rowId: String(row.row_id),
+          hlc,
+          nodeId,
+          followsWrites: followsWrites && seesWholeTransaction,
+        })
         continue
       }
       followsWrites = true

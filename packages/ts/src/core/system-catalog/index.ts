@@ -25,6 +25,7 @@ export {
   deleteChangesUpToSeq,
   lockChangesForDelete,
   type RecordedChange,
+  selectChangeHlcAfterSeq,
   selectChangeHlcBeforeSeq,
   selectConvertedRowDeletesUpToSeq,
   selectMaxNodeChangeSeqThrough,

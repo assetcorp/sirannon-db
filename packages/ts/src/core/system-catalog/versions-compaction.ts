@@ -31,6 +31,9 @@ const IN_MISSING_TABLE = `version.table_id NOT IN (
          JOIN main.sqlite_schema AS stored ON stored.type = 'table' AND stored.name = versioned.name COLLATE NOCASE
          WHERE versioned.kind = 'table'
        )`
+const CAN_BE_OLDER = `(
+           (entry.hlc > x'' AND entry.hlc <= version.hlc) OR typeof(entry.hlc) = 'text' OR typeof(version.hlc) = 'text'
+         )`
 
 const LOGGED_AT = `substr(change.hlc, 1, 12) || substr(change.hlc, 14, 4)`
 const LOGGED_AT_IS_WHOLE = `substr(change.hlc, 13, 1) = '-'`
@@ -149,7 +152,7 @@ export async function selectDeletedRowsWithVersions(
      WHERE ${IN_RANGE} AND version.column_id = ${DELETE_ENTRY} AND EXISTS (
        SELECT 1 FROM ${VERSIONS_TABLE} AS entry WHERE entry.table_id = version.table_id
          AND entry.row_id = version.row_id AND entry.column_id >= ${ROW_ENTRY}
-         AND entry.hlc > x'' AND entry.hlc <= version.hlc
+         AND ${CAN_BE_OLDER}
      )`,
   )
   return stmt.all<{ tableName: string; rowId: string }>(...rangeValues(range))
@@ -169,7 +172,7 @@ export async function selectDeletedRowIdsWithVersions(conn: SQLiteConnection, ta
      WHERE version.table_id = ? AND version.column_id = ${DELETE_ENTRY} AND EXISTS (
        SELECT 1 FROM ${VERSIONS_TABLE} AS entry WHERE entry.table_id = version.table_id
          AND entry.row_id = version.row_id AND entry.column_id >= ${ROW_ENTRY}
-         AND entry.hlc > x'' AND entry.hlc <= version.hlc
+         AND ${CAN_BE_OLDER}
      )`,
   )
   return (await stmt.all<{ rowId: string }>(tableId)).map(({ rowId }) => rowId)

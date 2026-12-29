@@ -313,6 +313,37 @@ describe('the version of each column on a server that accepts device sync', () =
     await writers.expectMatch(current)
   })
 
+  it('refuses a late device change to a table that the app drops before the conversion and creates again', async () => {
+    const directory = mkdtempSync(join(tmpdir(), 'column-versions-'))
+    const late = encodeHlc(Date.now(), 0, DEVICE)
+    await pause(20)
+    const { base, db, path } = await serve(directory)
+    await db.execute("INSERT INTO orders VALUES (1, 'Kestrel Ltd', 'paid', 40, 'archived')")
+    await db.execute('DROP TABLE orders')
+    const firstSync = await push(base, wireBatch([deviceChange({ id: 1, txId: 'tx-first' })], { fromSeq: '1' }))
+    expect(firstSync.status).toBe(200)
+    const versions = storedVersions(path)
+    expect(versions).toHaveLength(COLUMNS.length)
+    destroyClients(server)
+    await releaseServedRegistries()
+    storeEarlierVersionLayout(path)
+
+    server = await startDeviceServer({ directory, server: { authenticate: () => ({ userId: 'u_amara' }) } })
+    const deadline = Date.now() + CONVERSION_DEADLINE_MS
+    while (!holdsTable(path, '_sirannon_versions') || holdsTable(path, EARLIER_TABLE)) {
+      if (Date.now() > deadline) throw new Error('Timed out waiting for the conversion to end')
+      await pause(20)
+    }
+    expect(storedVersions(path)).toEqual(versions)
+    await server.db.execute(ORDERS_DDL)
+    await server.db.watch('orders')
+    const order = { id: 1, customer: 'Late Ltd', status: 'open', total: 1, note: null }
+    const change = deviceChange({ table: 'orders', id: 1, hlc: late, txId: 'tx-late', newData: order })
+    const answer = await push(server.base, wireBatch([change], { fromSeq: '2' }))
+    expect([answer.status, answer.body]).toEqual([200, { applied: 0, skipped: 1, conflicts: 0 }])
+    expect(storedOrders(path)).toEqual([])
+  })
+
   it('gives a new column a version only in the orders that a write reaches', async () => {
     const expected = new ExpectedOrders()
     const writers = new RandomWriters(4_242, expected)

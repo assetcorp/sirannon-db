@@ -8,6 +8,7 @@ import {
   deleteVersionNames,
   deleteVersions,
   deleteVersionsAfterHlc,
+  deleteVersionsBeforeLoggedDeletes,
   deleteVersionsOfColumn,
   deleteVersionsOfMissingTables,
   deleteVersionsOfTable,
@@ -18,6 +19,7 @@ import {
   selectFirstVersionedRows,
   selectMaxVersionHlc,
   selectRowDeletesUpToSeq,
+  selectRowDeletesWithOlderVersions,
   selectVersionOfMissingTableExists,
   updateVersionName,
   type VersionedRow,
@@ -120,7 +122,10 @@ export class CompactColumnVersions implements ColumnVersions {
   }
 
   async deleteBeforeLoggedDeletes(throughSeq: bigint): Promise<void> {
-    const deletes = await selectRowDeletesUpToSeq(this.conn, CHANGES_TABLE, throughSeq)
+    if (this.earlier === null) await deleteVersionsBeforeLoggedDeletes(this.conn, CHANGES_TABLE, throughSeq)
+    const deletes = await (this.earlier === null
+      ? selectRowDeletesWithOlderVersions(this.conn, CHANGES_TABLE, throughSeq)
+      : selectRowDeletesUpToSeq(this.conn, CHANGES_TABLE, throughSeq))
     for (let from = 0; from < deletes.length; from += ROWS_PER_READ) {
       const read = deletes.slice(from, from + ROWS_PER_READ)
       await this.store.load(read.flatMap(rowForms))
@@ -271,7 +276,7 @@ function storedColumns({ written, tableColumns }: VersionedWrite): readonly stri
   if (written.every((column, at) => column === tableColumns[at])) return written
   const stored = written.length > FEW_COLUMNS ? new Set(tableColumns) : null
   if (written.every(column => stored?.has(column) ?? tableColumns.includes(column))) return written
-  return written.map(column => tableColumns.find(candidate => sameName(candidate, column)) ?? column)
+  return [...new Set(written.map(column => tableColumns.find(candidate => sameName(candidate, column)) ?? column))]
 }
 
 function sameName(a: string, b: string): boolean {

@@ -199,9 +199,11 @@ export class RowVersionStore {
       columns = await selectCapturedColumnNames(this.conn, tableName)
       this.capturedColumns.set(tableName, columns)
     }
+    const captured = new Set(columns)
     for (const row of converted) {
-      row.tableColumns = columns
-      row.versions.shareCommonestVersion(columns)
+      const removed = [...row.versions.columns.keys()].filter(column => !captured.has(column))
+      row.tableColumns = removed.length === 0 ? columns : [...columns, ...removed]
+      row.versions.shareCommonestVersion(row.tableColumns)
     }
   }
 

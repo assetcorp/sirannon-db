@@ -209,7 +209,8 @@ export async function selectMaxVersionHlc(conn: SQLiteConnection): Promise<strin
 }
 
 /**
- * Deletes every entry stamped later than one timestamp.
+ * Removes every version with a later timestamp than the one given. A column whose version it removes has no version
+ * afterwards, even in a row whose entry has an earlier timestamp.
  *
  * @param conn - The writer connection.
  * @param hlc - The timestamp as text.
@@ -217,14 +218,21 @@ export async function selectMaxVersionHlc(conn: SQLiteConnection): Promise<strin
  * @internal
  */
 export async function deleteVersionsAfterHlc(conn: SQLiteConnection, hlc: string): Promise<void> {
-  const stmt = await conn.prepare(
-    `DELETE FROM ${VERSIONS_TABLE} AS version WHERE version.hlc != x'' AND ${hlcTextSql('version', hlcNodeSql('version'))} > ?`,
+  const later = `version.hlc != x'' AND ${hlcTextSql('version', hlcNodeSql('version'))} > ?`
+  const columns = await conn.prepare(
+    `UPDATE ${VERSIONS_TABLE} AS version SET hlc = x'', hlc_node_id = 0, node_id = 0
+     WHERE version.column_id > ${ROW_ENTRY} AND ${later}`,
   )
-  await stmt.run(hlc)
+  await columns.run(hlc)
+  const rows = await conn.prepare(
+    `DELETE FROM ${VERSIONS_TABLE} AS version WHERE version.column_id <= ${ROW_ENTRY} AND ${later}`,
+  )
+  await rows.run(hlc)
   await conn.exec(
     `DELETE FROM ${VERSIONS_TABLE} AS version WHERE version.hlc = x'' AND NOT EXISTS (
        SELECT 1 FROM ${VERSIONS_TABLE} AS entry WHERE entry.table_id = version.table_id
          AND entry.row_id = version.row_id AND entry.column_id = ${ROW_ENTRY}
+         AND entry.last_column_id >= version.column_id
      )`,
   )
 }

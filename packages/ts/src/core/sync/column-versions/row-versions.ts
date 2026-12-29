@@ -50,6 +50,18 @@ export class RowVersions {
   }
 
   /**
+   * Forgets the version of the row once every column has a separate version, because no column shares it then.
+   *
+   * @param tableColumns - Every column of the table.
+   */
+  forgetUnsharedRow(tableColumns: readonly string[]): void {
+    if (this.row === null || this.columns.size < tableColumns.length) return
+    if (!tableColumns.every(column => this.columns.has(column))) return
+    this.row = null
+    for (const [column, { hlc }] of this.columns) if (hlc === NO_VERSION.hlc) this.columns.delete(column)
+  }
+
+  /**
    * Records a write to some columns. A write to at least half of the columns gives the row its version.
    *
    * @param written - The columns that the write changes.
@@ -62,15 +74,18 @@ export class RowVersions {
       if (mode === 'replace' || this.row === null || version.hlc > this.row.hlc) this.row = version
       return
     }
-    let changed = 0
+    let sharing = 0
     for (const column of written) {
       const current = this.columns.get(column) ?? this.row
-      if (mode === 'newer' && current !== null && version.hlc <= current.hlc) continue
+      if (mode === 'newer' && current !== null && version.hlc <= current.hlc) {
+        if (sameVersion(current, version)) sharing++
+        continue
+      }
       this.columns.set(column, version)
-      changed++
+      sharing++
     }
-    if (changed * 2 >= tableColumns.length) this.shareVersion(version, tableColumns)
-    else if (changed > 0 && this.row !== null && sameVersion(this.row, version)) this.dropShared(this.row)
+    if (sharing * 2 >= tableColumns.length) this.shareVersion(version, tableColumns)
+    else if (sharing > 0 && this.row !== null && sameVersion(this.row, version)) this.dropShared(this.row)
   }
 
   /**

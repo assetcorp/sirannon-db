@@ -414,17 +414,24 @@ describe.skipIf(!builtSirannonSqliteBindingPath())('creating a replication group
       try {
         for (const i of ids.keys()) await startNode(i)
         const returns = await Promise.all([0, 1, 2].map(i => attach(i, 'returns')))
-        await until(() => writer(returns)?.status().coordinator?.inSyncNodeIds.length === ids.length)
+        const everyCopyInSync = () => {
+          const primary = writer(returns)
+          return (
+            primary?.nodeId === preferredVoter('returns') &&
+            primary.status().coordinator?.inSyncNodeIds.length === ids.length
+          )
+        }
+        await until(everyCopyInSync)
         await writer(returns)?.execute('CREATE TABLE returns (id INTEGER PRIMARY KEY)', undefined, all)
         await stop(2)
         await Promise.all([0, 1].map(i => attach(i, groupId)))
         expect(await oracle.groupRecord('returns')).toMatchObject({ featureLevel: 5 })
-        expect(await oracle.groupRecord(groupId)).toMatchObject({ featureLevel: 6 })
+        expect(await oracle.groupRecord(groupId)).toMatchObject({ featureLevel: 7 })
 
         await startNode(2)
         returns[2] = await attach(2, 'returns')
         await expect(attach(2, groupId)).rejects.toMatchObject({ code: 'PROTOCOL_VERSION_MISMATCH' })
-        await until(() => writer(returns)?.status().coordinator?.inSyncNodeIds.length === ids.length)
+        await until(everyCopyInSync)
         await writer(returns)?.execute('INSERT INTO returns VALUES (1)', undefined, all)
         for (const i of ids.keys())
           expect(readRowsInSeparateProcess(path(i, 'returns'), 'SELECT id FROM returns')).toEqual([{ id: 1 }])

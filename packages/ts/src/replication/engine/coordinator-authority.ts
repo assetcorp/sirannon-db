@@ -45,6 +45,19 @@ export function effectiveTopologyRole(engine: ReplicationEngine): TopologyRole {
 }
 
 /**
+ * Returns true while this node holds primary duty for a group that keeps one version for each row, so that it can
+ * convert the versions that an earlier release records for each column.
+ *
+ * @param engine - The node's engine.
+ * @returns False on a replica, on a primary that is out of contact with the coordinator, and below feature level 7.
+ *
+ * @internal
+ */
+export function canWriteRowVersions(engine: ReplicationEngine): boolean {
+  return keepsCompactVersions(engine.coordinatorState) && engine.coordinatorAuthority
+}
+
+/**
  * Returns true when a group state that this node read from the coordinator names another node as primary in a later
  * term than the one in which this node held primary duty. The function records the state on the engine unless the
  * engine holds a state with a higher version, and it passes only a state that names such a primary to the engine's
@@ -62,7 +75,7 @@ export function applyCoordinatorState(engine: ReplicationEngine, next: Replicati
   if (engine.host && next) next = engine.host.project(next)
   const previous = engine.coordinatorState
   const wasPrimary = previous ? hasCurrentPrimaryAuthorityFor(engine, previous) : engine.coordinatorAuthority
-  const wroteVersions = keepsCompactVersions(previous) && wasPrimary
+  const wroteVersions = canWriteRowVersions(engine)
   noteCoordinatorContact(engine)
   if (!acceptsGroupState(engine, next)) return false
   if (next?.primaryTerm !== previous?.primaryTerm || next?.storeId !== previous?.storeId)
@@ -76,8 +89,7 @@ export function applyCoordinatorState(engine: ReplicationEngine, next: Replicati
     next?.pageSnapshotId !== previous?.pageSnapshotId
   )
     pageGroups.get(engine)?.changed()
-  if (!wroteVersions && keepsCompactVersions(next) && engine.coordinatorAuthority)
-    engine.database.noteRowVersionsAllowed()
+  if (!wroteVersions && canWriteRowVersions(engine)) engine.database.noteRowVersionsAllowed()
   engine.peerTracker.recheckWaiters()
   if (!next || !wasPrimary || engine.coordinatorAuthority) return false
   if (next.primaryTerm <= (previous?.primaryTerm ?? 0n)) return false

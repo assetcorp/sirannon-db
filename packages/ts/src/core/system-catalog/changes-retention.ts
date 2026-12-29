@@ -3,6 +3,7 @@ import { COLUMN_VERSIONS_TABLE } from '../internal-tables.js'
 import { selectMaxAssignedChangeSeq, selectMinChangeSeqSql, seqFromColumn } from './changes-table.js'
 import { type ConvertedRowDelete, ROW_TOMBSTONE_COLUMN, type RowDelete } from './column-versions-table.js'
 import { assertSafeIdentifier } from './columns.js'
+import { ROW_HOLDS_OLDER_VERSION } from './versions-compaction.js'
 
 /**
  * Locates one change in the change log by its sequence and the time at which SQLite recorded it.
@@ -159,6 +160,25 @@ export async function selectChangeHlcBeforeSeq(
 }
 
 /**
+ * Returns the timestamp of the first change after a sequence.
+ *
+ * @param conn - The connection to read the change log through.
+ * @param tableName - The change log table, which has to be a safe identifier.
+ * @param seq - The sequence to look after.
+ * @returns That timestamp, which is empty for an unstamped change, or `null` when the log holds no later change.
+ * @internal
+ */
+export async function selectChangeHlcAfterSeq(
+  conn: SQLiteConnection,
+  tableName: string,
+  seq: bigint,
+): Promise<string | null> {
+  assertSafeIdentifier(tableName)
+  const stmt = await conn.prepare(`SELECT hlc AS hlc FROM "${tableName}" WHERE seq > ? ORDER BY seq LIMIT 1`)
+  return (await stmt.get<{ hlc: string }>(seq.toString()))?.hlc ?? null
+}
+
+/**
  * Returns the stamped deletes among the oldest changes in the log whose row ID the column versions hold in another
  * form. The log keeps the bytes of a binary key, while the versions hold the text into which JavaScript turned them.
  *
@@ -200,6 +220,23 @@ export function selectRowDeletesUpToSeq(
   throughSeq: bigint,
 ): Promise<ConvertedRowDelete[]> {
   return selectRowDeletes(conn, tableName, throughSeq, ' ORDER BY change.seq')
+}
+
+/**
+ * Returns the stamped deletes among the oldest changes in the log whose row can hold a version from before the delete.
+ *
+ * @param conn - The connection to read the change log through, in a database with row versions.
+ * @param tableName - The change log table, which has to be a safe identifier.
+ * @param throughSeq - The highest sequence to consider.
+ * @returns The deletes in the order of the log, with each row ID as the text that the versions can hold.
+ * @internal
+ */
+export function selectRowDeletesWithOlderVersions(
+  conn: SQLiteConnection,
+  tableName: string,
+  throughSeq: bigint,
+): Promise<ConvertedRowDelete[]> {
+  return selectRowDeletes(conn, tableName, throughSeq, ` AND ${ROW_HOLDS_OLDER_VERSION} ORDER BY change.seq`)
 }
 
 async function selectRowDeletes(

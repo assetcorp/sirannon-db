@@ -65,7 +65,8 @@ export class DatabaseEncryption extends DatabaseChangeFeeds {
    * the better-sqlite3 or Expo driver and a database file on disk.
    *
    * Before the copy, Sirannon converts the write times that version 0.5.8 and earlier releases kept for each column, and
-   * removes those of deleted rows, so compact a database once after you upgrade it to get that space back.
+   * removes those of deleted rows, so compact a database once after you upgrade it to get that space back. In a group
+   * with page replication, Sirannon can convert them once you raise the group to feature level 7.
    *
    * From feature level 6, call this once on the live primary. Replicas keep confirming writes while they copy the
    * smaller file. The call waits for them to switch files. At feature level 5, stop the engine on each node in turn

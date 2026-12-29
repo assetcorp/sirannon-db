@@ -4,7 +4,12 @@ import { replicatesPages } from '../coordinator/page-record.js'
 import type { ReplicationGroupState } from '../coordinator/types.js'
 import { CoordinatorError, TopologyError } from '../errors.js'
 import { pageGroups } from '../pages/registry.js'
-import { applyCoordinatorState, errorDetails, hasCurrentPrimaryAuthorityFor } from './coordinator-authority.js'
+import {
+  applyCoordinatorState,
+  canWriteRowVersions,
+  errorDetails,
+  hasCurrentPrimaryAuthorityFor,
+} from './coordinator-authority.js'
 import type { ReplicationEngine } from './engine.js'
 import { acceptsGroupState, assertSupportedFeatureLevel } from './group-state-version.js'
 import { updateInSyncSetFromCurrent } from './in-sync-updates.js'
@@ -46,9 +51,11 @@ export function isLocalNodeRemoved(engine: ReplicationEngine): boolean {
  * @internal
  */
 export function keepCoordinatorState(engine: ReplicationEngine, state: ReplicationGroupState): void {
+  const wroteVersions = canWriteRowVersions(engine)
   if (!acceptsGroupState(engine, state)) return
   engine.coordinatorState = state
   engine.coordinatorAuthority = hasCurrentPrimaryAuthorityFor(engine, state)
+  if (!wroteVersions && canWriteRowVersions(engine)) engine.database.noteRowVersionsAllowed()
 }
 
 /**

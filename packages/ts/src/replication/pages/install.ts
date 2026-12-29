@@ -112,8 +112,8 @@ export async function installSnapshot(
         const limit = await (await conn.prepare('PRAGMA main.max_page_count')).get<{
           max_page_count: bigint | number
         }>()
-        if (pageSize !== image.pageSize || !limit || Number(limit.max_page_count) < image.databasePages)
-          throw new ReplicationError('The snapshot exceeds the replica limit or uses a different page size')
+        if (!limit || Number(limit.max_page_count) * pageSize < image.databasePages * image.pageSize)
+          throw new ReplicationError('The snapshot exceeds the size limit of the replica')
       }
       check()
       await installation.invalidate()

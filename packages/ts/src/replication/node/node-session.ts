@@ -39,7 +39,7 @@ export class NodeSession {
   private timer: ReturnType<typeof setInterval> | undefined
   private restoring: Promise<void> | null = null
   private needsMembershipRead = false
-  private storedFeatureLevel?: number
+  private storedRegistration?: RegisterNodeSessionInput
   private stopped = false
   private checkingSession = false
   private stoppingMarked = false
@@ -92,15 +92,16 @@ export class NodeSession {
    * @internal
    */
   async supportFeatureLevel(featureLevel: number): Promise<void> {
-    this.registration = { ...this.registration, featureLevel }
+    if (featureLevel !== this.registration.featureLevel || this.registration.metadata)
+      this.registration = { ...this.registration, featureLevel, metadata: undefined }
     await this.storeFeatureLevel()
   }
 
   private async storeFeatureLevel(): Promise<void> {
-    const { featureLevel } = this.registration
-    if (!this.lease || featureLevel === undefined || featureLevel === this.storedFeatureLevel) return
-    if (await this.coordinator.updateSessionFeatureLevel(this.lease, featureLevel))
-      this.storedFeatureLevel = featureLevel
+    const { registration } = this
+    if (!this.lease || registration.featureLevel === undefined || registration === this.storedRegistration) return
+    if (await this.coordinator.updateSessionFeatureLevel(this.lease, registration.featureLevel))
+      this.storedRegistration = registration
   }
 
   async start(interval: number): Promise<void> {
@@ -147,7 +148,7 @@ export class NodeSession {
   private retryRegistration(): Promise<void> | undefined {
     if (this.lease) {
       if (this.needsMembershipRead) return this.readMembership(this.lease)
-      return this.registration.featureLevel === this.storedFeatureLevel ? undefined : this.storeFeatureLevel()
+      return this.registration === this.storedRegistration ? undefined : this.storeFeatureLevel()
     }
     if (!this.records?.sessions.has(this.registration.nodeId)) return this.register()
   }
@@ -184,7 +185,7 @@ export class NodeSession {
       engine.nodeSessionLeaseId = id
       this.pendingProofs.add(group)
     }
-    this.storedFeatureLevel = registration.featureLevel
+    this.storedRegistration = registration
     this.needsMembershipRead = this.records !== null
     await this.storeFeatureLevel()
     if (this.needsMembershipRead) await this.readMembership(id)

@@ -38,7 +38,8 @@ export interface ReplicationNodeOptions
    * registers level 5 and creates them with row replication.
    *
    * When you leave this out, the node checks the driver of the first database that you attach, or the driver of its
-   * pool's registry.
+   * pool's registry. Until then the coordinator refuses to raise the node's groups to level 6. If you later attach a
+   * database whose driver lacks Sirannon SQLite, the node registers level 5, unless it hosts a group at level 6.
    *
    * @public
    */
@@ -100,6 +101,9 @@ export interface ReplicationGroupConfig
    * database has no file on disk, or if a shared node with a live session in the cluster registers a lower level, the
    * primary creates the group at level 5 and emits a `SirannonWarning` with the code `SIRANNON_ROW_REPLICATION`
    * through `process.emitWarning`. When you set 6, creation fails in those cases.
+   *
+   * At level 6, every copy needs a file on disk and the same encryption key, or no key on any of them, because each
+   * replica installs the primary's pages. Set 5 when your copies use different keys or when a replica is in memory.
    *
    * @public
    */

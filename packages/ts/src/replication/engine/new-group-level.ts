@@ -1,10 +1,14 @@
 import { emitWarning } from 'node:process'
+import { setTimeout as delay } from 'node:timers/promises'
 import { PAGE_FEATURE_LEVEL, ROW_EXPIRY_FEATURE_LEVEL } from '../coordinator/group-rules.js'
-import { olderHostedSessions } from '../coordinator/page-upgrade.js'
+import { hasUncheckedDriver, olderHostedSessions } from '../coordinator/page-upgrade.js'
 import type { CoordinatorNodeSession } from '../coordinator/types.js'
 import type { NodeSession } from '../node/node-session.js'
 import type { ReplicationEngine } from './engine.js'
 import { isDatabaseFilePath, PAGE_REQUIREMENTS, supportedGroupLevel } from './group-state-version.js'
+
+const DRIVER_CHECK_WAIT_MS = 3_000
+const DRIVER_CHECK_POLL_MS = 100
 
 /**
  * Holds the feature level for a new group, and the live sessions that keep the group below page replication.
@@ -17,6 +21,28 @@ export interface NewGroupLevel {
 }
 
 /**
+ * Finds the live shared nodes in a cluster that register a level below page replication. While every one of them has yet
+ * to check the driver of its databases, the function waits up to 3 seconds for their final levels.
+ *
+ * @param engine - The engine of the first primary.
+ * @param host - The session of the shared node that hosts the engine.
+ * @returns The sessions that register a level below 6.
+ * @internal
+ */
+export async function sessionsBelowPages(
+  engine: ReplicationEngine,
+  host: NodeSession,
+): Promise<CoordinatorNodeSession[]> {
+  const deadline = performance.now() + DRIVER_CHECK_WAIT_MS
+  for (;;) {
+    const older = olderHostedSessions((await host.store.list('nodes/')).sessions.values())
+    if (older.length === 0 || !older.every(hasUncheckedDriver)) return older
+    if (!engine.running || performance.now() >= deadline) return older
+    await delay(DRIVER_CHECK_POLL_MS)
+  }
+}
+
+/**
  * Chooses the feature level of a new group for which the operator selected none. The group replicates pages when this
  * node, its database, and every shared node with a live session in the cluster support it.
  *
@@ -26,9 +52,11 @@ export interface NewGroupLevel {
  * @internal
  */
 export async function newGroupLevel(engine: ReplicationEngine, host: NodeSession): Promise<NewGroupLevel> {
-  const older = olderHostedSessions((await host.store.list('nodes/')).sessions.values())
-  if (older.length > 0) return { level: ROW_EXPIRY_FEATURE_LEVEL, older }
-  return { level: Math.min(supportedGroupLevel(engine), PAGE_FEATURE_LEVEL), older }
+  const supported = Math.min(supportedGroupLevel(engine), PAGE_FEATURE_LEVEL)
+  if (supported < PAGE_FEATURE_LEVEL)
+    return { level: supported, older: olderHostedSessions((await host.store.list('nodes/')).sessions.values()) }
+  const older = await sessionsBelowPages(engine, host)
+  return { level: older.length > 0 ? ROW_EXPIRY_FEATURE_LEVEL : supported, older }
 }
 
 /**
@@ -42,13 +70,21 @@ export async function newGroupLevel(engine: ReplicationEngine, host: NodeSession
  */
 export function warnOfRowReplication(engine: ReplicationEngine, groupId: string, chosen: NewGroupLevel): void {
   const created = `Sirannon created replication group '${groupId}' at feature level ${chosen.level}, which replicates rows, because`
-  const lacking = chosen.older.map(session => `'${session.nodeId}' (level ${session.featureLevel})`)
-  if (lacking.length === 0 && engine.host && engine.host.featureLevel < PAGE_FEATURE_LEVEL)
+  const raise = `call raiseFeatureLevel to raise the group to level ${PAGE_FEATURE_LEVEL}`
+  const unchecked = chosen.older.filter(hasUncheckedDriver).map(session => `'${session.nodeId}'`)
+  const lacking = chosen.older
+    .filter(session => !hasUncheckedDriver(session))
+    .map(session => `'${session.nodeId}' (level ${session.featureLevel})`)
+  if (chosen.older.length === 0 && engine.host && engine.host.featureLevel < PAGE_FEATURE_LEVEL)
     lacking.push(`'${engine.nodeId}' (level ${engine.host.featureLevel})`)
   const messages: string[] = []
   if (lacking.length > 0)
     messages.push(
-      `${created} these nodes cannot replicate pages: ${lacking.join(', ')}. Page replication needs this node's release of Sirannon on each of them, together with ${PAGE_REQUIREMENTS}. Once every node has both, call raiseFeatureLevel to raise the group to level ${PAGE_FEATURE_LEVEL}.`,
+      `${created} these nodes cannot replicate pages: ${lacking.join(', ')}. Page replication needs this node's release of Sirannon on each of them, together with ${PAGE_REQUIREMENTS}. Once every node has both, ${raise}.`,
+    )
+  if (unchecked.length > 0)
+    messages.push(
+      `${created} these nodes have no 'driver' in their ReplicationNode options and have attached no database: ${unchecked.join(', ')}. Set 'driver' on each of them so that Sirannon can check it when the node starts. Once every node supports level ${PAGE_FEATURE_LEVEL}, ${raise}.`,
     )
   if (!isDatabaseFilePath(engine.database.path))
     messages.push(

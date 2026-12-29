@@ -21,6 +21,26 @@ type Upgrade = NonNullable<ReplicationGroupState['pageUpgrade']>
 type Session = (node: string) => CoordinatorNodeSession | null
 
 /**
+ * Marks the session of a shared node that registers level 5 until it checks the driver of its databases. The
+ * coordinator removes the mark when the node registers its final level.
+ *
+ * @internal
+ */
+export const UNCHECKED_DRIVER = { uncheckedDriver: true } as const
+
+/**
+ * Returns whether a session's node has yet to check the driver of its databases, so that its final feature level can
+ * be higher than the one that it registers.
+ *
+ * @param session - A live session in the group's cluster.
+ * @returns True while the session carries the mark {@link UNCHECKED_DRIVER}.
+ * @internal
+ */
+export function hasUncheckedDriver(session: CoordinatorNodeSession): boolean {
+  return session.metadata?.uncheckedDriver === true
+}
+
+/**
  * Returns the live sessions of the shared nodes that lack page replication. Any of them can take the controller lease
  * and rewrite a group's record without the page replication fields that an earlier release does not know.
  *

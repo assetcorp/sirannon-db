@@ -1,10 +1,5 @@
-import { PAGE_COMMITS_TABLE } from '../../core/internal-tables.js'
 import { loadPersistedHlc } from '../../core/sync/hlc-store.js'
-import {
-  selectMaxAppliedSourceSeqByNode,
-  selectTableExists,
-  setForeignKeysEnabled,
-} from '../../core/system-catalog/index.js'
+import { selectMaxAppliedSourceSeqByNode, setForeignKeysEnabled } from '../../core/system-catalog/index.js'
 import { ReplicationError, SyncError } from '../errors.js'
 import { pageGroups } from '../pages/registry.js'
 import { startCoordinatorMode, stopCoordinatorMode, stopCoordinatorTimers } from './coordinator-lifecycle.js'
@@ -14,6 +9,7 @@ import type { ReplicationEngine } from './engine.js'
 import { ensureAnchoredToCurrentTerm } from './history-anchor.js'
 import { refreshMemberAddresses } from './member-addresses.js'
 import { claimStaticLog } from './missed-history.js'
+import { keepsPageHistory } from './open-group.js'
 import { applyRegistryMigrations, databaseWrites } from './replicated-migrations.js'
 import { reportEngineError } from './report-error.js'
 import { loadTermHistory } from './term-history.js'
@@ -109,7 +105,7 @@ export async function startEngine(engine: ReplicationEngine): Promise<void> {
 }
 
 async function startEngineSteps(engine: ReplicationEngine): Promise<void> {
-  const installed = !!engine.host && (await selectTableExists(engine.writerConn, PAGE_COMMITS_TABLE))
+  const installed = await keepsPageHistory(engine)
   if (!installed) {
     if (engine.host) await engine.writerConn.transaction(() => engine.log.ensureReplicationTables())
     else await engine.log.ensureReplicationTables()

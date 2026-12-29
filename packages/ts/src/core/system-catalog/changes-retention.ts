@@ -123,6 +123,21 @@ export async function selectStampedChangeExists(conn: SQLiteConnection, tableNam
 }
 
 /**
+ * Returns the earliest timestamp among the stamped changes in the change log.
+ *
+ * @param conn - The connection to read the change log through.
+ * @param tableName - The change log table, which has to be a safe identifier.
+ * @returns That timestamp, or `null` when the log holds no stamped change.
+ * @internal
+ */
+export async function selectMinChangeHlc(conn: SQLiteConnection, tableName: string): Promise<string | null> {
+  assertSafeIdentifier(tableName)
+  const stmt = await conn.prepare(`SELECT MIN(hlc) AS hlc FROM "${tableName}" WHERE hlc > ''`)
+  const row = (await stmt.get()) as { hlc?: string | null } | undefined
+  return row?.hlc ?? null
+}
+
+/**
  * Takes SQLite's write lock for the open transaction without changing the file, so that no other process can write
  * between the transaction's reads and its first delete, which SQLite would then refuse with `SQLITE_BUSY_SNAPSHOT`.
  *

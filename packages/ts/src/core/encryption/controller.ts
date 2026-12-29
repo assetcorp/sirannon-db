@@ -1,3 +1,4 @@
+import { deleteVersionsOfDeletedRows } from '../compaction/deleted-row-versions.js'
 import { asCompactionError, CompactionError } from '../compaction/errors.js'
 import type { CompactionResult } from '../compaction/types.js'
 import type { SQLiteConnection } from '../driver/types.js'
@@ -204,8 +205,9 @@ export class DatabaseEncryptionController {
   }
 
   /**
-   * Replaces the database file with a copy that leaves out the file's free pages and keeps every rowid, under the
-   * database's current key, and resolves once the replacement ends.
+   * Deletes the column versions that deleted rows left behind, and replaces the database file with a copy that leaves
+   * out the file's free pages and keeps every rowid, under the database's current key. Resolves once the replacement
+   * ends.
    *
    * @returns The size of the database before the copy and after the replacement.
    * @throws `READ_ONLY` on a read-only database, `COMPACTION_IN_PROGRESS` while a compaction runs,
@@ -223,7 +225,7 @@ export class DatabaseEncryptionController {
     )
     try {
       const run = this.compactionRun(pages)
-      const outcome = run.run().catch((err: unknown) => Promise.reject(asCompactionError(err)))
+      const outcome = this.runCompaction(run, pages).catch((err: unknown) => Promise.reject(asCompactionError(err)))
       this.running = outcome.then(
         () => undefined,
         () => undefined,
@@ -240,6 +242,23 @@ export class DatabaseEncryptionController {
     } finally {
       endReplacement()
     }
+  }
+
+  private async runCompaction(run: KeyChangeRun, pages?: PageCompaction): Promise<KeyChangeReopenFailure | null> {
+    const { pool, writerLock, replicationEngines } = this.deps
+    try {
+      await deleteVersionsOfDeletedRows({
+        pool,
+        writerLock,
+        maintenance: replicationEngines.writes?.maintenance,
+        closing: () => this.closing,
+      })
+    } catch (err) {
+      pages?.cancel()
+      if (err instanceof SirannonError) throw err
+      throw new CompactionError('The compaction stopped, and the file keeps its size', 'COMPACTION_ABORTED', err)
+    }
+    return run.run()
   }
 
   private compactionRun(pages?: PageCompaction): KeyChangeRun {

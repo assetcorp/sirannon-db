@@ -11,6 +11,7 @@ type Row = Record<string, unknown>
 
 interface KeyMatch {
   columns: string[]
+  terms: string[]
   predicate: string
 }
 
@@ -73,14 +74,14 @@ export async function rowKeyMatch(tx: SQLiteConnection, key: RowKey, table: stri
     const columns = key.columns.length ? key.columns : key.aliases.slice(0, 1)
     parts = columns.map(name => ({ name, coll: null }))
   }
+  const terms = parts.map(part => {
+    const collation = part.coll === null ? '' : ` COLLATE "${escId(part.coll)}"`
+    return `"${escId(part.name)}"${collation}`
+  })
   key.match = {
     columns: parts.map(part => part.name),
-    predicate: parts
-      .map(part => {
-        const collation = part.coll === null ? '' : ` COLLATE "${escId(part.coll)}"`
-        return `"${escId(part.name)}"${collation} = ?`
-      })
-      .join(' AND '),
+    terms,
+    predicate: terms.map(term => `${term} = ?`).join(' AND '),
   }
   return key.match
 }

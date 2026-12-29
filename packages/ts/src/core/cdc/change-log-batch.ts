@@ -1,5 +1,6 @@
 import type { SQLiteConnection } from '../driver/types.js'
 import { CHANGES_TABLE, DEVICE_CURSORS_TABLE, REPLACED_ROWS_TABLE } from '../internal-tables.js'
+import { deleteVersionsOfPrunedDeletes } from '../sync/deleted-row-versions.js'
 import { keepColumnVersionsOfDeletedChanges } from '../sync/local-column-versions.js'
 import {
   deleteAllReplacedRows,
@@ -97,6 +98,7 @@ export async function pruneOldestChanges(tx: SQLiteConnection, batch: PruneBatch
     acceptsDeviceSync: batch.policy.acceptsDeviceSync,
     through: end,
   })
+  await deleteVersionsOfPrunedDeletes(tx, end)
   await batch.guard.beforeDelete(tx, end)
   const deleted = await deleteChangesUpToSeq(tx, CHANGES_TABLE, end)
   return { deleted, deletingMs: performance.now() - startedAt, finished: end >= through }

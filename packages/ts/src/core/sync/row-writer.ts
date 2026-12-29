@@ -3,6 +3,7 @@ import {
   prepareDeleteRowColumnVersions,
   prepareUpsertColumnVersions,
   prepareUpsertNewerColumnVersion,
+  ROW_TOMBSTONE_COLUMN,
   selectMaxColumnVersionHlcForRow,
   selectMaxRowChangeHlc,
 } from '../system-catalog/index.js'
@@ -12,8 +13,6 @@ import { lookupData, type RowKey, rowKeyMatch } from './row-identity.js'
 import { findRowByPk } from './row-lookup.js'
 import type { ReplicationChange } from './types.js'
 import { IDENTIFIER_RE, validateIdentifier } from './validators.js'
-
-export const ROW_TOMBSTONE_COLUMN = ''
 
 export class RowWriter {
   constructor(

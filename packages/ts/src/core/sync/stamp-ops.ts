@@ -3,8 +3,9 @@ import type { SQLiteConnection } from '../driver/types.js'
 import { trustedStatement } from '../prepared-statements.js'
 import { selectChangePageSql } from '../system-catalog/changes-table.js'
 import {
-  prepareDeleteRowColumnVersions,
+  prepareDeleteRowColumnVersionsUpToHlc,
   prepareUpsertColumnVersions,
+  ROW_TOMBSTONE_COLUMN,
   selectNodeChangesAfterSeqSql,
   updateChangeStampsAfterSeqSql,
   upsertMetaValue,
@@ -14,7 +15,6 @@ import type { HLC } from './hlc.js'
 import { HLC_CLOCK_META_KEY } from './hlc-store.js'
 import type { ChangeRow } from './internal-types.js'
 import { declaredKey, previousRowId, type RowKey } from './row-identity.js'
-import { ROW_TOMBSTONE_COLUMN } from './row-writer.js'
 
 export async function recordLocalColumnVersions(
   tx: SQLiteConnection,
@@ -31,15 +31,18 @@ export async function recordLocalColumnVersions(
   const upsert = prepareUpsertColumnVersions(tx, 'newer')
   const keys = new Map<string, RowKey>()
   let cursor = afterSeq
-  for (;;) {
+  while (through === undefined || cursor < through) {
+    const limit = through === undefined || through - cursor > chunkSize ? chunkSize : Number(through - cursor)
     const rows = await stmt.all<ChangeRow & { lookahead?: number | bigint }>(
       cursor.toString(),
       localNodeId,
-      ...(bounded ? [chunkSize, 4 * 1024 * 1024] : []),
+      ...(bounded ? [limit, 4 * 1024 * 1024] : []),
     )
     for (const row of rows) {
       if (row.lookahead) break
-      cursor = BigInt(row.seq)
+      const seq = BigInt(row.seq)
+      if (through !== undefined && seq > through) return
+      cursor = seq
       const checked = check?.(row)
       if (checked) await checked
       if (row.operation === 'DDL' || row.operation === 'MIGRATION' || row.operation === 'EXPIRY') continue
@@ -60,7 +63,7 @@ export async function recordLocalColumnVersions(
         const key = await declaredKey(tx, row.table_name, keys)
         const oldId = await previousRowId(tx, key, row.table_name, oldData, newData, String(row.row_id), row.old_data)
         if (oldId !== String(row.row_id)) {
-          await (await prepareDeleteRowColumnVersions(tx)).run(row.table_name, oldId)
+          await (await prepareDeleteRowColumnVersionsUpToHlc(tx)).run(row.table_name, oldId, row.hlc)
           await upsert(row.table_name, oldId, [ROW_TOMBSTONE_COLUMN], row.hlc, row.node_id)
         }
         for (const key of Object.keys(newData)) {
@@ -75,12 +78,7 @@ export async function recordLocalColumnVersions(
 
       await upsert(row.table_name, String(row.row_id), changedCols, row.hlc, row.node_id)
     }
-    if (
-      !bounded ||
-      (through !== undefined && cursor >= through) ||
-      (!rows.at(-1)?.lookahead && rows.length < chunkSize)
-    )
-      break
+    if (!bounded || (!rows.at(-1)?.lookahead && rows.length < limit)) break
   }
 }
 

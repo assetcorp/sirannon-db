@@ -159,6 +159,25 @@ export async function selectChangeHlcBeforeSeq(
 }
 
 /**
+ * Returns the timestamp of the first change after a sequence.
+ *
+ * @param conn - The connection to read the change log through.
+ * @param tableName - The change log table, which has to be a safe identifier.
+ * @param seq - The sequence to look after.
+ * @returns That timestamp, which is empty for an unstamped change, or `null` when the log holds no later change.
+ * @internal
+ */
+export async function selectChangeHlcAfterSeq(
+  conn: SQLiteConnection,
+  tableName: string,
+  seq: bigint,
+): Promise<string | null> {
+  assertSafeIdentifier(tableName)
+  const stmt = await conn.prepare(`SELECT hlc AS hlc FROM "${tableName}" WHERE seq > ? ORDER BY seq LIMIT 1`)
+  return (await stmt.get<{ hlc: string }>(seq.toString()))?.hlc ?? null
+}
+
+/**
  * Returns the stamped deletes among the oldest changes in the log whose row ID the column versions hold in another
  * form. The log keeps the bytes of a binary key, while the versions hold the text into which JavaScript turned them.
  *

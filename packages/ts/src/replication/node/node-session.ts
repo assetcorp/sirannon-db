@@ -40,6 +40,7 @@ export class NodeSession {
   private restoring: Promise<void> | null = null
   private needsMembershipRead = false
   private storedRegistration?: RegisterNodeSessionInput
+  private levelBeforeLowering?: number
   private stopped = false
   private checkingSession = false
   private stoppingMarked = false
@@ -79,7 +80,33 @@ export class NodeSession {
   }
 
   get featureLevel(): number {
-    return this.registration.featureLevel ?? FIRST_FEATURE_LEVEL
+    return this.levelBeforeLowering ?? this.registration.featureLevel ?? FIRST_FEATURE_LEVEL
+  }
+
+  /**
+   * Registers a lower feature level, and restores the current level unless the caller confirms the lower one. The
+   * session reports the current level to this node until the confirmation.
+   *
+   * @param featureLevel - The lower level.
+   * @param confirm - Returns whether the node can keep the lower level that the coordinator has stored.
+   * @returns True once the node keeps the lower level, and false once it has restored the current one.
+   * @throws CoordinatorError when the coordinator cannot store or confirm the level, after which the session registers
+   * the current level again.
+   * @internal
+   */
+  async lowerFeatureLevel(featureLevel: number, confirm: () => Promise<boolean>): Promise<boolean> {
+    const current = this.featureLevel
+    this.levelBeforeLowering = current
+    let confirmed = false
+    try {
+      await this.supportFeatureLevel(featureLevel)
+      confirmed = await confirm()
+    } finally {
+      if (!confirmed) this.registration = { ...this.registration, featureLevel: current }
+      this.levelBeforeLowering = undefined
+    }
+    if (!confirmed) await this.storeFeatureLevel()
+    return confirmed
   }
 
   /**

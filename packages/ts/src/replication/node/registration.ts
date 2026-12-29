@@ -11,8 +11,12 @@ import type { NodeSession } from './node-session.js'
 import type { ReplicationNodeOptions } from './options.js'
 
 const pageSupport = new WeakMap<SQLiteDriver, Promise<boolean>>()
-const settledSessions = new WeakMap<NodeSession, Promise<void>>()
-const loweringSessions = new WeakMap<NodeSession, Promise<boolean>>()
+const settledSessions = new WeakSet<NodeSession>()
+const levelChanges = new WeakMap<NodeSession, Promise<unknown>>()
+
+interface HostedNode extends Pick<ReplicationNodeOptions, 'driver' | 'nodeId'> {
+  attached: (groupId: string) => boolean
+}
 
 async function openAndCheckPages(driver: SQLiteDriver): Promise<boolean> {
   const connection = await driver.open(':memory:')
@@ -69,76 +73,72 @@ export async function nodeRegistration(
   }
 }
 
+function inTurn<T>(session: NodeSession, change: () => Promise<T>): Promise<T> {
+  const turn = (levelChanges.get(session) ?? Promise.resolve()).then(change)
+  levelChanges.set(
+    session,
+    turn.catch(() => undefined),
+  )
+  return turn
+}
+
+function hostsPages(records: ClusterRecords, { nodeId, attached }: HostedNode): boolean {
+  return [...records.groups.values()].some(
+    state => state.featureLevel >= PAGE_FEATURE_LEVEL && (isGroupMember(state, nodeId) || attached(state.groupId)),
+  )
+}
+
+async function settle(session: NodeSession, node: HostedNode, driver: SQLiteDriver): Promise<boolean> {
+  if (settledSessions.has(session)) return true
+  const level = await hostedFeatureLevel(node.driver ?? driver)
+  if (!node.driver && level < PAGE_FEATURE_LEVEL && hostsPages(await session.store.list(), node)) return false
+  await session.supportFeatureLevel(level)
+  settledSessions.add(session)
+  return true
+}
+
 /**
- * Registers the feature level that a driver supports as the level of a node's session. The first driver settles the
- * level, which {@link assertHostsPages} can lower later, and a call that fails leaves the level to the next call.
+ * Registers the feature level that a node's driver supports as the level of its session. The first driver settles the
+ * level, which {@link assertHostsPages} can lower later. The level stays open for the next call when this one fails, and
+ * when the driver lacks Sirannon SQLite on a node that hosts a group with page replication.
  *
  * @param session - The node's session.
- * @param driver - The driver from the node's settings, or otherwise the driver that opens the node's databases.
+ * @param node - The node's ID, its groups, and the driver from its settings.
+ * @param driver - The driver that opens the node's databases, which settles the level when the settings hold none.
  * @returns A promise that settles once the coordinator stores the level.
  * @throws The driver's error when it cannot open an in-memory database, and CoordinatorError when the coordinator
  * cannot store the level.
  * @internal
  */
-export function settleFeatureLevel(session: NodeSession, driver: SQLiteDriver): Promise<void> {
-  const known = settledSessions.get(session)
-  if (known) return known
-  const settling = hostedFeatureLevel(driver).then(level => session.supportFeatureLevel(level))
-  settledSessions.set(session, settling)
-  settling.catch(() => {
-    if (settledSessions.get(session) === settling) settledSessions.delete(session)
-  })
-  return settling
+export async function settleFeatureLevel(session: NodeSession, node: HostedNode, driver: SQLiteDriver): Promise<void> {
+  await inTurn(session, () => settle(session, node, driver))
 }
 
-async function registerRowReplication(
-  session: NodeSession,
-  nodeId: string,
-  attached: (groupId: string) => boolean,
-): Promise<boolean> {
-  const hostsPages = (records: ClusterRecords) =>
-    [...records.groups.values()].some(
-      state => state.featureLevel >= PAGE_FEATURE_LEVEL && (isGroupMember(state, nodeId) || attached(state.groupId)),
-    )
-  if (session.records && hostsPages(session.records)) return false
-  await session.supportFeatureLevel(ROW_EXPIRY_FEATURE_LEVEL)
-  if (!hostsPages(await session.store.list())) return true
-  await session.supportFeatureLevel(PAGE_FEATURE_LEVEL)
-  return false
+async function acceptsDriver(session: NodeSession, node: HostedNode, driver: SQLiteDriver): Promise<boolean> {
+  if (!(await settle(session, node, driver))) return false
+  if (session.featureLevel < PAGE_FEATURE_LEVEL || (await supportsPages(driver))) return true
+  if (node.driver || (session.records && hostsPages(session.records, node))) return false
+  return session.lowerFeatureLevel(ROW_EXPIRY_FEATURE_LEVEL, async () => !hostsPages(await session.store.list(), node))
 }
 
 /**
  * Settles the node's feature level, and refuses a database that cannot read and install pages on a node that registers
  * page replication. When the node's settings hold no driver and the node hosts no group with page replication, the
- * function lowers the node to level 5 and accepts the database.
+ * function lowers the node to level 5 and accepts the database. Each session settles or lowers its level for one
+ * database at a time, so that every database meets the final level.
  *
  * @param db - The database to attach.
  * @param session - The node's session.
- * @param config - The node's settings. Without a driver in them, the database's driver settles the level.
- * @param attached - Returns whether the node has attached or is attaching a group.
+ * @param node - The node's ID, its groups, and the driver from its settings. Without that driver, the database's driver
+ * settles the level.
  * @returns A promise that settles once the node can host the database.
  * @throws ReplicationError with `REPLICATION_ERROR` when the database's driver lacks Sirannon SQLite, and either the
  * driver from the node's settings has it or the node hosts a group with page replication.
  * @internal
  */
-export async function assertHostsPages(
-  db: Database,
-  session: NodeSession,
-  { driver, nodeId }: Pick<ReplicationNodeOptions, 'driver' | 'nodeId'>,
-  attached: (groupId: string) => boolean,
-): Promise<void> {
-  await settleFeatureLevel(session, driver ?? db.fileDriver)
-  if (session.featureLevel < PAGE_FEATURE_LEVEL || (await supportsPages(db.fileDriver))) return
-  if (!driver) {
-    const lowering = loweringSessions.get(session) ?? registerRowReplication(session, nodeId, attached)
-    loweringSessions.set(session, lowering)
-    try {
-      if (await lowering) return
-    } finally {
-      loweringSessions.delete(session)
-    }
-  }
+export async function assertHostsPages(db: Database, session: NodeSession, node: HostedNode): Promise<void> {
+  if (await inTurn(session, () => acceptsDriver(session, node, db.fileDriver))) return
   throw new ReplicationError(
-    'This node supports page replication, so every database that it hosts needs Sirannon SQLite',
+    `This node ${node.driver ? 'supports page replication' : 'hosts a group with page replication'}, so every database that it hosts needs Sirannon SQLite`,
   )
 }

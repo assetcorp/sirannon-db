@@ -138,7 +138,7 @@ export class ReplicationNode {
    * @internal
    */
   async acceptGroups(activate: (id: string) => void, driver: SQLiteDriver) {
-    if (this.session) await settleFeatureLevel(this.session, this.options.driver ?? driver)
+    if (this.session) await settleFeatureLevel(this.session, this.hosted(), driver)
     const network = this.network
     if (!network || !this.session || network.activate || this.closed)
       throw new TopologyError('A pool needs a started node without another pool')
@@ -201,6 +201,10 @@ export class ReplicationNode {
     this.attaching.set(config.groupId, opening)
     return opening
   }
+  private hosted() {
+    const { nodeId, driver } = this.options
+    return { nodeId, driver, attached: (id: string) => this.groups.has(id) || this.attaching.has(id) }
+  }
   private async open(db: Database, group: ReplicationGroupConfig): Promise<ReplicationEngine> {
     await this.start()
     const session = this.session,
@@ -208,7 +212,7 @@ export class ReplicationNode {
     if (this.closed || !session || !network)
       throw new TopologyError('The replication node closed while attaching its database')
     const config = this.options
-    await assertHostsPages(db, session, config, id => this.groups.has(id) || this.attaching.has(id))
+    await assertHostsPages(db, session, this.hosted())
     const size = maxChangeBytes(group.maxChangeBytes ?? config.maxChangeBytes)
     if (size > maxChangeBytes(config.maxChangeBytes)) throw new RangeError('The group exceeds the node maxChangeBytes')
     const { GroupTransport } = await import('../transport/grpc/group-transport.js')

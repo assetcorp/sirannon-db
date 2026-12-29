@@ -14,7 +14,7 @@ import { FIRST_PRIMARY_TERM, SUPPORTED_FEATURE_LEVEL } from './constants.js'
 import { validateExistingRows } from './copy-snapshot.js'
 import type { ReplicationEngine } from './engine.js'
 import { assertSupportedFeatureLevel, missingForPages, supportedGroupLevel } from './group-state-version.js'
-import { type NewGroupLevel, newGroupLevel, sessionsBelowPages, warnOfRowReplication } from './new-group-level.js'
+import { newGroupLevel, sessionsBelowPages, warnOfRowReplication } from './new-group-level.js'
 import { recordFirstPrimaryTermStart } from './term-history.js'
 
 const CREATION_ATTEMPTS = 3
@@ -38,12 +38,9 @@ async function watchTables(engine: ReplicationEngine, level: number): Promise<vo
   for (const table of tables) await engine.tracker?.watch(engine.writerConn, table)
 }
 
-function assertKeepsPages(installed: boolean, level: number, chosen?: NewGroupLevel): void {
-  if (!installed || level >= PAGE_FEATURE_LEVEL) return
-  const older = chosen?.older.map(session => `'${session.nodeId}'`).join(', ')
-  throw new ReplicationError(
-    `The installed database requires a group with page replication${older ? `, which these nodes lack: ${older}. Stop or upgrade them, and then attach the database again` : ''}`,
-  )
+function assertKeepsPages(installed: boolean, level: number): void {
+  if (installed && level < PAGE_FEATURE_LEVEL)
+    throw new ReplicationError('The installed database requires a group with page replication')
 }
 
 function assertCreatesPages(engine: ReplicationEngine, groupId: string): void {
@@ -64,7 +61,7 @@ async function createGroup(
   const createsAsPrimary = engine.config.topology.role === 'primary'
   const pages = level >= PAGE_FEATURE_LEVEL ? pageGroups.get(engine) : undefined
   if (createsAsPrimary && !pages) await recordFirstPrimaryTermStart(engine, voters)
-  return config.coordinator.createReplicationGroupState({
+  const opened = await config.coordinator.createReplicationGroupState({
     clusterId: config.clusterId,
     groupId: config.groupId,
     votingDataBearingNodeIds: voters,
@@ -73,32 +70,37 @@ async function createGroup(
     inSyncNodeIds: [engine.nodeId],
     compatibility: config.compatibility,
     featureLevel: engine.host ? level : SUPPORTED_FEATURE_LEVEL,
-    ...(pages ? { [createPageBase]: () => pages.createBase() } : {}),
+    ...(pages ? { [createPageBase]: () => pages.createBase(config.clusterId) } : {}),
     ...(engine.host?.lease ? { inSyncSessionLeases: { [engine.nodeId]: engine.host.lease } } : {}),
   })
+  if (pages && opened.state?.pageSnapshotId) await pages.installation.finishCreation(opened.state.pageSnapshotId)
+  return opened
 }
 
 /**
- * Returns whether a database holds a page history that its engine has to keep. A primary that stops while it creates a
- * group with page replication can leave the first page commit in its file without a group in the coordinator. When the
- * primary then has to create the group with row replication, the function removes that commit.
+ * Returns whether a database holds the page history of a group. A primary that stops while it creates a group with page
+ * replication can leave the first page commit in its file without a group in the coordinator. The function removes that
+ * commit when the node's receipt marks it as an unfinished creation of the same group in the same cluster.
  *
  * @param engine - The engine that starts.
- * @returns True when the file holds a page history, and false for a file that starts with row replication.
+ * @returns True when the file holds the page history of a group, and false for a file that holds none.
  * @internal
  */
 export async function keepsPageHistory(engine: ReplicationEngine): Promise<boolean> {
   const { host, writerConn } = engine
   if (!host || !(await selectTableExists(writerConn, PAGE_COMMITS_TABLE))) return false
   const config = engine.config.coordinator
-  const pages = pageGroups.get(engine)
-  if (!config || !pages || engine.config.topology.role !== 'primary') return true
+  const installation = pageGroups.get(engine)?.installation
+  if (!config || !installation) return true
   const latest = await selectPageCommit(writerConn)
   if (!latest || latest.commitId !== (await selectMetaValue(writerConn, PAGE_BASE))) return true
-  if (await config.coordinator.getReplicationGroupState(config.clusterId, config.groupId)) return true
-  const level = pages.creationLevel ?? (await newGroupLevel(engine, host)).level
-  if (level >= PAGE_FEATURE_LEVEL) return true
-  await removeBase(engine, pages.installation)
+  if (latest.commitId !== (await installation.unfinishedCreation(config.clusterId))) return true
+  const state = await config.coordinator.getReplicationGroupState(config.clusterId, config.groupId)
+  if (state?.pageSnapshotId === latest.commitId) {
+    await installation.finishCreation(latest.commitId)
+    return true
+  }
+  await removeBase(engine, installation)
   return false
 }
 
@@ -110,7 +112,8 @@ export async function keepsPageHistory(engine: ReplicationEngine): Promise<boole
  * @param config - The group's coordinator and voters.
  * @param installed - Whether the database already holds a page history.
  * @returns The coordinator's decision, or null while a hosted replica waits for its primary.
- * @throws ReplicationError when the database holds a page history and the group replicates rows, and when the operator
+ * @throws ReplicationError when the database holds a page history and the group replicates rows, when the database
+ * holds the page history of an unrecorded group and the operator selects no feature level, and when the operator
  * selects level 6 for a node or a database that cannot replicate pages.
  * @throws CoordinatorError when the coordinator holds no group and this node cannot create one.
  * @internal
@@ -137,6 +140,10 @@ export async function openReplicationGroup(
 
   const pages = pageGroups.get(engine)
   const selected = pages?.creationLevel
+  if (installed && selected === undefined)
+    throw new ReplicationError(
+      `The database holds the page history of a replication group, but the coordinator has no record of group '${config.groupId}' in cluster '${config.clusterId}'. Check both IDs and the coordinator's key prefix. If you want to create this group from the database, set featureLevel: ${PAGE_FEATURE_LEVEL} in the group's settings`,
+    )
   if (selected === PAGE_FEATURE_LEVEL) {
     assertCreatesPages(engine, config.groupId)
     await sessionsBelowPages(engine, host)
@@ -144,7 +151,7 @@ export async function openReplicationGroup(
   for (let attempt = 1; ; attempt++) {
     const chosen = selected === undefined ? await newGroupLevel(engine, host) : undefined
     const level = chosen?.level ?? selected ?? ROW_EXPIRY_FEATURE_LEVEL
-    assertKeepsPages(installed, level, chosen)
+    assertKeepsPages(installed, level)
     if (!installed) await watchTables(engine, level)
     let opened: CreateReplicationGroupStateResult
     try {

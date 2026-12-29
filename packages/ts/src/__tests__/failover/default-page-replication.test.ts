@@ -1,7 +1,7 @@
 import { randomUUID } from 'node:crypto'
 import { join } from 'node:path'
 import { DatabaseSync } from 'node:sqlite'
-import { InterceptingCall, type Interceptor } from '@grpc/grpc-js'
+import { InterceptingCall, type Interceptor, status } from '@grpc/grpc-js'
 import type { ITxnRequest } from 'etcd3'
 import { afterEach, beforeEach, describe, expect, it } from 'vitest'
 import { Sirannon } from '../../core/sirannon.js'
@@ -85,7 +85,13 @@ function beforeGroupCreation(groupKey: string, step: () => Promise<unknown>): In
         const writes = request.success?.flatMap(op => op.request_txn?.success ?? [op]) ?? []
         if (!pending || !writes.some(op => op.request_put?.key?.toString() === groupKey)) return forward(request)
         pending = false
-        void step().finally(() => forward(request))
+        step().then(
+          () => forward(request),
+          (error: Error) => {
+            pending = true
+            call.cancelWithStatus(status.ABORTED, error.message)
+          },
+        )
       },
     })
   }
@@ -260,6 +266,107 @@ describe.skipIf(!builtSirannonSqliteBindingPath())('creating a replication group
         await replicatesToEveryFile(cluster, directory)
       } finally {
         await closeCluster(cluster)
+      }
+    }))
+
+  it('starts row replication on the file of a primary that lost the coordinator while it created page replication', () =>
+    onEtcd(async (directory, hosts) => {
+      const keyPrefix = randomUUID()
+      const oracle = new EtcdOracle(hosts, keyPrefix, clusterId, groupId)
+      const cluster = pageCluster(hosts, keyPrefix, groupId, directory)
+      const { interceptCoordinator, openNode, stop } = cluster
+      const groupKey = `${keyPrefix}/clusters/${clusterId}/groups/${groupId}`
+      let reachable = false
+      interceptCoordinator(
+        0,
+        beforeGroupCreation(groupKey, async () => {
+          if (!reachable) throw new Error('The coordinator went away')
+        }),
+      )
+      try {
+        await expect(openNode(0)).rejects.toThrow('The coordinator went away')
+        await stop(0)
+        reachable = true
+        expect(await oracle.groupRecord(groupId)).toBeNull()
+        expect(readFile(directory, 0, pageHistory)).toEqual([{ tables: 1 }])
+        for (const i of ids.keys()) await openNode(i, 5)
+        expect(await oracle.groupRecord(groupId)).toMatchObject({ featureLevel: 5 })
+        await replicatesToEveryFile(cluster, directory)
+      } finally {
+        await closeCluster(cluster)
+      }
+    }))
+
+  it('keeps the page history of a file that an operator attaches under the wrong group ID', () =>
+    onEtcd(async (directory, hosts) => {
+      const cluster = pageCluster(hosts, randomUUID(), groupId, directory)
+      const { engines, openNode, startNode, stop, until } = cluster
+      const path = join(directory, `${ids[0]}.db`)
+      try {
+        await openNode(0)
+        await openNode(1)
+        await until(() => writer(engines) !== undefined)
+        await writer(engines)?.execute('CREATE TABLE parcels (id INTEGER PRIMARY KEY)', undefined, {
+          writeConcern: { level: 'majority', timeoutMs: 15_000 },
+        })
+        await stop(1)
+        await stop(0)
+        const { node, registry, nodeId } = await startNode(0)
+        for (const featureLevel of [undefined, 5] as const) {
+          const db = await registry.open('mistyped', path, { replicated: true })
+          const attaching = node.attach(db, {
+            groupId: 'mistyped',
+            role: 'primary',
+            votingDataBearingNodeIds: [nodeId],
+            featureLevel,
+          })
+          await expect(attaching).rejects.toMatchObject({ code: 'REPLICATION_ERROR' })
+          await registry.close('mistyped')
+        }
+        await stop(0)
+        for (const i of ids.keys()) await openNode(i)
+        await until(() => engines.every(engine => engine.status().coordinator?.inSyncNodeIds.length === ids.length))
+        await writer(engines)?.execute('INSERT INTO parcels VALUES (1)', undefined, all)
+        for (const i of ids.keys()) expect(readFile(directory, i, 'SELECT id FROM parcels')).toEqual([{ id: 1 }])
+      } finally {
+        await closeCluster(cluster)
+      }
+    }))
+
+  it('refuses a database without Sirannon SQLite on a node of a group with page replication', () =>
+    onEtcd(async (directory, hosts) => {
+      const cluster = pageCluster(hosts, randomUUID(), groupId, directory)
+      const { engines, nodesWithoutDriverSetting, openNode, startNode, stop } = cluster
+      const stock = new Sirannon({ driver: betterSqlite3(), writerPoolSize: 1 })
+      nodesWithoutDriverSetting.add(2)
+      try {
+        for (const i of ids.keys()) await openNode(i)
+        await replicatesToEveryFile(cluster, directory)
+        await stop(2)
+        const { node, registry, nodeId } = await startNode(2)
+        const attachInvoices = async (id: string) =>
+          node.attach(await stock.open(id, join(directory, `${id}.db`), { replicated: true }), {
+            groupId: id,
+            role: 'primary',
+            votingDataBearingNodeIds: [nodeId],
+          })
+        await expect(attachInvoices('invoices')).rejects.toMatchObject({ code: 'REPLICATION_ERROR' })
+        const parcels = await registry.open(groupId, join(directory, `${nodeId}.db`), { replicated: true })
+        const [later, attached] = await Promise.allSettled([
+          attachInvoices('later-invoices'),
+          node.attach(parcels, { groupId, role: 'replica', votingDataBearingNodeIds: ids, maxChangeBytes: 4096 }),
+        ])
+        expect(later).toMatchObject({ status: 'rejected', reason: { code: 'REPLICATION_ERROR' } })
+        if (attached.status === 'rejected') throw attached.reason
+        engines[2] = attached.value
+        await cluster.until(() =>
+          engines.every(engine => engine.status().coordinator?.inSyncNodeIds.length === ids.length),
+        )
+        await writer(engines)?.execute("INSERT INTO parcels VALUES (2, 'loaded')", undefined, all)
+        expect(readFile(directory, 2, 'SELECT count(*) AS parcels FROM parcels')).toEqual([{ parcels: 2 }])
+      } finally {
+        await closeCluster(cluster)
+        await stock.shutdown()
       }
     }))
 

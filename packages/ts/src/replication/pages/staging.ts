@@ -45,6 +45,7 @@ const receipt = v.object({
   group: v.string(),
   request: v.pipe(v.string(), v.minLength(1)),
   commitId: v.pipe(v.string(), v.regex(/^[a-f0-9]{32}$/)),
+  creatingInCluster: v.optional(v.string()),
 })
 
 async function identity(path: string) {
@@ -59,7 +60,7 @@ export class Installation {
     private readonly group: string,
   ) {}
 
-  async recover(conn: SQLiteConnection) {
+  private async saved() {
     const raw = await readFile(`${this.db}.pages-local`, 'utf8').catch(error => {
       if (error.code === 'ENOENT') return null
       throw error
@@ -68,7 +69,22 @@ export class Installation {
     const saved = v.parse(receipt, JSON.parse(raw))
     if (saved.node !== this.node || saved.group !== this.group || saved.identity !== (await identity(this.db)))
       return null
-    return (await selectPageCommit(conn, saved.commitId)) ? saved.request : null
+    return saved
+  }
+
+  async recover(conn: SQLiteConnection) {
+    const saved = await this.saved()
+    return saved && (await selectPageCommit(conn, saved.commitId)) ? saved.request : null
+  }
+
+  async unfinishedCreation(cluster: string) {
+    const saved = await this.saved()
+    return saved?.creatingInCluster === cluster ? saved.commitId : null
+  }
+
+  async finishCreation(commitId: string) {
+    const saved = await this.saved()
+    if (saved?.creatingInCluster !== undefined && saved.commitId === commitId) await this.record(commitId, commitId)
   }
 
   async invalidate() {
@@ -77,12 +93,13 @@ export class Installation {
     await syncDirectory(path)
   }
 
-  async record(request: string, commitId: string) {
+  async record(request: string, commitId: string, creatingInCluster?: string) {
     const path = `${this.db}.pages-local`
     const temp = `${path}.${randomUUID()}`
     const file = await open(temp, 'wx', 0o600)
     try {
-      const row = { node: this.node, group: this.group, identity: await identity(this.db), request, commitId }
+      const { node, group } = this
+      const row = { node, group, identity: await identity(this.db), request, commitId, creatingInCluster }
       await file.writeFile(JSON.stringify(row))
       await file.sync()
       await file.close()

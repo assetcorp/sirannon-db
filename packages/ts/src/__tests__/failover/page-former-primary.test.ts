@@ -3,7 +3,6 @@ import { mkdtemp, readdir, rm, stat } from 'node:fs/promises'
 import net from 'node:net'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
-import { DatabaseSync } from 'node:sqlite'
 import { expect, it } from 'vitest'
 import { rolledBackChanges } from '../../replication/rolled-back-changes.js'
 import { DATABASE_ID } from '../e2e/device-sync-server/harness.js'
@@ -13,6 +12,7 @@ import { closeListener, listenOnLoopback } from '../e2e/lib/tcp-relay.js'
 import { builtSirannonSqliteBindingPath } from '../helpers/sirannon-sqlite.js'
 import { cleanupRunResources, failoverRunPrefix, startEtcdCluster } from './docker.js'
 import { clusterId, ids, pageCluster } from './page-cluster.js'
+import { readRowsInSeparateProcess } from './read-rows.js'
 
 const binding = builtSirannonSqliteBindingPath()
 const groupId = DATABASE_ID
@@ -38,12 +38,7 @@ async function freePort() {
 }
 
 function readItems(path: string) {
-  const connection = new DatabaseSync(path, { readOnly: true })
-  try {
-    return connection.prepare('SELECT id, label FROM items ORDER BY id').all()
-  } finally {
-    connection.close()
-  }
+  return readRowsInSeparateProcess(path, 'SELECT id, label FROM items ORDER BY id')
 }
 
 it.skipIf(!binding)(

@@ -2,9 +2,9 @@ import { spawnSync } from 'node:child_process'
 import { randomBytes, randomUUID } from 'node:crypto'
 import { copyFile, readdir, rm, stat } from 'node:fs/promises'
 import { join } from 'node:path'
-import { backup, DatabaseSync } from 'node:sqlite'
 import { setTimeout as delay } from 'node:timers/promises'
 import { fileURLToPath } from 'node:url'
+import BetterSqlite3 from 'better-sqlite3'
 import { expect, it } from 'vitest'
 import { Sirannon } from '../../core/sirannon.js'
 import { betterSqlite3 } from '../../drivers/better-sqlite3/index.js'
@@ -17,6 +17,7 @@ import { readWithIndependentAegis } from '../helpers/independent-aegis.js'
 import { builtSirannonSqliteBindingPath } from '../helpers/sirannon-sqlite.js'
 import { AuthorityReadHold } from './authority-read-hold.js'
 import { clusterId, ids, onEtcd, pageCluster, preferredVoter } from './page-cluster.js'
+import { readRowsInSeparateProcess } from './read-rows.js'
 
 const binding = builtSirannonSqliteBindingPath()
 const all = { writeConcern: { level: 'all', timeoutMs: 8000 } } as const
@@ -107,8 +108,8 @@ async function reconnectBeforeProof(directory: string, hosts: string[], losesWri
     await engines[home].execute('CREATE TABLE deliveries (id INTEGER PRIMARY KEY)', undefined, all)
     await engines[home].execute('INSERT INTO deliveries VALUES (1)', undefined, all)
     if (losesWrite) {
-      const source = new DatabaseSync(homeFile, { readOnly: true })
-      await backup(source, olderFile).finally(() => source.close())
+      const source = new BetterSqlite3(homeFile, { readonly: true, nativeBinding: binding ?? undefined })
+      await source.backup(olderFile).finally(() => source.close())
     }
     await engines[home].execute('INSERT INTO deliveries VALUES (2)', undefined, all)
 
@@ -141,12 +142,8 @@ async function reconnectBeforeProof(directory: string, hosts: string[], losesWri
     await until(() => inSync() && homeWrites())
     await engines[home].execute('INSERT INTO deliveries VALUES (3)', undefined, all)
     for (const id of ids) {
-      const file = new DatabaseSync(join(directory, `${id}.db`), { readOnly: true })
-      try {
-        expect(file.prepare('SELECT id FROM deliveries ORDER BY id').all()).toEqual([{ id: 1 }, { id: 2 }, { id: 3 }])
-      } finally {
-        file.close()
-      }
+      const deliveries = readRowsInSeparateProcess(join(directory, `${id}.db`), 'SELECT id FROM deliveries ORDER BY id')
+      expect(deliveries).toEqual([{ id: 1 }, { id: 2 }, { id: 3 }])
     }
   } finally {
     await reads.configure('release')
@@ -247,14 +244,8 @@ async function unpatchedMember(directory: string, hosts: string[]) {
     directory,
   )
   drivers[2] = betterSqlite3()
-  const readStock = (id: string) => {
-    const file = new DatabaseSync(join(directory, `${id}.db`), { readOnly: true })
-    try {
-      return file.prepare('SELECT stock FROM inventory WHERE id = 1').all()
-    } finally {
-      file.close()
-    }
-  }
+  const readStock = (id: string) =>
+    readRowsInSeparateProcess(join(directory, `${id}.db`), 'SELECT stock FROM inventory WHERE id = 1')
   try {
     for (let i = 0; i < ids.length; i++) await openNode(i, 5)
     await until(

@@ -29,6 +29,7 @@ const SIRANNON_SQLITE = {
   addonDefines: ['SQLITE_HAS_CODEC', 'SQLITE_ENABLE_SESSION', 'SQLITE_ENABLE_PREUPDATE_HOOK'],
   sqlitePatchDirectory: join(sourceDirectory, 'patches', 'sqlite'),
   betterSqlitePatchDirectory: join(sourceDirectory, 'patches', 'better-sqlite3'),
+  storeDirectory: join(sourceDirectory, 'store'),
   appleFrameworks: [],
   outputDirectoryName: name => name,
   supports: () => true,

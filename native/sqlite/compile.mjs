@@ -93,6 +93,10 @@ function prepareSources(engine, inputs, workDirectory) {
     copyFileSync(join(inputs.amalgamationDirectory, file), join(sqliteDirectory, file))
   }
   cpSync(join(inputs.betterSqliteDirectory, 'src'), join(workDirectory, 'src'), { recursive: true })
+  if (engine.storeDirectory !== null) {
+    cpSync(engine.storeDirectory, join(sqliteDirectory, 'store'), { recursive: true })
+    cpSync(engine.storeDirectory, join(workDirectory, 'src', 'store'), { recursive: true })
+  }
   applyPatches(engine.sqlitePatchDirectory, sqliteDirectory)
   applyPatches(engine.betterSqlitePatchDirectory, workDirectory)
   return sqliteDirectory

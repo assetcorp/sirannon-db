@@ -1,0 +1,13 @@
+Do not delete: this patch changes SQLite3 Multiple Ciphers
+(https://github.com/utelle/SQLite3MultipleCiphers), Copyright (c) 2019-2026
+Ulrich Telle, MIT licence. NOTICE at the repository root contains the licence text.
+
+--- a/sqlite3.c
++++ b/sqlite3.c
+@@ -379181,4 +379181,6 @@
+ const sqlite3mc_core_routines* SQLITE3MC_API_TABLE_CORE = &sqlite3mcCoreApis;
+ const sqlite3mc_api_routines*  SQLITE3MC_API_TABLE_MC   = &sqlite3mcApis;
+
+ #endif
++
++#include "store/sirannon-store.c"

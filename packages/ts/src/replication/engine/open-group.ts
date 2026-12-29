@@ -1,67 +1,136 @@
 import { PAGE_FEATURE_LEVEL, ROW_EXPIRY_FEATURE_LEVEL } from '../coordinator/group-rules.js'
 import { createPageBase } from '../coordinator/page-creation.js'
-import type { ReplicationGroupState } from '../coordinator/types.js'
+import { OlderSessionError } from '../coordinator/page-upgrade.js'
+import type { CreateReplicationGroupStateResult, ReplicationGroupState } from '../coordinator/types.js'
 import { CoordinatorError, ReplicationError } from '../errors.js'
+import { removeBase } from '../pages/base.js'
 import { pageGroups } from '../pages/registry.js'
 import type { CoordinatorModeConfig } from '../types.js'
 import { FIRST_PRIMARY_TERM, SUPPORTED_FEATURE_LEVEL } from './constants.js'
 import { validateExistingRows } from './copy-snapshot.js'
 import type { ReplicationEngine } from './engine.js'
+import { assertSupportedFeatureLevel, missingForPages, supportedGroupLevel } from './group-state-version.js'
+import { type NewGroupLevel, newGroupLevel, warnOfRowReplication } from './new-group-level.js'
 import { recordFirstPrimaryTermStart } from './term-history.js'
+
+const CREATION_ATTEMPTS = 3
+
+interface OpenedGroup {
+  state: ReplicationGroupState
+  created: boolean
+}
 
 function localCoordinatorPrimary(engine: ReplicationEngine): { nodeId: string; endpoint?: string } {
   const endpoint = engine.config.coordinator?.endpoint
   return endpoint ? { nodeId: engine.nodeId, endpoint } : { nodeId: engine.nodeId }
 }
 
+async function watchTables(engine: ReplicationEngine, level: number): Promise<void> {
+  if (!engine.host) return
+  const tables =
+    level >= PAGE_FEATURE_LEVEL
+      ? await engine.log.getTablesInFkOrder(engine.writerConn)
+      : await validateExistingRows(engine)
+  for (const table of tables) await engine.tracker?.watch(engine.writerConn, table)
+}
+
+function assertKeepsPages(installed: boolean, level: number, chosen?: NewGroupLevel): void {
+  if (!installed || level >= PAGE_FEATURE_LEVEL) return
+  const older = chosen?.older.map(session => `'${session.nodeId}'`).join(', ')
+  throw new ReplicationError(
+    `The installed database requires a group with page replication${older ? `, which these nodes lack: ${older}. Stop or upgrade them, and then attach the database again` : ''}`,
+  )
+}
+
+function assertCreatesPages(engine: ReplicationEngine, groupId: string): void {
+  const supported = supportedGroupLevel(engine)
+  if (supported >= PAGE_FEATURE_LEVEL) return
+  throw new ReplicationError(
+    `This node supports levels up to ${supported}, so it cannot create replication group '${groupId}' at level ${PAGE_FEATURE_LEVEL}. ${missingForPages(engine)}`,
+  )
+}
+
+async function createGroup(
+  engine: ReplicationEngine,
+  config: CoordinatorModeConfig,
+  level: number,
+): Promise<CreateReplicationGroupStateResult> {
+  const voters = config.votingDataBearingNodeIds
+  if (!voters) return { state: null, created: false }
+  const createsAsPrimary = engine.config.topology.role === 'primary'
+  const pages = level >= PAGE_FEATURE_LEVEL ? pageGroups.get(engine) : undefined
+  if (createsAsPrimary && !pages) await recordFirstPrimaryTermStart(engine, voters)
+  return config.coordinator.createReplicationGroupState({
+    clusterId: config.clusterId,
+    groupId: config.groupId,
+    votingDataBearingNodeIds: voters,
+    currentPrimary: createsAsPrimary ? localCoordinatorPrimary(engine) : null,
+    primaryTerm: FIRST_PRIMARY_TERM,
+    inSyncNodeIds: [engine.nodeId],
+    compatibility: config.compatibility,
+    featureLevel: engine.host ? level : SUPPORTED_FEATURE_LEVEL,
+    ...(pages ? { [createPageBase]: () => pages.createBase() } : {}),
+    ...(engine.host?.lease ? { inSyncSessionLeases: { [engine.nodeId]: engine.host.lease } } : {}),
+  })
+}
+
 /**
- * Opens the recorded group or asks the first primary to create it.
+ * Opens the recorded group or asks the first primary to create it. When the operator selects no feature level, the
+ * primary creates the group at level 6 while every live shared node supports page replication, and otherwise at level
+ * 5 with a warning.
  * @param engine - The database that joins the group.
  * @param config - The group's coordinator and voters.
  * @param installed - Whether the database already holds a page history.
  * @returns The coordinator's decision, or null while a hosted replica waits for its primary.
+ * @throws ReplicationError when the database holds a page history and the group replicates rows, and when the operator
+ * selects level 6 for a node or a database that cannot replicate pages.
+ * @throws CoordinatorError when the coordinator holds no group and this node cannot create one.
  * @internal
  */
 export async function openReplicationGroup(
   engine: ReplicationEngine,
   config: CoordinatorModeConfig,
   installed: boolean,
-): Promise<{ state: ReplicationGroupState; created: boolean } | null> {
-  const coordinator = config.coordinator
-  const existing = await coordinator.getReplicationGroupState(config.clusterId, config.groupId)
-  const pages = pageGroups.get(engine)
+): Promise<OpenedGroup | null> {
+  const host = engine.host
   const createsAsPrimary = engine.config.topology.role === 'primary'
-  const requested = createsAsPrimary ? pages?.creationLevel : undefined
-  const level = existing?.featureLevel ?? requested ?? ROW_EXPIRY_FEATURE_LEVEL
-  if (installed && level !== PAGE_FEATURE_LEVEL)
-    throw new ReplicationError('The installed database requires a group with page replication')
-  if (engine.host && !installed) {
-    const tables =
-      level === PAGE_FEATURE_LEVEL
-        ? await engine.log.getTablesInFkOrder(engine.writerConn)
-        : await validateExistingRows(engine)
-    for (const table of tables) await engine.tracker?.watch(engine.writerConn, table)
-  }
-  if (existing) return { state: existing, created: false }
-  if (engine.host && !createsAsPrimary) return null
-  if (config.votingDataBearingNodeIds) {
-    if (createsAsPrimary && level !== PAGE_FEATURE_LEVEL)
-      await recordFirstPrimaryTermStart(engine, config.votingDataBearingNodeIds)
-    const opened = await coordinator.createReplicationGroupState({
-      clusterId: config.clusterId,
-      groupId: config.groupId,
-      votingDataBearingNodeIds: config.votingDataBearingNodeIds,
-      currentPrimary: createsAsPrimary ? localCoordinatorPrimary(engine) : null,
-      primaryTerm: FIRST_PRIMARY_TERM,
-      inSyncNodeIds: [engine.nodeId],
-      compatibility: config.compatibility,
-      featureLevel: engine.host ? level : SUPPORTED_FEATURE_LEVEL,
-      ...(pages && level === PAGE_FEATURE_LEVEL ? { [createPageBase]: () => pages.createBase() } : {}),
-      ...(engine.host?.lease ? { inSyncSessionLeases: { [engine.nodeId]: engine.host.lease } } : {}),
-    })
-    if (opened.state && level === PAGE_FEATURE_LEVEL && !opened.created)
-      throw new CoordinatorError('Another primary created the replication group')
+  const existing = await config.coordinator.getReplicationGroupState(config.clusterId, config.groupId)
+  if (existing || !host || !createsAsPrimary) {
+    const level = existing?.featureLevel ?? ROW_EXPIRY_FEATURE_LEVEL
+    if (existing) assertSupportedFeatureLevel(engine, existing)
+    assertKeepsPages(installed, level)
+    if (!installed) await watchTables(engine, level)
+    if (existing) return { state: existing, created: false }
+    if (host) return null
+    const opened = await createGroup(engine, config, level)
     if (opened.state) return { state: opened.state, created: opened.created }
+    throw new CoordinatorError(`Replication group '${config.groupId}' is not registered`)
   }
-  throw new CoordinatorError(`Replication group '${config.groupId}' is not registered`)
+
+  const pages = pageGroups.get(engine)
+  const selected = pages?.creationLevel
+  if (selected === PAGE_FEATURE_LEVEL) assertCreatesPages(engine, config.groupId)
+  for (let attempt = 1; ; attempt++) {
+    const chosen = selected === undefined ? await newGroupLevel(engine, host) : undefined
+    const level = chosen?.level ?? selected ?? ROW_EXPIRY_FEATURE_LEVEL
+    assertKeepsPages(installed, level, chosen)
+    if (!installed) await watchTables(engine, level)
+    let opened: CreateReplicationGroupStateResult
+    try {
+      opened = await createGroup(engine, config, level)
+    } catch (error) {
+      if (!chosen || !(error instanceof OlderSessionError) || attempt === CREATION_ATTEMPTS) throw error
+      if (!installed && pages) await removeBase(engine, pages.installation)
+      continue
+    }
+    const { state, created } = opened
+    if (!state) throw new CoordinatorError(`Replication group '${config.groupId}' is not registered`)
+    if (created && chosen && level < PAGE_FEATURE_LEVEL) warnOfRowReplication(engine, config.groupId, chosen)
+    if (!created && level >= PAGE_FEATURE_LEVEL && state.featureLevel < PAGE_FEATURE_LEVEL) {
+      assertKeepsPages(installed, state.featureLevel)
+      if (pages) await removeBase(engine, pages.installation)
+      await watchTables(engine, state.featureLevel)
+    }
+    return { state, created }
+  }
 }

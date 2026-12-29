@@ -30,7 +30,9 @@ Each node session includes the node's client address and its replication address
 
 From feature level 4, a process that hosts several groups must register one node session for all of them, and those groups must share that session and one stream to each other node (see [Shared Streams](04-transport.md#shared-streams)).
 
-- A node must create a hosted group at level 5 unless the operator selects level 6 at creation.
+- When the operator selects no level, a node must create a hosted group at the lowest level that any live shared session in the cluster registers, or at level 5 when that level is lower or when the database has no file on disk.
+- When a node creates a group below level 6 without an operator's choice, it must log a warning that contains the ID of each node whose shared session registers a level below 6.
+- When the operator selects level 6 or higher, the coordinator must refuse the creation while a live shared session registers a lower level.
 - A hosted node must refuse to start a group below level 4.
 - A group must record the session lease under which each in-sync node joined the set, and a recorded node counts towards a majority only while its live session holds that lease.
 - A node with a new session must prove its position before the primary admits that session.
@@ -141,8 +143,8 @@ Each group records a `featureLevel`, which is 1 in a group state written without
 ### Page Replication
 
 - The coordinator must restrict [page replication](03-replication.md#page-replication) to hosted groups at level 6 or higher.
-- Before creating a group at level 6, the primary must durably record the first snapshot's commit ID and highest assigned change-log sequence in the database.
-- The coordinator must verify that the primary's live session supports level 6 in the same transaction that creates the group and records the snapshot as its durability point.
+- Before creating a group at level 6 or higher, the primary must durably record the first snapshot's commit ID and highest assigned change-log sequence in the database.
+- The coordinator must check the level of every live shared session in the transaction that creates the group and records the snapshot as its durability point.
 - The coordinator must admit only the first primary to the in-sync set at creation.
 - An existing group must follow the [upgrade rules](#recovery-and-rolling-upgrades) to reach level 6.
 

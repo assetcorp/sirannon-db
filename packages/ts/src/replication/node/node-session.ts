@@ -3,6 +3,7 @@ import type { WriteGate } from '../../core/worker/gate.js'
 import type { ClusterRecords } from '../coordinator/cluster-records.js'
 import type { EtcdClusterCoordinator } from '../coordinator/etcd.js'
 import { type EtcdClusterStore, GROUPS_PER_AUTHORITY_READ } from '../coordinator/etcd-cluster-store.js'
+import { FIRST_FEATURE_LEVEL } from '../coordinator/group-rules.js'
 import type { CoordinatorWatchDisposer, RegisterNodeSessionInput, ReplicationGroupState } from '../coordinator/types.js'
 import { applyCoordinatorState, noteCoordinatorContact } from '../engine/coordinator-authority.js'
 import type { ReplicationEngine } from '../engine/engine.js'
@@ -38,6 +39,7 @@ export class NodeSession {
   private timer: ReturnType<typeof setInterval> | undefined
   private restoring: Promise<void> | null = null
   private needsMembershipRead = false
+  private storedFeatureLevel?: number
   private stopped = false
   private checkingSession = false
   private stoppingMarked = false
@@ -49,7 +51,7 @@ export class NodeSession {
   constructor(
     readonly store: EtcdClusterStore,
     readonly coordinator: EtcdClusterCoordinator,
-    private readonly registration: RegisterNodeSessionInput,
+    private registration: RegisterNodeSessionInput,
     controller: CoordinatorControllerConfig,
     private readonly report: (error: unknown) => void,
     private readonly updatePeers: (sessions: ClusterRecords) => void,
@@ -74,6 +76,31 @@ export class NodeSession {
     return this.lease && this.records?.sessions.get(this.registration.nodeId)?.lease.id === this.lease
       ? this.lease
       : null
+  }
+
+  get featureLevel(): number {
+    return this.registration.featureLevel ?? FIRST_FEATURE_LEVEL
+  }
+
+  /**
+   * Registers the highest feature level that the node supports, and keeps the session's lease.
+   *
+   * @param featureLevel - The level that the driver of the node's databases supports.
+   * @returns A promise that settles once the coordinator stores the level. While the node holds no session, the promise
+   * settles at once, and the node's next session registers the level.
+   * @throws CoordinatorError when the session changes on every attempt.
+   * @internal
+   */
+  async supportFeatureLevel(featureLevel: number): Promise<void> {
+    this.registration = { ...this.registration, featureLevel }
+    await this.storeFeatureLevel()
+  }
+
+  private async storeFeatureLevel(): Promise<void> {
+    const { featureLevel } = this.registration
+    if (!this.lease || featureLevel === undefined || featureLevel === this.storedFeatureLevel) return
+    if (await this.coordinator.updateSessionFeatureLevel(this.lease, featureLevel))
+      this.storedFeatureLevel = featureLevel
   }
 
   async start(interval: number): Promise<void> {
@@ -118,7 +145,10 @@ export class NodeSession {
   }
 
   private retryRegistration(): Promise<void> | undefined {
-    if (this.lease) return this.needsMembershipRead ? this.readMembership(this.lease) : undefined
+    if (this.lease) {
+      if (this.needsMembershipRead) return this.readMembership(this.lease)
+      return this.registration.featureLevel === this.storedFeatureLevel ? undefined : this.storeFeatureLevel()
+    }
     if (!this.records?.sessions.has(this.registration.nodeId)) return this.register()
   }
 
@@ -132,7 +162,8 @@ export class NodeSession {
   }
 
   private async register(): Promise<void> {
-    const session = await this.coordinator.registerNodeSession(this.registration)
+    const registration = this.registration
+    const session = await this.coordinator.registerNodeSession(registration)
     if (this.stopped) {
       await this.coordinator.releaseLease(session.lease.id)
       return
@@ -153,10 +184,10 @@ export class NodeSession {
       engine.nodeSessionLeaseId = id
       this.pendingProofs.add(group)
     }
-    if (this.records) {
-      this.needsMembershipRead = true
-      await this.readMembership(id)
-    }
+    this.storedFeatureLevel = registration.featureLevel
+    this.needsMembershipRead = this.records !== null
+    await this.storeFeatureLevel()
+    if (this.needsMembershipRead) await this.readMembership(id)
   }
 
   private resumeProofs(): void {

@@ -1,3 +1,4 @@
+import { CoordinatorError } from '../errors.js'
 import {
   arraysEqual,
   groupMemberIds,
@@ -20,19 +21,41 @@ type Upgrade = NonNullable<ReplicationGroupState['pageUpgrade']>
 type Session = (node: string) => CoordinatorNodeSession | null
 
 /**
- * Returns a live session from a shared node of an earlier release, which can take the controller lease and rewrite a
- * group's record without the page replication fields that its release does not know.
+ * Returns the live sessions of the shared nodes that lack page replication. Any of them can take the controller lease
+ * and rewrite a group's record without the page replication fields that an earlier release does not know.
  *
  * @param sessions - Every live session in the group's cluster.
- * @returns The first session that registers a level from 4 up to but excluding 6, or undefined when none does.
+ * @returns The sessions that register a level from 4 up to but excluding 6.
+ * @internal
+ */
+export function olderHostedSessions(sessions: Iterable<CoordinatorNodeSession>): CoordinatorNodeSession[] {
+  return [...sessions].filter(
+    ({ featureLevel: level }) =>
+      level !== undefined && level >= SHARED_NODE_FEATURE_LEVEL && level < PAGE_FEATURE_LEVEL,
+  )
+}
+
+/**
+ * Returns the first session that {@link olderHostedSessions} finds.
+ *
+ * @param sessions - Every live session in the group's cluster.
+ * @returns The session, or undefined when every shared node supports page replication.
  * @internal
  */
 export function olderHostedSession(sessions: Iterable<CoordinatorNodeSession>): CoordinatorNodeSession | undefined {
-  for (const session of sessions) {
-    const level = session.featureLevel
-    if (level !== undefined && level >= SHARED_NODE_FEATURE_LEVEL && level < PAGE_FEATURE_LEVEL) return session
+  return olderHostedSessions(sessions)[0]
+}
+
+/**
+ * Reports that the coordinator stored no group with page replication, because a shared node that lacks it holds a live
+ * session.
+ *
+ * @internal
+ */
+export class OlderSessionError extends CoordinatorError {
+  constructor(older: CoordinatorNodeSession) {
+    super(olderHostedSessionReason(older))
   }
-  return undefined
 }
 
 /**

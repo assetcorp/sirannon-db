@@ -165,7 +165,7 @@ async function restartEngine(directory: string, hosts: string[]) {
     engines[0].status().health.canWrite &&
     engines.every(e => e.status().health.canRead && e.status().coordinator?.inSyncNodeIds.length === 3)
   try {
-    for (let i = 0; i < ids.length; i++) await openNode(i)
+    for (let i = 0; i < ids.length; i++) await openNode(i, 5)
     await until(settled)
     await engines[0].execute('CREATE TABLE inventory (id INTEGER PRIMARY KEY, stock INTEGER)', undefined, all)
     await engines[0].execute('INSERT INTO inventory VALUES (1, 21)', undefined, all)

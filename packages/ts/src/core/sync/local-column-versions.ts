@@ -30,7 +30,7 @@ export async function catchUpLocalColumnVersions(tx: SQLiteConnection, localNode
   const afterSeq = versioned ?? 0n
   const latestSeq = await selectMaxChangeSeq(tx, CHANGES_TABLE)
   if (versioned !== null && latestSeq <= afterSeq) return
-  await recordLocalColumnVersions(tx, CHANGES_TABLE, localNodeId, afterSeq)
+  await recordLocalColumnVersions(tx, CHANGES_TABLE, localNodeId, { afterSeq })
   await upsertMetaValue(tx, COLUMN_VERSIONS_SEQ_META_KEY, latestSeq.toString())
 }
 
@@ -59,7 +59,12 @@ export async function keepColumnVersionsOfDeletedChanges(
   if (nodeId === null) return
   await ensureColumnVersionsTable(tx)
   const readsInPages = through - afterSeq > 1n ? afterSeq : afterSeq - 1n
-  await recordLocalColumnVersions(tx, CHANGES_TABLE, nodeId, readsInPages, acceptEveryChange, through)
+  await recordLocalColumnVersions(tx, CHANGES_TABLE, nodeId, {
+    afterSeq: readsInPages,
+    through,
+    check: acceptEveryChange,
+    skipsMissingTables: options.localNodeId !== null,
+  })
   await upsertMetaValue(tx, COLUMN_VERSIONS_SEQ_META_KEY, through.toString())
 }
 

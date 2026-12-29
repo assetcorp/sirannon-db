@@ -189,28 +189,6 @@ export async function selectConvertedRowDeletesUpToSeq(
 }
 
 /**
- * Returns the schema changes among the oldest changes in the log, oldest first.
- *
- * @param conn - The connection to read the change log through.
- * @param tableName - The change log table, which has to be a safe identifier.
- * @param throughSeq - The highest sequence to consider.
- * @returns The statement and the timestamp of each schema change.
- * @internal
- */
-export async function selectDdlChangesUpToSeq(
-  conn: SQLiteConnection,
-  tableName: string,
-  throughSeq: bigint,
-): Promise<{ statement: string; hlc: string }[]> {
-  assertSafeIdentifier(tableName)
-  const stmt = await conn.prepare(
-    `SELECT json_extract(new_data, '$.ddlStatement') AS statement, hlc AS hlc FROM "${tableName}"
-     WHERE seq <= ? AND operation = 'DDL' ORDER BY seq`,
-  )
-  return stmt.all<{ statement: string; hlc: string }>(throughSeq.toString())
-}
-
-/**
  * Takes SQLite's write lock for the open transaction without changing the file, so that no other process can write
  * between the transaction's reads and its first delete, which SQLite would then refuse with `SQLITE_BUSY_SNAPSHOT`.
  *

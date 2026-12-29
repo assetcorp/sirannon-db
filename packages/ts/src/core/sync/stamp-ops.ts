@@ -10,6 +10,7 @@ import {
   recordRowDeletes,
   selectChangeHlcBeforeSeq,
   selectNodeChangesAfterSeqSql,
+  selectTableExists,
   updateChangeStampsAfterSeqSql,
   upsertMetaValue,
 } from '../system-catalog/index.js'
@@ -19,13 +20,18 @@ import { HLC_CLOCK_META_KEY } from './hlc-store.js'
 import type { ChangeRow } from './internal-types.js'
 import { declaredKey, previousRowId, type RowKey } from './row-identity.js'
 
+interface LocalChanges {
+  afterSeq: bigint
+  through?: bigint
+  check?: (row: ChangeRow) => Promise<void> | void
+  skipsMissingTables?: boolean
+}
+
 export async function recordLocalColumnVersions(
   tx: SQLiteConnection,
   changesTable: string,
   localNodeId: string,
-  afterSeq: bigint,
-  check?: (row: ChangeRow) => Promise<void> | void,
-  through?: bigint,
+  { afterSeq, through, check, skipsMissingTables }: LocalChanges,
 ): Promise<void> {
   const select = selectNodeChangesAfterSeqSql(changesTable)
   const bounded = !!check && (through === undefined || through - afterSeq > 1n)
@@ -33,6 +39,7 @@ export async function recordLocalColumnVersions(
   const stmt = await trustedStatement(tx, bounded ? selectChangePageSql(changesTable, select + ' LIMIT ?') : select)
   const upsert = prepareUpsertColumnVersions(tx, 'newer')
   const keys = new Map<string, RowKey>()
+  const missingTables = new Map<string, boolean>()
   let cursor = afterSeq
   let transactionHlc: string | undefined
   let followsWrites: boolean | undefined
@@ -59,6 +66,11 @@ export async function recordLocalColumnVersions(
       if (row.hlc !== transactionHlc) {
         followsWrites = transactionHlc === undefined ? undefined : false
         transactionHlc = row.hlc
+      }
+      if (skipsMissingTables) {
+        const missing = missingTables.get(row.table_name) ?? !(await selectTableExists(tx, row.table_name))
+        missingTables.set(row.table_name, missing)
+        if (missing) continue
       }
       if (row.operation === 'DELETE') {
         if (followsWrites === undefined) {
@@ -122,6 +134,11 @@ export class StampOps {
   }
 
   updateColumnVersions(tx: SQLiteConnection, afterSeq: bigint, through?: bigint): Promise<void> {
-    return recordLocalColumnVersions(tx, this.changesTable, this.localNodeId, afterSeq, this.check, through)
+    return recordLocalColumnVersions(tx, this.changesTable, this.localNodeId, {
+      afterSeq,
+      through,
+      check: this.check,
+      skipsMissingTables: true,
+    })
   }
 }

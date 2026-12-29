@@ -27,7 +27,6 @@ export {
   type RecordedChange,
   selectChangeHlcBeforeSeq,
   selectConvertedRowDeletesUpToSeq,
-  selectDdlChangesUpToSeq,
   selectMaxNodeChangeSeqThrough,
   selectMinChangeHlc,
   selectMinNodeChangeSeqAfter,
@@ -55,18 +54,21 @@ export {
   updateChangeStampsAfterSeqSql,
 } from './changes-table.js'
 export {
-  deleteColumnVersionsBeforeTableRename,
   deleteObsoleteColumnVersions,
   selectColumnVersionRangeEnd,
   selectObsoleteColumnVersionExists,
 } from './column-versions-compaction.js'
 export {
+  deleteColumnVersionsOfColumn,
+  deleteColumnVersionsOfTable,
+  updateColumnVersionsColumnName,
+  updateColumnVersionsTableName,
+} from './column-versions-schema.js'
+export {
   deleteColumnVersions,
   deleteColumnVersionsAfterHlc,
   deleteColumnVersionsBeforeLoggedDeletes,
   deleteColumnVersionsBeforeRowDeletes,
-  deleteColumnVersionsOfColumn,
-  deleteColumnVersionsOfTable,
   ensureColumnVersionsTable,
   prepareDeleteRowColumnVersions,
   prepareDeleteRowColumnVersionsUpToHlc,
@@ -77,8 +79,6 @@ export {
   recordRowDeletes,
   selectMaxColumnVersionHlc,
   selectMaxColumnVersionHlcForRow,
-  updateColumnVersionsColumnName,
-  updateColumnVersionsTableName,
   type VersionedRow,
 } from './column-versions-table.js'
 export { assertSafeIdentifier, ensureColumn, tableColumns } from './columns.js'

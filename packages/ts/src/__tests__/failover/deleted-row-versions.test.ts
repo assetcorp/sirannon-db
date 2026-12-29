@@ -148,9 +148,9 @@ it.skipIf(!binding).each([{ featureLevel: 5 }, { featureLevel: 6 }] as const)(
     }),
 )
 
-it.skipIf(!binding)('frees the versions of deleted rows with binary keys in a group without device sync', () =>
+it.skipIf(!binding)('frees the versions of deleted rows with binary keys, and renames a table that was rebuilt', () =>
   onEtcd(async (directory, hosts) => {
-    const { engines, openNode, stop, until } = pageCluster(hosts, randomUUID(), DATABASE_ID, directory)
+    const { engines, registries, openNode, stop, until } = pageCluster(hosts, randomUUID(), DATABASE_ID, directory)
     const files = ids.map(id => join(directory, `${id}.db`))
     const primary = () => engines.findIndex(engine => engine.status().health.canWrite)
     try {
@@ -174,6 +174,31 @@ it.skipIf(!binding)('frees the versions of deleted rows with binary keys in a gr
         const columns = [...versionedColumns(file, 'orders').values()]
         expect(columns.filter(recorded => recorded !== '')).toEqual(['id,item'])
         expect(columns.length).toBeGreaterThanOrEqual(40)
+      }
+
+      await registries[primary()].get(DATABASE_ID)?.migrate([
+        {
+          version: 1,
+          name: 'number_orders',
+          up: `CREATE TABLE orders_rebuilt (id INTEGER PRIMARY KEY, item TEXT);
+               INSERT INTO orders_rebuilt SELECT 1, item FROM orders;
+               DROP TABLE orders;
+               ALTER TABLE orders_rebuilt RENAME TO orders`,
+        },
+      ])
+      await engine.execute("INSERT INTO orders VALUES (2, 'item 2')", [], majority)
+      await engine.execute('DELETE FROM orders WHERE id = 2', [], majority)
+      await engine.execute('ALTER TABLE orders RENAME TO orders_rebuilt', [], majority)
+      await until(() => files.every(logIsEmpty))
+      for (const file of files) {
+        expect(query(file, 'SELECT id, item FROM orders_rebuilt')).toEqual([{ id: 1, item: 'item 0' }])
+        expect(versionedColumns(file, 'orders')).toEqual(new Map())
+        expect(versionedColumns(file, 'orders_rebuilt')).toEqual(
+          new Map([
+            ['1', 'id,item'],
+            ['2', ''],
+          ]),
+        )
       }
     } finally {
       for (let i = 0; i < ids.length; i++) await stop(i)

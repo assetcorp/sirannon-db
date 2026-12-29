@@ -253,7 +253,7 @@ async function unpatchedMember(directory: string, hosts: string[]) {
         engines[0].status().health.canWrite && engines.every(e => e.status().coordinator?.inSyncNodeIds.length === 3),
     )
     const levels = await Promise.all(ids.map(id => coordinators[0].getLiveNodeSession(clusterId, id)))
-    expect(levels.map(session => session?.featureLevel)).toEqual([6, 6, 5])
+    expect(levels.map(session => session?.featureLevel)).toEqual([7, 7, 5])
     await expect(coordinators[0].raiseFeatureLevel({ clusterId, groupId, featureLevel: 6 })).rejects.toThrow()
     const state = await coordinators[0].getReplicationGroupState(clusterId, groupId)
     expect([state?.featureLevel, state?.pageUpgrade]).toEqual([5, undefined])
@@ -570,7 +570,8 @@ async function reopen(directory: string, hosts: string[], featureLevel?: 5) {
       await until(() => engine.status().health.canWrite && engine.status().coordinator?.inSyncNodeIds.length === 3)
       await engine.execute('CREATE TABLE inventory (id INTEGER PRIMARY KEY, stock INTEGER)', undefined, all)
       if (featureLevel) await coordinators[0].raiseFeatureLevel({ clusterId, groupId, featureLevel: 6 })
-      await until(() => pools[0].groupState(groupId)?.featureLevel === 6 && engine.status().health.canWrite)
+      const level = featureLevel ? 6 : 7
+      await until(() => pools[0].groupState(groupId)?.featureLevel === level && engine.status().health.canWrite)
       expect(await engine.database.query('PRAGMA secure_delete')).toEqual([{ secure_delete: 2 }])
       await engine.execute('INSERT INTO inventory VALUES (1, 21)', undefined, all)
     })

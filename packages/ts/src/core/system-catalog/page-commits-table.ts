@@ -13,6 +13,16 @@ export async function ensurePageCommits(conn: SQLiteConnection): Promise<void> {
 }
 
 /**
+ * Removes the page commit history of a database that joins no group with page replication.
+ * @param conn - The writer's transaction.
+ * @returns A promise that settles once SQLite has dropped the table or found none.
+ * @internal
+ */
+export async function dropPageCommits(conn: SQLiteConnection): Promise<void> {
+  await conn.exec(`DROP TABLE IF EXISTS "${PAGE_COMMITS_TABLE}"`)
+}
+
+/**
  * Records a commit even when it leaves the change log empty.
  * @param conn - The transaction that made the changes.
  * @param id - The new commit ID in hexadecimal.

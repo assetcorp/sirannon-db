@@ -92,3 +92,43 @@ export async function registerEtcdNodeSession(
     `Could not register node '${nodeId}' with a live lease after ${SESSION_REGISTRATION_ATTEMPTS} attempts`,
   )
 }
+
+/**
+ * Changes the feature level that a live session registers, and keeps the session's lease.
+ *
+ * @param namespace - The etcd namespace that holds the coordinator's keys.
+ * @param leases - The registry of leases that this coordinator granted.
+ * @param leaseId - The lease of the session.
+ * @param featureLevel - The highest feature level that the node supports.
+ * @returns True once etcd stores the level, and false when the lease no longer holds the node's session.
+ * @throws CoordinatorError when the session changes on all three tries.
+ * @internal
+ */
+export async function updateEtcdSessionFeatureLevel(
+  namespace: Namespace,
+  leases: EtcdLeaseRegistry,
+  leaseId: string,
+  featureLevel: number,
+): Promise<boolean> {
+  const entry = leases.get(leaseId)
+  if (!entry?.nodeSession) return false
+  entry.nodeSession = { ...entry.nodeSession, featureLevel }
+  for (let attempt = 0; attempt < SESSION_REGISTRATION_ATTEMPTS; attempt++) {
+    const stored = await namespace.get(entry.key).string()
+    if (stored === null || parseNodeSession(stored).lease.id !== leaseId) return false
+    const result = await namespace
+      .if(entry.key, 'Value', '==', stored)
+      .and(entry.key, 'Lease', '==', leaseId)
+      .then(
+        namespace
+          .put(entry.key)
+          .value(JSON.stringify({ ...JSON.parse(stored), featureLevel }))
+          .ignoreLease(),
+      )
+      .commit()
+    if (result.succeeded) return true
+  }
+  throw new CoordinatorError(
+    `The session of node '${entry.holderId}' changed while the coordinator recorded its feature level`,
+  )
+}

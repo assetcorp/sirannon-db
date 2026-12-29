@@ -6,7 +6,7 @@ import { insertPageCommit, selectPageCommit } from '../../core/system-catalog/pa
 import type { PagePart } from '../../transport/grpc/generated/replication.js'
 import type { GroupTransport } from '../../transport/grpc/group-transport.js'
 import { PageDecoder } from '../../transport/grpc/page-transfer.js'
-import { PAGE_FEATURE_LEVEL, ROW_EXPIRY_FEATURE_LEVEL } from '../coordinator/group-rules.js'
+import { PAGE_FEATURE_LEVEL } from '../coordinator/group-rules.js'
 import { awaitsTakeover } from '../coordinator/takeover-rules.js'
 import type { ReplicationGroupState } from '../coordinator/types.js'
 import { reconcileInSyncSet } from '../engine/coordinator-membership.js'
@@ -21,7 +21,7 @@ import { reportFromOutsideInSyncSet } from '../engine/takeover.js'
 import { ReplicationError } from '../errors.js'
 import { commitHooks, withReplicationLease } from '../node/pooled-writer.js'
 import type { ReplicationAck } from '../types.js'
-import { createBase, PAGE_BASE } from './base.js'
+import { assertCreationLevel, createBase, PAGE_BASE } from './base.js'
 import { countBufferMemoryInGlobalHeapLimit } from './buffer-memory-accounting.js'
 import { CommitRetention } from './commit-retention.js'
 import { LiveCompaction } from './compaction.js'
@@ -61,11 +61,10 @@ export class PageGroup {
   constructor(
     readonly engine: ReplicationEngine,
     readonly transport: GroupTransport,
-    readonly creationLevel: 5 | 6 = ROW_EXPIRY_FEATURE_LEVEL,
+    readonly creationLevel?: 5 | 6,
     readonly openSnapshot?: ReplicationEngine['snapshotConnectionFactory'],
   ) {
-    if (creationLevel !== ROW_EXPIRY_FEATURE_LEVEL && creationLevel !== PAGE_FEATURE_LEVEL)
-      throw new RangeError('A hosted group must start at feature level 5 or 6')
+    assertCreationLevel(creationLevel)
     countBufferMemoryInGlobalHeapLimit()
     this.installation = new Installation(engine.database.path, engine.nodeId, transport.group)
     this.history = new PageHistory(engine, transport)

@@ -46,6 +46,7 @@ export function pageCluster(
   if (!binding) throw new Error('Page replication needs Sirannon SQLite')
   const patched = betterSqlite3({ encryption: !!key, rowCounts: !key, sqliteBindingPath: binding })
   const drivers = [patched, patched, patched]
+  const nodesWithoutDriverSetting = new Set<number>()
   const registries: Sirannon[] = []
   const coordinators: ReturnType<typeof createEtcdCoordinator>[] = []
   const nodes: ReplicationNode[] = []
@@ -95,7 +96,7 @@ export function pageCluster(
       nodeId,
       clusterId,
       coordinator,
-      driver,
+      driver: nodesWithoutDriverSetting.has(i) ? undefined : driver,
       replicationEndpoint: route?.replicationEndpoint,
       transport: { host: '127.0.0.1', port: route?.port, insecure: true },
       controller: { tickIntervalMs: 100 },
@@ -141,6 +142,7 @@ export function pageCluster(
     engines,
     errors,
     drivers,
+    nodesWithoutDriverSetting,
     startNode,
     openNode,
     stop,

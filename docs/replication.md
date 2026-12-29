@@ -353,7 +353,7 @@ How each node uses the same coordinator to work out which node takes the group's
 
 ## Host many databases on one node
 
-When a machine serves many databases, such as one database for each tenant, each `ReplicationEngine` that you create registers a separate coordinator session and opens a separate gRPC listener. `ReplicationNode` gives the whole machine one session and one listener. Every database that you attach to it becomes a replication group, which shares that session and one stream to each other machine. Run this `shop-node-a.ts` on the first of three machines. On `shop-node-b` and `shop-node-c`, change the `nodeId`, the certificate, and the addresses, and set `role: 'replica'`:
+When a machine serves many databases, such as one database for each tenant, each `ReplicationEngine` that you create registers a separate coordinator session and opens a separate gRPC listener. `ReplicationNode` gives the whole machine one session and one listener. Every database that you attach to it becomes a replication group, which shares that session and one stream to each other machine. Install `@delali/sirannon-sqlite` on every machine, because the node needs that build of SQLite to replicate database pages. Run this `shop-node-a.ts` on the first of three machines. On `shop-node-b` and `shop-node-c`, change the `nodeId`, the certificate, and the addresses, and set `role: 'replica'`:
 
 ```ts
 import { createHash, timingSafeEqual } from 'node:crypto'
@@ -380,11 +380,13 @@ const coordinator = createEtcdCoordinator({
   },
 })
 
-const sirannon = new Sirannon({ driver: betterSqlite3(), migrations })
+const driver = betterSqlite3({ rowCounts: true })
+const sirannon = new Sirannon({ driver, migrations })
 const node = new ReplicationNode({
   nodeId: 'shop-node-a',
   clusterId: 'shop-production',
   coordinator,
+  driver,
   transport: {
     host: '0.0.0.0',
     port: 4300,
@@ -429,7 +431,15 @@ await server.listen()
 
 The server answers only a caller that sends the operator token in its `Authorization` header, and `authorizeClusterStatus` lets that caller read `GET /db/{id}/cluster`, which returns the address of every node. `endpoint` is the address that clients use to reach this server, such as a TLS proxy in front of port 9876.
 
-`node.attach(db, config)` takes `groupId`, `role`, `votingDataBearingNodeIds`, `maxReplicaLagMs`, and the settings of `ReplicationConfig` apart from `nodeId`, `coordinator`, `topology`, `transport`, `transportConfig`, and `maxConcurrentSyncs`, which come from the node. It returns the group's engine, and `node.database(id)` returns the same engine later, so send each write through it, as in `node.database('tenant-lagos')?.execute(sql, params)`. A node creates every new group at feature level 5. A node joins groups at feature level 6 only when you pass the registry's driver as `driver` and that driver loads Sirannon SQLite, because only that build reads and installs database pages. Without such a driver, the node registers level 5, so the coordinator refuses to raise any of the node's groups to level 6. A node that registers level 6 refuses to attach a database whose driver lacks Sirannon SQLite with `REPLICATION_ERROR`. From level 4, each node watches every table that the group creates, including the tables of a migration, and from level 5, the primary replicates the [expiry rules](core.md#row-expiry) that a migration declares. For a group that an earlier release created at level 4, start every node on 0.4.22 or later, then call `raiseFeatureLevel({ clusterId, groupId, featureLevel: 5 })` on the coordinator, because until then the primary refuses a migration that contains a Sirannon pragma with `REPLICATION_ERROR`. With `replicated: true`, Sirannon applies the registry's migrations only on the group's primary, once in each primary term, while the replicas receive the result through replication.
+`node.attach(db, config)` takes `groupId`, `role`, `votingDataBearingNodeIds`, `maxReplicaLagMs`, and the settings of `ReplicationConfig` apart from `nodeId`, `coordinator`, `topology`, `transport`, `transportConfig`, and `maxConcurrentSyncs`, which come from the node. It returns the group's engine, and `node.database(id)` returns the same engine later, so send each write through it, as in `node.database('tenant-lagos')?.execute(sql, params)`.
+
+A new group replicates database pages, which is feature level 6. The node needs Sirannon SQLite for this, because only that build reads and installs database pages. The better-sqlite3 driver loads it from `@delali/sirannon-sqlite` when you set `rowCounts: true` or `encryption: true`. When you leave out `driver`, the node checks the driver of the first database that you attach, or the driver of its pool's registry. A node without Sirannon SQLite registers level 5, so it refuses to attach a database to a group at level 6 with `PROTOCOL_VERSION_MISMATCH`. A node that registers level 6 refuses a database whose driver lacks Sirannon SQLite with `REPLICATION_ERROR`.
+
+The primary creates the group at level 5, which replicates rows, while any shared node in the cluster registers a level below 6. That can happen during a rolling upgrade, when a node on an earlier release holds a live session. The primary also creates a group at level 5 for a database without a file on disk. In both cases Sirannon emits a warning with the code `SIRANNON_ROW_REPLICATION` through `process.emitWarning`. The warning states the reason, with the ID of each node that cannot replicate pages. Set `featureLevel: 6` in the group's settings if you want the creation to fail in those cases, or set `featureLevel: 5` to choose row replication without a warning.
+
+An existing group keeps its level when you upgrade Sirannon. Once every node supports level 6, call `raiseFeatureLevel({ clusterId, groupId, featureLevel: 6 })` on the coordinator. A raise is permanent, because the coordinator refuses to lower a group's level.
+
+From level 4, each node watches every table that the group creates, including the tables of a migration, and from level 5, the primary replicates the [expiry rules](core.md#row-expiry) that a migration declares. For a group that an earlier release created at level 4, start every node on 0.4.22 or later, then call `raiseFeatureLevel({ clusterId, groupId, featureLevel: 5 })` on the coordinator, because until then the primary refuses a migration that contains a Sirannon pragma with `REPLICATION_ERROR`. With `replicated: true`, Sirannon applies the registry's migrations only on the group's primary, once in each primary term, while the replicas receive the result through replication.
 
 A new group starts only once one copy requests `role: 'primary'`, which is why only `shop-node-a` requests it. After that, the controller gives each group a preferred voter, which a hash of the group ID selects. While the primary is fit and every voter is eligible, the controller moves primary duty to that voter, so the primaries of the groups spread across the machines. The controller acts only on a group with at least three voters, so a group with fewer voters gets no placement, no failover, and no move off a draining machine. `attach` refuses a read-only database, and a group ID or a database ID that is in use on the node, with `TOPOLOGY_ERROR`. A group's `maxChangeBytes` can be at most the node's, which is 64 MiB by default. The node performs at most `maxConcurrentSyncs` first copies and `maxConcurrentBackups` backup copies at once across all of its groups, and both default to 2.
 

@@ -91,8 +91,9 @@ export class ReplicationPool {
     if (this.stopping) return Promise.reject(new TopologyError('The replication pool has closed'))
     this.starting ??= this.node
       .start()
-      .then(() => {
-        const { session, disconnect } = this.node.acceptGroups(id => this.activate(id))
+      .then(async () => {
+        const { driver } = this.options.registry
+        const { session, disconnect } = await this.node.acceptGroups(id => this.activate(id), driver)
         this.session = session
         void session.clearStopping().catch(error => this.report(error))
         this.promotions = new IdlePromotions(

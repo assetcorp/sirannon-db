@@ -1,11 +1,11 @@
 import { randomBytes, randomUUID } from 'node:crypto'
 import { readdir, writeFile } from 'node:fs/promises'
 import { join } from 'node:path'
-import { DatabaseSync } from 'node:sqlite'
 import { expect, it } from 'vitest'
 import { DATABASE_ID } from '../e2e/device-sync-server/harness.js'
 import { builtSirannonSqliteBindingPath } from '../helpers/sirannon-sqlite.js'
 import { ids, onEtcd, pageCluster } from './page-cluster.js'
+import { readRowsInSeparateProcess } from './read-rows.js'
 
 const binding = builtSirannonSqliteBindingPath()
 const all = { writeConcern: { level: 'all', timeoutMs: 8000 } } as const
@@ -40,12 +40,7 @@ function unrelatedBeside(file: string) {
 }
 
 function readStock(path: string) {
-  const connection = new DatabaseSync(path, { readOnly: true })
-  try {
-    return connection.prepare('SELECT sku, quantity FROM stock ORDER BY sku').all()
-  } finally {
-    connection.close()
-  }
+  return readRowsInSeparateProcess(path, 'SELECT sku, quantity FROM stock ORDER BY sku')
 }
 
 it.skipIf(!binding)(

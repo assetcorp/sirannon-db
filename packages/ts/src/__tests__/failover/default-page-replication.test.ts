@@ -11,6 +11,7 @@ import type { ReplicationEngine } from '../../replication/engine.js'
 import { builtSirannonSqliteBindingPath } from '../helpers/sirannon-sqlite.js'
 import { EtcdOracle } from './etcd-oracle.js'
 import { clusterId, ids, onEtcd, pageCluster, preferredVoter } from './page-cluster.js'
+import { readRowsInSeparateProcess } from './read-rows.js'
 
 const groupId = 'parcels'
 const all = { writeConcern: { level: 'all', timeoutMs: 15_000 } } as const
@@ -36,12 +37,7 @@ afterEach(() => {
 })
 
 function readFile(directory: string, i: number, sql: string) {
-  const file = new DatabaseSync(join(directory, `${ids[i]}.db`), { readOnly: true })
-  try {
-    return file.prepare(sql).all()
-  } finally {
-    file.close()
-  }
+  return readRowsInSeparateProcess(join(directory, `${ids[i]}.db`), sql)
 }
 
 async function closeCluster({ nodes, stop }: Cluster): Promise<void> {

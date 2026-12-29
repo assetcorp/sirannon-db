@@ -1,11 +1,11 @@
 import { randomUUID } from 'node:crypto'
 import { readFile } from 'node:fs/promises'
 import { join } from 'node:path'
-import { DatabaseSync } from 'node:sqlite'
 import { expect, it } from 'vitest'
 import { DATABASE_ID } from '../e2e/device-sync-server/harness.js'
 import { builtSirannonSqliteBindingPath } from '../helpers/sirannon-sqlite.js'
 import { ids, onEtcd, pageCluster } from './page-cluster.js'
+import { readRowsInSeparateProcess } from './read-rows.js'
 
 const binding = builtSirannonSqliteBindingPath()
 const all = { writeConcern: { level: 'all', timeoutMs: 8000 } } as const
@@ -21,19 +21,13 @@ interface FileHistory {
 
 async function readHistory(path: string): Promise<FileHistory> {
   const receipt = JSON.parse(await readFile(`${path}.pages-local`, 'utf8')) as { commitId: string }
-  const connection = new DatabaseSync(path, { readOnly: true })
-  try {
-    const commits = connection.prepare('SELECT count(*) AS total FROM _sirannon_page_commits').get() as {
-      total: number
-    }
-    const orders = connection.prepare('SELECT count(*) AS total FROM orders').get() as { total: number }
-    const receiptRow = connection
-      .prepare('SELECT count(*) AS total FROM _sirannon_page_commits WHERE lower(hex(id)) = ?')
-      .get(receipt.commitId) as { total: number }
-    return { commits: commits.total, orders: orders.total, receiptHeld: receiptRow.total === 1 }
-  } finally {
-    connection.close()
-  }
+  const [history] = readRowsInSeparateProcess(
+    path,
+    `SELECT (SELECT count(*) FROM _sirannon_page_commits) AS commits,
+       (SELECT count(*) FROM orders) AS orders,
+       (SELECT count(*) FROM _sirannon_page_commits WHERE lower(hex(id)) = '${receipt.commitId}') AS receipts`,
+  ) as { commits: number; orders: number; receipts: number }[]
+  return { commits: history.commits, orders: history.orders, receiptHeld: history.receipts === 1 }
 }
 
 it.skipIf(!binding)(

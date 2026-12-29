@@ -52,6 +52,7 @@ Sirannon is organised into layers, each depending only on the layers below it.
 | [07-errors.md](07-errors.md) | Error taxonomy and wire protocol error codes |
 | [08-device-sync.md](08-device-sync.md) | Device identity, write stamping, change application, push, device cursors, live pull, staged pull, snapshot download, migration handshake, capability negotiation, sync controller |
 | [09-failover.md](09-failover.md) | Coordinator mode, node identity, term fencing, in-sync set and promotion, history reconciliation, node health, conformance invariants |
+| [10-object-storage.md](10-object-storage.md) | Object storage mode, disk cache, uploads, stored format, storage groups |
 
 Test vector files are in the [test-vectors/](test-vectors/) directory.
 
@@ -106,6 +107,7 @@ Type definitions use a language-neutral notation; it is illustrative, not prescr
 | **Replica** | A read-only node that receives replicated changes from the primary |
 | **Replication group** | The nodes that store copies of one database and share one primary authority |
 | **Snapshot** | A full copy of a database served to a joining node or a resyncing device |
+| **Storage group** | A replication group whose members share one stored database |
 | **Subscription** | A callback registered to receive CDC events for a table |
 | **Topology** | The pattern that determines which nodes can write and how changes flow |
 | **Write concern** | A durability guarantee specifying how many nodes must acknowledge a write |

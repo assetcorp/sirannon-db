@@ -139,6 +139,7 @@ message GroupOpen {
   string open_id          = 6;
   optional bool history_term_reports = 7;
   optional bool live_compaction = 8;
+  optional bool storage = 9;
 }
 
 message CompactionCancel {
@@ -166,6 +167,7 @@ message ReplicationMessage {
     SyncAckPayload compact_ack = 8;
     PagePart compact_commit = 9;
     CompactionCancel compact_cancel = 10;
+    StorageRoot storage_root = 11; // 10-object-storage.md
   }
 }
 

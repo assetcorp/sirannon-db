@@ -13,7 +13,7 @@ A caller must restore by naming a moment and receiving a database. Sirannon read
 - The disk floor for a restore is the size of the finished database, plus one piece, plus a change log that Sirannon caps by applying pieces in batched transactions. Piece size and batch size are settings with defaults rather than constants. Sirannon publishes this arithmetic in its documentation, so an operator can compute the floor for a deployment before they need it. Any design in which the working space scales with the size of the database is rejected, which is what applying the whole restore as one transaction would do.
 - Producing a database needs room for a database, and no established system escapes that floor, so the no-spare-disk rule this work set for backups relaxes to exactly the floor above for restores.
 - The server exposes restore behind an explicit opt-in flag that is off by default, the same pattern as `acceptSql`, because an in-place restore over the network destroys the running database, and no default configuration should reach a destructive route. Elasticsearch's snapshot API is the precedent for restore over HTTP, and it ships authenticated.
-- Serving read-only queries straight from a backup in remote storage, which Litestream's VFS does with on-demand page fetches, stays out of this change and stays possible, because the two-direction destination interface is the only dependency it would need. It is a read path that raises separate questions about staleness and caching, and folding it in would weaken both designs.
+- [Decision 0018](0018-the-store-holds-the-database-and-the-disk-caches-it.md) covers serving a database straight from object storage, because that feature needs rules for caching, for confirming writes, and for deletion that a restore does not need.
 
 ## Cost
 
@@ -24,4 +24,3 @@ Sirannon grows a restore path, which it has never had, with the correctness burd
 - pg_combinebackup and its local-filesystem limit: <https://www.postgresql.org/docs/current/app-pgcombinebackup.html>
 - WAL-G composing the chain during a fetch: <https://github.com/wal-g/wal-g/blob/master/docs/PostgreSQL.md>
 - Elasticsearch snapshot and restore API: <https://www.elastic.co/docs/api/doc/elasticsearch/group/endpoint-snapshot>
-- Litestream's read-only VFS over object storage: <https://litestream.io/reference/vfs/>

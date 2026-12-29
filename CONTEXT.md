@@ -50,3 +50,13 @@ This file holds the terms this repository uses with a fixed meaning, so a conver
 - The **preferred backup node** is the one node in a replication group whose scheduled backup proceeds, chosen by the coordinator, replica-preferred by default. Chains belong to the node that started them, so a failover starts a fresh chain.
 - A **restore** names a moment and produces a database. Sirannon selects the pieces, fetches them through the destination one at a time, and composes the file as they arrive, with a disk floor of the finished database plus one piece plus a capped change log.
 - **Safe-to-delete** is the question Sirannon answers from its chain records: which pieces no possible restore still needs.
+
+## Object storage
+
+- A **stored database** is a database whose complete contents are in the store that its `storage` option supplies, while the local disk holds the pages in use and the pending pages.
+- A **pending page** is a page whose newest version is only on local disk. Sirannon keeps it there until an upload holds that version.
+- An **upload** is the set of pieces that Sirannon writes for one committed state, which hold the pages and index blocks that change together with one root.
+- A **root** is the record at the end of an upload that identifies the committed state and points at the index with the location of every page.
+- The **disk cache** holds the pages that Sirannon can remove from disk, because a root holds the same version. Call it the disk cache, because SQLite's page cache is in memory.
+- **Look-ahead** finds the next pages of an index lookup or a scan so that Sirannon can fetch them in parallel.
+- A **storage group** is a replication group whose members share one stored database.

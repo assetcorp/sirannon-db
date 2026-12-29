@@ -40,6 +40,7 @@ SirannonOptions {
   deviceCursorRetention?:   number
   maxChangesHeldForDevice?: number
   rowExpiry?:               RowExpiry
+  storageLimits?:           StorageLimits  -- see 10-object-storage.md
 }
 ```
 
@@ -109,6 +110,8 @@ Database {
   encryptionStatus(): async -> EncryptionStatus
   changeEncryption(change: EncryptionChange): async -> EncryptionStatus
   compact(): async -> CompactionResult
+  storageStatus(): StorageStatus or null                    -- see 10-object-storage.md
+  changeStorage(storage: StorageOptions or null): async -> StorageStatus or null  -- see 10-object-storage.md
 
   onBeforeQuery(hook): DisposeFn
   onAfterQuery(hook): DisposeFn
@@ -132,6 +135,7 @@ DatabaseOptions {
   replicated?:      boolean          (default: false)  -- see Replicated Migrations
   maxSizeBytes?:    number           (default: no limit)  -- see Size Limit
   connectionSettings?: ConnectionSettings (default: SQLite's values)  -- see Connection Settings
+  storage?:         StorageOptions   (default: off)  -- see 10-object-storage.md
 }
 
 ExecuteResult { changes: number, lastInsertRowId: number or bigint }

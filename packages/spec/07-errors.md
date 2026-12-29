@@ -119,6 +119,18 @@ A runtime whose writer isolation differs may raise further internal codes for th
 | `ENCRYPTION_CHANGE_IN_PROGRESS` | A key change, a compaction, or a replication engine was started while a key change ran. |
 | `ENCRYPTION_CHANGE_ABORTED` | A key change met a schema change or a write it could not apply exactly, and left the database as it was. |
 
+### Object Storage
+
+| Code | Description |
+|------|-------------|
+| `INVALID_STORAGE` | A `storage` option or `storageLimits` fails validation, or the store lacks an operation that the mode needs. |
+| `STORAGE_UNSUPPORTED` | The driver, the file system, or the kind of database cannot use object storage. |
+| `STORAGE_REQUIRED` | The local file has absent pages, or the group uses object storage, and the open has no matching `storage` option. |
+| `STORAGE_UNAVAILABLE` | A read needs a page that only the store holds, and the store fails or passes the deadline. |
+| `STORAGE_PENDING_LIMIT` | The pending pages reach their limit, and the write commits none of its changes. |
+| `STORAGE_CORRUPT` | A page, an index block, or a root from the store fails its check. |
+| `STORAGE_CONFLICT` | Another writer uploads to the same name. |
+
 ---
 
 ## Replication

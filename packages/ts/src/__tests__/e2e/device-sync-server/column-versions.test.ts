@@ -22,6 +22,7 @@ const ORDERS_DDL =
   'CREATE TABLE IF NOT EXISTS orders (id INTEGER PRIMARY KEY, customer TEXT, status TEXT, total INTEGER, note TEXT)'
 const COLUMNS = ['id', 'customer', 'status', 'total', 'note']
 const ARCHIVED_ORDERS = 6_000
+const DEVICES = 400
 const CONVERSION_DEADLINE_MS = 30_000
 const EARLIER_TABLE = '_sirannon_earlier_column_versions'
 
@@ -76,7 +77,13 @@ function storedVersions(path: string): string[] {
 }
 
 class ExpectedOrders {
+  readonly columns = [...COLUMNS]
   private readonly orders = new Map<number, ExpectedOrder>()
+
+  addColumn(column: string): void {
+    this.columns.push(column)
+    for (const order of this.orders.values()) if (order.data !== null) order.data = { ...order.data, [column]: null }
+  }
 
   order(id: number): ExpectedOrder {
     const known = this.orders.get(id)
@@ -92,7 +99,7 @@ class ExpectedOrders {
 
   write(id: number, values: Record<string, unknown>, version: Version): void {
     const order = this.order(id)
-    order.data = { ...Object.fromEntries(COLUMNS.map(column => [column, null])), ...order.data, ...values }
+    order.data = { ...Object.fromEntries(this.columns.map(column => [column, null])), ...order.data, ...values }
     for (const column of Object.keys(values)) order.versions.set(column, version)
   }
 
@@ -151,6 +158,12 @@ class RandomWriters {
     else await this.pushFromDevice(target.base, id)
   }
 
+  async expectMatch({ base, path }: DeviceServer): Promise<void> {
+    await this.pushFromDevice(base, 1)
+    expect(storedOrders(path)).toEqual(this.expected.rows())
+    expect(storedVersions(path)).toEqual(this.expected.versions())
+  }
+
   private values(id: number, columns: readonly string[]): Record<string, unknown> {
     const value = (column: string): unknown => {
       if (column === 'id') return id
@@ -168,7 +181,8 @@ class RandomWriters {
     const latest = this.expected.latest(id)
     const operation = (['insert', 'update', 'update', 'delete'] as const)[this.random(4)]
     const partial = operation === 'update' && order.data !== null
-    const columns = partial ? COLUMNS.filter(column => column === 'id' || this.random(3) === 0) : COLUMNS
+    const every = this.expected.columns
+    const columns = partial ? every.filter(column => column === 'id' || this.random(3) === 0) : every
     const values = this.values(id, columns)
     const change = deviceChange({
       table: 'orders',
@@ -194,13 +208,14 @@ class RandomWriters {
 
   private async writeOnServer({ db, path }: DeviceServer, id: number): Promise<void> {
     const { data } = this.expected.order(id)
-    const columns = COLUMNS.filter(column => column !== 'id' && this.random(3) === 0)
+    const every = this.expected.columns
+    const columns = every.filter(column => column !== 'id' && this.random(3) === 0)
     const deletes = data !== null && this.random(4) === 0
     let values: Record<string, unknown> = {}
     if (deletes) await db.execute('DELETE FROM orders WHERE id = ?', [id])
     else if (data === null) {
-      values = this.values(id, COLUMNS)
-      await db.execute('INSERT INTO orders VALUES (?, ?, ?, ?, ?)', Object.values(values))
+      values = this.values(id, every)
+      await db.execute(`INSERT INTO orders VALUES (${every.map(() => '?').join(', ')})`, Object.values(values))
     } else {
       values = Object.fromEntries(
         Object.entries(this.values(id, columns)).filter(([column, value]) => value !== data[column]),
@@ -237,11 +252,6 @@ describe('the version of each column on a server that accepts device sync', () =
     const directory = mkdtempSync(join(tmpdir(), 'column-versions-'))
     const expected = new ExpectedOrders()
     const writers = new RandomWriters(20_261_229, expected)
-    const matches = (path: string): void => {
-      expect(storedOrders(path)).toEqual(expected.rows())
-      expect(storedVersions(path)).toEqual(expected.versions())
-    }
-
     let current = await serve(directory)
     await current.db.execute(
       `WITH RECURSIVE ids(id) AS (SELECT 101 UNION ALL SELECT id + 1 FROM ids WHERE id < ${100 + ARCHIVED_ORDERS})
@@ -256,7 +266,7 @@ describe('the version of each column on a server that accepts device sync', () =
       expected.write(id, order, { hlc: archived.hlc, nodeId: archived.node_id })
     }
     for (let write = 0; write < 250; write++) await writers.write(current, 1 + (write % 12))
-    matches(current.path)
+    await writers.expectMatch(current)
 
     current = await restart(directory, path => storeAsEarlierRelease(path, expected))
     const earlierBytes = statSync(current.path).size
@@ -268,7 +278,7 @@ describe('the version of each column on a server that accepts device sync', () =
       await writers.write(current, write % 3 === 0 ? 101 + ((write * 37) % ARCHIVED_ORDERS) : 1 + (write % 12))
       if (holdsTable(current.path, EARLIER_TABLE)) {
         whileConverting++
-        matches(current.path)
+        await writers.expectMatch(current)
       }
     }
     while (holdsTable(current.path, EARLIER_TABLE)) {
@@ -276,15 +286,15 @@ describe('the version of each column on a server that accepts device sync', () =
       await pause(20)
     }
     expect(whileConverting).toBeGreaterThan(0)
-    matches(current.path)
+    await writers.expectMatch(current)
 
     const { bytesAfter } = await current.db.compact()
     expect(bytesAfter).toBeLessThan(earlierBytes / 2)
-    matches(current.path)
+    await writers.expectMatch(current)
 
     current = await restart(directory, () => undefined)
     for (let write = 0; write < 120; write++) await writers.write(current, 1 + (write % 12))
-    matches(current.path)
+    await writers.expectMatch(current)
   })
 
   it('compacts the file of an earlier release that it has yet to convert, and keeps every version', async () => {
@@ -293,13 +303,56 @@ describe('the version of each column on a server that accepts device sync', () =
     const writers = new RandomWriters(77, expected)
     let current = await serve(directory)
     for (let write = 0; write < 160; write++) await writers.write(current, 1 + (write % 8))
+    await writers.expectMatch(current)
     current = await restart(directory, path => storeAsEarlierRelease(path, expected))
     await current.db.compact()
     expect(holdsTable(current.path, EARLIER_TABLE)).toBe(false)
     expect(holdsTable(current.path, '_sirannon_column_versions')).toBe(false)
-    expect(storedVersions(current.path)).toEqual(expected.versions())
+    await writers.expectMatch(current)
     for (let write = 0; write < 120; write++) await writers.write(current, 1 + (write % 8))
-    expect(storedOrders(current.path)).toEqual(expected.rows())
-    expect(storedVersions(current.path)).toEqual(expected.versions())
+    await writers.expectMatch(current)
+  })
+
+  it('gives a new column a version only in the orders that a write reaches', async () => {
+    const expected = new ExpectedOrders()
+    const writers = new RandomWriters(4_242, expected)
+    const current = await serve(mkdtempSync(join(tmpdir(), 'column-versions-')))
+    for (let write = 0; write < 90; write++) await writers.write(current, 1 + (write % 9))
+    for (const column of ['courier', 'pickup']) {
+      await current.db.execute(`ALTER TABLE orders ADD COLUMN ${column} TEXT`)
+      expected.addColumn(column)
+      for (let write = 0; write < 90; write++) {
+        await writers.write(current, 1 + (write % 9))
+        await writers.expectMatch(current)
+      }
+    }
+  })
+
+  it('forgets the devices whose versions it no longer holds when it compacts', async () => {
+    const current = await serve(mkdtempSync(join(tmpdir(), 'column-versions-')))
+    const startedAt = Date.now() - DEVICES
+    const changes = Array.from({ length: DEVICES }, (_, at) =>
+      deviceChange({
+        table: 'orders',
+        id: 1,
+        operation: at === 0 ? 'insert' : 'update',
+        hlc: encodeHlc(startedAt + at, 0, `phone-${at}`),
+        nodeId: DEVICE,
+        txId: `tx-${at}`,
+        newData: { id: 1, customer: 'Amara', status: `step ${at}`, total: at, note: null },
+        oldData: at === 0 ? null : { id: 1, customer: 'Amara', status: `step ${at - 1}`, total: at - 1, note: null },
+      }),
+    )
+    const answer = await push(current.base, wireBatch(changes, { fromSeq: '1' }))
+    expect(answer.status).toBe(200)
+    const versions = storedVersions(current.path)
+    const devices = (): number =>
+      readSqlite(current.path, "SELECT 1 FROM _sirannon_version_names WHERE name LIKE 'phone-%'").length
+    expect(devices()).toBe(DEVICES)
+
+    await current.db.compact()
+    expect(devices()).toBe(1)
+    expect(storedVersions(current.path)).toEqual(versions)
+    expect(versions[0]).toContain(`phone-${DEVICES - 1}`)
   })
 })

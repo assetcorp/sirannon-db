@@ -55,7 +55,10 @@ export async function recordLocalColumnVersions(
       if (row.lookahead) break
       if (index % ROWS_PER_READ === 0) {
         await versions.flush()
-        await versions.prepare(versionedRows(rows.slice(index, index + ROWS_PER_READ)))
+        const next = rows.slice(index, index + ROWS_PER_READ)
+        const holdsInsert = next.some(({ operation }) => operation === 'INSERT')
+        const firstHlc = next.reduce((first, { hlc }) => (hlc < first ? hlc : first), row.hlc)
+        await versions.prepare(writtenRows(next), holdsInsert ? null : firstHlc)
       }
       const seq = BigInt(row.seq)
       if (through !== undefined && seq > through) {
@@ -103,9 +106,7 @@ export async function recordLocalColumnVersions(
         const oldId = await previousRowId(tx, key, tableName, oldData, newData, rowId, row.old_data)
         if (oldId !== rowId) await versions.replaceOlderWithDelete({ tableName, rowId: oldId }, version)
         else {
-          written = tableColumns.filter(
-            column => canonicaliseForChecksum(newData[column]) !== canonicaliseForChecksum(oldData[column]),
-          )
+          written = tableColumns.filter(column => !sameValue(newData[column], oldData[column]))
         }
       }
 
@@ -117,9 +118,22 @@ export async function recordLocalColumnVersions(
   }
 }
 
-function* versionedRows(rows: readonly (ChangeRow & { lookahead?: number | bigint })[]): Iterable<VersionedRow> {
+function sameValue(a: unknown, b: unknown): boolean {
+  if (a === b) return true
+  if (typeof a === 'string' && typeof b === 'string') return false
+  return canonicaliseForChecksum(a) === canonicaliseForChecksum(b)
+}
+
+function* writtenRows(rows: readonly (ChangeRow & { lookahead?: number | bigint })[]): Iterable<VersionedRow> {
   for (const { operation, table_name: tableName, row_id: rowId, lookahead } of rows) {
-    if (lookahead || operation === 'DDL' || operation === 'MIGRATION' || operation === 'EXPIRY') continue
+    if (
+      lookahead ||
+      operation === 'DELETE' ||
+      operation === 'DDL' ||
+      operation === 'MIGRATION' ||
+      operation === 'EXPIRY'
+    )
+      continue
     yield { tableName, rowId: String(rowId) }
   }
 }

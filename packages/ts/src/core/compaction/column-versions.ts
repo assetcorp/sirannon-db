@@ -7,16 +7,21 @@ import { CompactColumnVersions } from '../sync/column-versions/compact-column-ve
 import { ConversionBatches } from '../sync/column-versions/conversion.js'
 import {
   deleteObsoleteColumnVersions,
+  deleteRetiredVersionNodes,
   selectColumnVersionRangeEnd,
   selectDeletedRowsWithVersions,
   selectMinChangeHlc,
   selectObsoleteColumnVersionExists,
   selectTableExists,
   selectVersionLayout,
+  selectVersionNodeIds,
+  selectVersionNodes,
   selectVersionOfMissingTableExists,
   selectVersionRangeEnd,
+  updateRetiredVersionNodes,
   type VersionedRow,
   type VersionPosition,
+  type VersionRange,
 } from '../system-catalog/index.js'
 import type { WriterLock } from '../writer-lock.js'
 import { CompactionError } from './errors.js'
@@ -25,6 +30,7 @@ const FIRST_RANGE_ENTRIES = 1_024
 const LARGEST_RANGE_ENTRIES = 32_768
 const SMALLEST_RANGE_ENTRIES = 64
 const SHORT_RANGE_MS = 5
+const NODES_PER_WRITE = 1_024
 const LONG_RANGE_MS = 20
 
 /**
@@ -74,7 +80,7 @@ export async function shrinkColumnVersions(deps: ColumnVersionsDeps): Promise<vo
     })
   }
   const { compact, earlier } = await read(selectVersionLayout)
-  if (compact) await shrinkRanges(deps.closing, FIRST_ROW_VERSION, rowVersionRanges(read, write))
+  if (compact) await shrinkRowVersions(deps.closing, read, write)
   else if (earlier !== null) await shrinkRanges(deps.closing, FIRST_COLUMN_VERSION, columnVersionRanges(read, write))
 }
 
@@ -86,7 +92,39 @@ type ShrinkRange<Position> = (after: Position, entries: number) => Promise<Posit
 const FIRST_ROW_VERSION: VersionPosition = { tableId: 0, rowId: '' }
 const FIRST_COLUMN_VERSION: VersionedRow = { tableName: '', rowId: '' }
 
-function rowVersionRanges(read: Read, write: Write): ShrinkRange<VersionPosition> {
+async function shrinkRowVersions(closing: () => boolean, read: Read, write: Write): Promise<void> {
+  const unused = new Set(await read(selectVersionNodes))
+  await shrinkRanges(closing, FIRST_ROW_VERSION, rowVersionRanges(read, write, unused))
+  const retired = [...unused]
+  await inBatches(closing, retired, nodes => write(tx => updateRetiredVersionNodes(tx, nodes)))
+  if (retired.length === 0) return
+  await shrinkRanges(closing, FIRST_ROW_VERSION, async (after, entries) => {
+    const through = await read(conn => selectVersionRangeEnd(conn, after, entries))
+    if (through !== null) await removeUsedNodes(read, { after, through }, unused)
+    return through
+  })
+  await inBatches(closing, [...unused], nodes => write(tx => deleteRetiredVersionNodes(tx, nodes)))
+}
+
+async function removeUsedNodes(read: Read, range: VersionRange, unused: Set<number>): Promise<void> {
+  if (unused.size === 0) return
+  for (const node of await read(conn => selectVersionNodeIds(conn, range))) unused.delete(node)
+}
+
+async function inBatches(
+  closing: () => boolean,
+  nodes: readonly number[],
+  change: (batch: readonly number[]) => Promise<void>,
+): Promise<void> {
+  for (let from = 0; from < nodes.length; from += NODES_PER_WRITE) {
+    await inTurns(closing, async () => {
+      await change(nodes.slice(from, from + NODES_PER_WRITE))
+      return false
+    })
+  }
+}
+
+function rowVersionRanges(read: Read, write: Write, unusedNodes: Set<number>): ShrinkRange<VersionPosition> {
   return async (after, entries) => {
     const through = await read(conn => selectVersionRangeEnd(conn, after, entries))
     if (through === null) return null
@@ -101,6 +139,7 @@ function rowVersionRanges(read: Read, write: Write): ShrinkRange<VersionPosition
         new CompactColumnVersions(tx, null).deleteObsolete(range, await selectOldestLoggedHlc(tx)),
       )
     }
+    await removeUsedNodes(read, range, unusedNodes)
     return through
   }
 }

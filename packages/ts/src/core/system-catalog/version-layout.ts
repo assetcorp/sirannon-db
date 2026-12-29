@@ -25,6 +25,9 @@ export interface VersionLayout {
 }
 
 const TABLE_HAS_COLUMNS = '(SELECT 1 FROM pragma_table_xinfo(?) LIMIT 1) IS NOT NULL'
+const LAYOUT = `CASE WHEN ${TABLE_HAS_COLUMNS}
+       THEN CASE WHEN ${TABLE_HAS_COLUMNS} THEN 'converting' ELSE 'compact' END
+       ELSE CASE WHEN ${TABLE_HAS_COLUMNS} THEN 'earlier' ELSE 'none' END END`
 
 /**
  * Returns which tables hold the column versions.
@@ -34,19 +37,14 @@ const TABLE_HAS_COLUMNS = '(SELECT 1 FROM pragma_table_xinfo(?) LIMIT 1) IS NOT 
  * @internal
  */
 export async function selectVersionLayout(conn: SQLiteConnection): Promise<VersionLayout> {
-  const stmt = await trustedStatement(
-    conn,
-    `SELECT ${TABLE_HAS_COLUMNS} AS compact, ${TABLE_HAS_COLUMNS} AS converting, ${TABLE_HAS_COLUMNS} AS present`,
-  )
-  const row = await stmt.get<Record<'compact' | 'converting' | 'present', number | bigint>>(
+  const stmt = await trustedStatement(conn, `SELECT ${LAYOUT} AS layout`)
+  const row = await stmt.get<{ layout: 'compact' | 'converting' | 'earlier' | 'none' }>(
     VERSIONS_TABLE,
     EARLIER_COLUMN_VERSIONS_TABLE,
     COLUMN_VERSIONS_TABLE,
   )
-  if (Number(row?.compact ?? 0) === 1) {
-    return { compact: true, earlier: Number(row?.converting) === 1 ? EARLIER_COLUMN_VERSIONS_TABLE : null }
-  }
-  return { compact: false, earlier: Number(row?.present ?? 0) === 1 ? COLUMN_VERSIONS_TABLE : null }
+  if (row?.layout === 'converting') return { compact: true, earlier: EARLIER_COLUMN_VERSIONS_TABLE }
+  return { compact: row?.layout === 'compact', earlier: row?.layout === 'earlier' ? COLUMN_VERSIONS_TABLE : null }
 }
 
 /**
@@ -162,6 +160,7 @@ function versionsSql(converting: boolean): string {
      ${names} AND version.column_id > ${ROW_ENTRY} AND version.hlc != x''`
   const shared = `${select('shared.name')}
      CROSS JOIN ${VERSION_NAMES_TABLE} AS shared ON shared.kind = 'column' AND shared.table_id = version.table_id
+       AND shared.id <= version.last_column_id
      ${names} AND version.column_id = ${ROW_ENTRY} AND NOT EXISTS (
        SELECT 1 FROM ${VERSIONS_TABLE} AS entry WHERE entry.table_id = version.table_id
          AND entry.row_id = version.row_id AND entry.column_id = shared.id

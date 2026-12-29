@@ -24,11 +24,13 @@ import {
   type VersionRange,
 } from '../../system-catalog/index.js'
 import { EarlierVersionSets } from './earlier-column-versions.js'
-import { RowVersionStore, type StoredRow } from './row-version-store.js'
+import { RowVersionStore } from './row-version-store.js'
 import type { Version, VersionWriteMode } from './row-versions.js'
+import type { StoredRow } from './stored-row.js'
 import type { ColumnVersions, VersionedWrite } from './types.js'
 
 const ROWS_PER_READ = 256
+const FEW_COLUMNS = 4
 
 /**
  * Records one version for each row, and a separate version only for a column that differs from it.
@@ -61,28 +63,30 @@ export class CompactColumnVersions implements ColumnVersions {
     return (await this.store.row(row)).versions.latestHlc()
   }
 
-  prepare(rows: Iterable<VersionedRow>): Promise<void> {
-    return this.store.load(rows)
+  prepare(rows: Iterable<VersionedRow>, notBefore: string | null): Promise<void> {
+    return this.store.load(rows, notBefore)
   }
 
   async recordWrite(write: VersionedWrite, mode: VersionWriteMode): Promise<void> {
     if (write.written.length === 0) return
+    const stored = { ...write, written: storedColumns(write) }
+    if ((await this.store.row(write, write.version.hlc)).writeSeparately(stored, mode)) return
     const row = await this.store.row(write)
-    row.tableColumns = await this.everyColumn(write)
-    row.versions.write(storedColumns(write), row.tableColumns, write.version, mode)
+    row.write(stored, mode)
   }
 
   async recordDeletes(deletes: readonly RecordedRowDelete[]): Promise<void> {
+    await this.store.load(deletes.filter(deleted => deleted.followsWrites))
+    await this.store.recordDeletes(deletes)
     for (const deleted of deletes) {
+      if (!deleted.followsWrites) continue
       const { versions } = await this.store.row(deleted)
-      versions.recordDelete({ hlc: deleted.hlc, nodeId: deleted.nodeId })
-      if (deleted.followsWrites) versions.forgetColumns(hlc => hlc === deleted.hlc)
+      versions.forgetColumns(hlc => hlc === deleted.hlc)
     }
   }
 
   async recordAbsentDelete(row: VersionedRow, version: Version): Promise<void> {
-    const { versions } = await this.store.row(row)
-    versions.recordDelete(version)
+    await this.store.recordDeletes([{ ...row, ...version }])
   }
 
   async replaceWithDelete(row: VersionedRow, version: Version): Promise<void> {
@@ -182,11 +186,12 @@ export class CompactColumnVersions implements ColumnVersions {
     await this.store.flush()
     const versioned = await this.store.names.table(table)
     if (versioned !== null) {
-      const renamed = [...versioned.columnIds].find(([name]) => sameName(name, from))
-      for (const [name, id] of versioned.columnIds) {
-        if (id !== renamed?.[1] && sameName(name, to)) await this.deleteColumn(versioned.id, id)
+      const columns = [...(await this.store.names.everyColumn(versioned)).byId]
+      const renamed = columns.find(([, name]) => sameName(name, from))
+      for (const [id, name] of columns) {
+        if (id !== renamed?.[0] && sameName(name, to)) await this.deleteColumn(versioned.id, id)
       }
-      if (renamed) await updateVersionName(this.conn, renamed[1], to)
+      if (renamed) await updateVersionName(this.conn, renamed[0], to)
       this.store.forgetNames()
     }
     await this.unconverted?.renameColumn(table, from, to)
@@ -196,7 +201,7 @@ export class CompactColumnVersions implements ColumnVersions {
     await this.store.flush()
     const versioned = await this.store.names.table(table)
     if (versioned !== null) {
-      for (const [name, id] of versioned.columnIds) {
+      for (const [id, name] of (await this.store.names.everyColumn(versioned)).byId) {
         if (sameName(name, column)) await this.deleteColumn(versioned.id, id)
       }
       this.store.forgetNames()
@@ -212,14 +217,6 @@ export class CompactColumnVersions implements ColumnVersions {
       this.store.forgetNames()
     }
     await this.unconverted?.dropTable(table)
-  }
-
-  private async everyColumn({ tableName, tableColumns }: VersionedWrite): Promise<readonly string[]> {
-    const table = await this.store.names.table(tableName)
-    if (table === null) return tableColumns
-    const columns = new Set(tableColumns)
-    for (const column of table.columnIds.keys()) columns.add(column)
-    return columns.size === tableColumns.length ? tableColumns : [...columns]
   }
 
   private async deleteBeforeDeletes(
@@ -271,8 +268,9 @@ function deleteBeforeLoggedDelete(forms: readonly StoredRow[], deletedAt: string
 }
 
 function storedColumns({ written, tableColumns }: VersionedWrite): readonly string[] {
-  const stored = new Set(tableColumns)
-  if (written.every(column => stored.has(column))) return written
+  if (written.every((column, at) => column === tableColumns[at])) return written
+  const stored = written.length > FEW_COLUMNS ? new Set(tableColumns) : null
+  if (written.every(column => stored?.has(column) ?? tableColumns.includes(column))) return written
   return written.map(column => tableColumns.find(candidate => sameName(candidate, column)) ?? column)
 }
 

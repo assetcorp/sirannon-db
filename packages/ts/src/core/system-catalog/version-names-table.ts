@@ -1,6 +1,7 @@
 import type { SQLiteConnection } from '../driver/types.js'
 import { VERSION_NAMES_TABLE, VERSIONS_TABLE } from '../internal-tables.js'
 import { trustedStatement } from '../prepared-statements.js'
+import { runForEach } from './batched-statement.js'
 
 /**
  * Identifies one table or one column by its name and by the ID that the row versions refer to.
@@ -25,7 +26,7 @@ const INSERT_NAME = `INSERT INTO ${VERSION_NAMES_TABLE} (kind, table_id, name) V
 export async function ensureVersionNamesTable(conn: SQLiteConnection): Promise<void> {
   await conn.exec(`
 CREATE TABLE IF NOT EXISTS "${VERSION_NAMES_TABLE}" (
-  id INTEGER PRIMARY KEY,
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
   kind TEXT NOT NULL CHECK (kind IN ('table', 'column', 'node')),
   table_id INTEGER NOT NULL DEFAULT 0,
   name TEXT NOT NULL,
@@ -41,8 +42,25 @@ CREATE TABLE IF NOT EXISTS "${VERSION_NAMES_TABLE}" (
  * @returns The ID, or `null` when no version refers to the table.
  * @internal
  */
-export async function selectVersionedTableId(conn: SQLiteConnection, table: string): Promise<number | null> {
-  return selectNameId(conn, 'table', table)
+export function selectVersionedTableId(conn: SQLiteConnection, table: string): Promise<number | null> {
+  return selectNameId(conn, 'table', 0, table)
+}
+
+/**
+ * Returns the ID of a column of a table whose rows have versions.
+ *
+ * @param conn - The connection to read through.
+ * @param tableId - The table's ID.
+ * @param column - The stored name of the column.
+ * @returns The ID, or `null` when no version can refer to the column.
+ * @internal
+ */
+export function selectVersionedColumnId(
+  conn: SQLiteConnection,
+  tableId: number,
+  column: string,
+): Promise<number | null> {
+  return selectNameId(conn, 'column', tableId, column)
 }
 
 /**
@@ -53,36 +71,52 @@ export async function selectVersionedTableId(conn: SQLiteConnection, table: stri
  * @returns The ID that the versions use, or `null` when no version refers to the node.
  * @internal
  */
-export async function selectVersionNodeId(conn: SQLiteConnection, nodeId: string): Promise<number | null> {
-  return selectNameId(conn, 'node', nodeId)
+export function selectVersionNodeId(conn: SQLiteConnection, nodeId: string): Promise<number | null> {
+  return selectNameId(conn, 'node', 0, nodeId)
 }
 
-async function selectNameId(conn: SQLiteConnection, kind: 'table' | 'node', name: string): Promise<number | null> {
+async function selectNameId(
+  conn: SQLiteConnection,
+  kind: 'table' | 'column' | 'node',
+  tableId: number,
+  name: string,
+): Promise<number | null> {
   const stmt = await trustedStatement(
     conn,
-    `SELECT id AS id FROM ${VERSION_NAMES_TABLE} WHERE kind = ? AND table_id = 0 AND name = ?`,
+    `SELECT id AS id FROM ${VERSION_NAMES_TABLE} WHERE kind = ? AND table_id = ? AND name = ?`,
   )
-  const row = await stmt.get<{ id: number | bigint }>(kind, name)
+  const row = await stmt.get<{ id: number | bigint }>(kind, tableId, name)
   return row === undefined ? null : Number(row.id)
 }
 
 /**
- * Returns the recorded columns of a table whose rows have versions.
+ * Returns the node ID behind the ID that the versions use for it.
+ *
+ * @param conn - The connection to read through.
+ * @param id - The ID that the versions use.
+ * @returns The node's ID in the replication group or on the device, or an empty text when no node has that ID.
+ * @internal
+ */
+export async function selectVersionNodeName(conn: SQLiteConnection, id: number): Promise<string> {
+  const stmt = await trustedStatement(conn, `SELECT name AS name FROM ${VERSION_NAMES_TABLE} WHERE id = ?`)
+  return (await stmt.get<{ name: string }>(id))?.name ?? ''
+}
+
+/**
+ * Returns the columns to which the versions of a table can refer.
  *
  * @param conn - The connection to read through.
  * @param tableId - The table's ID.
- * @returns The columns in no particular order.
+ * @returns The columns, in the order in which Sirannon records them.
  * @internal
  */
 export async function selectVersionedColumns(conn: SQLiteConnection, tableId: number): Promise<VersionName[]> {
   const stmt = await trustedStatement(
     conn,
-    `SELECT id AS id, name AS name FROM ${VERSION_NAMES_TABLE} WHERE kind = 'column' AND table_id = ?`,
+    `SELECT id AS id, name AS name FROM ${VERSION_NAMES_TABLE} WHERE kind = 'column' AND table_id = ? ORDER BY id`,
   )
-  return (await stmt.all<{ id: number | bigint; name: string }>(tableId)).map(({ id, name }) => ({
-    id: Number(id),
-    name,
-  }))
+  const columns = await stmt.all<{ id: number | bigint; name: string }>(tableId)
+  return columns.map(({ id, name }) => ({ id: Number(id), name }))
 }
 
 /**
@@ -195,5 +229,50 @@ export async function deleteNamesOfMissingTables(conn: SQLiteConnection): Promis
          AND versioned.name COLLATE NOCASE NOT IN (SELECT name FROM main.sqlite_schema WHERE type = 'table')
          AND NOT EXISTS (SELECT 1 FROM ${VERSIONS_TABLE} AS version WHERE version.table_id = versioned.id)
      )`,
+  )
+}
+
+/**
+ * Returns every node that a version can refer to.
+ *
+ * @param conn - The connection to read through.
+ * @returns The IDs that the versions use.
+ * @internal
+ */
+export async function selectVersionNodes(conn: SQLiteConnection): Promise<number[]> {
+  const stmt = await conn.prepare(`SELECT id AS id FROM ${VERSION_NAMES_TABLE} WHERE kind = 'node'`)
+  return (await stmt.all<{ id: number | bigint }>()).map(({ id }) => Number(id))
+}
+
+/**
+ * Retires the records of some nodes, so that every later write by such a node refers to a new record. The caller can
+ * then delete a retired record as soon as it finds no version that refers to it.
+ *
+ * @param conn - The writer connection.
+ * @param ids - The IDs that the versions use.
+ * @returns A promise that settles after the write.
+ * @internal
+ */
+export function updateRetiredVersionNodes(conn: SQLiteConnection, ids: readonly number[]): Promise<void> {
+  return runForEach(
+    conn,
+    `UPDATE ${VERSION_NAMES_TABLE} SET table_id = id WHERE id = ? AND kind = 'node'`,
+    ids.map(id => [id]),
+  )
+}
+
+/**
+ * Deletes the retired records of some nodes to which no version refers.
+ *
+ * @param conn - The writer connection.
+ * @param ids - The IDs that the versions use.
+ * @returns A promise that settles after the write.
+ * @internal
+ */
+export function deleteRetiredVersionNodes(conn: SQLiteConnection, ids: readonly number[]): Promise<void> {
+  return runForEach(
+    conn,
+    `DELETE FROM ${VERSION_NAMES_TABLE} WHERE id = ? AND kind = 'node' AND table_id = id`,
+    ids.map(id => [id]),
   )
 }

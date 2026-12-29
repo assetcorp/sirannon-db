@@ -1,5 +1,6 @@
 const ENCODED_HLC_RE = /^([0-9a-f]{12})-([0-9a-f]{4})-([\s\S]+)$/
 const HLC_BYTES = 8
+const HEX_BYTES = Array.from({ length: 256 }, (_, byte) => byte.toString(16).padStart(2, '0'))
 
 /**
  * Holds a timestamp as the table of row versions stores it.
@@ -41,6 +42,6 @@ export function hlcText({ value, nodeId }: StoredHlc): string {
   if (typeof value === 'string') return value
   if (value.length === 0) return ''
   let digits = ''
-  for (const byte of value) digits += byte.toString(16).padStart(2, '0')
+  for (const byte of value) digits += HEX_BYTES[byte]
   return `${digits.slice(0, 12)}-${digits.slice(12)}-${nodeId}`
 }

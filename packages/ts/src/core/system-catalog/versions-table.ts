@@ -18,7 +18,7 @@ export const ROW_ENTRY = 0
 export const DELETE_ENTRY = -1
 
 /**
- * Holds one entry for a row, with the names that its IDs refer to.
+ * Holds one entry for a row, as the table stores it.
  *
  * @internal
  */
@@ -27,46 +27,21 @@ export interface VersionEntry {
   columnId: number
   /** The bytes of the timestamp, no bytes for a column without a version, or the text of a timestamp in another form. */
   hlc: Uint8Array | string
-  /** The node ID that ends the timestamp. */
-  hlcNode: string
-  /** The node that made the write. */
-  nodeId: string
-}
-
-/**
- * Identifies the row that ends one range of the table.
- *
- * @internal
- */
-export interface VersionPosition {
-  tableId: number
-  rowId: string
-}
-
-/**
- * Describes a range of the table, in key order.
- *
- * @internal
- */
-export interface VersionRange {
-  /** The row before the range. */
-  after: VersionPosition
-  /** The last row of the range. */
-  through: VersionPosition
+  /** The ID of the node that ends the timestamp. */
+  hlcNode: number
+  /** The ID of the node behind the write. */
+  node: number
+  /** In a row's entry, the highest ID among the columns that share its version, and 0 in every other entry. */
+  lastColumnId: number
 }
 
 const LOOKUP_SIZES = [1, 8, 64, 256] as const
-const UPSERT_ENTRY = `INSERT INTO ${VERSIONS_TABLE} (table_id, row_id, column_id, hlc, hlc_node_id, node_id)
-       VALUES (?, ?, ?, ?, ?, ?)
+const UPSERT_ENTRY = `INSERT INTO ${VERSIONS_TABLE} (table_id, row_id, column_id, hlc, hlc_node_id, node_id, last_column_id)
+       VALUES (?, ?, ?, ?, ?, ?, ?)
        ON CONFLICT(table_id, row_id, column_id)
-       DO UPDATE SET hlc = excluded.hlc, hlc_node_id = excluded.hlc_node_id, node_id = excluded.node_id`
+       DO UPDATE SET hlc = excluded.hlc, hlc_node_id = excluded.hlc_node_id, node_id = excluded.node_id,
+         last_column_id = excluded.last_column_id`
 const DELETE_ENTRY_SQL = `DELETE FROM ${VERSIONS_TABLE} WHERE table_id = ? AND row_id = ? AND column_id = ?`
-const IN_RANGE = `(version.table_id, version.row_id) > (?, ?) AND (version.table_id, version.row_id) <= (?, ?)`
-const IN_MISSING_TABLE = `version.table_id NOT IN (
-         SELECT versioned.id FROM ${VERSION_NAMES_TABLE} AS versioned
-         JOIN main.sqlite_schema AS stored ON stored.type = 'table' AND stored.name = versioned.name COLLATE NOCASE
-         WHERE versioned.kind = 'table'
-       )`
 
 /**
  * Returns the SQL expression for the text form of an entry's timestamp.
@@ -82,7 +57,22 @@ export function hlcTextSql(version: string, hlcNode: string): string {
   return `CASE typeof(${version}.hlc) WHEN 'text' THEN ${version}.hlc ELSE ${wallClock} || '-' || ${counter} || '-' || ${hlcNode} END`
 }
 
-const NODE_OF_HLC = `(SELECT stamped.name FROM ${VERSION_NAMES_TABLE} AS stamped WHERE stamped.id = version.hlc_node_id)`
+/**
+ * Returns the SQL expression for the node ID that ends an entry's timestamp.
+ *
+ * @param version - The alias of the table of versions in the statement.
+ * @returns The expression.
+ * @internal
+ */
+export function hlcNodeSql(version: string): string {
+  return `(SELECT stamped.name FROM ${VERSION_NAMES_TABLE} AS stamped WHERE stamped.id = ${version}.hlc_node_id)`
+}
+
+const LATER_THAN_STORED = `${VERSIONS_TABLE}.hlc = x'' OR CASE
+         WHEN typeof(excluded.hlc) = 'blob' AND typeof(${VERSIONS_TABLE}.hlc) = 'blob' AND excluded.hlc != ${VERSIONS_TABLE}.hlc
+         THEN excluded.hlc > ${VERSIONS_TABLE}.hlc
+         ELSE ${hlcTextSql('excluded', hlcNodeSql('excluded'))} > ${hlcTextSql(VERSIONS_TABLE, hlcNodeSql(VERSIONS_TABLE))}
+       END`
 
 /**
  * Creates the table that holds the version of each row, and of each column whose version differs from it, where the
@@ -101,16 +91,19 @@ CREATE TABLE IF NOT EXISTS "${VERSIONS_TABLE}" (
   hlc BLOB NOT NULL,
   hlc_node_id INTEGER NOT NULL,
   node_id INTEGER NOT NULL,
+  last_column_id INTEGER NOT NULL,
   PRIMARY KEY (table_id, row_id, column_id)
 ) WITHOUT ROWID`)
 }
 
 /**
- * Returns every entry of some rows of one table.
+ * Returns the entries of some rows of one table.
  *
  * @param conn - The connection to read through.
  * @param tableId - The table's ID.
  * @param rowIds - The IDs of the rows, as the change log records them.
+ * @param notBefore - The bytes of a timestamp, to return only the entry of each row, and only from that timestamp on
+ * or with a timestamp in another form. `null` returns every entry.
  * @returns The entries in no particular order.
  * @internal
  */
@@ -118,20 +111,25 @@ export async function selectVersionEntries(
   conn: SQLiteConnection,
   tableId: number,
   rowIds: readonly string[],
+  notBefore: Uint8Array | null,
 ): Promise<VersionEntry[]> {
   const entries: VersionEntry[] = []
+  const inSet = notBefore === null ? '' : ` AND column_id = ${ROW_ENTRY} AND (hlc >= ? OR typeof(hlc) = 'text')`
+  const bounds = notBefore === null ? [] : [notBefore]
   for (const ids of paddedLookups(rowIds)) {
     const stmt = await trustedStatement(
       conn,
-      `SELECT version.row_id AS rowId, version.column_id AS columnId, version.hlc AS hlc,
-         coalesce(stamped.name, '') AS hlcNode, coalesce(writer.name, '') AS nodeId
-       FROM ${VERSIONS_TABLE} AS version
-       LEFT JOIN ${VERSION_NAMES_TABLE} AS stamped ON stamped.id = version.hlc_node_id
-       LEFT JOIN ${VERSION_NAMES_TABLE} AS writer ON writer.id = version.node_id
-       WHERE version.table_id = ? AND version.row_id IN (${ids.map(() => '?').join(', ')})`,
+      `SELECT row_id AS rowId, column_id AS columnId, hlc AS hlc, hlc_node_id AS hlcNode, node_id AS node,
+         last_column_id AS lastColumnId
+       FROM ${VERSIONS_TABLE}
+       WHERE table_id = ? AND row_id IN (${ids.map(() => '?').join(', ')})${inSet}`,
     )
-    for (const row of await stmt.all<VersionEntry & { columnId: number | bigint }>(tableId, ...ids)) {
-      entries.push({ ...row, columnId: Number(row.columnId) })
+    for (const entry of await stmt.all<VersionEntry>(tableId, ...ids, ...bounds)) {
+      entry.columnId = Number(entry.columnId)
+      entry.hlcNode = Number(entry.hlcNode)
+      entry.node = Number(entry.node)
+      entry.lastColumnId = Number(entry.lastColumnId)
+      entries.push(entry)
     }
   }
   return entries
@@ -168,6 +166,18 @@ export function paddedLookups(rowIds: readonly string[]): string[][] {
  */
 export function upsertVersionEntries(conn: SQLiteConnection, entries: readonly unknown[][]): Promise<void> {
   return runForEach(conn, UPSERT_ENTRY, entries)
+}
+
+/**
+ * Writes some entries, and replaces an existing entry only when its timestamp is earlier.
+ *
+ * @param conn - The writer connection.
+ * @param entries - The values of each entry in the order of the table's columns.
+ * @returns A promise that settles after the write.
+ * @internal
+ */
+export function upsertLaterVersionEntries(conn: SQLiteConnection, entries: readonly unknown[][]): Promise<void> {
+  return runForEach(conn, `${UPSERT_ENTRY} WHERE ${LATER_THAN_STORED}`, entries)
 }
 
 /**
@@ -208,7 +218,7 @@ export async function selectMaxVersionHlc(conn: SQLiteConnection): Promise<strin
  */
 export async function deleteVersionsAfterHlc(conn: SQLiteConnection, hlc: string): Promise<void> {
   const stmt = await conn.prepare(
-    `DELETE FROM ${VERSIONS_TABLE} AS version WHERE version.hlc != x'' AND ${hlcTextSql('version', NODE_OF_HLC)} > ?`,
+    `DELETE FROM ${VERSIONS_TABLE} AS version WHERE version.hlc != x'' AND ${hlcTextSql('version', hlcNodeSql('version'))} > ?`,
   )
   await stmt.run(hlc)
   await conn.exec(
@@ -255,121 +265,4 @@ export async function deleteVersionsOfTable(conn: SQLiteConnection, tableId: num
 export async function deleteVersionsOfColumn(conn: SQLiteConnection, tableId: number, columnId: number): Promise<void> {
   const stmt = await trustedStatement(conn, `DELETE FROM ${VERSIONS_TABLE} WHERE table_id = ? AND column_id = ?`)
   await stmt.run(tableId, columnId)
-}
-
-/**
- * Returns the last row among the next entries in key order, so that a caller can go through the table in ranges of a
- * bounded size.
- *
- * @param conn - The connection to read through.
- * @param after - The row that ended the previous range.
- * @param entries - The most entries to include.
- * @returns The row that ends the range, or `null` when the table holds no row after `after`.
- * @internal
- */
-export async function selectVersionRangeEnd(
-  conn: SQLiteConnection,
-  after: VersionPosition,
-  entries: number,
-): Promise<VersionPosition | null> {
-  const stmt = await conn.prepare(
-    `SELECT tableId, rowId FROM (
-       SELECT table_id AS tableId, row_id AS rowId FROM ${VERSIONS_TABLE}
-       WHERE (table_id, row_id) > (?, ?) ORDER BY table_id, row_id LIMIT ?
-     ) ORDER BY tableId DESC, rowId DESC LIMIT 1`,
-  )
-  const row = await stmt.get<{ tableId: number | bigint; rowId: string }>(after.tableId, after.rowId, entries)
-  return row === undefined ? null : { tableId: Number(row.tableId), rowId: row.rowId }
-}
-
-/**
- * Returns the rows of a range that hold the version of a delete together with a version that can be older. The bytes of
- * two timestamps from different nodes can be equal, so the caller compares their text.
- *
- * @param conn - The connection to read through.
- * @param range - The rows to look through.
- * @returns The table and the ID of each row.
- * @internal
- */
-export async function selectDeletedRowsWithVersions(
-  conn: SQLiteConnection,
-  range: VersionRange,
-): Promise<{ tableName: string; rowId: string }[]> {
-  const stmt = await conn.prepare(
-    `SELECT versioned.name AS tableName, version.row_id AS rowId FROM ${VERSIONS_TABLE} AS version
-       CROSS JOIN ${VERSION_NAMES_TABLE} AS versioned ON versioned.id = version.table_id
-     WHERE ${IN_RANGE} AND version.column_id = ${DELETE_ENTRY} AND EXISTS (
-       SELECT 1 FROM ${VERSIONS_TABLE} AS entry WHERE entry.table_id = version.table_id
-         AND entry.row_id = version.row_id AND entry.column_id >= ${ROW_ENTRY}
-         AND entry.hlc > x'' AND entry.hlc <= version.hlc
-     )`,
-  )
-  return stmt.all<{ tableName: string; rowId: string }>(...rangeValues(range))
-}
-
-/**
- * Returns the rows of one table for which {@link selectDeletedRowsWithVersions} looks.
- *
- * @param conn - The connection to read through.
- * @param tableId - The table's ID.
- * @returns The ID of each row.
- * @internal
- */
-export async function selectDeletedRowIdsWithVersions(conn: SQLiteConnection, tableId: number): Promise<string[]> {
-  const stmt = await conn.prepare(
-    `SELECT version.row_id AS rowId FROM ${VERSIONS_TABLE} AS version
-     WHERE version.table_id = ? AND version.column_id = ${DELETE_ENTRY} AND EXISTS (
-       SELECT 1 FROM ${VERSIONS_TABLE} AS entry WHERE entry.table_id = version.table_id
-         AND entry.row_id = version.row_id AND entry.column_id >= ${ROW_ENTRY}
-         AND entry.hlc > x'' AND entry.hlc <= version.hlc
-     )`,
-  )
-  return (await stmt.all<{ rowId: string }>(tableId)).map(({ rowId }) => rowId)
-}
-
-/**
- * Returns whether a range holds an entry of a table that the database does not hold, stamped before a timestamp.
- *
- * @param conn - The connection to read through.
- * @param range - The rows to look through.
- * @param beforeHlc - The timestamp as text, or `null` for an entry with any timestamp.
- * @returns `true` when the range holds such an entry.
- * @internal
- */
-export async function selectVersionOfMissingTableExists(
-  conn: SQLiteConnection,
-  range: VersionRange,
-  beforeHlc: string | null,
-): Promise<boolean> {
-  const stmt = await conn.prepare(
-    `SELECT 1 AS present FROM ${VERSIONS_TABLE} AS version WHERE ${inMissingTable(beforeHlc)} LIMIT 1`,
-  )
-  return (await stmt.get(...rangeValues(range), ...(beforeHlc === null ? [] : [beforeHlc]))) !== undefined
-}
-
-/**
- * Deletes the entries for which {@link selectVersionOfMissingTableExists} looks.
- *
- * @param conn - The writer connection.
- * @param range - The rows to look through.
- * @param beforeHlc - The timestamp as text, or `null` for an entry with any timestamp.
- * @returns A promise that settles once SQLite has deleted the entries.
- * @internal
- */
-export async function deleteVersionsOfMissingTables(
-  conn: SQLiteConnection,
-  range: VersionRange,
-  beforeHlc: string | null,
-): Promise<void> {
-  const stmt = await conn.prepare(`DELETE FROM ${VERSIONS_TABLE} AS version WHERE ${inMissingTable(beforeHlc)}`)
-  await stmt.run(...rangeValues(range), ...(beforeHlc === null ? [] : [beforeHlc]))
-}
-
-function inMissingTable(beforeHlc: string | null): string {
-  const stampedBefore = beforeHlc === null ? '' : ` AND ${hlcTextSql('version', NODE_OF_HLC)} < ?`
-  return `${IN_RANGE} AND ${IN_MISSING_TABLE}${stampedBefore}`
-}
-
-function rangeValues({ after, through }: VersionRange): unknown[] {
-  return [after.tableId, after.rowId, through.tableId, through.rowId]
 }

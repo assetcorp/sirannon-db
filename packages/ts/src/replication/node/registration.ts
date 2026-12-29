@@ -135,7 +135,7 @@ async function acceptsDriver(session: NodeSession, node: HostedNode, driver: SQL
  * settles the level.
  * @returns A promise that settles once the node can host the database.
  * @throws ReplicationError with `REPLICATION_ERROR` when the database's driver lacks Sirannon SQLite, and either the
- * driver from the node's settings has it or the node registers level 6 and hosts a group with page replication.
+ * driver from the node's settings has it or the node registers page replication and hosts a group with it.
  * @internal
  */
 export async function assertHostsPages(db: Database, session: NodeSession, node: HostedNode): Promise<void> {

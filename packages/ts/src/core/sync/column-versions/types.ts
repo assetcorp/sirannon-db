@@ -24,8 +24,11 @@ export interface ColumnVersions {
   latestHlc(): Promise<string | null>
   /** Returns the latest timestamp among the versions of one row and of its delete, or `null` when it has none. */
   latestRowHlc(row: VersionedRow): Promise<string | null>
-  /** Reads the versions of the rows that the caller is about to change, so that one read covers all of them. */
-  prepare(rows: Iterable<VersionedRow>): Promise<void>
+  /**
+   * Reads what the caller needs to change some rows, so that one read covers all of them. Changes from `notBefore` on
+   * that leave most of a row's versions in place need less than others, for which `notBefore` is `null`.
+   */
+  prepare(rows: Iterable<VersionedRow>, notBefore: string | null): Promise<void>
   /** Records a write to a row. */
   recordWrite(write: VersionedWrite, mode: VersionWriteMode): Promise<void>
   /** Records the deletes of this node, and keeps the versions from before the transactions that made them. */

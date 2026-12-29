@@ -50,22 +50,27 @@ export class RowVersions {
   }
 
   /**
-   * Records a write to some columns.
+   * Records a write to some columns. A write to at least half of the columns gives the row its version.
    *
-   * @param written - The columns that the write changed.
+   * @param written - The columns that the write changes.
    * @param tableColumns - Every column of the table.
    * @param version - The version of the write.
    * @param mode - Which versions the write replaces.
    */
   write(written: readonly string[], tableColumns: readonly string[], version: Version, mode: VersionWriteMode): void {
-    let changed = false
+    if (this.columns.size === 0 && written.length === tableColumns.length) {
+      if (mode === 'replace' || this.row === null || version.hlc > this.row.hlc) this.row = version
+      return
+    }
+    let changed = 0
     for (const column of written) {
       const current = this.columns.get(column) ?? this.row
       if (mode === 'newer' && current !== null && version.hlc <= current.hlc) continue
       this.columns.set(column, version)
-      changed = true
+      changed++
     }
-    if (changed) this.shareCommonestVersion(tableColumns)
+    if (changed * 2 >= tableColumns.length) this.shareVersion(version, tableColumns)
+    else if (changed > 0 && this.row !== null && sameVersion(this.row, version)) this.dropShared(this.row)
   }
 
   /**
@@ -140,22 +145,35 @@ export class RowVersions {
       common = version
       most = count
     }
-    const commonKey = versionKey(common)
-    if (commonKey !== versionKey(previous)) {
+    this.shareVersion(common, tableColumns)
+  }
+
+  private shareVersion(version: Version, tableColumns: readonly string[]): void {
+    const previous = this.row ?? NO_VERSION
+    if (!sameVersion(version, previous)) {
       for (const column of tableColumns) if (!this.columns.has(column)) this.columns.set(column, previous)
     }
-    for (const [column, version] of this.columns) if (versionKey(version) === commonKey) this.columns.delete(column)
-    this.row = common.hlc === NO_VERSION.hlc ? null : common
+    this.dropShared(version)
+    this.row = version.hlc === NO_VERSION.hlc ? null : version
+  }
+
+  private dropShared(shared: Version): void {
+    for (const [column, version] of this.columns) if (sameVersion(version, shared)) this.columns.delete(column)
   }
 }
 
 /**
- * Returns a text that two versions share only when both their timestamps and their nodes match.
+ * Returns whether two versions have the same timestamp and the same node.
  *
- * @param version - The version.
- * @returns The text.
+ * @param a - One version.
+ * @param b - The other version.
+ * @returns `true` when both match.
  * @internal
  */
-export function versionKey({ hlc, nodeId }: Version): string {
+export function sameVersion(a: Version, b: Version): boolean {
+  return a === b || (a.hlc === b.hlc && a.nodeId === b.nodeId)
+}
+
+function versionKey({ hlc, nodeId }: Version): string {
   return `${hlc}\u0000${nodeId}`
 }

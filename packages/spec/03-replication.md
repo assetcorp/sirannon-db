@@ -79,20 +79,21 @@ CREATE TABLE _sirannon_applied_changes (   -- idempotency ledger
 );
 
 CREATE TABLE _sirannon_version_names (     -- tables, columns, and nodes that the versions refer to
-  id       INTEGER PRIMARY KEY,
+  id       INTEGER PRIMARY KEY AUTOINCREMENT,
   kind     TEXT NOT NULL CHECK (kind IN ('table', 'column', 'node')),
-  table_id INTEGER NOT NULL DEFAULT 0,     -- the table that holds the column
+  table_id INTEGER NOT NULL DEFAULT 0,     -- the table that holds the column, or the id of a retired node name
   name     TEXT NOT NULL,
   UNIQUE (kind, table_id, name)
 );
 
 CREATE TABLE _sirannon_versions (          -- HLC of each row, of its latest delete, and of each column that differs
-  table_id    INTEGER NOT NULL,
-  row_id      TEXT NOT NULL,
-  column_id   INTEGER NOT NULL,            -- 0 for the row entry, -1 for the delete entry
-  hlc         BLOB NOT NULL,               -- wallMs in 6 bytes, then logical in 2, both big-endian
-  hlc_node_id INTEGER NOT NULL,            -- the nodeId of the HLC
-  node_id     INTEGER NOT NULL,            -- the node that made the write
+  table_id       INTEGER NOT NULL,
+  row_id         TEXT NOT NULL,
+  column_id      INTEGER NOT NULL,         -- 0 for the row entry, -1 for the delete entry
+  hlc            BLOB NOT NULL,            -- wallMs in 6 bytes, then logical in 2, both big-endian
+  hlc_node_id    INTEGER NOT NULL,         -- the nodeId of the HLC
+  node_id        INTEGER NOT NULL,         -- the node that made the write
+  last_column_id INTEGER NOT NULL,         -- the last column that the row entry covers, and 0 in every other entry
   PRIMARY KEY (table_id, row_id, column_id)
 ) WITHOUT ROWID;
 
@@ -137,16 +138,20 @@ A node reads its outgoing batch from `_sirannon_changes` where `seq > afterSeq` 
 
 The version of a column is the HLC and the node ID of its last write.
 
-- A node must record the version that most columns of a row share as the row entry of that row.
+- When a write gives at least half of the columns of a row the same version, a node must record that version as the row entry of that row.
 - A node must keep a column entry only for a column whose version differs from the row entry.
-- A column without a column entry has the version of the row entry.
-- When a row has a row entry, a node must record a column without a version as a column entry with an empty `hlc`.
-- When most columns of a row have no version, a node must keep no row entry for that row.
+- The `last_column_id` of a row entry must be at least the `id` of every column that shares the version of that entry.
+- A column without a column entry has the version of the row entry when its `id` is at most `last_column_id`, and otherwise it has no version.
+- When a column has no version and its `id` is at most `last_column_id`, a node must record a column entry with an empty `hlc` for it.
 - A write that gives every column of a row the same version must leave no column entry for that row.
+- A node must assign each `id` of `_sirannon_version_names` to one name only.
 - A node must record the version of the latest delete of a row as the delete entry of that row.
 - When a node removes a row's delete from the change log, it must delete each column version of that row with a lower `hlc`.
 - A node must store an HLC in any form other than the output of `encode` as text in `hlc`.
 - A node must return the same HLC and node ID that it recorded for each column.
+- When compaction finds a node name to which no version refers, it must retire that name by setting `table_id` to its `id`.
+- A new version must refer to a node name whose `table_id` is 0.
+- Compaction must delete a retired name once no version refers to it.
 
 **Earlier layout**
 

@@ -28,6 +28,7 @@ export const IN_SYNC_ACKNOWLEDGEMENT_FEATURE_LEVEL = 2
 export const REPLICATED_SCHEMA_OBJECTS_FEATURE_LEVEL = 3
 export const ROW_EXPIRY_FEATURE_LEVEL = 5
 export const PAGE_FEATURE_LEVEL = 6
+export const COMPACT_VERSIONS_FEATURE_LEVEL = 7
 const UNSTORED_GROUP_STATE_STAMP = { version: 0n, storeId: '' }
 
 /**
@@ -330,7 +331,7 @@ export function buildReplicationGroupState(
   assertNonNegativeSeq(input.durabilityPointSeq ?? 0n, 'durabilityPointSeq')
   const featureLevel = input.featureLevel ?? FIRST_FEATURE_LEVEL
   assertFeatureLevel(featureLevel)
-  if (featureLevel >= PAGE_FEATURE_LEVEL && (featureLevel !== PAGE_FEATURE_LEVEL || base === undefined))
+  if (featureLevel >= PAGE_FEATURE_LEVEL && (featureLevel > COMPACT_VERSIONS_FEATURE_LEVEL || base === undefined))
     throw new RangeError('Page replication requires a verified snapshot')
   assertVoterCap(votingDataBearingNodeIds.length + pendingVoterNodeIds.length, input.groupId)
   assertPrimaryInGroup(input.currentPrimary ?? null, votingDataBearingNodeIds)

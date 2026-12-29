@@ -55,7 +55,7 @@ compare(a, b): lexicographic string comparison, returns -1, 0, or 1
 decode(s):     split on '-'; needs at least 3 parts; nodeId is every part from the third onward
 ```
 
-The clock is persisted in `_sirannon_meta` under `hlc_clock`. On start, a node seeds its clock from the persisted value and from the highest `hlc` observed in the change log, the per-column version table, and the [history base](09-failover.md#history-reconciliation), so it never moves backwards. See [test-vectors/hlc.json](test-vectors/hlc.json).
+The clock is persisted in `_sirannon_meta` under `hlc_clock`. On start, a node seeds its clock from the persisted value and from the highest `hlc` observed in the change log, the [column versions](#column-versions), and the [history base](09-failover.md#history-reconciliation), so it never moves backwards. See [test-vectors/hlc.json](test-vectors/hlc.json).
 
 ---
 
@@ -78,14 +78,23 @@ CREATE TABLE _sirannon_applied_changes (   -- idempotency ledger
   PRIMARY KEY (source_node_id, source_seq)
 );
 
-CREATE TABLE _sirannon_column_versions (   -- per-column HLC for field-merge
-  table_name  TEXT NOT NULL,
-  row_id      TEXT NOT NULL,
-  column_name TEXT NOT NULL,
-  hlc         TEXT NOT NULL,
-  node_id     TEXT NOT NULL,
-  PRIMARY KEY (table_name, row_id, column_name)
+CREATE TABLE _sirannon_version_names (     -- tables, columns, and nodes that the versions refer to
+  id       INTEGER PRIMARY KEY,
+  kind     TEXT NOT NULL CHECK (kind IN ('table', 'column', 'node')),
+  table_id INTEGER NOT NULL DEFAULT 0,     -- the table that holds the column
+  name     TEXT NOT NULL,
+  UNIQUE (kind, table_id, name)
 );
+
+CREATE TABLE _sirannon_versions (          -- HLC of each row, of its latest delete, and of each column that differs
+  table_id    INTEGER NOT NULL,
+  row_id      TEXT NOT NULL,
+  column_id   INTEGER NOT NULL,            -- 0 for the row entry, -1 for the delete entry
+  hlc         BLOB NOT NULL,               -- wallMs in 6 bytes, then logical in 2, both big-endian
+  hlc_node_id INTEGER NOT NULL,            -- the nodeId of the HLC
+  node_id     INTEGER NOT NULL,            -- the node that made the write
+  PRIMARY KEY (table_id, row_id, column_id)
+) WITHOUT ROWID;
 
 CREATE TABLE _sirannon_sync_state (        -- first-sync progress
   table_name     TEXT PRIMARY KEY,
@@ -124,6 +133,35 @@ CREATE TABLE _sirannon_trigger_silence (   -- holds its row only inside an apply
 
 A node reads its outgoing batch from `_sirannon_changes` where `seq > afterSeq` and `node_id = localNodeId`. In coordinator mode it reads every stamped change whose `node_id` is `localNodeId` or the ID of a voting data-bearing node of its group, so that the history which earlier primaries wrote reaches every replica. It records applied remote changes in `_sirannon_applied_changes` for deduplication and merges each remote HLC into its clock through `receive`. In coordinator mode a node also records in `_sirannon_changes` each replicated schema change that it applies, stamped with the sending node's ID and the change's `txId` and HLC, so that its history holds every schema change that it can later send as primary.
 
+### Column Versions
+
+The version of a column is the HLC and the node ID of its last write.
+
+- A node must record the version that most columns of a row share as the row entry of that row.
+- A node must keep a column entry only for a column whose version differs from the row entry.
+- A column without a column entry has the version of the row entry.
+- When a row has a row entry, a node must record a column without a version as a column entry with an empty `hlc`.
+- When most columns of a row have no version, a node must keep no row entry for that row.
+- A write that gives every column of a row the same version must leave no column entry for that row.
+- A node must record the version of the latest delete of a row as the delete entry of that row.
+- When a node removes a row's delete from the change log, it must delete each column version of that row with a lower `hlc`.
+- A node must store an HLC in any form other than the output of `encode` as text in `hlc`.
+- A node must return the same HLC and node ID that it recorded for each column.
+
+**Earlier layout**
+
+`_sirannon_column_versions (table_name, row_id, column_name, hlc, node_id)` is the earlier layout, with one entry for each column and an empty `column_name` for a delete.
+
+- Below feature level 7, a group with page replication must keep its column versions in the earlier layout.
+- Before a node creates a group with page replication below level 7 or prepares an upgrade to level 6, it must restore the earlier layout in the snapshot.
+- The primary of a group at level 7 must convert the earlier layout to `_sirannon_versions`, and so must the writer of every database without page replication.
+- Before the first row, the writer must rename the earlier table to `_sirannon_earlier_column_versions` and create a read-only view with the name and the columns of the earlier layout.
+- The view must return every version in both tables.
+- The writer must convert the rows in bounded transactions and accept other writes between them.
+- A write to a row in the earlier layout must convert that row in the same transaction.
+- A node must read each row's versions from the table that holds them.
+- After the last row, the writer must drop `_sirannon_earlier_column_versions`.
+
 ---
 
 ## Primary-Replica Topology
@@ -150,9 +188,9 @@ ConflictContext { table, rowId, localChange or null, remoteChange, localHlc or n
 ConflictResolution { action: 'accept_remote' | 'keep_local' | 'merge', mergedData? }
 ```
 
-The local HLC for a row is the highest `hlc` recorded in `_sirannon_column_versions` for that row, or, absent any, the highest `hlc` in the change log for it.
+The local HLC for a row is the highest `hlc` among its [column versions](#column-versions) and its delete entry, or, absent any, the highest `hlc` in the change log for it.
 
-A deleted row keeps one entry in `_sirannon_column_versions` whose `column_name` is the empty string, holding the `hlc` and `node_id` of the latest delete applied to that row, whether local or remote. The batch applier settles a change against an absent row without a resolver, by the highest `hlc` that `_sirannon_column_versions` holds for that row. A delete writes its HLC to that entry when the entry holds a lower HLC or none, and counts as applied. An insert or an update whose HLC is equal to or above that value inserts the row from `newData`, and one below it is skipped. When the row has no entry, an insert inserts the row and an update is skipped.
+The delete entry of a row holds the `hlc` and `node_id` of the latest delete applied to that row, whether local or remote. The batch applier settles a change against an absent row without a resolver, by the highest `hlc` among the row's column versions and its delete entry. A delete writes its HLC to that entry when the entry holds a lower HLC or none, and counts as applied. An insert or an update whose HLC is equal to or above that value inserts the row from `newData`, and one below it is skipped. When the row has no entry, an insert inserts the row and an update is skipped.
 
 **Key changes.** An update whose `oldData` and `newData` hold different primary keys moves its row to the new key, and its `rowId` is the new key's.
 
@@ -547,7 +585,7 @@ In static mode, and in coordinator mode from feature level 4, a node must watch 
 
 ### Renames and Column Drops
 
-A node that runs `ALTER TABLE ... RENAME TO` on a watched table must move the table's change-capture triggers and its rows in `_sirannon_column_versions` to the new name in the same transaction. A node must rename the column in `_sirannon_column_versions` for `RENAME COLUMN`, and for `DROP COLUMN` it must reinstall the table's change-capture triggers without the column and delete that column's rows there.
+A node that runs `ALTER TABLE ... RENAME TO` on a watched table must move the table's change-capture triggers to the new name and rename the table in `_sirannon_version_names` in the same transaction. For `RENAME COLUMN`, a node must rename the column in `_sirannon_version_names`. For `DROP COLUMN`, it must reinstall the table's change-capture triggers without the column and delete the column's entries and its name.
 
 ### Triggers During Apply
 

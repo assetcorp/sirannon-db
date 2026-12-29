@@ -1,6 +1,10 @@
 import { emitWarning } from 'node:process'
 import { setTimeout as delay } from 'node:timers/promises'
-import { PAGE_FEATURE_LEVEL, ROW_EXPIRY_FEATURE_LEVEL } from '../coordinator/group-rules.js'
+import {
+  COMPACT_VERSIONS_FEATURE_LEVEL,
+  PAGE_FEATURE_LEVEL,
+  ROW_EXPIRY_FEATURE_LEVEL,
+} from '../coordinator/group-rules.js'
 import { hasUncheckedDriver, olderHostedSessions } from '../coordinator/page-upgrade.js'
 import type { CoordinatorNodeSession } from '../coordinator/types.js'
 import type { NodeSession } from '../node/node-session.js'
@@ -26,37 +30,40 @@ export interface NewGroupLevel {
  *
  * @param engine - The engine of the first primary.
  * @param host - The session of the shared node that hosts the engine.
- * @returns The sessions that register a level below 6.
+ * @returns Every live session in the cluster, and those that register a level below 6.
  * @internal
  */
 export async function sessionsBelowPages(
   engine: ReplicationEngine,
   host: NodeSession,
-): Promise<CoordinatorNodeSession[]> {
+): Promise<{ sessions: CoordinatorNodeSession[]; older: CoordinatorNodeSession[] }> {
   const deadline = performance.now() + DRIVER_CHECK_WAIT_MS
   for (;;) {
-    const older = olderHostedSessions((await host.store.list('nodes/')).sessions.values())
-    if (older.length === 0 || !older.every(hasUncheckedDriver)) return older
-    if (!engine.running || performance.now() >= deadline) return older
+    const sessions = [...(await host.store.list('nodes/')).sessions.values()]
+    const older = olderHostedSessions(sessions)
+    if (older.length === 0 || !older.every(hasUncheckedDriver)) return { sessions, older }
+    if (!engine.running || performance.now() >= deadline) return { sessions, older }
     await delay(DRIVER_CHECK_POLL_MS)
   }
 }
 
 /**
  * Chooses the feature level of a new group for which the operator selected none. The group replicates pages when this
- * node, its database, and every shared node with a live session in the cluster support it.
+ * node, its database, and every shared node with a live session in the cluster support it. It keeps one version for
+ * each row when every one of those nodes supports that too.
  *
  * @param engine - The engine of the first primary.
  * @param host - The session of the shared node that hosts the engine.
- * @returns Level 6, or level 5 with the sessions that support less than level 6.
+ * @returns Level 7 or 6, or level 5 with the sessions that support less than level 6.
  * @internal
  */
 export async function newGroupLevel(engine: ReplicationEngine, host: NodeSession): Promise<NewGroupLevel> {
-  const supported = Math.min(supportedGroupLevel(engine), PAGE_FEATURE_LEVEL)
+  const supported = Math.min(supportedGroupLevel(engine), COMPACT_VERSIONS_FEATURE_LEVEL)
   if (supported < PAGE_FEATURE_LEVEL)
     return { level: supported, older: olderHostedSessions((await host.store.list('nodes/')).sessions.values()) }
-  const older = await sessionsBelowPages(engine, host)
-  return { level: older.length > 0 ? ROW_EXPIRY_FEATURE_LEVEL : supported, older }
+  const { sessions, older } = await sessionsBelowPages(engine, host)
+  if (older.length > 0) return { level: ROW_EXPIRY_FEATURE_LEVEL, older }
+  return { level: olderHostedSessions(sessions, supported).length > 0 ? PAGE_FEATURE_LEVEL : supported, older }
 }
 
 /**

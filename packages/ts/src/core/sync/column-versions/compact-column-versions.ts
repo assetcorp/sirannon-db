@@ -2,6 +2,7 @@ import type { SQLiteConnection } from '../../driver/types.js'
 import { CHANGES_TABLE } from '../../internal-tables.js'
 import {
   type ConvertedRowDelete,
+  deleteNamesOfMissingTables,
   deleteVersionedColumn,
   deleteVersionedTable,
   deleteVersionNames,
@@ -17,6 +18,7 @@ import {
   selectFirstVersionedRows,
   selectMaxVersionHlc,
   selectRowDeletesUpToSeq,
+  selectVersionOfMissingTableExists,
   updateVersionName,
   type VersionedRow,
   type VersionRange,
@@ -66,8 +68,8 @@ export class CompactColumnVersions implements ColumnVersions {
   async recordWrite(write: VersionedWrite, mode: VersionWriteMode): Promise<void> {
     if (write.written.length === 0) return
     const row = await this.store.row(write)
-    row.tableColumns = write.tableColumns
-    row.versions.write(storedColumns(write), write.tableColumns, write.version, mode)
+    row.tableColumns = await this.everyColumn(write)
+    row.versions.write(storedColumns(write), row.tableColumns, write.version, mode)
   }
 
   async recordDeletes(deletes: readonly RecordedRowDelete[]): Promise<void> {
@@ -137,7 +139,10 @@ export class CompactColumnVersions implements ColumnVersions {
   async deleteObsolete(range: VersionRange, oldestLoggedHlc: string | null): Promise<void> {
     const rows = await selectDeletedRowsWithVersions(this.conn, range)
     await this.deleteBeforeDeletes(rows, deletedAt => oldestLoggedHlc === null || deletedAt < oldestLoggedHlc)
+    if (!(await selectVersionOfMissingTableExists(this.conn, range, oldestLoggedHlc))) return
     await deleteVersionsOfMissingTables(this.conn, range, oldestLoggedHlc)
+    await deleteNamesOfMissingTables(this.conn)
+    this.store.forgetNames()
   }
 
   /**
@@ -207,6 +212,14 @@ export class CompactColumnVersions implements ColumnVersions {
       this.store.forgetNames()
     }
     await this.unconverted?.dropTable(table)
+  }
+
+  private async everyColumn({ tableName, tableColumns }: VersionedWrite): Promise<readonly string[]> {
+    const table = await this.store.names.table(tableName)
+    if (table === null) return tableColumns
+    const columns = new Set(tableColumns)
+    for (const column of table.columnIds.keys()) columns.add(column)
+    return columns.size === tableColumns.length ? tableColumns : [...columns]
   }
 
   private async deleteBeforeDeletes(

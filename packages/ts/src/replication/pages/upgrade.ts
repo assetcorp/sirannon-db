@@ -50,7 +50,7 @@ async function prepareSnapshot(group: PageGroup, id: string) {
     await withReplicationLease(writerConn, conn => clone(conn, path))
     const copy = await database.openReplicationSnapshot(path)
     try {
-      await copy.transaction(tx => commitBase(tx, id))
+      await copy.transaction(tx => commitBase(tx, id, PAGE_FEATURE_LEVEL))
       return await new PageFile(database.path, id).snapshot(copy, true)
     } finally {
       await copy.close()

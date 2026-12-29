@@ -185,7 +185,7 @@ export {
   type SirannonSchemaObject,
   selectOrdinaryTableName,
   selectSchemaVersion,
-  selectSirannonTablesAndTriggers,
+  selectSirannonSchemaObjects,
   selectUserTriggers,
   selectUserViewsAndTriggers,
 } from './schema-objects.js'

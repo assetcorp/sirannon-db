@@ -21,7 +21,7 @@ import { listenOnLoopback } from '../e2e/lib/listening-server.js'
 import { loopbackEndpoint } from '../e2e/lib/loopback.js'
 import { closeListener, listenOnLoopback as openListener } from '../e2e/lib/tcp-relay.js'
 import { builtSirannonSqliteBindingPath } from '../helpers/sirannon-sqlite.js'
-import { ids, onEtcd, pageCluster, preferredVoter } from './page-cluster.js'
+import { clusterId, ids, onEtcd, pageCluster, preferredVoter } from './page-cluster.js'
 
 const binding = builtSirannonSqliteBindingPath()
 const majority = { writeConcern: { level: 'majority', timeoutMs: 8000 } } as const
@@ -64,11 +64,16 @@ function logIsEmpty(path: string): boolean {
   return query<{ n: number }>(path, 'SELECT count(*) AS n FROM _sirannon_changes')[0]?.n === 0
 }
 
-it.skipIf(!binding).each([{ featureLevel: 5 }, { featureLevel: 6 }] as const)(
+it.skipIf(!binding).each([{ featureLevel: 5 }, { featureLevel: 6 }, { featureLevel: 7 }] as const)(
   'keeps one entry for each deleted row on every copy at feature level $featureLevel, and refuses an older device change after a promotion',
   ({ featureLevel }) =>
     onEtcd(async (directory, hosts) => {
-      const { engines, registries, openNode, stop, until } = pageCluster(hosts, randomUUID(), DATABASE_ID, directory)
+      const { coordinators, engines, registries, openNode, stop, until } = pageCluster(
+        hosts,
+        randomUUID(),
+        DATABASE_ID,
+        directory,
+      )
       const files = ids.map(id => join(directory, `${id}.db`))
       const primary = () => engines.findIndex(engine => engine.status().health.canWrite)
       let server: SirannonServer<{ userId: string }> | undefined
@@ -141,6 +146,21 @@ it.skipIf(!binding).each([{ featureLevel: 5 }, { featureLevel: 6 }] as const)(
           })),
         ]
         await until(() => files.every(file => JSON.stringify(storedNotes(file)) === JSON.stringify(notes)))
+
+        if (featureLevel !== 6) return
+        const recorded = 'SELECT * FROM _sirannon_column_versions ORDER BY table_name, row_id, column_name'
+        const versions = query<{ table_name: string }>(files[home], recorded)
+        await coordinators[home].raiseFeatureLevel({ clusterId, groupId: DATABASE_ID, featureLevel: 7 })
+        const layout = "SELECT type, name FROM sqlite_schema WHERE name LIKE '%column_versions' AND type != 'index'"
+        const converted = [{ type: 'view', name: '_sirannon_column_versions' }]
+        for (let write = 0; !files.every(file => JSON.stringify(query(file, layout)) === JSON.stringify(converted)); ) {
+          await engines[primary()].execute('UPDATE memos SET body = ? WHERE id = 2', [`two ${write++}`], majority)
+          if (write > 5_000) throw new Error('The group kept the layout of the earlier release')
+        }
+        for (const file of files) {
+          const kept = query<{ table_name: string }>(file, recorded).filter(entry => entry.table_name === 'notes')
+          expect(kept).toEqual(versions.filter(entry => entry.table_name === 'notes'))
+        }
       } finally {
         await server?.close()
         for (let i = 0; i < ids.length; i++) await stop(i)

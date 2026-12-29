@@ -1,6 +1,6 @@
 import { compatibilityAllowsPromotion } from '../coordinator/compatibility.js'
 import { isGroupMember } from '../coordinator/group-rules.js'
-import { replicatesPages } from '../coordinator/page-record.js'
+import { keepsCompactVersions, replicatesPages } from '../coordinator/page-record.js'
 import type { ReplicationGroupState } from '../coordinator/types.js'
 import {
   AuthorityError,
@@ -62,6 +62,7 @@ export function applyCoordinatorState(engine: ReplicationEngine, next: Replicati
   if (engine.host && next) next = engine.host.project(next)
   const previous = engine.coordinatorState
   const wasPrimary = previous ? hasCurrentPrimaryAuthorityFor(engine, previous) : engine.coordinatorAuthority
+  const wroteVersions = keepsCompactVersions(previous) && wasPrimary
   noteCoordinatorContact(engine)
   if (!acceptsGroupState(engine, next)) return false
   if (next?.primaryTerm !== previous?.primaryTerm || next?.storeId !== previous?.storeId)
@@ -75,6 +76,8 @@ export function applyCoordinatorState(engine: ReplicationEngine, next: Replicati
     next?.pageSnapshotId !== previous?.pageSnapshotId
   )
     pageGroups.get(engine)?.changed()
+  if (!wroteVersions && keepsCompactVersions(next) && engine.coordinatorAuthority)
+    engine.database.noteRowVersionsAllowed()
   engine.peerTracker.recheckWaiters()
   if (!next || !wasPrimary || engine.coordinatorAuthority) return false
   if (next.primaryTerm <= (previous?.primaryTerm ?? 0n)) return false

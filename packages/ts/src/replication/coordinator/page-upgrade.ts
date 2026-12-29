@@ -1,6 +1,7 @@
 import { CoordinatorError } from '../errors.js'
 import {
   arraysEqual,
+  FIRST_FEATURE_LEVEL,
   groupMemberIds,
   majorityOf,
   PAGE_FEATURE_LEVEL,
@@ -41,17 +42,21 @@ export function hasUncheckedDriver(session: CoordinatorNodeSession): boolean {
 }
 
 /**
- * Returns the live sessions of the shared nodes that lack page replication. Any of them can take the controller lease
- * and rewrite a group's record without the page replication fields that an earlier release does not know.
+ * Returns the live sessions of the shared nodes that support less than a feature level. A node that lacks page
+ * replication can take the controller lease and rewrite a group's record without the page replication fields that an
+ * earlier release does not know.
  *
  * @param sessions - Every live session in the group's cluster.
- * @returns The sessions that register a level from 4 up to but excluding 6.
+ * @param required - The feature level, which is 6, the first level with page replication, when the caller gives none.
+ * @returns The sessions that register a level from 4 up to but excluding `required`.
  * @internal
  */
-export function olderHostedSessions(sessions: Iterable<CoordinatorNodeSession>): CoordinatorNodeSession[] {
+export function olderHostedSessions(
+  sessions: Iterable<CoordinatorNodeSession>,
+  required: number = PAGE_FEATURE_LEVEL,
+): CoordinatorNodeSession[] {
   return [...sessions].filter(
-    ({ featureLevel: level }) =>
-      level !== undefined && level >= SHARED_NODE_FEATURE_LEVEL && level < PAGE_FEATURE_LEVEL,
+    ({ featureLevel: level }) => level !== undefined && level >= SHARED_NODE_FEATURE_LEVEL && level < required,
   )
 }
 
@@ -67,14 +72,18 @@ export function olderHostedSession(sessions: Iterable<CoordinatorNodeSession>): 
 }
 
 /**
- * Reports that the coordinator stored no group with page replication, because a shared node that lacks it holds a live
- * session.
+ * Reports that the coordinator stored no group at a feature level with page replication, because a shared node that lacks
+ * the level holds a live session.
  *
  * @internal
  */
 export class OlderSessionError extends CoordinatorError {
-  constructor(older: CoordinatorNodeSession) {
-    super(olderHostedSessionReason(older))
+  constructor(older: CoordinatorNodeSession, required: number) {
+    super(
+      (older.featureLevel ?? FIRST_FEATURE_LEVEL) < PAGE_FEATURE_LEVEL
+        ? olderHostedSessionReason(older)
+        : `Node '${older.nodeId}' supports feature level ${older.featureLevel}, lower than level ${required} of the new group`,
+    )
   }
 }
 

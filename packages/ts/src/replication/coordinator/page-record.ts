@@ -1,4 +1,4 @@
-import { PAGE_FEATURE_LEVEL } from './group-rules.js'
+import { COMPACT_VERSIONS_FEATURE_LEVEL, PAGE_FEATURE_LEVEL } from './group-rules.js'
 import type { ReplicationGroupState } from './types.js'
 
 /**
@@ -11,4 +11,16 @@ import type { ReplicationGroupState } from './types.js'
  */
 export function replicatesPages(state: ReplicationGroupState | null | undefined): boolean {
   return (state?.featureLevel ?? 0) >= PAGE_FEATURE_LEVEL
+}
+
+/**
+ * Returns true when every member of a group with page replication can read and write one version for each row, which
+ * holds from feature level 7. Below that level, the pages hold one version for each column of each row.
+ *
+ * @param state - The group state to check, or null or undefined before the node reads one.
+ * @returns False for a group below level 7 and when no state is given.
+ * @internal
+ */
+export function keepsCompactVersions(state: ReplicationGroupState | null | undefined): boolean {
+  return (state?.featureLevel ?? 0) >= COMPACT_VERSIONS_FEATURE_LEVEL
 }

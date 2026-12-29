@@ -283,7 +283,8 @@ export async function selectVersionRangeEnd(
 }
 
 /**
- * Returns the rows of a range that hold the version of a delete together with other versions.
+ * Returns the rows of a range that hold the version of a delete together with a version that can be older. The bytes of
+ * two timestamps from different nodes can be equal, so the caller compares their text.
  *
  * @param conn - The connection to read through.
  * @param range - The rows to look through.
@@ -300,13 +301,14 @@ export async function selectDeletedRowsWithVersions(
      WHERE ${IN_RANGE} AND version.column_id = ${DELETE_ENTRY} AND EXISTS (
        SELECT 1 FROM ${VERSIONS_TABLE} AS entry WHERE entry.table_id = version.table_id
          AND entry.row_id = version.row_id AND entry.column_id >= ${ROW_ENTRY}
+         AND entry.hlc > x'' AND entry.hlc <= version.hlc
      )`,
   )
   return stmt.all<{ tableName: string; rowId: string }>(...rangeValues(range))
 }
 
 /**
- * Returns the rows of one table that hold the version of a delete together with other versions.
+ * Returns the rows of one table for which {@link selectDeletedRowsWithVersions} looks.
  *
  * @param conn - The connection to read through.
  * @param tableId - The table's ID.
@@ -319,6 +321,7 @@ export async function selectDeletedRowIdsWithVersions(conn: SQLiteConnection, ta
      WHERE version.table_id = ? AND version.column_id = ${DELETE_ENTRY} AND EXISTS (
        SELECT 1 FROM ${VERSIONS_TABLE} AS entry WHERE entry.table_id = version.table_id
          AND entry.row_id = version.row_id AND entry.column_id >= ${ROW_ENTRY}
+         AND entry.hlc > x'' AND entry.hlc <= version.hlc
      )`,
   )
   return (await stmt.all<{ rowId: string }>(tableId)).map(({ rowId }) => rowId)

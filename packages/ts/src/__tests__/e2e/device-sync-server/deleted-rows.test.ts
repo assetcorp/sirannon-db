@@ -11,6 +11,7 @@ import {
   serverChangeLog,
   startDeviceServer,
   storedNotes,
+  storeEarlierVersionLayout,
   wireBatch,
   writeAroundSirannon,
 } from './harness.js'
@@ -137,6 +138,7 @@ describe('rows deleted on a server that accepts device sync', () => {
     await db.watch('drafts')
     await db.execute("INSERT INTO drafts VALUES (1, 'one'), (2, 'two')")
     await changeLogToEmpty(path)
+    storeEarlierVersionLayout(path)
     writeAroundSirannon(
       path,
       `INSERT OR IGNORE INTO _sirannon_column_versions (table_name, row_id, column_name, hlc, node_id)

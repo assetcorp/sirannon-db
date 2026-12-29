@@ -10,7 +10,7 @@ import {
   selectStaticLogRecord,
 } from '../../core/system-catalog/index.js'
 import { groupMemberIds } from '../coordinator/group-rules.js'
-import { replicatesPages } from '../coordinator/page-record.js'
+import { keepsCompactVersions, replicatesPages } from '../coordinator/page-record.js'
 import { awaitsTakeover } from '../coordinator/takeover-rules.js'
 import type { ReplicationGroupState } from '../coordinator/types.js'
 import { withReplicationLease } from '../node/pooled-writer.js'
@@ -37,6 +37,10 @@ export function replicatedChangeLog(engine: ReplicationEngine): ReplicatedChange
   return {
     nodeId: engine.nodeId,
     ready: () => canPrune(engine),
+    keepsRowVersions: () => {
+      const state = engine.coordinatorState
+      return !replicatesPages(state) || (keepsCompactVersions(state) && engine.coordinatorAuthority)
+    },
     boundary: async tx => lowerOf(engine.log.getLowestActiveSyncSeq(), await replicaBoundary(engine, tx)),
     beforeDelete: async (tx, through) => {
       if (!engine.isCoordinatorMode()) return recordDeletedStaticHistory(tx, through)

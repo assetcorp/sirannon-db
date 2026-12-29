@@ -21,7 +21,7 @@ export function prepareGroupOverwrite(
       `Replication group '${input.groupId}' is at feature level ${previous}, and a feature level is never lowered`,
     )
   const lostSnapshot =
-    featureLevel === PAGE_FEATURE_LEVEL && previous >= PAGE_FEATURE_LEVEL && current?.pageSnapshotId === undefined
+    featureLevel >= PAGE_FEATURE_LEVEL && previous >= PAGE_FEATURE_LEVEL && current?.pageSnapshotId === undefined
   const state = buildReplicationGroupState(
     {
       ...input,

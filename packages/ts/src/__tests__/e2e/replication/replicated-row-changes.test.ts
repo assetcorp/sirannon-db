@@ -281,6 +281,47 @@ it('uses the renamed primary key on every copy without restarting a receiver', a
   for (const rows of await files('SELECT * FROM receipts')) expect(rows).toEqual([{ receipt_number: 62, amount: 6 }])
 })
 
+it('keeps the versions of each row on every copy when a column and its table change their names', async () => {
+  const { primary, files } = await group([
+    'CREATE TABLE receipts (id INTEGER PRIMARY KEY, amount INTEGER, label TEXT, draft INTEGER)',
+  ])
+  await primary.execute("INSERT INTO receipts VALUES (1, 5, 'first', 1), (2, 6, 'second', 1)", [], majority)
+  await primary.execute("UPDATE receipts SET label = 'final' WHERE id = 1", [], majority)
+  await primary.execute('UPDATE receipts SET draft = 0 WHERE id = 1', [], majority)
+  await primary.execute('UPDATE receipts SET amount = 7 WHERE id = 2', [], majority)
+  const [inserted, labelled, redrafted, repriced] = (
+    await files("SELECT hlc FROM _sirannon_changes WHERE operation != 'ddl' GROUP BY hlc ORDER BY hlc")
+  )[0].map(row => row.hlc)
+
+  await primary.transaction(async tx => {
+    await tx.execute('ALTER TABLE receipts RENAME COLUMN label TO title')
+    await tx.execute('ALTER TABLE receipts DROP COLUMN draft')
+    await tx.execute('ALTER TABLE receipts RENAME TO invoices')
+  }, majority)
+  const versions = await files(
+    `SELECT table_name || ' ' || row_id AS row, json_group_object(column_name, hlc) AS columns
+     FROM _sirannon_column_versions GROUP BY 1 ORDER BY 1`,
+  )
+  const [onPrimary, ...onReplicas] = versions.map(rows =>
+    rows.map(({ row, columns }) => [row, JSON.parse(`${columns}`)]),
+  )
+  expect(onPrimary).toEqual([
+    ['invoices 1', { id: inserted, amount: inserted, title: labelled }],
+    ['invoices 2', { id: inserted, amount: repriced, title: inserted }],
+  ])
+  for (const onReplica of onReplicas)
+    expect(onReplica).toEqual([
+      ['invoices 1', { id: redrafted, amount: redrafted, title: redrafted }],
+      ['invoices 2', { id: repriced, amount: repriced, title: repriced }],
+    ])
+  await primary.execute("UPDATE invoices SET title = 'paid' WHERE id = 1", [], majority)
+  for (const rows of await files('SELECT * FROM invoices ORDER BY id'))
+    expect(rows).toEqual([
+      { id: 1, amount: 5, title: 'paid' },
+      { id: 2, amount: 7, title: 'second' },
+    ])
+})
+
 it('preserves implicit rowids through inserts, updates, and deletes on every copy', async () => {
   const { primary, files } = await group([
     'CREATE TABLE receipts (rowid TEXT, label TEXT)',

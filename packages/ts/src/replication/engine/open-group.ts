@@ -46,11 +46,11 @@ function assertKeepsPages(installed: boolean, level: number, chosen?: NewGroupLe
   )
 }
 
-function assertCreatesPages(engine: ReplicationEngine, groupId: string): void {
+function assertCreatesPages(engine: ReplicationEngine, groupId: string, level: number): void {
   const supported = supportedGroupLevel(engine)
-  if (supported >= PAGE_FEATURE_LEVEL) return
+  if (supported >= level) return
   throw new ReplicationError(
-    `This node supports levels up to ${supported}, so it cannot create replication group '${groupId}' at level ${PAGE_FEATURE_LEVEL}. ${missingForPages(engine)}`,
+    `This node supports levels up to ${supported}, so it cannot create replication group '${groupId}' at level ${level}. ${missingForPages(engine)}`,
   )
 }
 
@@ -73,7 +73,7 @@ async function createGroup(
     inSyncNodeIds: [engine.nodeId],
     compatibility: config.compatibility,
     featureLevel: engine.host ? level : SUPPORTED_FEATURE_LEVEL,
-    ...(pages ? { [createPageBase]: () => pages.createBase() } : {}),
+    ...(pages ? { [createPageBase]: () => pages.createBase(level) } : {}),
     ...(engine.host?.lease ? { inSyncSessionLeases: { [engine.nodeId]: engine.host.lease } } : {}),
   })
 }
@@ -104,14 +104,13 @@ export async function keepsPageHistory(engine: ReplicationEngine): Promise<boole
 
 /**
  * Opens the recorded group or asks the first primary to create it. When the operator selects no feature level, the
- * primary creates the group at level 6 while every live shared node supports page replication, and otherwise at level
- * 5 with a warning.
+ * primary creates the group at the level that {@link newGroupLevel} returns, and warns when the group replicates rows.
  * @param engine - The database that joins the group.
  * @param config - The group's coordinator and voters.
  * @param installed - Whether the database already holds a page history.
  * @returns The coordinator's decision, or null while a hosted replica waits for its primary.
  * @throws ReplicationError when the database holds a page history and the group replicates rows, and when the operator
- * selects level 6 for a node or a database that cannot replicate pages.
+ * selects a level with page replication for a node or a database that cannot replicate pages.
  * @throws CoordinatorError when the coordinator holds no group and this node cannot create one.
  * @internal
  */
@@ -137,8 +136,8 @@ export async function openReplicationGroup(
 
   const pages = pageGroups.get(engine)
   const selected = pages?.creationLevel
-  if (selected === PAGE_FEATURE_LEVEL) {
-    assertCreatesPages(engine, config.groupId)
+  if (selected !== undefined && selected >= PAGE_FEATURE_LEVEL) {
+    assertCreatesPages(engine, config.groupId, selected)
     await sessionsBelowPages(engine, host)
   }
   for (let attempt = 1; ; attempt++) {

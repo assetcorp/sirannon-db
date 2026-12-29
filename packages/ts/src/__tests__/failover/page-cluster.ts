@@ -108,7 +108,7 @@ export function pageCluster(
   }
   async function openNode(
     i: number,
-    featureLevel?: 5 | 6,
+    featureLevel?: 5 | 6 | 7,
     limits: Pick<
       ReplicationGroupConfig,
       'maxPendingBatches' | 'maxCopyBytesPerSecond' | 'maxCompactionBytesPerSecond'

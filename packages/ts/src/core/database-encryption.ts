@@ -64,10 +64,10 @@ export class DatabaseEncryption extends DatabaseChangeFeeds {
    * then replaces the file. When the database captures backups, the next capture starts a new chain. Compaction needs
    * the better-sqlite3 or Expo driver and a database file on disk.
    *
-   * Before the copy, Sirannon removes the write times that version 0.5.8 and earlier releases kept for each column of
-   * a deleted row, so compact a database once after you upgrade it to get that space back.
+   * Before the copy, Sirannon converts the write times that version 0.5.8 and earlier releases kept for each column, and
+   * removes those of deleted rows, so compact a database once after you upgrade it to get that space back.
    *
-   * At feature level 6, call this once on the live primary. Replicas keep confirming writes while they copy the
+   * From feature level 6, call this once on the live primary. Replicas keep confirming writes while they copy the
    * smaller file. The call waits for them to switch files. At feature level 5, stop the engine on each node in turn
    * before compacting it.
    *

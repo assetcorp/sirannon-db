@@ -64,7 +64,10 @@ export function missingForPages(engine: ReplicationEngine): string {
 export function assertSupportedFeatureLevel(engine: ReplicationEngine, state: ReplicationGroupState): void {
   const supported = supportedGroupLevel(engine)
   if (!Number.isSafeInteger(state.featureLevel) || state.featureLevel < 1 || state.featureLevel > supported) {
-    const advice = engine.host && state.featureLevel === PAGE_FEATURE_LEVEL ? `. ${missingForPages(engine)}` : ''
+    const advice =
+      engine.host && supported < PAGE_FEATURE_LEVEL && state.featureLevel >= PAGE_FEATURE_LEVEL
+        ? `. ${missingForPages(engine)}`
+        : ''
     throw new ProtocolVersionMismatchError(
       `Replication group '${state.groupId}' runs at feature level ${state.featureLevel}, and this node supports levels up to ${supported}${advice}`,
       { ...errorDetails(engine, state), groupFeatureLevel: state.featureLevel, supportedFeatureLevel: supported },

@@ -61,7 +61,7 @@ export class PageGroup {
   constructor(
     readonly engine: ReplicationEngine,
     readonly transport: GroupTransport,
-    readonly creationLevel?: 5 | 6,
+    readonly creationLevel?: 5 | 6 | 7,
     readonly openSnapshot?: ReplicationEngine['snapshotConnectionFactory'],
   ) {
     assertCreationLevel(creationLevel)
@@ -71,8 +71,8 @@ export class PageGroup {
     pageGroups.set(engine, this)
   }
 
-  async createBase() {
-    const position = await createBase(this.engine)
+  async createBase(level: number) {
+    const position = await createBase(this.engine, level)
     await this.installation.record(position.commitId, position.commitId)
     return position
   }

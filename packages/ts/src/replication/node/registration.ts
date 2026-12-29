@@ -2,7 +2,12 @@ import type { Database } from '../../core/database.js'
 import { readsPages } from '../../core/driver/pages.js'
 import type { SQLiteDriver } from '../../core/driver/types.js'
 import type { ClusterRecords } from '../coordinator/cluster-records.js'
-import { isGroupMember, PAGE_FEATURE_LEVEL, ROW_EXPIRY_FEATURE_LEVEL } from '../coordinator/group-rules.js'
+import {
+  COMPACT_VERSIONS_FEATURE_LEVEL,
+  isGroupMember,
+  PAGE_FEATURE_LEVEL,
+  ROW_EXPIRY_FEATURE_LEVEL,
+} from '../coordinator/group-rules.js'
 import { UNCHECKED_DRIVER } from '../coordinator/page-upgrade.js'
 import type { RegisterNodeSessionInput } from '../coordinator/types.js'
 import { DEFAULT_COORDINATOR_SESSION_TTL_MS } from '../engine/constants.js'
@@ -34,8 +39,8 @@ function supportsPages(driver: SQLiteDriver): Promise<boolean> {
   return checking
 }
 
-async function hostedFeatureLevel(driver: SQLiteDriver): Promise<5 | 6> {
-  return (await supportsPages(driver)) ? PAGE_FEATURE_LEVEL : ROW_EXPIRY_FEATURE_LEVEL
+async function hostedFeatureLevel(driver: SQLiteDriver): Promise<5 | 7> {
+  return (await supportsPages(driver)) ? COMPACT_VERSIONS_FEATURE_LEVEL : ROW_EXPIRY_FEATURE_LEVEL
 }
 
 /**
@@ -103,7 +108,7 @@ async function registerRowReplication(
   if (session.records && hostsPages(session.records)) return false
   await session.supportFeatureLevel(ROW_EXPIRY_FEATURE_LEVEL)
   if (!hostsPages(await session.store.list())) return true
-  await session.supportFeatureLevel(PAGE_FEATURE_LEVEL)
+  await session.supportFeatureLevel(COMPACT_VERSIONS_FEATURE_LEVEL)
   return false
 }
 

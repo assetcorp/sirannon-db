@@ -1,4 +1,4 @@
-import { deleteVersionsOfDeletedRows } from '../compaction/deleted-row-versions.js'
+import { shrinkColumnVersions } from '../compaction/column-versions.js'
 import { asCompactionError, CompactionError } from '../compaction/errors.js'
 import type { CompactionResult } from '../compaction/types.js'
 import type { SQLiteConnection } from '../driver/types.js'
@@ -205,7 +205,7 @@ export class DatabaseEncryptionController {
   }
 
   /**
-   * Deletes the column versions that deleted rows left behind, and replaces the database file with a copy that leaves
+   * Shrinks the column versions, and replaces the database file with a copy that leaves
    * out the file's free pages and keeps every rowid, under the database's current key. Resolves once the replacement
    * ends.
    *
@@ -247,10 +247,12 @@ export class DatabaseEncryptionController {
   private async runCompaction(run: KeyChangeRun, pages?: PageCompaction): Promise<KeyChangeReopenFailure | null> {
     const { pool, writerLock, replicationEngines } = this.deps
     try {
-      await deleteVersionsOfDeletedRows({
+      const { writes } = replicationEngines
+      await shrinkColumnVersions({
         pool,
         writerLock,
-        maintenance: replicationEngines.writes?.maintenance,
+        maintenance: writes?.maintenance,
+        keepsRowVersions: writes?.changeLog.keepsRowVersions() ?? true,
         closing: () => this.closing,
       })
     } catch (err) {

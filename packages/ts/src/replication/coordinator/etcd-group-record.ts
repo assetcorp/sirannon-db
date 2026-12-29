@@ -12,11 +12,13 @@ import {
   assertPrimaryInGroup,
   assertVoterCap,
   buildReplicationGroupState,
+  COMPACT_VERSIONS_FEATURE_LEVEL,
+  FIRST_FEATURE_LEVEL,
   normaliseNodeIds,
   PAGE_FEATURE_LEVEL,
 } from './group-rules.js'
 import { createPageBase, type PageCreation } from './page-creation.js'
-import { OlderSessionError, olderHostedSession } from './page-upgrade.js'
+import { OlderSessionError, olderHostedSessions } from './page-upgrade.js'
 import type {
   CoordinatorNodeSession,
   CreateReplicationGroupStateResult,
@@ -127,7 +129,7 @@ export async function compareMemberSessions(
  * @param fences - Receives the condition that fails the creation when a session registers after the check.
  * @returns The first durable position for a new page group, or undefined for row replication.
  * @throws CoordinatorError without the first primary's live session, and {@link OlderSessionError} while the first
- * primary or another shared node registers a level below 6.
+ * primary or another shared node registers a level below that of the group.
  * @internal
  */
 export async function firstPagePosition(
@@ -136,7 +138,8 @@ export async function firstPagePosition(
   compare: ReturnType<Namespace['if']>,
   fences: ICompare[],
 ) {
-  if (input.featureLevel !== PAGE_FEATURE_LEVEL) return
+  const { featureLevel = FIRST_FEATURE_LEVEL } = input
+  if (featureLevel < PAGE_FEATURE_LEVEL || featureLevel > COMPACT_VERSIONS_FEATURE_LEVEL) return
   const create = input[createPageBase]
   const id = input.currentPrimary?.nodeId
   if (
@@ -155,8 +158,8 @@ export async function firstPagePosition(
   const session = sessions.get(id)
   if (!session || session.lease.id !== input.inSyncSessionLeases?.[id])
     throw new CoordinatorError('Creating a page group requires the live session of its first primary')
-  if (supportedFeatureLevel(session) < PAGE_FEATURE_LEVEL) throw new OlderSessionError(session)
-  const older = olderHostedSession(await readFencedClusterSessions(namespace, input.clusterId, fences))
-  if (older) throw new OlderSessionError(older)
+  if (supportedFeatureLevel(session) < featureLevel) throw new OlderSessionError(session, featureLevel)
+  const [older] = olderHostedSessions(await readFencedClusterSessions(namespace, input.clusterId, fences), featureLevel)
+  if (older) throw new OlderSessionError(older, featureLevel)
   return create()
 }

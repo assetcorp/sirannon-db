@@ -1,4 +1,4 @@
-const ENCODED_HLC_RE = /^([0-9a-f]{12})-([0-9a-f]{4})-([^]+)$/
+const ENCODED_HLC_RE = /^([0-9a-f]{12})-([0-9a-f]{4})-([\s\S]+)$/
 const HLC_BYTES = 8
 
 /**

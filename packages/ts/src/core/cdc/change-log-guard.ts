@@ -37,6 +37,11 @@ export interface ReplicatedChangeLog extends ChangeLogGuard {
   /** Returns `true` while this node can say which changes the other nodes need. */
   ready(): boolean
   /**
+   * Returns `true` while this node can write one version for each row of its database, and `false` while its group
+   * replicates pages to a member that can belong to an earlier release, or while another node writes the pages.
+   */
+  keepsRowVersions(): boolean
+  /**
    * Opens a transaction on the engine's separate writer connection. An engine that writes through the database's
    * writer leaves this out.
    */

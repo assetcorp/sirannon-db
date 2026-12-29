@@ -40,34 +40,38 @@ export async function renewEtcdLease(
     })
   }
   const renewedAtMs = Date.now()
-  const leaseValue: SerializedLease = {
-    id: leaseId,
-    kind: entry.kind,
-    clusterId: entry.clusterId,
-    holderId: entry.holderId,
-    ttlMs,
-    grantedAtMs: renewedAtMs,
-    expiresAtMs: renewedAtMs + ttlMs,
-    metadata: cloneMetadata(entry.metadata),
-  }
-  const value =
-    entry.kind === 'node-session' && entry.nodeSession
-      ? JSON.stringify({ ...entry.nodeSession, lease: leaseValue })
-      : serializeLease(leaseValue)
   const space = await namespace()
-  let refreshed: boolean
-  try {
-    const result = await space
-      .if(entry.key, 'Lease', '==', leaseId)
-      .then(space.put(entry.key).value(value).ignoreLease())
-      .commit()
-    refreshed = result.succeeded === true
-  } catch {
-    return true
-  }
-  if (!refreshed) {
-    leases.forget(leaseId)
-    return false
+  for (;;) {
+    const { nodeSession } = entry
+    const leaseValue: SerializedLease = {
+      id: leaseId,
+      kind: entry.kind,
+      clusterId: entry.clusterId,
+      holderId: entry.holderId,
+      ttlMs,
+      grantedAtMs: renewedAtMs,
+      expiresAtMs: renewedAtMs + ttlMs,
+      metadata: cloneMetadata(entry.metadata),
+    }
+    const value =
+      entry.kind === 'node-session' && nodeSession
+        ? JSON.stringify({ ...nodeSession, lease: leaseValue })
+        : serializeLease(leaseValue)
+    let refreshed: boolean
+    try {
+      const result = await space
+        .if(entry.key, 'Lease', '==', leaseId)
+        .then(space.put(entry.key).value(value).ignoreLease())
+        .commit()
+      refreshed = result.succeeded === true
+    } catch {
+      return true
+    }
+    if (!refreshed) {
+      leases.forget(leaseId)
+      return false
+    }
+    if (entry.nodeSession === nodeSession) break
   }
   entry.ttlMs = ttlMs
   return true

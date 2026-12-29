@@ -4,6 +4,7 @@ import { DatabaseSync } from 'node:sqlite'
 import { InterceptingCall, type Interceptor } from '@grpc/grpc-js'
 import type { ITxnRequest } from 'etcd3'
 import { afterEach, beforeEach, describe, expect, it } from 'vitest'
+import { Sirannon } from '../../core/sirannon.js'
 import { betterSqlite3 } from '../../drivers/better-sqlite3/index.js'
 import type { EtcdClusterCoordinator } from '../../replication/coordinator/etcd.js'
 import type { ReplicationEngine } from '../../replication/engine.js'
@@ -162,6 +163,101 @@ describe.skipIf(!builtSirannonSqliteBindingPath())('creating a replication group
         await writer(engines)?.execute("INSERT INTO parcels VALUES (2, 'loaded')", undefined, all)
         for (const i of ids.keys())
           expect(readFile(directory, i, 'SELECT count(*) AS parcels FROM parcels')).toEqual([{ parcels: 2 }])
+      } finally {
+        await closeCluster(cluster)
+      }
+    }))
+
+  it('replicates pages from a primary whose file has another page size', () =>
+    onEtcd(async (directory, hosts) => {
+      const seed = new DatabaseSync(join(directory, `${ids[0]}.db`))
+      seed.exec('PRAGMA page_size = 8192; CREATE TABLE depots (id INTEGER PRIMARY KEY); INSERT INTO depots VALUES (7)')
+      seed.close()
+      const cluster = pageCluster(hosts, randomUUID(), groupId, directory)
+      try {
+        for (const i of ids.keys()) await cluster.openNode(i)
+        await replicatesToEveryFile(cluster, directory)
+        for (const i of ids.keys()) {
+          expect(readFile(directory, i, 'SELECT id FROM depots')).toEqual([{ id: 7 }])
+          expect(readFile(directory, i, 'PRAGMA page_size')).toEqual([{ page_size: 8192 }])
+          expect(readFile(directory, i, pageHistory)).toEqual([{ tables: 1 }])
+        }
+      } finally {
+        await closeCluster(cluster)
+      }
+    }))
+
+  it('replicates rows while a voter without a driver setting has attached no database', () =>
+    onEtcd(async (directory, hosts) => {
+      const keyPrefix = randomUUID()
+      const oracle = new EtcdOracle(hosts, keyPrefix, clusterId, groupId)
+      const cluster = pageCluster(hosts, keyPrefix, groupId, directory)
+      const { coordinators, drivers, nodesWithoutDriverSetting, openNode, startNode, stop } = cluster
+      drivers[2] = betterSqlite3()
+      nodesWithoutDriverSetting.add(2)
+      try {
+        await startNode(2)
+        await openNode(0)
+        await openNode(1)
+        expect(await oracle.groupRecord(groupId)).toMatchObject({ featureLevel: 5 })
+        expect(warnings.map(warning => warning.message)).toEqual([expect.stringContaining(`: '${ids[2]}'`)])
+        const raise = () => coordinators[0].raiseFeatureLevel({ clusterId, groupId, featureLevel: 6 })
+        await expect(raise()).rejects.toThrow(`Node '${ids[2]}' supports feature level 5`)
+        await stop(2)
+        await openNode(2)
+        await replicatesToEveryFile(cluster, directory)
+        await expect(raise()).rejects.toThrow(`Node '${ids[2]}' supports feature level 5`)
+      } finally {
+        await closeCluster(cluster)
+      }
+    }))
+
+  it('attaches databases of both drivers to a node without a driver setting', () =>
+    onEtcd(async (directory, hosts) => {
+      const cluster = pageCluster(hosts, randomUUID(), groupId, directory)
+      const { nodesWithoutDriverSetting, startNode, until } = cluster
+      nodesWithoutDriverSetting.add(0)
+      const { node, registry, nodeId } = await startNode(0)
+      const stock = new Sirannon({ driver: betterSqlite3(), writerPoolSize: 1 })
+      async function createParcels(owner: Sirannon, id: string, featureLevel?: 5) {
+        const db = await owner.open(id, join(directory, `${id}.db`), { replicated: true })
+        const engine = await node.attach(db, {
+          groupId: id,
+          role: 'primary',
+          votingDataBearingNodeIds: [nodeId],
+          featureLevel,
+        })
+        await until(() => engine.status().health.canWrite)
+        await engine.execute('CREATE TABLE parcels (id INTEGER PRIMARY KEY)')
+      }
+      try {
+        await createParcels(registry, 'orders', 5)
+        await createParcels(stock, 'invoices', 5)
+        await createParcels(registry, 'returns')
+        expect(warnings.map(warning => warning.message)).toEqual([expect.stringContaining(`'${nodeId}' (level 5)`)])
+      } finally {
+        await closeCluster(cluster)
+        await stock.shutdown()
+      }
+    }))
+
+  it('starts row replication on the file of a primary whose page replication the coordinator refused', () =>
+    onEtcd(async (directory, hosts) => {
+      const keyPrefix = randomUUID()
+      const oracle = new EtcdOracle(hosts, keyPrefix, clusterId, groupId)
+      const cluster = pageCluster(hosts, keyPrefix, groupId, directory)
+      const { coordinators, interceptCoordinator, openNode, stop } = cluster
+      const groupKey = `${keyPrefix}/clusters/${clusterId}/groups/${groupId}`
+      interceptCoordinator(
+        0,
+        beforeGroupCreation(groupKey, () => registerEarlierRelease(coordinators[0])),
+      )
+      try {
+        await expect(openNode(0, 6)).rejects.toThrow(`Node '${earlierRelease}' supports feature level 5`)
+        await stop(0)
+        for (const i of ids.keys()) await openNode(i, 5)
+        expect(await oracle.groupRecord(groupId)).toMatchObject({ featureLevel: 5 })
+        await replicatesToEveryFile(cluster, directory)
       } finally {
         await closeCluster(cluster)
       }

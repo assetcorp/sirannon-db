@@ -1,16 +1,20 @@
+import { PAGE_COMMITS_TABLE } from '../../core/internal-tables.js'
+import { selectMetaValue } from '../../core/system-catalog/meta-table.js'
+import { selectPageCommit } from '../../core/system-catalog/page-commits-table.js'
+import { selectTableExists } from '../../core/system-catalog/sqlite-catalog.js'
 import { PAGE_FEATURE_LEVEL, ROW_EXPIRY_FEATURE_LEVEL } from '../coordinator/group-rules.js'
 import { createPageBase } from '../coordinator/page-creation.js'
 import { OlderSessionError } from '../coordinator/page-upgrade.js'
 import type { CreateReplicationGroupStateResult, ReplicationGroupState } from '../coordinator/types.js'
 import { CoordinatorError, ReplicationError } from '../errors.js'
-import { removeBase } from '../pages/base.js'
+import { PAGE_BASE, removeBase } from '../pages/base.js'
 import { pageGroups } from '../pages/registry.js'
 import type { CoordinatorModeConfig } from '../types.js'
 import { FIRST_PRIMARY_TERM, SUPPORTED_FEATURE_LEVEL } from './constants.js'
 import { validateExistingRows } from './copy-snapshot.js'
 import type { ReplicationEngine } from './engine.js'
 import { assertSupportedFeatureLevel, missingForPages, supportedGroupLevel } from './group-state-version.js'
-import { type NewGroupLevel, newGroupLevel, warnOfRowReplication } from './new-group-level.js'
+import { type NewGroupLevel, newGroupLevel, sessionsBelowPages, warnOfRowReplication } from './new-group-level.js'
 import { recordFirstPrimaryTermStart } from './term-history.js'
 
 const CREATION_ATTEMPTS = 3
@@ -75,6 +79,30 @@ async function createGroup(
 }
 
 /**
+ * Returns whether a database holds a page history that its engine has to keep. A primary that stops while it creates a
+ * group with page replication can leave the first page commit in its file without a group in the coordinator. When the
+ * primary then has to create the group with row replication, the function removes that commit.
+ *
+ * @param engine - The engine that starts.
+ * @returns True when the file holds a page history, and false for a file that starts with row replication.
+ * @internal
+ */
+export async function keepsPageHistory(engine: ReplicationEngine): Promise<boolean> {
+  const { host, writerConn } = engine
+  if (!host || !(await selectTableExists(writerConn, PAGE_COMMITS_TABLE))) return false
+  const config = engine.config.coordinator
+  const pages = pageGroups.get(engine)
+  if (!config || !pages || engine.config.topology.role !== 'primary') return true
+  const latest = await selectPageCommit(writerConn)
+  if (!latest || latest.commitId !== (await selectMetaValue(writerConn, PAGE_BASE))) return true
+  if (await config.coordinator.getReplicationGroupState(config.clusterId, config.groupId)) return true
+  const level = pages.creationLevel ?? (await newGroupLevel(engine, host)).level
+  if (level >= PAGE_FEATURE_LEVEL) return true
+  await removeBase(engine, pages.installation)
+  return false
+}
+
+/**
  * Opens the recorded group or asks the first primary to create it. When the operator selects no feature level, the
  * primary creates the group at level 6 while every live shared node supports page replication, and otherwise at level
  * 5 with a warning.
@@ -109,7 +137,10 @@ export async function openReplicationGroup(
 
   const pages = pageGroups.get(engine)
   const selected = pages?.creationLevel
-  if (selected === PAGE_FEATURE_LEVEL) assertCreatesPages(engine, config.groupId)
+  if (selected === PAGE_FEATURE_LEVEL) {
+    assertCreatesPages(engine, config.groupId)
+    await sessionsBelowPages(engine, host)
+  }
   for (let attempt = 1; ; attempt++) {
     const chosen = selected === undefined ? await newGroupLevel(engine, host) : undefined
     const level = chosen?.level ?? selected ?? ROW_EXPIRY_FEATURE_LEVEL
@@ -119,8 +150,9 @@ export async function openReplicationGroup(
     try {
       opened = await createGroup(engine, config, level)
     } catch (error) {
-      if (!chosen || !(error instanceof OlderSessionError) || attempt === CREATION_ATTEMPTS) throw error
+      if (!(error instanceof OlderSessionError)) throw error
       if (!installed && pages) await removeBase(engine, pages.installation)
+      if (!chosen || attempt === CREATION_ATTEMPTS) throw error
       continue
     }
     const { state, created } = opened

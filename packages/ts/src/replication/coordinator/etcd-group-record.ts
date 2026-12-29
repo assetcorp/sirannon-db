@@ -126,8 +126,8 @@ export async function compareMemberSessions(
  * @param compare - The transaction that checks that the group does not exist.
  * @param fences - Receives the condition that fails the creation when a session registers after the check.
  * @returns The first durable position for a new page group, or undefined for row replication.
- * @throws CoordinatorError without the first primary's live session, and while a shared node of an earlier release
- * holds a live session.
+ * @throws CoordinatorError without the first primary's live session, and {@link OlderSessionError} while the first
+ * primary or another shared node registers a level below 6.
  * @internal
  */
 export async function firstPagePosition(
@@ -153,12 +153,9 @@ export async function firstPagePosition(
   assertVoterCap(voters.length, input.groupId)
   const sessions = await compareMemberSessions(namespace, input.clusterId, [id], compare)
   const session = sessions.get(id)
-  if (
-    !session ||
-    session.lease.id !== input.inSyncSessionLeases?.[id] ||
-    supportedFeatureLevel(session) < PAGE_FEATURE_LEVEL
-  )
+  if (!session || session.lease.id !== input.inSyncSessionLeases?.[id])
     throw new CoordinatorError('Creating a page group requires the live session of its first primary')
+  if (supportedFeatureLevel(session) < PAGE_FEATURE_LEVEL) throw new OlderSessionError(session)
   const older = olderHostedSession(await readFencedClusterSessions(namespace, input.clusterId, fences))
   if (older) throw new OlderSessionError(older)
   return create()

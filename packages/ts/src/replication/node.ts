@@ -175,9 +175,10 @@ export class ReplicationNode {
    * @param db - The writable database to replicate.
    * @param config - The group's identity, role, and replication settings.
    * @returns The engine for this database.
-   * @throws ReplicationError with `REPLICATION_ERROR` when the node supports page replication and the database's driver
-   * lacks Sirannon SQLite, and with `PROTOCOL_VERSION_MISMATCH` when the group's feature level is higher than the level
-   * that the node supports.
+   * @throws ReplicationError with `REPLICATION_ERROR` when the database's driver lacks Sirannon SQLite, and either the
+   * driver in the node's options has it or the node hosts a group with page replication.
+   * @throws ProtocolVersionMismatchError with `PROTOCOL_VERSION_MISMATCH` when the group's feature level is higher than
+   * the level that the node supports.
    * @public
    */
   attach(db: Database, config: ReplicationGroupConfig): Promise<ReplicationEngine> {
@@ -207,7 +208,7 @@ export class ReplicationNode {
     if (this.closed || !session || !network)
       throw new TopologyError('The replication node closed while attaching its database')
     const config = this.options
-    await assertHostsPages(db, session, config.driver)
+    await assertHostsPages(db, session, config, id => this.groups.has(id) || this.attaching.has(id))
     const size = maxChangeBytes(group.maxChangeBytes ?? config.maxChangeBytes)
     if (size > maxChangeBytes(config.maxChangeBytes)) throw new RangeError('The group exceeds the node maxChangeBytes')
     const { GroupTransport } = await import('../transport/grpc/group-transport.js')

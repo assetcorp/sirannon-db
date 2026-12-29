@@ -376,13 +376,12 @@ describe.skipIf(!builtSirannonSqliteBindingPath())('creating a replication group
             role: 'primary',
             votingDataBearingNodeIds: [nodeId],
           })
-        await expect(attachInvoices('invoices')).rejects.toMatchObject({ code: 'REPLICATION_ERROR' })
         const parcels = await registry.open(groupId, join(directory, `${nodeId}.db`), { replicated: true })
-        const [later, attached] = await Promise.allSettled([
-          attachInvoices('later-invoices'),
+        const [attached, refused] = await Promise.allSettled([
           node.attach(parcels, { groupId, role: 'replica', votingDataBearingNodeIds: ids, maxChangeBytes: 4096 }),
+          attachInvoices('invoices'),
         ])
-        expect(later).toMatchObject({ status: 'rejected', reason: { code: 'REPLICATION_ERROR' } })
+        expect(refused).toMatchObject({ status: 'rejected', reason: { code: 'REPLICATION_ERROR' } })
         if (attached.status === 'rejected') throw attached.reason
         engines[2] = attached.value
         await cluster.until(() =>
@@ -393,6 +392,44 @@ describe.skipIf(!builtSirannonSqliteBindingPath())('creating a replication group
       } finally {
         await closeCluster(cluster)
         await stock.shutdown()
+      }
+    }))
+
+  it('keeps replicating rows on a restarted node without Sirannon SQLite while another group lists it for pages', () =>
+    onEtcd(async (directory, hosts) => {
+      const keyPrefix = randomUUID()
+      const oracle = new EtcdOracle(hosts, keyPrefix, clusterId, groupId)
+      const cluster = pageCluster(hosts, keyPrefix, groupId, directory)
+      const { drivers, nodes, nodesWithoutDriverSetting, registries, startNode, stop, until } = cluster
+      drivers[2] = betterSqlite3()
+      nodesWithoutDriverSetting.add(2)
+      const path = (i: number, id: string) => join(directory, `${id}-${ids[i]}.db`)
+      const attach = async (i: number, id: string) =>
+        nodes[i].attach(await registries[i].open(id, path(i, id), { replicated: true }), {
+          groupId: id,
+          role: i === 0 ? 'primary' : 'replica',
+          votingDataBearingNodeIds: ids,
+          maxChangeBytes: 4096,
+        })
+      try {
+        for (const i of ids.keys()) await startNode(i)
+        const returns = await Promise.all([0, 1, 2].map(i => attach(i, 'returns')))
+        await until(() => writer(returns)?.status().coordinator?.inSyncNodeIds.length === ids.length)
+        await writer(returns)?.execute('CREATE TABLE returns (id INTEGER PRIMARY KEY)', undefined, all)
+        await stop(2)
+        await Promise.all([0, 1].map(i => attach(i, groupId)))
+        expect(await oracle.groupRecord('returns')).toMatchObject({ featureLevel: 5 })
+        expect(await oracle.groupRecord(groupId)).toMatchObject({ featureLevel: 6 })
+
+        await startNode(2)
+        returns[2] = await attach(2, 'returns')
+        await expect(attach(2, groupId)).rejects.toMatchObject({ code: 'PROTOCOL_VERSION_MISMATCH' })
+        await until(() => writer(returns)?.status().coordinator?.inSyncNodeIds.length === ids.length)
+        await writer(returns)?.execute('INSERT INTO returns VALUES (1)', undefined, all)
+        for (const i of ids.keys())
+          expect(readRowsInSeparateProcess(path(i, 'returns'), 'SELECT id FROM returns')).toEqual([{ id: 1 }])
+      } finally {
+        await closeCluster(cluster)
       }
     }))
 

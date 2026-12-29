@@ -84,7 +84,9 @@ async function createGroup(
 /**
  * Returns whether a database holds the page history of a group. A primary that stops while it creates a group with page
  * replication can leave the first page commit in its file without a group in the coordinator. The function removes that
- * commit when the node's receipt marks it as an unfinished creation of the same group in the same cluster.
+ * commit when the node's receipt marks it as an unfinished creation of the same group in the same cluster. It keeps the
+ * commit while the coordinator records the group with page replication and without a first commit, because an operator
+ * can restore such a record from the primary's file.
  *
  * @param engine - The engine that starts.
  * @returns True when the file holds the page history of a group, and false for a file that holds none.
@@ -104,6 +106,7 @@ export async function keepsPageHistory(engine: ReplicationEngine): Promise<boole
     await installation.finishCreation(latest.commitId)
     return true
   }
+  if (state && state.featureLevel >= PAGE_FEATURE_LEVEL && !state.pageSnapshotId) return true
   await removeBase(engine, installation)
   return false
 }

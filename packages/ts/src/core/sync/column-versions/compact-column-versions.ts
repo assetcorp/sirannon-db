@@ -1,0 +1,274 @@
+import type { SQLiteConnection } from '../../driver/types.js'
+import { CHANGES_TABLE } from '../../internal-tables.js'
+import {
+  type ConvertedRowDelete,
+  deleteVersionedColumn,
+  deleteVersionedTable,
+  deleteVersionNames,
+  deleteVersions,
+  deleteVersionsAfterHlc,
+  deleteVersionsOfColumn,
+  deleteVersionsOfMissingTables,
+  deleteVersionsOfTable,
+  type EarlierVersionsTable,
+  type RecordedRowDelete,
+  selectDeletedRowIdsWithVersions,
+  selectDeletedRowsWithVersions,
+  selectFirstVersionedRows,
+  selectMaxVersionHlc,
+  selectOrdinaryTableName,
+  selectRowDeletesUpToSeq,
+  type TableRename,
+  updateVersionName,
+  type VersionedRow,
+  type VersionRange,
+} from '../../system-catalog/index.js'
+import { EarlierVersionSets } from './earlier-column-versions.js'
+import { RowVersionStore, type StoredRow } from './row-version-store.js'
+import type { Version, VersionWriteMode } from './row-versions.js'
+import type { ColumnVersions, VersionedWrite } from './types.js'
+
+const ROWS_PER_READ = 256
+
+/**
+ * Records one version for each row, and a separate version only for a column that differs from it.
+ *
+ * While Sirannon converts a database, some rows have their versions in the table with one entry for each column. A
+ * change to such a row converts it, while a change to many rows covers both tables.
+ *
+ * @internal
+ */
+export class CompactColumnVersions implements ColumnVersions {
+  private readonly store: RowVersionStore
+  private readonly unconverted: EarlierVersionSets | null
+
+  constructor(
+    private readonly conn: SQLiteConnection,
+    private readonly earlier: EarlierVersionsTable | null,
+  ) {
+    this.store = new RowVersionStore(conn, earlier)
+    this.unconverted = earlier === null ? null : new EarlierVersionSets(conn, earlier)
+  }
+
+  async latestHlc(): Promise<string | null> {
+    const converted = await selectMaxVersionHlc(this.conn)
+    const unconverted = (await this.unconverted?.latestHlc()) ?? null
+    if (converted === null || unconverted === null) return converted ?? unconverted
+    return converted > unconverted ? converted : unconverted
+  }
+
+  async latestRowHlc(row: VersionedRow): Promise<string | null> {
+    return (await this.store.row(row)).versions.latestHlc()
+  }
+
+  prepare(rows: Iterable<VersionedRow>): Promise<void> {
+    return this.store.load(rows)
+  }
+
+  async recordWrite(write: VersionedWrite, mode: VersionWriteMode): Promise<void> {
+    if (write.written.length === 0) return
+    const row = await this.store.row(write)
+    row.tableColumns = write.tableColumns
+    row.versions.write(storedColumns(write), write.tableColumns, write.version, mode)
+  }
+
+  async recordDeletes(deletes: readonly RecordedRowDelete[]): Promise<void> {
+    for (const deleted of deletes) {
+      const { versions } = await this.store.row(deleted)
+      versions.recordDelete({ hlc: deleted.hlc, nodeId: deleted.nodeId })
+      if (deleted.followsWrites) versions.forgetColumns(hlc => hlc === deleted.hlc)
+    }
+  }
+
+  async recordAbsentDelete(row: VersionedRow, version: Version): Promise<void> {
+    const { versions } = await this.store.row(row)
+    versions.recordDelete(version)
+  }
+
+  async replaceWithDelete(row: VersionedRow, version: Version): Promise<void> {
+    const { versions } = await this.store.row(row)
+    versions.forget(() => true)
+    versions.recordDelete(version)
+  }
+
+  async replaceOlderWithDelete(row: VersionedRow, version: Version): Promise<void> {
+    const { versions } = await this.store.row(row)
+    versions.forget(hlc => hlc <= version.hlc)
+    versions.recordDelete(version)
+  }
+
+  flush(): Promise<void> {
+    return this.store.flush()
+  }
+
+  async deleteAfterHlc(hlc: string): Promise<void> {
+    await this.store.flush()
+    await deleteVersionsAfterHlc(this.conn, hlc)
+    await this.unconverted?.deleteAfterHlc(hlc)
+  }
+
+  async deleteAll(): Promise<void> {
+    await this.store.flush()
+    await deleteVersions(this.conn)
+    await deleteVersionNames(this.conn)
+    this.store.forgetNames()
+    await this.unconverted?.deleteAll()
+  }
+
+  async deleteBeforeLoggedDeletes(throughSeq: bigint): Promise<void> {
+    const deletes = await selectRowDeletesUpToSeq(this.conn, CHANGES_TABLE, throughSeq)
+    for (let from = 0; from < deletes.length; from += ROWS_PER_READ) {
+      const read = deletes.slice(from, from + ROWS_PER_READ)
+      await this.store.load(read.flatMap(rowForms))
+      for (const deleted of read) {
+        const rows: StoredRow[] = []
+        for (const form of rowForms(deleted)) rows.push(await this.store.row(form))
+        deleteBeforeLoggedDelete(rows, deleted.hlc)
+      }
+      await this.store.flush()
+    }
+  }
+
+  async deleteBeforeTableRename(rename: TableRename): Promise<void> {
+    if ((await selectOrdinaryTableName(this.conn, rename.from)) === null) await this.dropTable(rename.from)
+    await this.unconverted?.deleteBeforeTableRename(rename)
+    const renamed = await this.store.names.table(rename.to)
+    if (renamed === null) return
+    const rowIds = await selectDeletedRowIdsWithVersions(this.conn, renamed.id)
+    const rows = rowIds.map(rowId => ({ tableName: rename.to, rowId }))
+    await this.deleteBeforeDeletes(rows, deletedAt => deletedAt <= rename.hlc)
+  }
+
+  /**
+   * Deletes each version of a range that is older than its row's latest delete, once the change log holds no change as
+   * early as that delete. It also deletes each version of a table that the database does not hold.
+   *
+   * @param range - The rows to look through.
+   * @param oldestLoggedHlc - The earliest timestamp in the change log, or `null` when it holds no stamped change.
+   */
+  async deleteObsolete(range: VersionRange, oldestLoggedHlc: string | null): Promise<void> {
+    const rows = await selectDeletedRowsWithVersions(this.conn, range)
+    await this.deleteBeforeDeletes(rows, deletedAt => oldestLoggedHlc === null || deletedAt < oldestLoggedHlc)
+    await deleteVersionsOfMissingTables(this.conn, range, oldestLoggedHlc)
+  }
+
+  /**
+   * Moves the next rows out of the table with one entry for each column.
+   *
+   * @param entries - The most versions to read before the last row, which the call always moves whole.
+   * @returns `true` when the call moved a row, and `false` once that table is empty.
+   */
+  async convertNextRows(entries: number): Promise<boolean> {
+    if (this.earlier === null) return false
+    const rows = await selectFirstVersionedRows(this.conn, this.earlier, entries)
+    if (rows.length === 0) return false
+    await this.store.load(rows)
+    await this.store.flush()
+    return true
+  }
+
+  async renameTable(from: string, to: string): Promise<void> {
+    await this.store.flush()
+    if (from !== to) {
+      const replaced = await this.store.names.table(to)
+      if (replaced !== null) await this.deleteTable(replaced.id)
+      const renamed = await this.store.names.table(from)
+      if (renamed !== null) await updateVersionName(this.conn, renamed.id, to)
+      this.store.forgetNames()
+    }
+    await this.unconverted?.renameTable(from, to)
+  }
+
+  async renameColumn(table: string, from: string, to: string): Promise<void> {
+    await this.store.flush()
+    const versioned = await this.store.names.table(table)
+    if (versioned !== null) {
+      const renamed = [...versioned.columnIds].find(([name]) => sameName(name, from))
+      for (const [name, id] of versioned.columnIds) {
+        if (id !== renamed?.[1] && sameName(name, to)) await this.deleteColumn(versioned.id, id)
+      }
+      if (renamed) await updateVersionName(this.conn, renamed[1], to)
+      this.store.forgetNames()
+    }
+    await this.unconverted?.renameColumn(table, from, to)
+  }
+
+  async dropColumn(table: string, column: string): Promise<void> {
+    await this.store.flush()
+    const versioned = await this.store.names.table(table)
+    if (versioned !== null) {
+      for (const [name, id] of versioned.columnIds) {
+        if (sameName(name, column)) await this.deleteColumn(versioned.id, id)
+      }
+      this.store.forgetNames()
+    }
+    await this.unconverted?.dropColumn(table, column)
+  }
+
+  async dropTable(table: string): Promise<void> {
+    await this.store.flush()
+    const versioned = await this.store.names.table(table)
+    if (versioned !== null) {
+      await this.deleteTable(versioned.id)
+      this.store.forgetNames()
+    }
+    await this.unconverted?.dropTable(table)
+  }
+
+  private async deleteBeforeDeletes(
+    rows: readonly VersionedRow[],
+    covers: (deletedAt: string) => boolean,
+  ): Promise<void> {
+    for (let from = 0; from < rows.length; from += ROWS_PER_READ) {
+      const read = rows.slice(from, from + ROWS_PER_READ)
+      await this.store.load(read)
+      for (const row of read) {
+        const { versions } = await this.store.row(row)
+        const deletedAt = versions.deleted?.hlc
+        if (deletedAt !== undefined && covers(deletedAt)) versions.forgetColumns(hlc => hlc < deletedAt)
+      }
+      await this.store.flush()
+    }
+  }
+
+  private async deleteTable(tableId: number): Promise<void> {
+    await deleteVersionsOfTable(this.conn, tableId)
+    await deleteVersionedTable(this.conn, tableId)
+  }
+
+  private async deleteColumn(tableId: number, columnId: number): Promise<void> {
+    await deleteVersionsOfColumn(this.conn, tableId, columnId)
+    await deleteVersionedColumn(this.conn, columnId)
+  }
+}
+
+function rowForms({ tableName, rowId, listedRowId }: ConvertedRowDelete): VersionedRow[] {
+  if (listedRowId === null || listedRowId === rowId) return [{ tableName, rowId }]
+  return [
+    { tableName, rowId },
+    { tableName, rowId: listedRowId },
+  ]
+}
+
+function deleteBeforeLoggedDelete(forms: readonly StoredRow[], deletedAt: string): void {
+  let latest: Version | null = null
+  for (const { versions } of forms) {
+    if (versions.deleted !== null && versions.deleted.hlc > (latest?.hlc ?? '')) latest = versions.deleted
+  }
+  if (latest === null || latest.hlc < deletedAt) return
+  for (const { versions } of forms) {
+    if (!versions.holdsColumnBefore(deletedAt)) continue
+    versions.recordDelete(latest)
+    versions.forgetColumns(hlc => hlc < deletedAt)
+  }
+}
+
+function storedColumns({ written, tableColumns }: VersionedWrite): readonly string[] {
+  const stored = new Set(tableColumns)
+  if (written.every(column => stored.has(column))) return written
+  return written.map(column => tableColumns.find(candidate => sameName(candidate, column)) ?? column)
+}
+
+function sameName(a: string, b: string): boolean {
+  return a.toLowerCase() === b.toLowerCase()
+}

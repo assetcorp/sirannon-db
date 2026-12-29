@@ -1,18 +1,6 @@
 import type { SQLiteConnection } from '../driver/types.js'
 import { COLUMN_VERSIONS_TABLE } from '../internal-tables.js'
-import { type EarlierVersionsTable, ROW_TOMBSTONE_COLUMN, type VersionedRow } from './column-versions-table.js'
-
-/**
- * Describes a table rename that the change log holds.
- *
- * @internal
- */
-export interface TableRename {
-  from: string
-  to: string
-  /** The timestamp of the rename. */
-  hlc: string
-}
+import { ROW_TOMBSTONE_COLUMN, type VersionedRow } from './column-versions-table.js'
 
 /**
  * Describes a range of the table of column versions, in key order.
@@ -85,39 +73,6 @@ export async function deleteObsoleteColumnVersions(conn: SQLiteConnection, range
   const { condition, values } = obsoleteVersions(range)
   const stmt = await conn.prepare(`DELETE FROM ${COLUMN_VERSIONS_TABLE} AS version WHERE ${condition}`)
   await stmt.run(...values)
-}
-
-/**
- * Deletes the column versions that a table's rename left behind for the rows that were deleted before it, once the
- * change log loses that rename. The log holds those deletes under the earlier name, while the versions moved to the
- * new one.
- *
- * @param conn - The writer connection.
- * @param versions - The table that holds the versions.
- * @param rename - The table's names before and after the rename, and the timestamp of the rename.
- * @returns A promise that settles once SQLite has deleted the entries.
- * @internal
- */
-export async function deleteColumnVersionsBeforeTableRename(
-  conn: SQLiteConnection,
-  versions: EarlierVersionsTable,
-  rename: TableRename,
-): Promise<void> {
-  const leftUnderEarlierName = await conn.prepare(
-    `DELETE FROM ${versions} WHERE table_name = ? AND NOT EXISTS (
-       SELECT 1 FROM main.sqlite_schema WHERE type = 'table' AND name = ? COLLATE NOCASE
-     )`,
-  )
-  await leftUnderEarlierName.run(rename.from, rename.from)
-  const precedingDeletes = await conn.prepare(
-    `DELETE FROM ${versions} AS version
-     WHERE version.table_name = ? AND version.column_name > '${ROW_TOMBSTONE_COLUMN}' AND version.hlc < (
-       SELECT deleted.hlc FROM ${versions} AS deleted
-       WHERE deleted.table_name = version.table_name AND deleted.row_id = version.row_id
-         AND deleted.column_name = '${ROW_TOMBSTONE_COLUMN}' AND deleted.hlc <= ?
-     )`,
-  )
-  await precedingDeletes.run(rename.to, rename.hlc)
 }
 
 function obsoleteVersions({ after, through, oldestLoggedHlc }: ColumnVersionRange) {

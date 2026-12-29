@@ -1,13 +1,7 @@
 import type { SQLiteConnection } from '../driver/types.js'
-import {
-  prepareDeleteRowColumnVersions,
-  prepareUpsertColumnVersions,
-  prepareUpsertNewerColumnVersion,
-  ROW_TOMBSTONE_COLUMN,
-  selectMaxColumnVersionHlcForRow,
-  selectMaxRowChangeHlc,
-} from '../system-catalog/index.js'
+import { selectMaxRowChangeHlc } from '../system-catalog/index.js'
 import { canonicaliseForChecksum } from './canonicalise.js'
+import type { ColumnVersions } from './column-versions/types.js'
 import { HLC } from './hlc.js'
 import { lookupData, type RowKey, rowKeyMatch } from './row-identity.js'
 import { findRowByPk } from './row-lookup.js'
@@ -18,6 +12,7 @@ export class RowWriter {
   constructor(
     private readonly key: RowKey,
     private readonly changesTable: string,
+    private readonly versions: ColumnVersions,
   ) {}
 
   async findExistingRow(tx: SQLiteConnection, change: ReplicationChange): Promise<Record<string, unknown> | undefined> {
@@ -27,7 +22,7 @@ export class RowWriter {
   }
 
   async getLocalHlcForRow(tx: SQLiteConnection, table: string, rowId: string): Promise<string | null> {
-    const versioned = await selectMaxColumnVersionHlcForRow(tx, table, rowId)
+    const versioned = await this.versions.latestRowHlc({ tableName: table, rowId })
     const logged = await selectMaxRowChangeHlc(tx, this.changesTable, table, rowId)
 
     if (versioned === null) return logged
@@ -35,19 +30,16 @@ export class RowWriter {
     return HLC.compare(logged, versioned) > 0 ? logged : versioned
   }
 
-  getAbsentRowHlc(tx: SQLiteConnection, table: string, rowId: string): Promise<string | null> {
-    return selectMaxColumnVersionHlcForRow(tx, table, rowId)
+  getAbsentRowHlc(table: string, rowId: string): Promise<string | null> {
+    return this.versions.latestRowHlc({ tableName: table, rowId })
   }
 
-  async recordTombstone(tx: SQLiteConnection, change: ReplicationChange): Promise<void> {
-    const stmt = await prepareUpsertNewerColumnVersion(tx)
-    await stmt.run(change.table, change.rowId, ROW_TOMBSTONE_COLUMN, change.hlc, change.nodeId)
+  recordTombstone({ table, rowId, hlc, nodeId }: ReplicationChange): Promise<void> {
+    return this.versions.recordAbsentDelete({ tableName: table, rowId }, { hlc, nodeId })
   }
 
-  async retireKey(tx: SQLiteConnection, change: ReplicationChange, oldId: string): Promise<void> {
-    const remove = await prepareDeleteRowColumnVersions(tx)
-    await remove.run(change.table, oldId)
-    await this.recordTombstone(tx, { ...change, rowId: oldId })
+  retireKey({ table, hlc, nodeId }: ReplicationChange, oldId: string): Promise<void> {
+    return this.versions.replaceWithDelete({ tableName: table, rowId: oldId }, { hlc, nodeId })
   }
 
   async insertRow(tx: SQLiteConnection, change: ReplicationChange): Promise<void> {
@@ -109,7 +101,7 @@ export class RowWriter {
   ): Promise<void> {
     if (change.operation === 'delete' || !change.newData) {
       await this.applyRemoteChange(tx, change)
-      await this.recordColumnVersions(tx, change, null)
+      await this.recordColumnVersions(change, null)
       return
     }
     const before = change.oldData
@@ -120,7 +112,7 @@ export class RowWriter {
       }
     }
     await this.applyRemoteChange(tx, { ...change, newData: { ...existingRow, ...changed } })
-    await this.recordColumnVersions(tx, change, changed)
+    await this.recordColumnVersions(change, changed)
   }
 
   async deleteRow(tx: SQLiteConnection, change: ReplicationChange): Promise<void> {
@@ -133,21 +125,12 @@ export class RowWriter {
     await stmt.run(...pkColumns.map(col => sourceData[col]))
   }
 
-  async recordColumnVersions(
-    tx: SQLiteConnection,
-    change: ReplicationChange,
-    data: Record<string, unknown> | null,
-  ): Promise<void> {
-    if (change.operation === 'delete') {
-      const delStmt = await prepareDeleteRowColumnVersions(tx)
-      await delStmt.run(change.table, change.rowId)
-      await this.recordTombstone(tx, change)
-      return
-    }
-
+  async recordColumnVersions(change: ReplicationChange, data: Record<string, unknown> | null): Promise<void> {
+    if (change.operation === 'delete') return this.retireKey(change, change.rowId)
     if (!data) return
-
-    const upsert = prepareUpsertColumnVersions(tx, 'replace')
-    await upsert(change.table, change.rowId, Object.keys(data).filter(validateIdentifier), change.hlc, change.nodeId)
+    const { table: tableName, rowId, hlc, nodeId } = change
+    const written = Object.keys(data).filter(validateIdentifier)
+    const tableColumns = this.key.captured
+    await this.versions.recordWrite({ tableName, rowId, written, tableColumns, version: { hlc, nodeId } }, 'replace')
   }
 }

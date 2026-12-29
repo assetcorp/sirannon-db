@@ -1,4 +1,5 @@
 import type { SQLiteConnection } from '../../core/driver/types.js'
+import { openColumnVersions } from '../../core/sync/column-versions/open.js'
 import { HLC } from '../../core/sync/hlc.js'
 import { isWellFormedHlc } from '../../core/sync/hlc-store.js'
 import {
@@ -8,7 +9,6 @@ import {
   selectMaxAssignedChangeSeq,
   selectMaxChangeHlc,
   selectMaxChangeSeq,
-  selectMaxColumnVersionHlc,
   selectMaxNodeChangeSeq,
   selectPeerAckedSeq,
   selectSyncMetaRow,
@@ -27,7 +27,7 @@ export class StateOps {
     let best: string | null = null
 
     best = mergeCandidate(best, await selectMaxChangeHlc(this.conn, changesTable))
-    best = mergeCandidate(best, await selectMaxColumnVersionHlc(this.conn))
+    best = mergeCandidate(best, (await (await openColumnVersions(this.conn))?.latestHlc()) ?? null)
     best = mergeCandidate(best, (await selectHistoryBase(this.conn))?.hlc ?? null)
 
     return best

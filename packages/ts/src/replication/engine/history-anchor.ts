@@ -1,8 +1,8 @@
 import type { SQLiteConnection } from '../../core/driver/types.js'
 import { CHANGES_TABLE } from '../../core/internal-tables.js'
+import { openColumnVersions } from '../../core/sync/column-versions/open.js'
 import {
   deleteAppliedChangesAfterSeq,
-  deleteColumnVersions,
   deletePeerState,
   deleteStampedChangesUpToSeq,
   insertRolledBackChangesAfterHlc,
@@ -327,7 +327,7 @@ export async function recordCopiedHistory(
       await upsertQuarantined(tx, false)
       await insertRolledBackChangesAfterHlc(tx, CHANGES_TABLE, origins, copiedThroughHlc, term, Date.now() / 1000)
       await deleteStampedChangesUpToSeq(tx, CHANGES_TABLE, await selectMaxChangeSeq(tx, CHANGES_TABLE))
-      await deleteColumnVersions(tx)
+      await (await openColumnVersions(tx))?.deleteAll()
       await upsertHistoryBase(tx, complete.historyPoint ?? null)
       await deleteAppliedChangesAfterSeq(tx, fromPeerId, complete.snapshotSeq)
       await deletePeerState(tx, fromPeerId)

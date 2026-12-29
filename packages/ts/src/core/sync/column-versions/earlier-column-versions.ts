@@ -5,7 +5,6 @@ import {
   deleteColumnVersionsAfterHlc,
   deleteColumnVersionsBeforeLoggedDeletes,
   deleteColumnVersionsBeforeRowDeletes,
-  deleteColumnVersionsBeforeTableRename,
   deleteColumnVersionsOfColumn,
   deleteColumnVersionsOfTable,
   type EarlierVersionsTable,
@@ -19,7 +18,6 @@ import {
   selectConvertedRowDeletesUpToSeq,
   selectMaxColumnVersionHlc,
   selectMaxColumnVersionHlcForRow,
-  type TableRename,
   updateColumnVersionsColumnName,
   updateColumnVersionsTableName,
   type VersionedRow,
@@ -49,10 +47,6 @@ export class EarlierVersionSets {
 
   deleteAll(): Promise<void> {
     return deleteColumnVersions(this.conn, this.versions)
-  }
-
-  deleteBeforeTableRename(rename: TableRename): Promise<void> {
-    return deleteColumnVersionsBeforeTableRename(this.conn, this.versions, rename)
   }
 
   renameTable(from: string, to: string): Promise<void> {

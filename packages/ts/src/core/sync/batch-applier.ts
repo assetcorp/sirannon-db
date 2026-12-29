@@ -269,6 +269,7 @@ export class BatchApplier {
       })
     }
     tally.keys?.clear()
+    tally.versions = undefined
     tally.applied += 1
   }
 

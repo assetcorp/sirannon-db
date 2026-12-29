@@ -2,17 +2,10 @@ import type { ChangeTracker } from '../cdc/change-tracker.js'
 import { executeAllowingColumnDrop } from '../cdc/column-drop.js'
 import { guardedTriggerSql, unguardedTriggerSql } from '../cdc/trigger-guard.js'
 import type { SQLiteConnection } from '../driver/types.js'
-import { CDC_TRIGGER_PREFIX, COLUMN_VERSIONS_TABLE } from '../internal-tables.js'
+import { CDC_TRIGGER_PREFIX } from '../internal-tables.js'
 import { followExpiryRules } from '../row-expiry/expiry-rules.js'
-import {
-  deleteColumnVersionsOfColumn,
-  deleteColumnVersionsOfTable,
-  selectCapturedTableNames,
-  selectOrdinaryTableName,
-  selectTableExists,
-  updateColumnVersionsColumnName,
-  updateColumnVersionsTableName,
-} from '../system-catalog/index.js'
+import { selectCapturedTableNames, selectOrdinaryTableName } from '../system-catalog/index.js'
+import { openColumnVersions } from './column-versions/open.js'
 import { BatchValidationError } from './errors.js'
 import { checkSchemaChange, type SchemaChange } from './schema-change.js'
 
@@ -116,27 +109,25 @@ export async function runSchemaChange<T>(
       ? await executeAllowingColumnDrop(tracker, conn, statement, () => execute(statement))
       : await followExpiryRules(conn, statement, () => execute(statement))
 
-  const versioned = await selectTableExists(conn, COLUMN_VERSIONS_TABLE)
+  const versions = await openColumnVersions(conn)
   if (change.kind === 'create-table' && watchCreated && tracker) {
     effects.undo.push(await tracker.watchCreatedTable(conn, change.table))
   } else if (change.kind === 'rename-table') {
     const undo = await tracker?.followRename(conn, change.table, change.to)
     if (undo) effects.undo.push(undo)
     const renamedTo = await selectOrdinaryTableName(conn, change.to)
-    if (versioned && renamedFrom !== null && renamedTo !== null) {
-      await updateColumnVersionsTableName(conn, renamedFrom, renamedTo)
-    }
-  } else if (change.kind === 'rename-column' && versioned) {
+    if (renamedFrom !== null && renamedTo !== null) await versions?.renameTable(renamedFrom, renamedTo)
+  } else if (change.kind === 'rename-column' && versions) {
     const table = await selectOrdinaryTableName(conn, change.table)
-    if (table !== null) await updateColumnVersionsColumnName(conn, table, change.column, change.to)
-  } else if (change.kind === 'drop-column' && versioned) {
+    if (table !== null) await versions.renameColumn(table, change.column, change.to)
+  } else if (change.kind === 'drop-column' && versions) {
     const table = await selectOrdinaryTableName(conn, change.table)
-    if (table !== null) await deleteColumnVersionsOfColumn(conn, table, change.column)
+    if (table !== null) await versions.dropColumn(table, change.column)
   } else if (change.kind === 'drop-table') {
     const undo = tracker === null ? null : await tracker.forgetDroppedTable(conn, change.table)
     if (undo) effects.undo.push(undo)
     if (tracker === null) effects.droppedTables.push(change.table)
-    if (versioned && droppedTable !== null) await deleteColumnVersionsOfTable(conn, droppedTable)
+    if (droppedTable !== null) await versions?.dropTable(droppedTable)
   }
   await tracker?.refreshAllTriggersUsingConnection(conn)
   return result

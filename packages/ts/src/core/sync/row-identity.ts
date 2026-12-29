@@ -2,7 +2,7 @@ import { pkRef } from '../cdc/conflict-sql.js'
 import type { SQLiteConnection } from '../driver/types.js'
 import { trustedStatement } from '../prepared-statements.js'
 import { availableRowidAliases, escId } from '../sql-identifiers.js'
-import { primaryKeyColumns, tableColumnsWithGenerated } from '../system-catalog/sqlite-catalog.js'
+import { primaryKeyColumns, TABLE_XINFO_HIDDEN, tableColumnsWithGenerated } from '../system-catalog/sqlite-catalog.js'
 import { canonicaliseForChecksum } from './canonicalise.js'
 import { BatchValidationError } from './errors.js'
 import type { ReplicationChange } from './types.js'
@@ -18,6 +18,8 @@ interface KeyMatch {
 export interface RowKey {
   columns: string[]
   aliases: string[]
+  /** The columns that change capture records. */
+  captured: string[]
   match?: KeyMatch
   real: Set<string>
 }
@@ -44,7 +46,8 @@ export async function declaredKey(tx: SQLiteConnection, table: string, keys?: Ma
       .filter(col => !/INT|CHAR|CLOB|TEXT|BLOB/i.test(col.type) && /REAL|FLOA|DOUB/i.test(col.type))
       .map(col => col.name),
   )
-  const key = { columns, aliases, real }
+  const captured = info.filter(col => col.hidden === TABLE_XINFO_HIDDEN.ordinary).map(col => col.name)
+  const key = { columns, aliases, captured, real }
   keys?.set(table, key)
   return key
 }

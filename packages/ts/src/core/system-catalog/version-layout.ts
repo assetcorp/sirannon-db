@@ -2,11 +2,13 @@ import type { SQLiteConnection } from '../driver/types.js'
 import {
   COLUMN_VERSIONS_TABLE,
   EARLIER_COLUMN_VERSIONS_TABLE,
+  PAGE_COMMITS_TABLE,
   VERSION_NAMES_TABLE,
   VERSIONS_TABLE,
 } from '../internal-tables.js'
 import { trustedStatement } from '../prepared-statements.js'
 import { type EarlierVersionsTable, ensureColumnVersionsTable } from './column-versions-table.js'
+import { selectTableExists } from './sqlite-catalog.js'
 import { ensureVersionNamesTable } from './version-names-table.js'
 import { DELETE_ENTRY, ensureVersionsTable, hlcTextSql, ROW_ENTRY } from './versions-table.js'
 
@@ -45,6 +47,24 @@ export async function selectVersionLayout(conn: SQLiteConnection): Promise<Versi
     return { compact: true, earlier: Number(row?.converting) === 1 ? EARLIER_COLUMN_VERSIONS_TABLE : null }
   }
   return { compact: false, earlier: Number(row?.present ?? 0) === 1 ? COLUMN_VERSIONS_TABLE : null }
+}
+
+/**
+ * Creates the tables that hold the column versions in a database without them.
+ *
+ * A database with page replication starts with one entry for each column, because a group member can belong to a
+ * release from before row versions. Every other database starts with row versions.
+ *
+ * @param conn - The writer connection.
+ * @returns A promise that settles once the tables exist.
+ * @internal
+ */
+export async function ensureVersionTables(conn: SQLiteConnection): Promise<void> {
+  const { compact, earlier } = await selectVersionLayout(conn)
+  if (compact) await conn.exec(createViewSql(earlier !== null))
+  else if (earlier !== null) return
+  else if (await selectTableExists(conn, PAGE_COMMITS_TABLE)) await ensureColumnVersionsTable(conn)
+  else await ensureCompactVersions(conn)
 }
 
 /**

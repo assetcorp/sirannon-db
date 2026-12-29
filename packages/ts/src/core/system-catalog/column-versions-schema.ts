@@ -1,6 +1,6 @@
 import type { SQLiteConnection } from '../driver/types.js'
 import { trustedStatement } from '../prepared-statements.js'
-import type { EarlierVersionsTable } from './column-versions-table.js'
+import { type EarlierVersionsTable, ROW_TOMBSTONE_COLUMN } from './column-versions-table.js'
 
 /**
  * Returns the latest timestamp that the table holds across every column.
@@ -50,13 +50,18 @@ export async function deleteColumnVersions(conn: SQLiteConnection, versions: Ear
 }
 
 /**
- * Moves every column version of one table to the table's new name, after `ALTER TABLE ... RENAME TO`.
+ * Moves the column versions of one table to the table's new name, after `ALTER TABLE ... RENAME TO`. It first deletes
+ * the versions that an earlier table left under the new name.
+ *
+ * The change log keeps the deletes of the table under its earlier name, so the function also deletes the versions from
+ * before each delete. A node that returns to its replication group undoes no change from before a schema change, so
+ * nothing needs those versions again.
  *
  * @param conn - The writer connection, inside the transaction that renames the table.
  * @param versions - The table that holds the versions.
  * @param from - The table's name before the rename.
  * @param to - The table's name after the rename.
- * @returns A promise that settles once SQLite has moved the rows.
+ * @returns A promise that settles once SQLite has moved the versions.
  * @internal
  */
 export async function updateColumnVersionsTableName(
@@ -65,12 +70,25 @@ export async function updateColumnVersionsTableName(
   from: string,
   to: string,
 ): Promise<void> {
+  if (from === to) return
+  await deleteColumnVersionsOfTable(conn, versions, to)
+  const beforeDeletes = await trustedStatement(
+    conn,
+    `DELETE FROM ${versions} WHERE rowid IN (
+       SELECT version.rowid FROM ${versions} AS deleted CROSS JOIN ${versions} AS version
+       WHERE deleted.table_name = ? AND deleted.column_name = '${ROW_TOMBSTONE_COLUMN}'
+         AND version.table_name = deleted.table_name AND version.row_id = deleted.row_id
+         AND version.column_name > '${ROW_TOMBSTONE_COLUMN}' AND version.hlc < deleted.hlc
+     )`,
+  )
+  await beforeDeletes.run(from)
   const stmt = await trustedStatement(conn, `UPDATE ${versions} SET table_name = ? WHERE table_name = ?`)
   await stmt.run(to, from)
 }
 
 /**
- * Moves every version of one column to the column's new name, after `ALTER TABLE ... RENAME COLUMN`.
+ * Moves every version of one column to the column's new name, after `ALTER TABLE ... RENAME COLUMN`, and replaces a
+ * version that an earlier column left under that name.
  *
  * @param conn - The writer connection, inside the transaction that renames the column.
  * @param versions - The table that holds the versions.
@@ -89,7 +107,7 @@ export async function updateColumnVersionsColumnName(
 ): Promise<void> {
   const stmt = await trustedStatement(
     conn,
-    `UPDATE ${versions} SET column_name = ? WHERE table_name = ? AND column_name = ? COLLATE NOCASE`,
+    `UPDATE OR REPLACE ${versions} SET column_name = ? WHERE table_name = ? AND column_name = ? COLLATE NOCASE`,
   )
   await stmt.run(to, table, from)
 }

@@ -1,4 +1,4 @@
-import type { RecordedRowDelete, TableRename, VersionedRow } from '../../system-catalog/index.js'
+import type { RecordedRowDelete, VersionedRow } from '../../system-catalog/index.js'
 import type { Version, VersionWriteMode } from './row-versions.js'
 
 /**
@@ -44,9 +44,7 @@ export interface ColumnVersions {
   deleteAll(): Promise<void>
   /** Deletes the versions from before each delete that the change log holds up to a sequence. */
   deleteBeforeLoggedDeletes(throughSeq: bigint): Promise<void>
-  /** Deletes the versions from before each delete that precedes a table's rename. */
-  deleteBeforeTableRename(rename: TableRename): Promise<void>
-  /** Moves the versions of a renamed table to its new name. */
+  /** Moves the versions of a renamed table to its new name, without those from before a delete. */
   renameTable(from: string, to: string): Promise<void>
   /** Moves the versions of a renamed column to its new name. */
   renameColumn(table: string, from: string, to: string): Promise<void>

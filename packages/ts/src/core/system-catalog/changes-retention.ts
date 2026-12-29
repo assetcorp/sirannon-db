@@ -173,41 +173,50 @@ export async function selectConvertedRowDeletesUpToSeq(
   tableName: string,
   throughSeq: bigint,
 ): Promise<ConvertedRowDelete[]> {
-  assertSafeIdentifier(tableName)
-  const stmt = await conn.prepare(
-    `SELECT change.table_name AS tableName, CAST(change.row_id AS TEXT) AS rowId, change.hlc AS hlc,
-       CASE WHEN typeof(change.row_id) = 'blob' THEN change.row_id END AS bytes
-     FROM "${tableName}" AS change
-     WHERE change.seq <= ? AND change.operation = 'DELETE' AND change.hlc > '' AND NOT EXISTS (
+  return selectRowDeletes(
+    conn,
+    tableName,
+    throughSeq,
+    ` AND NOT EXISTS (
        SELECT 1 FROM ${COLUMN_VERSIONS_TABLE} AS deleted
        WHERE deleted.table_name = change.table_name AND deleted.row_id = change.row_id
          AND deleted.column_name = '${ROW_TOMBSTONE_COLUMN}' AND deleted.hlc >= change.hlc
      )`,
   )
-  const rows = await stmt.all<RowDelete & { bytes: Uint8Array | null }>(throughSeq.toString())
-  return rows.map(({ bytes, ...row }) => ({ ...row, listedRowId: bytes === null ? null : Array.from(bytes).join() }))
 }
 
 /**
- * Returns the schema changes among the oldest changes in the log, oldest first.
+ * Returns the stamped deletes among the oldest changes in the log.
  *
  * @param conn - The connection to read the change log through.
  * @param tableName - The change log table, which has to be a safe identifier.
  * @param throughSeq - The highest sequence to consider.
- * @returns The statement and the timestamp of each schema change.
+ * @returns The deletes in the order of the log, with each row ID as the text that the versions can hold.
  * @internal
  */
-export async function selectDdlChangesUpToSeq(
+export function selectRowDeletesUpToSeq(
   conn: SQLiteConnection,
   tableName: string,
   throughSeq: bigint,
-): Promise<{ statement: string; hlc: string }[]> {
+): Promise<ConvertedRowDelete[]> {
+  return selectRowDeletes(conn, tableName, throughSeq, ' ORDER BY change.seq')
+}
+
+async function selectRowDeletes(
+  conn: SQLiteConnection,
+  tableName: string,
+  throughSeq: bigint,
+  condition: string,
+): Promise<ConvertedRowDelete[]> {
   assertSafeIdentifier(tableName)
   const stmt = await conn.prepare(
-    `SELECT json_extract(new_data, '$.ddlStatement') AS statement, hlc AS hlc FROM "${tableName}"
-     WHERE seq <= ? AND operation = 'DDL' ORDER BY seq`,
+    `SELECT change.table_name AS tableName, CAST(change.row_id AS TEXT) AS rowId, change.hlc AS hlc,
+       CASE WHEN typeof(change.row_id) = 'blob' THEN change.row_id END AS bytes
+     FROM "${tableName}" AS change
+     WHERE change.seq <= ? AND change.operation = 'DELETE' AND change.hlc > ''${condition}`,
   )
-  return stmt.all<{ statement: string; hlc: string }>(throughSeq.toString())
+  const rows = await stmt.all<RowDelete & { bytes: Uint8Array | null }>(throughSeq.toString())
+  return rows.map(({ bytes, ...row }) => ({ ...row, listedRowId: bytes === null ? null : Array.from(bytes).join() }))
 }
 
 /**

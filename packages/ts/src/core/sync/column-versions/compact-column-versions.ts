@@ -16,9 +16,7 @@ import {
   selectDeletedRowsWithVersions,
   selectFirstVersionedRows,
   selectMaxVersionHlc,
-  selectOrdinaryTableName,
   selectRowDeletesUpToSeq,
-  type TableRename,
   updateVersionName,
   type VersionedRow,
   type VersionRange,
@@ -129,16 +127,6 @@ export class CompactColumnVersions implements ColumnVersions {
     }
   }
 
-  async deleteBeforeTableRename(rename: TableRename): Promise<void> {
-    if ((await selectOrdinaryTableName(this.conn, rename.from)) === null) await this.dropTable(rename.from)
-    await this.unconverted?.deleteBeforeTableRename(rename)
-    const renamed = await this.store.names.table(rename.to)
-    if (renamed === null) return
-    const rowIds = await selectDeletedRowIdsWithVersions(this.conn, renamed.id)
-    const rows = rowIds.map(rowId => ({ tableName: rename.to, rowId }))
-    await this.deleteBeforeDeletes(rows, deletedAt => deletedAt <= rename.hlc)
-  }
-
   /**
    * Deletes each version of a range that is older than its row's latest delete, once the change log holds no change as
    * early as that delete. It also deletes each version of a table that the database does not hold.
@@ -169,13 +157,19 @@ export class CompactColumnVersions implements ColumnVersions {
 
   async renameTable(from: string, to: string): Promise<void> {
     await this.store.flush()
-    if (from !== to) {
-      const replaced = await this.store.names.table(to)
-      if (replaced !== null) await this.deleteTable(replaced.id)
-      const renamed = await this.store.names.table(from)
-      if (renamed !== null) await updateVersionName(this.conn, renamed.id, to)
-      this.store.forgetNames()
+    if (from === to) return
+    const replaced = await this.store.names.table(to)
+    if (replaced !== null) await this.deleteTable(replaced.id)
+    const renamed = await this.store.names.table(from)
+    if (renamed !== null) {
+      const rowIds = await selectDeletedRowIdsWithVersions(this.conn, renamed.id)
+      await this.deleteBeforeDeletes(
+        rowIds.map(rowId => ({ tableName: from, rowId })),
+        () => true,
+      )
+      await updateVersionName(this.conn, renamed.id, to)
     }
+    this.store.forgetNames()
     await this.unconverted?.renameTable(from, to)
   }
 

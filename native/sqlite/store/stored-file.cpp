@@ -22,7 +22,7 @@ int StoredFile::OpenMain(bool create) {
 int StoredFile::CreateMap(uint32_t page_size, uint32_t pages, uint8_t value) {
   int rc = map.Open(path + "-pages", true);
   if (rc != SQLITE_OK) return rc;
-  if (map.CanFreeSpace() != SQLITE_OK) return kSpaceNotFreed;
+  if (map.CanFreeSpace() != SQLITE_OK || sirannon_store_allow_holes(main) != SQLITE_OK) return kSpaceNotFreed;
   map.SetPageSize(page_size);
   rc = map.Resize(pages, value);
   if (rc != SQLITE_OK) return rc;

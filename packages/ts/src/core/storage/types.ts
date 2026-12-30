@@ -125,7 +125,7 @@ export interface StorageStatus {
   uploadedPiece: number | null
   /** The bytes on disk that the store lacks. */
   pendingBytes: number
-  /** The bytes of uploaded pages on disk. */
+  /** The disk space of the uploaded pages, which Sirannon counts in blocks of 64 KiB on Windows. */
   cachedBytes: number
   /**
    * The last failure of an upload or a fetch. The next successful upload clears it, and a successful fetch clears the

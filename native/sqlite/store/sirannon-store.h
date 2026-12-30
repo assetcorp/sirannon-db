@@ -10,6 +10,13 @@ extern "C" {
 #define SIRANNON_DIGEST_BYTES 16
 #define SIRANNON_AHEAD_MAX_PAGES 256
 #define SIRANNON_FCNTL_COPIES_WHOLE_COMMITS 0x5352434d
+#ifndef SIRANNON_FREE_UNIT_BYTES
+#ifdef _WIN32
+#define SIRANNON_FREE_UNIT_BYTES 65536
+#else
+#define SIRANNON_FREE_UNIT_BYTES 4096
+#endif
+#endif
 
 typedef struct SirannonAheadState {
   unsigned int scanRoot;
@@ -34,6 +41,7 @@ int sirannon_store_decrypt(void *codec, unsigned int page, unsigned char *data, 
 sqlite3_file *sirannon_store_main_file(sqlite3 *db);
 int sirannon_store_interrupted(sqlite3 *db);
 void sirannon_store_digest(unsigned int page, const unsigned char *data, int size, unsigned char *digest);
+int sirannon_store_allow_holes(sqlite3_file *file);
 int sirannon_store_free_space(sqlite3_file *file, sqlite3_int64 offset, sqlite3_int64 size);
 
 #ifdef __cplusplus

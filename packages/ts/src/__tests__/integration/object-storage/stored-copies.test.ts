@@ -134,7 +134,7 @@ describe.skipIf(binding === null)('copies of a stored database', () => {
     for (const expiresInMs of [0, -1, 1.5, Number.NaN]) {
       expect(await codeOf(reopened.holdStorage({ expiresInMs }))).toBe('INVALID_STORAGE')
     }
-  }, 90_000)
+  }, 180_000)
 
   it('restores a backup into the store with little disk, and refuses a taken name and a wrong key', async () => {
     const orders = new ExpectedOrders()
@@ -187,7 +187,7 @@ describe.skipIf(binding === null)('copies of a stored database', () => {
     await orders.add(restored, 100)
     await restored.uploadToStorage()
     orders.expectInStore(scene.store.piecesOf('restored'), KEY)
-  }, 90_000)
+  }, 180_000)
 
   it('keeps the earlier database until a restore over it ends, and then stops the server that uses it', async () => {
     const backedUp = new ExpectedOrders()

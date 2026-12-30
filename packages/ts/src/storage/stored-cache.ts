@@ -36,8 +36,8 @@ export class StoredCache {
    */
   count(): number {
     const { owner, native, shared, keepsEveryPage } = this.parts
-    const { stored, pageSize } = native.status()
-    const bytes = keepsEveryPage() ? 0 : stored * pageSize
+    const { cached, pageSize } = native.status()
+    const bytes = keepsEveryPage() ? 0 : cached * pageSize
     shared.cachedBytes.set(owner, bytes)
     return bytes
   }

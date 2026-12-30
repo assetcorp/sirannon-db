@@ -266,6 +266,7 @@ std::vector<uint32_t> StoredFile::Candidates(uint32_t limit, bool interior) {
   std::vector<uint32_t> result;
   uint32_t count = map.PageCount();
   if (count == 0) return result;
+  if (map.FreeUnitPages() > 1) return CandidateUnits(limit, interior);
   uint32_t lock_page = map.LockPage();
   for (uint64_t step = 0; step < uint64_t(count) * 2 && result.size() < limit; step++) {
     uint32_t page = candidate_from % count + 1;
@@ -323,23 +324,24 @@ int StoredFile::FreeRemoved(const std::vector<uint32_t>& pages, uint32_t* remove
     for (uint32_t page : pages) Rescue(page);
     return shared;
   }
-  for (size_t i = 0; i < pages.size();) {
-    size_t run = 0;
-    while (i + run < pages.size() && pages[i + run] == pages[i] + run) {
-      uint8_t value = map.Get(pages[i + run]);
-      if ((value & kStateMask) != kRemoving) break;
-      if (!map.Change(pages[i + run], value, uint8_t((value & ~kStateMask) | kAbsent))) break;
-      run++;
-    }
-    if (run == 0) {
-      i++;
-      continue;
-    }
-    map.NoteRemoval();
-    int rc = sirannon_store_free_space(main, sqlite3_int64(pages[i] - 1) * page_size, sqlite3_int64(run) * page_size);
+  std::vector<uint32_t> absent;
+  for (uint32_t page : pages) {
+    uint8_t value = map.Get(page);
+    if ((value & kStateMask) != kRemoving) continue;
+    if (map.Change(page, value, uint8_t((value & ~kStateMask) | kAbsent))) absent.push_back(page);
+  }
+  map.NoteRemoval();
+  for (size_t i = 0; i < absent.size();) {
+    size_t start = i;
+    PageRange range = {absent[i], absent[i]};
+    do {
+      while (i < absent.size() && absent[i] <= range.end) range.end = std::max(range.end, uint64_t(absent[i++]) + 1);
+      range = WidenToUnits(range);
+    } while (i < absent.size() && absent[i] <= range.end);
+    int rc = sirannon_store_free_space(main, sqlite3_int64(range.first - 1) * page_size,
+                                       sqlite3_int64(range.end - range.first) * page_size);
     if (rc != SQLITE_OK) return rc;
-    *removed += uint32_t(run);
-    i += run;
+    *removed += uint32_t(i - start);
   }
   return SQLITE_OK;
 }

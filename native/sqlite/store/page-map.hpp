@@ -49,6 +49,7 @@ int ReadMapHeader(sqlite3_file* file, MapHeader* header);
 struct PageCounts {
   int64_t pages;
   int64_t stored;
+  int64_t cached;
   int64_t pending;
   int64_t backlog;
 };
@@ -71,6 +72,10 @@ public:
   void SetPageSize(uint32_t size) { page_size.store(size, std::memory_order_release); }
   uint32_t PageCount() const { return page_count.load(std::memory_order_acquire); }
   uint32_t LockPage() const { return PageSize() == 0 ? 0 : kLockByteOffset / PageSize() + 1; }
+  uint32_t FreeUnitPages() const {
+    uint32_t size = PageSize();
+    return size == 0 || size >= SIRANNON_FREE_UNIT_BYTES ? 1 : SIRANNON_FREE_UNIT_BYTES / size;
+  }
 
   uint8_t Get(uint32_t page) const;
   void Set(uint32_t page, uint8_t value);
@@ -106,7 +111,8 @@ private:
   std::atomic<uint8_t>& ChangedBlock(uint32_t index) const;
   int CreateDurably();
   int EnsureChunks(uint32_t pages);
-  void Count(uint8_t before, uint8_t after);
+  void Count(uint32_t page, uint8_t before, uint8_t after);
+  void CountUnit(uint32_t page, bool arrives);
   void MarkChanged(uint32_t page);
 
   sqlite3_vfs* vfs;
@@ -118,6 +124,8 @@ private:
   uint8_t file_start[kFileStartBytes] = {0};
   std::atomic<std::atomic<uint8_t>*> chunks[kChunks] = {};
   std::atomic<uint8_t>* changed[kChunks] = {};
+  std::atomic<uint8_t>* unit_pages[kChunks] = {};
+  std::atomic<int64_t> units{0};
   std::atomic<int64_t> counts[8] = {};
   std::atomic<int64_t> backlog{0};
   std::atomic<uint64_t> removals{0};

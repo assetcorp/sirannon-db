@@ -249,12 +249,12 @@ export class StoredFile implements StoredDatabase {
 
   status(): StorageStatus {
     const { root, rootPiece, phase } = this.state
-    const { pageSize, stored, pending, logFrames, logFramesCopied } = this.lastCounts ?? this.native.status()
+    const { pageSize, cached, pending, logFrames, logFramesCopied } = this.lastCounts ?? this.native.status()
     return {
       state: phase,
       uploadedPiece: root.complete ? rootPiece : null,
       pendingBytes: (pending + Math.max(0, logFrames - logFramesCopied)) * pageSize,
-      cachedBytes: stored * pageSize,
+      cachedBytes: cached * pageSize,
       ...(this.failures.latest ? { lastError: { ...this.failures.latest } } : {}),
     }
   }
@@ -380,7 +380,7 @@ export class StoredFile implements StoredDatabase {
       await this.fetcher.settled()
       await this.trimmer.stop()
       this.lastCounts = this.native.status()
-      bytesOnDisk = this.lastCounts.stored * this.lastCounts.pageSize
+      bytesOnDisk = this.lastCounts.cached * this.lastCounts.pageSize
       try {
         await convert?.()
       } finally {

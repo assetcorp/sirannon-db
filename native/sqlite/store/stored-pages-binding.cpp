@@ -340,6 +340,7 @@ Napi::Value StoredPages::Status(const Napi::CallbackInfo& info) {
   object.Set("pageSize", Napi::Number::New(env, status.page_size));
   object.Set("pages", Napi::Number::New(env, double(status.counts.pages)));
   object.Set("stored", Napi::Number::New(env, double(status.counts.stored)));
+  object.Set("cached", Napi::Number::New(env, double(status.counts.cached)));
   object.Set("pending", Napi::Number::New(env, double(status.counts.pending)));
   object.Set("backlog", Napi::Number::New(env, double(status.counts.backlog)));
   object.Set("logFrames", Napi::Number::New(env, double(status.log_frames)));

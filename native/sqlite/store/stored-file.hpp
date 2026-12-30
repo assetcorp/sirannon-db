@@ -20,6 +20,11 @@ struct CollectedPages {
   std::vector<uint8_t> data;
 };
 
+struct PageRange {
+  uint64_t first;
+  uint64_t end;
+};
+
 struct StoredFileStatus {
   PageCounts counts;
   uint32_t page_size;
@@ -118,6 +123,8 @@ private:
   bool IsInteriorPage(uint32_t page, const uint8_t* data, std::vector<uint8_t>* scratch);
   bool Awaited(uint32_t page);
   int FreeRemoved(const std::vector<uint32_t>& pages, uint32_t* removed);
+  std::vector<uint32_t> CandidateUnits(uint32_t limit, bool interior);
+  PageRange WidenToUnits(PageRange range) const;
 
   sqlite3_filename name = nullptr;
   sqlite3_file* main = nullptr;

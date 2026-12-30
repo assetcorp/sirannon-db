@@ -91,6 +91,7 @@ StoredFileStatus ReadOnlyFile::Status() {
   StoredFileStatus status = {};
   status.page_size = pages.Latest().page_size;
   status.counts.stored = fetched.Count();
+  status.counts.cached = status.counts.stored;
   return status;
 }
 

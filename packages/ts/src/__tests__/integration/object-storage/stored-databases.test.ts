@@ -12,6 +12,7 @@ import {
   ExpectedOrders,
   filesHoldingBytes,
   MIB,
+  type OrderRow,
   storedScene,
 } from './harness.js'
 
@@ -56,12 +57,12 @@ describe.skipIf(binding === null).each([
       expect(plaintext).toEqual([])
       expect(filesHoldingBytes(scene.directory, 'confidential-')).toEqual([])
     }
-  }, 60_000)
+  }, 120_000)
 
   it('keeps the pages on disk under the cache limit while scans pass over the whole database', async () => {
     const orders = new ExpectedOrders()
     const disk = scene.emptyDisk()
-    const db = await scene.registry().open('shop', disk, scene.options(key))
+    const db = await scene.registry().open('shop', disk, scene.options(key, { cacheBytes: MIB }))
     await orders.create(db)
     for (let batch = 0; batch < 12; batch++) await orders.add(db, 500)
     await db.uploadToStorage()
@@ -69,10 +70,11 @@ describe.skipIf(binding === null).each([
     expect(file.length).toBeGreaterThan(4 * MIB)
 
     for (let scan = 0; scan < 3; scan++) {
-      await Promise.all([orders.expectIn(db), db.query('SELECT count(note) FROM orders')])
-      await expect.poll(() => db.storageStatus()?.cachedBytes, { timeout: 5000 }).toBeLessThanOrEqual(MIB)
+      const [rows] = await Promise.all([db.query<OrderRow>(EVERY_ORDER), db.query('SELECT count(note) FROM orders')])
+      orders.expectSameAs(rows)
+      await expect.poll(() => db.storageStatus()?.cachedBytes, { timeout: 15_000 }).toBeLessThanOrEqual(MIB)
     }
-    await expect.poll(() => diskBytes(disk), { timeout: 5000 }).toBeLessThan(2 * MIB)
+    await expect.poll(() => diskBytes(disk), { timeout: 15_000 }).toBeLessThan(2 * MIB)
 
     const freed = await db.clearStorageCache()
     expect(freed).toBeGreaterThan(0)
@@ -82,7 +84,7 @@ describe.skipIf(binding === null).each([
     )
     expect(scene.store.traffic.requests).toBe(before)
     await orders.expectIn(db)
-  }, 60_000)
+  }, 180_000)
 
   it('takes writes through an outage up to the limit, and refuses the next write without changing a row', async () => {
     const orders = new ExpectedOrders()

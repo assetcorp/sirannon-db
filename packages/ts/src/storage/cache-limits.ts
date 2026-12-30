@@ -41,8 +41,8 @@ export class CacheTrimmer {
     if (this.trimming !== null) {
       return maxBytes >= this.limit ? this.trimming : this.trimFurther(this.trimming, maxBytes)
     }
-    const { stored, pageSize } = this.native.status()
-    if (stored * pageSize <= maxBytes) return Promise.resolve(0)
+    const { cached, pageSize } = this.native.status()
+    if (cached * pageSize <= maxBytes) return Promise.resolve(0)
     this.limit = maxBytes
     this.trimming = this.removeDownTo(Math.floor((maxBytes * KEPT_SHARE) / pageSize)).finally(() => {
       this.trimming = null
@@ -71,7 +71,7 @@ export class CacheTrimmer {
     for (const withInterior of [false, true]) {
       let idleRounds = 0
       while (idleRounds < MOST_IDLE_ROUNDS && !this.stopped) {
-        const excess = this.native.status().stored - keptPages
+        const excess = this.native.status().cached - keptPages
         if (excess <= 0) break
         const pages = this.native
           .candidates(Math.min(excess, MOST_PAGES_PER_ROUND), withInterior)

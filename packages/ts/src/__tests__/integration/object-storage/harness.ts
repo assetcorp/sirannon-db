@@ -14,6 +14,7 @@ import { type MemoryPageStore, memoryPageStore, type Pieces } from '../../helper
 import { builtSirannonSqliteBindingPath } from '../../helpers/sirannon-sqlite.js'
 
 export const MIB = 1024 * 1024
+const SMALL_CACHE_BYTES = process.platform === 'win32' ? 4 * MIB : MIB
 export const EVERY_ORDER = 'SELECT id, note FROM orders ORDER BY id'
 export const binding = builtSirannonSqliteBindingPath()
 
@@ -120,7 +121,7 @@ export function storedScene(): StoredScene {
       return {
         connectionSettings: { cacheSizeKiB: 64 },
         ...(key !== null && { encryption: { key: () => Uint8Array.from(key) } }),
-        storage: { store, name: 'shop', cacheBytes: MIB, uploadIntervalMs: 50, ...storage },
+        storage: { store, name: 'shop', cacheBytes: SMALL_CACHE_BYTES, uploadIntervalMs: 50, ...storage },
       }
     },
     emptyDisk() {

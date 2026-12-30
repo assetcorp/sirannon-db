@@ -29,6 +29,7 @@
 #include "page-map.cpp"
 #include "stored-file.cpp"
 #include "stored-pages.cpp"
+#include "free-units.cpp"
 #include "fetched-pages.cpp"
 #include "read-only-file.cpp"
 #include "stored-vfs.cpp"

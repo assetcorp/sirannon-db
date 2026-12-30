@@ -36,6 +36,8 @@ export interface NativePagesStatus {
   pageSize: number
   pages: number
   stored: number
+  /** The disk space of the uploaded pages, in pages. It is above `stored` where the file system frees larger blocks. */
+  cached: number
   pending: number
   backlog: number
   logFrames: number

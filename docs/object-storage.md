@@ -110,6 +110,8 @@ const sirannon = new Sirannon({
 
 The two limits are separate, so plan disk space for the sum of `cacheBytes` and `maxPendingBytes`. When the registry reaches its cache limit, Sirannon removes the pages that no query needs, and it starts with any database that exceeds its limit. One large scan therefore leaves the cached pages of the other databases in place.
 
+On Windows, the file system frees the space inside a file in blocks of 64 KiB, so Sirannon counts and removes whole blocks there. One cached page can therefore count as 64 KiB, and a server on Windows can need a larger `cacheBytes` for lookups of single rows.
+
 Each read holds one of the registry's `readThreads` while it waits for the store. The default is 16, so raise it when many databases can wait for the store at the same time.
 
 A shorter `uploadIntervalMs` leaves fewer writes at risk on a single server, but it also sends more requests to the store, which most providers charge for. Raise the interval in a replication group, where the other servers hold the waiting writes.

@@ -104,8 +104,8 @@ export class SideFile {
   noteCache(): void {
     if (this.closing !== null) return
     const { shared, cacheBytes } = this.parts
-    const { stored, pageSize } = this.native.status()
-    const bytes = stored * pageSize
+    const { cached, pageSize } = this.native.status()
+    const bytes = cached * pageSize
     shared.cachedBytes.set(this, bytes)
     if (bytes > cacheBytes()) {
       this.trimmer.trim(cacheBytes()).then(
@@ -124,8 +124,8 @@ export class SideFile {
 
   private countCache(): void {
     if (this.closing !== null) return
-    const { stored, pageSize } = this.native.status()
-    this.parts.shared.cachedBytes.set(this, stored * pageSize)
+    const { cached, pageSize } = this.native.status()
+    this.parts.shared.cachedBytes.set(this, cached * pageSize)
   }
 
   /** Fails every statement that waits for a page or for an upload. */

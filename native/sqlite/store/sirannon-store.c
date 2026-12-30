@@ -92,15 +92,25 @@ void sirannon_store_digest(unsigned int page, const unsigned char *data, int siz
   memcpy(digest, full, SIRANNON_DIGEST_BYTES);
 }
 
+int sirannon_store_allow_holes(sqlite3_file *file){
+#if SQLITE_OS_WIN
+  DWORD returned = 0;
+  return DeviceIoControl(((winFile*)file)->h, FSCTL_SET_SPARSE, 0, 0, 0, 0, &returned, 0)
+             ? SQLITE_OK : SQLITE_IOERR;
+#else
+  (void)file;
+  return SQLITE_OK;
+#endif
+}
+
 int sirannon_store_free_space(sqlite3_file *file, sqlite3_int64 offset, sqlite3_int64 size){
 #if SQLITE_OS_WIN
   FILE_ZERO_DATA_INFORMATION range;
   DWORD returned = 0;
-  HANDLE handle = ((winFile*)file)->h;
-  if( !DeviceIoControl(handle, FSCTL_SET_SPARSE, 0, 0, 0, 0, &returned, 0) ) return SQLITE_IOERR;
+  if( sirannon_store_allow_holes(file)!=SQLITE_OK ) return SQLITE_IOERR;
   range.FileOffset.QuadPart = offset;
   range.BeyondFinalZero.QuadPart = offset + size;
-  return DeviceIoControl(handle, FSCTL_SET_ZERO_DATA, &range, sizeof(range), 0, 0, &returned, 0)
+  return DeviceIoControl(((winFile*)file)->h, FSCTL_SET_ZERO_DATA, &range, sizeof(range), 0, 0, &returned, 0)
              ? SQLITE_OK : SQLITE_IOERR;
 #elif defined(__APPLE__)
   struct fpunchhole hole;

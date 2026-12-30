@@ -52,6 +52,7 @@ PageMap::~PageMap() {
   for (uint32_t i = 0; i < kChunks; i++) {
     free(chunks[i].load());
     free(changed[i]);
+    free(unit_pages[i]);
   }
 }
 
@@ -125,7 +126,11 @@ int PageMap::EnsureChunks(uint32_t pages) {
     free(changed[i]);
     changed[i] = static_cast<std::atomic<uint8_t>*>(calloc(size_t(1) << i, 1));
     void* chunk = calloc(size_t(kMapBlockPages) << i, 1);
-    if (!changed[i] || !chunk) {
+    bool counts_units = FreeUnitPages() > 1;
+    free(unit_pages[i]);
+    unit_pages[i] = counts_units ? static_cast<std::atomic<uint8_t>*>(calloc((size_t(kMapBlockPages) << i) / 2, 1))
+                                 : nullptr;
+    if (!changed[i] || !chunk || (counts_units && !unit_pages[i])) {
       free(chunk);
       return SQLITE_NOMEM;
     }
@@ -134,12 +139,25 @@ int PageMap::EnsureChunks(uint32_t pages) {
   return SQLITE_OK;
 }
 
-void PageMap::Count(uint8_t before, uint8_t after) {
+void PageMap::Count(uint32_t page, uint8_t before, uint8_t after) {
   counts[before & kStateMask].fetch_sub(1, std::memory_order_relaxed);
   counts[after & kStateMask].fetch_add(1, std::memory_order_relaxed);
   bool was = IsPending(before) && (before & kBacklog);
   bool is = IsPending(after) && (after & kBacklog);
   if (was != is) backlog.fetch_add(is ? 1 : -1, std::memory_order_relaxed);
+  if (IsPresent(before) != IsPresent(after)) CountUnit(page, IsPresent(after));
+}
+
+void PageMap::CountUnit(uint32_t page, bool arrives) {
+  uint32_t unit = FreeUnitPages();
+  Place place = PlaceOf(page - 1);
+  if (unit == 1 || !unit_pages[place.chunk]) return;
+  std::atomic<uint8_t>& held = unit_pages[place.chunk][place.offset / unit];
+  if (arrives) {
+    if (held.fetch_add(1, std::memory_order_relaxed) == 0) units.fetch_add(1, std::memory_order_relaxed);
+  } else if (held.fetch_sub(1, std::memory_order_relaxed) == 1) {
+    units.fetch_sub(1, std::memory_order_relaxed);
+  }
 }
 
 void PageMap::MarkChanged(uint32_t page) {
@@ -153,14 +171,14 @@ uint8_t PageMap::Get(uint32_t page) const {
 
 void PageMap::Set(uint32_t page, uint8_t value) {
   uint8_t before = Slot(page)->exchange(value, std::memory_order_seq_cst);
-  Count(before, value);
+  Count(page, before, value);
   if (RecordedValue(before) != RecordedValue(value)) MarkChanged(page);
 }
 
 bool PageMap::Change(uint32_t page, uint8_t expected, uint8_t value) {
   if (page == 0 || page > PageCount()) return false;
   if (!Slot(page)->compare_exchange_strong(expected, value, std::memory_order_seq_cst)) return false;
-  Count(expected, value);
+  Count(page, expected, value);
   if (RecordedValue(expected) != RecordedValue(value)) MarkChanged(page);
   return true;
 }
@@ -192,6 +210,7 @@ int PageMap::Resize(uint32_t pages, uint8_t value) {
       uint8_t before = Slot(page)->exchange(kUnrecorded, std::memory_order_seq_cst);
       counts[before & kStateMask].fetch_sub(1, std::memory_order_relaxed);
       if (IsPending(before) && (before & kBacklog)) backlog.fetch_sub(1, std::memory_order_relaxed);
+      if (IsPresent(before)) CountUnit(page, false);
       MarkChanged(page);
     }
     return SQLITE_OK;
@@ -201,6 +220,7 @@ int PageMap::Resize(uint32_t pages, uint8_t value) {
     Slot(page)->store(stored, std::memory_order_seq_cst);
     counts[stored & kStateMask].fetch_add(1, std::memory_order_relaxed);
     if (IsPending(stored) && (stored & kBacklog)) backlog.fetch_add(1, std::memory_order_relaxed);
+    if (IsPresent(stored)) CountUnit(page, true);
     MarkChanged(page);
   }
   page_count.store(pages, std::memory_order_release);
@@ -235,7 +255,7 @@ int PageMap::Load(uint32_t pages) {
       if (state > kPending) return SQLITE_CORRUPT;
       if (start + i + 1 == LockPage()) value = kStored;
       else if (state == kStored && !loaded_clean) value |= kUnverified;
-      Count(Slot(start + i + 1)->exchange(value, std::memory_order_seq_cst), value);
+      Count(start + i + 1, Slot(start + i + 1)->exchange(value, std::memory_order_seq_cst), value);
     }
   }
   return SQLITE_OK;
@@ -254,6 +274,8 @@ PageCounts PageMap::Counts() const {
   result.pending = counts[kPending].load(std::memory_order_relaxed) + counts[kUploading].load(std::memory_order_relaxed) +
                    counts[kUnrecorded].load(std::memory_order_relaxed);
   result.backlog = backlog.load(std::memory_order_relaxed);
+  int64_t on_disk = units.load(std::memory_order_relaxed) * FreeUnitPages() - result.pending;
+  result.cached = on_disk > result.stored ? on_disk : result.stored;
   return result;
 }
 

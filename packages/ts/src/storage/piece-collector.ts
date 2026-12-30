@@ -1,3 +1,4 @@
+import { ANY_KEY } from './format.js'
 import { readRoot } from './root-discovery.js'
 import type { RootState } from './root-state.js'
 import type { StoreClient } from './store-client.js'
@@ -31,19 +32,23 @@ export class PieceCollector {
   /**
    * @param client - The client of the database.
    * @param rootsInUse - Returns the older roots that this node and the other nodes read from.
+   * @param authorize - Confirms that this node can write to the store. The collector calls it before each deletion.
    */
   constructor(
     private readonly client: StoreClient,
     private readonly rootsInUse: () => RootsInUse,
+    private readonly authorize: () => Promise<void>,
   ) {}
 
   /**
    * Deletes every piece that the newest root, a hold, and the other nodes leave unused. A piece that the store fails to
-   * delete stays in the table, and the next call tries it again.
+   * delete stays in the table, and the next call tries it again. The call deletes nothing while the disk holds an
+   * earlier root, because this node needs the pieces of that root after a restart.
    *
    * @param state - The newest root of the database.
    */
   async collect(state: RootState): Promise<void> {
+    if (!state.isSaved) return
     const { pinned, oldestOfGroup } = this.rootsInUse()
     const unused = this.unusedByGroup(state, oldestOfGroup)
     if (unused.length === 0) return
@@ -56,14 +61,15 @@ export class PieceCollector {
     const deletable = unused.filter(piece => !kept.has(piece))
     for (let at = 0; at < deletable.length; at += PARALLEL_DELETIONS) {
       await Promise.all(
-        deletable.slice(at, at + PARALLEL_DELETIONS).map(piece =>
-          this.client.remove(piece).then(
-            () => state.table.forget(piece),
-            () => undefined,
-          ),
-        ),
+        deletable.slice(at, at + PARALLEL_DELETIONS).map(piece => this.remove(state, piece).catch(() => undefined)),
       )
     }
+  }
+
+  private async remove(state: RootState, piece: number): Promise<void> {
+    await this.authorize()
+    await this.client.remove(piece)
+    state.table.forget(piece)
   }
 
   private unusedByGroup(state: RootState, oldestOfGroup: number | null | undefined): number[] {
@@ -83,17 +89,13 @@ export class PieceCollector {
     roots.delete(state.rootPiece)
     for (const piece of this.heldPieces.keys()) if (!roots.has(piece)) this.heldPieces.delete(piece)
     const unread = [...roots].filter(piece => !this.heldPieces.has(piece))
-    if (unread.length > 0) await this.readHeldRoots(state, unread, pinned)
+    if (unread.length > 0) await this.readHeldRoots(unread, pinned)
     const kept = new Set(roots)
     for (const pieces of this.heldPieces.values()) for (const piece of pieces) kept.add(piece)
     return kept
   }
 
-  private async readHeldRoots(
-    state: RootState,
-    rootPieces: readonly number[],
-    pinned: readonly number[],
-  ): Promise<void> {
+  private async readHeldRoots(rootPieces: readonly number[], pinned: readonly number[]): Promise<void> {
     const listed = new Map((await this.client.list()).map(piece => [piece.index, piece]))
     for (const rootPiece of rootPieces) {
       const piece = listed.get(rootPiece)
@@ -101,7 +103,7 @@ export class PieceCollector {
         this.heldPieces.set(rootPiece, [])
         continue
       }
-      const { root } = await readRoot(this.client, state.proof, piece ?? { index: rootPiece, byteLength: 0 })
+      const { root } = await readRoot(this.client, ANY_KEY, piece ?? { index: rootPiece, byteLength: 0 })
       const used = root.pieces.filter(({ liveBytes }) => liveBytes > 0)
       this.heldPieces.set(
         rootPiece,

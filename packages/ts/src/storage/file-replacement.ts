@@ -30,6 +30,8 @@ const SIDE_FILE_CACHE_SHARE = 0.25
 export interface FileReplacementParts extends Pick<HostedDatabase, 'base' | 'startHost' | 'path' | 'encryptionKey'> {
   Native: NativePagesConstructor
   client: StoreClient
+  /** Identifies this open of the database in every piece that it stores. */
+  writerId: string
   shared: SharedStorage
   /** The newest root of the database. */
   state: RootState
@@ -139,9 +141,9 @@ export class FileReplacement implements StoredReplacement {
   }
 
   startUploads(): void {
-    const { client, shared, options, authorize } = this.parts
+    const { client, writerId, shared, options, authorize } = this.parts
     const { native, fetcher } = this.target
-    const uploader = new Uploader(client, native, this.state, shared.blocks, fetcher, shared.writerId)
+    const uploader = new Uploader(client, native, this.state, shared.blocks, fetcher, writerId)
     this.uploader = uploader
     this.uploads = new ReplacementUploads(this.target, uploader, shared, options, authorize)
   }

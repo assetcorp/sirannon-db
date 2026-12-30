@@ -11,29 +11,27 @@ interface HoldRequest {
 }
 
 /**
- * Keeps the pieces of chosen roots in the store until a caller releases them or their time passes.
+ * Keeps the pieces of chosen roots in the store until a caller releases them or their time passes. The newest root
+ * records every hold, so a released one is in effect until a later root leaves it out.
  *
  * @internal
  */
 export class UploadHolds {
-  private held: PieceHold[]
-  private changed = false
+  private released = new Set<string>()
   private readonly requests: HoldRequest[] = []
 
   /** @param state - The newest root of the database, which records the holds. */
-  constructor(private readonly state: RootState) {
-    this.held = [...state.root.holds]
-  }
+  constructor(private readonly state: RootState) {}
 
-  /** Whether the next root has to record a released hold. */
+  /** Whether the newest root records a hold that a caller releases, so that another root has to leave it out. */
   get hasChanges(): boolean {
-    return this.changed
+    return this.state.root.holds.some(({ id }) => this.released.has(id))
   }
 
-  /** The holds whose time has yet to pass. */
+  /** The holds that the next root records. */
   get unexpired(): PieceHold[] {
     const now = Date.now()
-    return this.held.filter(({ expiresAt }) => expiresAt > now)
+    return this.state.root.holds.filter(({ id, expiresAt }) => expiresAt > now && !this.released.has(id))
   }
 
   /**
@@ -59,25 +57,14 @@ export class UploadHolds {
    * Ends a hold.
    *
    * @param holdId - The identifier of the hold.
-   * @returns Whether the hold exists.
+   * @returns Whether the newest root records the hold.
    */
   release(holdId: string): boolean {
-    const kept = this.held.filter(({ id }) => id !== holdId)
-    if (kept.length === this.held.length) return false
-    this.held = kept
-    this.changed = true
+    const recorded = new Set(this.state.root.holds.map(({ id }) => id))
+    this.released = new Set([...this.released].filter(id => recorded.has(id)))
+    if (!recorded.has(holdId)) return false
+    this.released.add(holdId)
     return true
-  }
-
-  /** Takes the holds of the newest root, after this node takes over the uploads of another one. */
-  reload(): void {
-    this.held = [...this.state.root.holds]
-    this.changed = false
-  }
-
-  /** Notes that the newest root in the store records every change of the holds. */
-  noteRecorded(): void {
-    this.changed = false
   }
 
   /**
@@ -98,9 +85,7 @@ export class UploadHolds {
       if (!root.complete) {
         throw new StorageError('The store holds no complete copy of the database yet', 'STORAGE_UNAVAILABLE')
       }
-      const holds = [...this.unexpired, ...added]
-      await upload(holds)
-      this.held = holds
+      await upload([...this.unexpired, ...added])
     } catch (err) {
       for (const { reject } of requests) reject(err)
       throw err

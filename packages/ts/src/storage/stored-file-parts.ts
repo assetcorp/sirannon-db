@@ -14,6 +14,8 @@ export interface StoredFileParts extends StoredFiles {
   id: string
   path: string
   client: StoreClient
+  /** Identifies this open of the files in every piece that it stores. */
+  writerId: string
   shared: SharedStorage
   options: ResolvedStorage
   Native: NativePagesConstructor

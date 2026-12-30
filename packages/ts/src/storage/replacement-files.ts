@@ -53,6 +53,18 @@ export async function removeSideFiles(path: string): Promise<void> {
 }
 
 /**
+ * Deletes the state file of a replacement, so that a later open uses the database that the replacement stands next to.
+ *
+ * @param replacement - The path of the replacement.
+ * @internal
+ */
+export async function withdrawReplacement(replacement: string): Promise<void> {
+  if ((await sizeOf(localStatePath(replacement))) === null) return
+  await rm(localStatePath(replacement), { force: true })
+  await syncDirectory(replacement)
+}
+
+/**
  * Deletes what a stopped key change or compaction leaves next to a database.
  *
  * @param path - The path of the database file.

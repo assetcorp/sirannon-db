@@ -2,6 +2,7 @@ import { randomBytes } from 'node:crypto'
 import { setTimeout as delay } from 'node:timers/promises'
 import { StorageError } from '../core/storage/errors.js'
 import {
+  type ANY_KEY,
   DIRECTORY_ENTRY_BYTES,
   type DirectoryEntry,
   decodeRoot,
@@ -120,13 +121,17 @@ function noRoot(client: StoreClient, index: number): StorageError {
  * Returns the root in a piece whose length the caller has, so that the read needs no listing.
  *
  * @param client - The client of the database.
- * @param proof - The function that checks a root.
+ * @param proof - The function that checks a root, or {@link ANY_KEY} for a root under any key.
  * @param piece - The index and the length of the piece.
  * @returns The root.
  * @throws A `StorageError` with `STORAGE_CORRUPT` when the piece holds no root.
  * @internal
  */
-export async function readRoot(client: StoreClient, proof: RootProof, piece: ListedPiece): Promise<FoundRoot> {
+export async function readRoot(
+  client: StoreClient,
+  proof: RootProof | typeof ANY_KEY,
+  piece: ListedPiece,
+): Promise<FoundRoot> {
   const bytes = rootOf(await readTail(client, piece))
   if (bytes === null) throw noRoot(client, piece.index)
   return { piece: piece.index, root: decodeRoot(bytes, proof), bytes }
@@ -136,7 +141,7 @@ export async function readRoot(client: StoreClient, proof: RootProof, piece: Lis
  * Finds the newest root that a caller accepts.
  *
  * @param client - The client of the database.
- * @param proof - The function that checks a root.
+ * @param proof - The function that checks a root, or {@link ANY_KEY} for the roots under any key.
  * @param pieces - The pieces in the store, in the order of their index.
  * @param accepts - Returns whether the caller accepts a root, and receives the newest one first.
  * @returns The root, or `null` when the caller accepts none.
@@ -144,7 +149,7 @@ export async function readRoot(client: StoreClient, proof: RootProof, piece: Lis
  */
 export async function findRoot(
   client: StoreClient,
-  proof: RootProof,
+  proof: RootProof | typeof ANY_KEY,
   pieces: readonly ListedPiece[],
   accepts: (root: StoredRoot) => boolean,
 ): Promise<FoundRoot | null> {

@@ -34,7 +34,25 @@ export class PieceTaken extends Error {
 }
 
 /**
- * Stores one piece under an index, and accepts a piece that an earlier try of the same call stores.
+ * Records on disk that a writer can send a piece to an index, before the request leaves this node.
+ *
+ * @internal
+ */
+export interface PieceReservations {
+  /** The index of the first piece to write. */
+  readonly nextPiece: number
+  /**
+   * Records one index.
+   *
+   * @param writerId - The identifier of the writer.
+   * @param piece - The index.
+   */
+  reserve(writerId: string, piece: number): Promise<void>
+}
+
+/**
+ * Stores one piece under an index, and accepts a piece that an earlier try of the same call stores. An earlier try holds
+ * every byte of the piece, so the call compares the whole content.
  *
  * @param client - The client of the database.
  * @param piece - The index of the piece.
@@ -44,9 +62,13 @@ export class PieceTaken extends Error {
  */
 export async function storePiece(client: StoreClient, piece: number, bytes: Buffer): Promise<void> {
   if (await client.write(piece, bytes)) return
-  const trailer = bytes.subarray(bytes.length - TRAILER_BYTES)
-  const held = await client.readRange(piece, bytes.length - TRAILER_BYTES, TRAILER_BYTES).catch(() => null)
-  if (held === null || !held.equals(trailer)) throw new PieceTaken(piece)
+  const contentBytes = bytes.length - TRAILER_BYTES
+  const holds = async (offset: number, length: number): Promise<boolean> => {
+    const held = await client.readRange(piece, offset, length).catch(() => null)
+    return held?.equals(bytes.subarray(offset, offset + length)) === true
+  }
+  if (!(await holds(contentBytes, TRAILER_BYTES))) throw new PieceTaken(piece)
+  if (contentBytes > 0 && !(await holds(0, contentBytes))) throw new PieceTaken(piece)
 }
 
 /**
@@ -61,19 +83,22 @@ export class PieceWriter {
   private readonly storing = new Set<Promise<void>>()
   private readonly sending = new Map<number, Buffer>()
   private failure: { error: unknown } | null = null
+  private piece: number
 
   /**
    * @param client - The client of the database.
    * @param author - The term and the identifier of this writer.
    * @param table - The live bytes of each piece, which the writer updates.
-   * @param piece - The index of the first piece to write.
+   * @param reservations - The index of the first piece to write, and the record of the indices on disk.
    */
   constructor(
     private readonly client: StoreClient,
     private readonly author: PieceAuthor,
     private readonly table: PieceTable,
-    private piece: number,
-  ) {}
+    private readonly reservations: PieceReservations,
+  ) {
+    this.piece = reservations.nextPiece
+  }
 
   /** The index of the piece that the next bytes go into. */
   get currentPiece(): number {
@@ -134,7 +159,7 @@ export class PieceWriter {
 
   private store(piece: number, bytes: Buffer): void {
     this.sending.set(piece, bytes)
-    const storing = storePiece(this.client, piece, bytes)
+    const storing = this.send(piece, bytes)
       .catch(error => {
         this.failure ??= { error }
       })
@@ -143,6 +168,11 @@ export class PieceWriter {
         this.sending.delete(piece)
       })
     this.storing.add(storing)
+  }
+
+  private async send(piece: number, bytes: Buffer): Promise<void> {
+    await this.reservations.reserve(this.author.writerId, piece)
+    await storePiece(this.client, piece, bytes)
   }
 
   /** Waits until the store takes enough pieces for the upload to add more, and throws the first failure. */
@@ -170,7 +200,7 @@ export class PieceWriter {
     this.table.add(this.piece, 0)
     const end = this.directory.length * DIRECTORY_ENTRY_BYTES + rootBytes(this.table.size) + TRAILER_BYTES
     this.table.setLength(this.piece, this.contentBytes + end)
-    await storePiece(this.client, this.piece, this.seal(encode()))
+    await this.send(this.piece, this.seal(encode()))
     return this.piece
   }
 }

@@ -67,7 +67,7 @@ export type UploadState = Pick<
   | 'writesRoots'
   | 'isReplacement'
   | 'exclusively'
-  | 'addWriter'
+  | 'reserve'
   | 'checkIndices'
   | 'confirmNewest'
   | 'noteStopped'
@@ -131,12 +131,11 @@ export class Uploader {
   private async tryUpload(source: UploadSource, holds: readonly PieceHold[]): Promise<void> {
     await source.authorize()
     const author: PieceAuthor = { term: this.state.term, writerId: this.writerId }
-    await this.state.addWriter(this.writerId)
     await this.state.checkIndices(author)
     const firstCommit = this.native.status().pageSize === 0 ? await source.fixCommit() : null
     const pageSize = this.native.status().pageSize
     const table = this.state.table.copy()
-    const writer = new PieceWriter(this.client, author, table, this.state.nextPiece)
+    const writer = new PieceWriter(this.client, author, table, this.state)
     const index = new DraftIndex(this.state.index, this.client, this.cache, writer, table, pageSize)
     const draft: Draft = { writer, index, table, collected: [], pageSize }
     try {

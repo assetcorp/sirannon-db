@@ -45,7 +45,7 @@ export class PageCopy {
   constructor(private readonly parts: PageCopyParts) {
     const { client, cache, state, writerId, pageSize, pages } = parts
     this.table = state.table.copy()
-    this.writer = new PieceWriter(client, { term: state.term, writerId }, this.table, state.nextPiece)
+    this.writer = new PieceWriter(client, { term: state.term, writerId }, this.table, state)
     this.index = new DraftIndex(state.index, client, cache, this.writer, this.table, pageSize)
     this.totalBytes = pages * pageSize
     this.part = this.nextPart()

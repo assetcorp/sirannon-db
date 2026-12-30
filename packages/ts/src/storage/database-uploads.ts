@@ -52,16 +52,16 @@ export class DatabaseUploads implements StorageMember {
   private conflict: StorageError | null = null
 
   constructor(private readonly parts: UploadParts) {
-    const { client, native, state, shared, fetcher, options } = parts
-    const { writerId } = shared
+    const { client, writerId, native, state, shared, fetcher, options } = parts
     this.holds = new UploadHolds(state)
     this.pending = new PendingWrites(native, shared, options)
     this.commits = new DatabaseCommits(native)
-    this.adoption = new RootAdoption({ client, native, state, fetcher, commits: this.commits, writerId })
-    this.collector = new PieceCollector(client, () => ({
+    this.adoption = new RootAdoption({ client, native, state, fetcher, commits: this.commits })
+    const rootsInUse = () => ({
       pinned: this.pins.pieces,
       ...(this.leader && { oldestOfGroup: this.leader.oldestRootInUse() }),
-    }))
+    })
+    this.collector = new PieceCollector(client, rootsInUse, () => this.authorize())
     this.uploader = new Uploader(client, native, state, shared.blocks, fetcher, writerId, () =>
       this.collector.collect(state),
     )
@@ -228,13 +228,11 @@ export class DatabaseUploads implements StorageMember {
 
   private async claim(): Promise<void> {
     const { leader, adoption } = this
-    const { client, state, shared } = this.parts
+    const { client, state, writerId } = this.parts
     if (leader === null) return
     await this.authorize()
-    await state.exclusively(() => claimDatabase({ client, state, adoption, leader, writerId: shared.writerId }))
-    if (this.leader !== leader) return
-    this.holds.reload()
-    this.claimed = true
+    await state.exclusively(() => claimDatabase({ client, state, adoption, leader, writerId }))
+    if (this.leader === leader) this.claimed = true
   }
 
   private noteFailure(err: unknown): void {
@@ -258,7 +256,6 @@ export class DatabaseUploads implements StorageMember {
       authorize: this.authorize,
     }
     await shared.withUploadMemory(pending * pageSize, () => this.uploader.upload(source, holds))
-    this.holds.noteRecorded()
   }
 
   private get commitListener(): CommitListener | undefined {
@@ -275,7 +272,8 @@ export class DatabaseUploads implements StorageMember {
   }
 
   get oldestPieceInUse(): number {
-    return Math.min(this.parts.state.rootPiece, ...this.pins.pieces)
+    const { rootPiece, savedRootPiece } = this.parts.state
+    return Math.min(rootPiece, savedRootPiece, ...this.pins.pieces)
   }
 
   private take(role: UploadRole, leader: StorageLeader | null): void {

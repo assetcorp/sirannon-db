@@ -70,8 +70,8 @@ export class ReplacementState implements UploadState {
     return this.database.exclusively(upload)
   }
 
-  addWriter(writerId: string): Promise<void> {
-    return this.database.addWriter(writerId)
+  reserve(writerId: string, piece: number): Promise<void> {
+    return this.database.reserve(writerId, piece)
   }
 
   checkIndices(author: PieceAuthor): Promise<void> {

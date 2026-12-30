@@ -1,6 +1,5 @@
-import { rm } from 'node:fs/promises'
 import { encodeRoot, type PieceHold, type StoredRoot } from './format.js'
-import { localStatePath, syncDirectory, writeLocalState } from './local-state.js'
+import { reservedWriter } from './local-state.js'
 import type { PieceTable } from './piece-table.js'
 import type { FoundRoot } from './root-discovery.js'
 import { RootState } from './root-state.js'
@@ -24,29 +23,22 @@ export class RestoredState extends RootState {
     else this.take(found, table)
   }
 
+  override async reserve(writerId: string, piece: number): Promise<void> {
+    if (this.published) await super.reserve(writerId, piece)
+  }
+
   /**
    * Writes the state file, after which a node that opens the database takes the restored one, and lets the next upload
    * store its root.
    *
-   * @param path - The path that the restore writes to.
+   * @param writerId - The identifier of this writer.
    * @param term - The term of this writer, which is higher than every earlier one.
    * @param holds - The holds that the root records.
    */
-  async publish(path: string, term: bigint, holds: readonly PieceHold[]): Promise<void> {
+  async publish(writerId: string, term: bigint, holds: readonly PieceHold[]): Promise<void> {
     const root: StoredRoot = { ...this.root, pieces: this.table.records(), holds: [...holds] }
-    const local = { ...this.local, term, root: encodeRoot(root, this.proof) }
-    await writeLocalState(path, local)
-    this.local = local
+    const writers = [reservedWriter(writerId, this.nextPiece)]
+    await this.save({ term, writers, root: encodeRoot(root, this.proof) })
     this.published = true
-  }
-
-  /**
-   * Deletes the state file, so that a node opens the earlier database again.
-   *
-   * @param path - The path that the restore writes to.
-   */
-  async withdraw(path: string): Promise<void> {
-    await rm(localStatePath(path), { force: true })
-    await syncDirectory(path)
   }
 }

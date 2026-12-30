@@ -56,7 +56,7 @@ export class StoredFile implements StoredDatabase {
   private lastCounts: NativePagesStatus | null = null
 
   constructor(private readonly parts: StoredFileParts) {
-    const { native, state, client, shared, options } = parts
+    const { native, state, client, writerId, shared, options } = parts
     this.native = native
     this.state = state
     this.options = options
@@ -81,10 +81,7 @@ export class StoredFile implements StoredDatabase {
       keepsEveryPage: this.keepsEveryPage,
     })
     this.uploads = new DatabaseUploads({
-      client,
-      native,
-      state,
-      shared,
+      ...{ client, writerId, native, state, shared },
       fetcher: this.fetcher,
       options: () => this.options,
       onSettled: failure => this.noteUpload(failure),

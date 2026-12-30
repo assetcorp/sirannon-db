@@ -1,3 +1,4 @@
+import { randomBytes } from 'node:crypto'
 import { dirname, resolve } from 'node:path'
 import type { SQLiteDriver } from '../core/driver/types.js'
 import type { StorageEngine, StorageReader, StoredDatabase, StoredDatabaseRequest } from '../core/storage/engine.js'
@@ -27,6 +28,7 @@ import { StoredReader } from './stored-reader.js'
 const KEPT_SHARE = 0.9
 const PARALLEL_CLOSES = 16
 const DEFAULT_WRITER_THREADS = 4
+const WRITER_ID_BYTES = 16
 
 type EngineRequest = Omit<StoredDatabaseRequest, 'moveStoreCopy'>
 
@@ -131,12 +133,11 @@ class RegistryStorage implements StorageEngine {
     const key = encryptionKey === undefined ? null : await encryptionKey()
     const proof = rootProof(key)
     key?.fill(0)
-    const { limiter, writerId } = this.shared
     return {
       path,
-      client: new StoreClient(options.store, options.name, options.requestTimeoutMs, limiter),
+      client: new StoreClient(options.store, options.name, options.requestTimeoutMs, this.shared.limiter),
       proof,
-      writerId,
+      writerId: randomBytes(WRITER_ID_BYTES).toString('hex'),
     }
   }
 
@@ -176,11 +177,11 @@ class RegistryStorage implements StorageEngine {
     return this.inTurn(checked.path, async () => {
       await this.assertClosed(checked.path)?.release()
       const { driver: base, startHost, path, encryptionKey, options, copyBytes, replacesExisting } = checked
-      const { client, proof } = await this.entryRequest(checked)
       const restore: FileRestore = await FileRestore.start({
+        ...(await this.entryRequest(checked)),
         layer: this.layer,
         shared: this.shared,
-        ...{ base, startHost, path, encryptionKey, options, copyBytes, replacesExisting, client, proof },
+        ...{ base, startHost, path, encryptionKey, options, copyBytes, replacesExisting },
         onEnded: () => this.sideFiles.delete(restore),
       })
       this.sideFiles.add(restore)
@@ -235,6 +236,7 @@ class RegistryStorage implements StorageEngine {
       id,
       path,
       client: entry.client,
+      writerId: entry.writerId,
       shared,
       options,
       Native,

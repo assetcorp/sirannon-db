@@ -24,7 +24,6 @@ export interface AdoptionParts {
   state: RootState
   fetcher: PageFetcher
   commits: DatabaseCommits
-  writerId: string
 }
 
 interface WaitingPages {
@@ -86,7 +85,7 @@ export class RootAdoption {
    * the newest one, and for a root of another file, whose pages are in other places since a compaction or a key change.
    */
   async take(found: FoundRoot, byteLength: number): Promise<boolean> {
-    const { state, fetcher, commits, writerId } = this.parts
+    const { state, fetcher, commits } = this.parts
     const isLater = found.root.lineage === state.root.lineage && found.root.order >= state.root.order
     if (state.phase !== 'entering' && !isLater) return false
     const commit = await commits.fix(AbortSignal.timeout(LONGEST_COMMIT_WAIT_MS))
@@ -94,7 +93,7 @@ export class RootAdoption {
       if (commit.order < found.root.order) return false
       const table = new PieceTable(found.root.pieces)
       table.setLength(found.piece, byteLength)
-      await state.advance(found, table, writerId)
+      await state.advance(found, table, null)
       await this.settleUpTo(found.root.order, found.root.pages, commit.order)
     } finally {
       await commit.release()

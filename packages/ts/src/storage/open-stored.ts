@@ -3,7 +3,14 @@ import { open, rm } from 'node:fs/promises'
 import type { SQLiteConnection } from '../core/driver/types.js'
 import { StorageError } from '../core/storage/errors.js'
 import { decodeRoot, type RootProof, type StoredRoot } from './format.js'
-import { type LocalState, localStatePath, readLocalState, removeLocalState, writeLocalState } from './local-state.js'
+import {
+  type LocalState,
+  localStatePath,
+  readLocalState,
+  removeLocalState,
+  reservedWriter,
+  writeLocalState,
+} from './local-state.js'
 import { NATIVE_OPEN, type NativePages, type NativePagesConstructor, withNativeFailures } from './native-pages.js'
 import type { BlockCache } from './page-index.js'
 import { discardReplacement, finishReplacement } from './replacement-files.js'
@@ -234,7 +241,7 @@ export function activeState(name: string, { piece, root, bytes }: FoundRoot, wri
     databaseId: root.databaseId,
     phase: phaseFrom(root),
     term: root.term,
-    writers: [writerId],
+    writers: [reservedWriter(writerId, piece + 1)],
     nextPiece: piece + 1,
     rootPiece: piece,
     root: bytes,
@@ -264,7 +271,7 @@ async function recordFirstRoot(request: EntryRequest, resumed: LocalState | null
       databaseId: randomBytes(16).toString('hex'),
       phase: 'entering',
       term: FIRST_TERM,
-      writers: [writerId],
+      writers: [reservedWriter(writerId, 0)],
       nextPiece: 0,
       rootPiece: null,
       root: null,
@@ -273,7 +280,7 @@ async function recordFirstRoot(request: EntryRequest, resumed: LocalState | null
   }
   if (local.root === null) {
     const first = await createFirstRoot(client, proof, writerId, emptyRoot(local.databaseId, local.term, false))
-    local = { ...activeState(client.name, first, writerId), writers: [...local.writers, writerId] }
+    local = activeState(client.name, first, writerId)
     await writeLocalState(path, local)
   }
   return local

@@ -1,11 +1,12 @@
 import { randomBytes } from 'node:crypto'
 import { setTimeout as delay } from 'node:timers/promises'
 import { StorageError } from '../core/storage/errors.js'
-import type { PieceHold, RootProof } from './format.js'
+import { ANY_KEY, type PieceHold, type PieceTrailer, type RootProof } from './format.js'
+import { reservedWriter } from './local-state.js'
 import type { BlockCache } from './page-index.js'
 import { PieceTaken } from './piece-writer.js'
 import { RestoredState } from './restored-state.js'
-import { claim, emptyRoot, findNewestRoot, readTrailer } from './root-discovery.js'
+import { claim, emptyRoot, findRoot, readTrailer } from './root-discovery.js'
 import type { ListedPiece, StoreClient } from './store-client.js'
 import { claimHold } from './writer-proof.js'
 
@@ -50,29 +51,31 @@ export interface RestoreClaimRequest {
   writerId: string
   /** Whether the restore can replace a database that the store holds under the same name. */
   replacesExisting: boolean
+  /** The writers of an earlier restore to the same path whose result is undecided, which this restore can replace. */
+  undecidedWriters: readonly string[]
 }
 
-async function newestTermIn(client: StoreClient, pieces: readonly ListedPiece[]): Promise<bigint> {
+async function newestTrailerIn(client: StoreClient, pieces: readonly ListedPiece[]): Promise<PieceTrailer | null> {
   for (let end = pieces.length; end > 0; end -= PARALLEL_REQUESTS) {
     const group = pieces.slice(Math.max(0, end - PARALLEL_REQUESTS), end)
     const trailers = await Promise.all(group.map(piece => readTrailer(client, piece)))
-    const newest = trailers.map(({ term }) => term).filter(term => term !== UNPUBLISHED_TERM)
-    const last = newest.at(-1)
-    if (last !== undefined) return last
+    const newest = trailers.reverse().find(({ term }) => term !== UNPUBLISHED_TERM)
+    if (newest !== undefined) return newest
   }
-  return UNPUBLISHED_TERM
+  return null
 }
 
-async function currentHolds(
-  { client, proof }: RestoreClaimRequest,
-  pieces: readonly ListedPiece[],
-): Promise<PieceHold[]> {
+async function currentHolds(client: StoreClient, pieces: readonly ListedPiece[]): Promise<PieceHold[]> {
   try {
-    const found = await findNewestRoot(client, proof, pieces)
+    const found = await findRoot(client, ANY_KEY, pieces, root => root.complete)
     return found?.root.holds.filter(({ expiresAt }) => expiresAt > Date.now()) ?? []
   } catch (err) {
-    if (err instanceof StorageError && err.code === 'STORAGE_UNAVAILABLE') throw err
-    return []
+    if (!(err instanceof StorageError) || err.code !== 'STORAGE_CORRUPT') throw err
+    throw new StorageError(
+      `The object store holds a damaged root under '${client.name}', so a restore cannot tell which pieces a hold keeps. Restore under another name`,
+      'STORAGE_CORRUPT',
+      err,
+    )
   }
 }
 
@@ -86,17 +89,18 @@ async function currentHolds(
  * @internal
  */
 export async function claimRestore(request: RestoreClaimRequest): Promise<RestoreClaim> {
-  const { path, client, cache, proof, writerId, replacesExisting } = request
+  const { path, client, cache, proof, writerId, replacesExisting, undecidedWriters } = request
   for (let attempt = 1; ; attempt++) {
     const pieces = await client.list()
-    const newestTerm = await newestTermIn(client, pieces)
-    if (newestTerm !== UNPUBLISHED_TERM && !replacesExisting) {
+    const newest = await newestTrailerIn(client, pieces)
+    const newestTerm = newest?.term ?? UNPUBLISHED_TERM
+    if (newest !== null && !replacesExisting && !undecidedWriters.includes(newest.writerId)) {
       throw new StorageError(
         `The object store holds a database under '${client.name}'. Set replaceExisting to replace it, or choose another name`,
         'STORAGE_CONFLICT',
       )
     }
-    const holds = await currentHolds(request, pieces)
+    const holds = await currentHolds(client, pieces)
     const databaseId = randomBytes(16).toString('hex')
     const first = {
       ...emptyRoot(databaseId, UNPUBLISHED_TERM, false),
@@ -110,7 +114,7 @@ export async function claimRestore(request: RestoreClaimRequest): Promise<Restor
         databaseId,
         phase: 'entering',
         term: UNPUBLISHED_TERM,
-        writers: [writerId],
+        writers: [reservedWriter(writerId, firstPiece + 1)],
         nextPiece: firstPiece + 1,
         rootPiece: firstPiece,
         root: bytes,

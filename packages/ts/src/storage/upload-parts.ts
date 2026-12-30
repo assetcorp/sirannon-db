@@ -12,6 +12,8 @@ import type { StoreClient } from './store-client.js'
  */
 export interface UploadParts {
   client: StoreClient
+  /** Identifies this open of the files in every piece that it stores. */
+  writerId: string
   native: NativePages
   state: RootState
   fetcher: PageFetcher

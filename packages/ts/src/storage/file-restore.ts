@@ -7,16 +7,18 @@ import type { StoredRestore } from '../core/storage/restore.js'
 import { readCommitPosition } from './commit-source.js'
 import { type PieceHold, pageDigest, type RootProof } from './format.js'
 import type { HostedDatabase } from './hosted-driver.js'
+import { readLocalState } from './local-state.js'
 import { NATIVE_OPEN, type NativeLayer } from './native-pages.js'
 import { PageCopy } from './page-copy.js'
 import { PieceCollector } from './piece-collector.js'
 import { PieceTaken } from './piece-writer.js'
-import { finishReplacement, removeSideFiles, replacementPath } from './replacement-files.js'
+import { finishReplacement, removeSideFiles, replacementPath, withdrawReplacement } from './replacement-files.js'
 import { ReplacementUploads } from './replacement-uploads.js'
 import { claimRestore, deleteRestoredPieces, type RestoreClaim } from './restore-claim.js'
 import type { SharedStorage } from './shared-storage.js'
 import { SideFile } from './side-file.js'
 import type { StoreClient } from './store-client.js'
+import { sizeOf } from './stored-paths.js'
 import { Uploader, type UploadSource } from './uploader.js'
 import { ThreadSet } from './worker-threads.js'
 
@@ -37,6 +39,8 @@ export interface FileRestoreParts extends Pick<HostedDatabase, 'base' | 'startHo
   layer: NativeLayer
   client: StoreClient
   proof: RootProof
+  /** Identifies the restore in every piece that it stores. */
+  writerId: string
   shared: SharedStorage
   options: ResolvedStorage
   /** The length of the full copy that the restore starts from. */
@@ -66,6 +70,14 @@ function pageSizeOf(head: Buffer, copyBytes: number): number {
   return pageSize
 }
 
+async function writersOfUndecidedRestore(path: string): Promise<string[] | null> {
+  const replacement = replacementPath(path)
+  const local = await readLocalState(replacement).catch(() => null)
+  if (local?.phase !== 'entering' || (await sizeOf(replacement)) === null) return null
+  const replaced = await readLocalState(path).catch(() => null)
+  return replaced?.databaseId === local.databaseId ? null : local.writers.map(({ id }) => id)
+}
+
 /**
  * Builds a database from its backups in the object store, while the disk holds only the pages in use. An earlier
  * database at the same path and under the same name stays complete until the last step.
@@ -79,6 +91,7 @@ export class FileRestore implements StoredRestore {
   private opened: OpenCopy | null = null
   private uploader: Uploader | null = null
   private uploads: ReplacementUploads | null = null
+  private keepsFiles = false
   private keepsPieces = false
 
   private constructor(
@@ -96,18 +109,16 @@ export class FileRestore implements StoredRestore {
    * @returns The restore.
    */
   static async start(parts: FileRestoreParts): Promise<FileRestore> {
-    const { client, proof, shared, replacesExisting } = parts
+    const { client, proof, writerId, shared, replacesExisting } = parts
     const path = replacementPath(parts.path)
-    await finishReplacement(parts.path, async () => undefined)
-    await removeSideFiles(path)
+    const undecidedWriters = await writersOfUndecidedRestore(parts.path)
+    if (undecidedWriters === null) await finishReplacement(parts.path, async () => undefined)
     const claim = await claimRestore({
-      path,
-      client,
-      cache: shared.blocks,
-      proof,
-      writerId: shared.writerId,
-      replacesExisting,
+      ...{ path, client, cache: shared.blocks, proof, writerId, replacesExisting },
+      undecidedWriters: undecidedWriters ?? [],
     })
+    await withdrawReplacement(path)
+    await removeSideFiles(path)
     return new FileRestore(parts, claim)
   }
 
@@ -146,7 +157,7 @@ export class FileRestore implements StoredRestore {
   }
 
   private async open(): Promise<OpenCopy> {
-    const { layer, client, shared, options, copyBytes, encryptionKey } = this.parts
+    const { layer, client, writerId, shared, options, copyBytes, encryptionKey } = this.parts
     const { state } = this.claim
     const pageSize = pageSizeOf(this.head, copyBytes)
     const pages = copyBytes / pageSize
@@ -176,8 +187,8 @@ export class FileRestore implements StoredRestore {
       await file.close().catch(() => undefined)
       throw err
     }
-    const { writerId, blocks } = shared
-    const copy = new PageCopy({ client, cache: blocks, native: file.native, state, writerId, pageSize, pages })
+    const { native } = file
+    const copy = new PageCopy({ client, cache: shared.blocks, native, state, writerId, pageSize, pages })
     return { file, copy }
   }
 
@@ -188,9 +199,9 @@ export class FileRestore implements StoredRestore {
     } catch (err) {
       throw this.explained(err)
     }
-    const { client, shared, options } = this.parts
+    const { client, writerId, shared, options } = this.parts
     const { native, fetcher } = file
-    this.uploader = new Uploader(client, native, this.claim.state, shared.blocks, fetcher, shared.writerId)
+    this.uploader = new Uploader(client, native, this.claim.state, shared.blocks, fetcher, writerId)
     const authorize = async () => undefined
     this.uploads = new ReplacementUploads(file, this.uploader, shared, options, authorize, MOST_FAILED_UPLOADS)
   }
@@ -206,23 +217,41 @@ export class FileRestore implements StoredRestore {
     await this.uploads?.stop()
     if (this.failure !== null) throw this.failure
     while (file.native.status().pending > 0) await this.upload(file, source, [])
+    this.keepsFiles = true
+    this.keepsPieces = true
     try {
-      await state.publish(this.path, newestTerm + 1n, holds)
+      await state.publish(this.parts.writerId, newestTerm + 1n, holds)
+    } catch (err) {
+      await withdrawReplacement(this.path)
+      this.keepsFiles = false
+      this.keepsPieces = false
+      throw err
+    }
+    try {
       await this.upload(file, source, holds)
     } catch (err) {
-      if (!state.root.complete) {
-        this.keepsPieces = true
-        await state.withdraw(this.path)
-        this.keepsPieces = false
-        throw err
-      }
+      if (!state.root.complete) throw await this.failureOfRoot(err)
     }
-    this.keepsPieces = true
-    await new PieceCollector(this.parts.client, () => ({ pinned: [] })).collect(state)
+    const done = async () => undefined
+    await new PieceCollector(this.parts.client, () => ({ pinned: [] }), done).collect(state)
     await file.trimCache()
     await file.close()
     await finishReplacement(this.parts.path, async () => undefined)
     this.parts.onEnded()
+  }
+
+  private async failureOfRoot(err: unknown): Promise<unknown> {
+    if (err instanceof StorageError && err.code === 'STORAGE_CONFLICT') {
+      await withdrawReplacement(this.path)
+      this.keepsFiles = false
+      return err
+    }
+    const { client, path } = this.parts
+    return new StorageError(
+      `The restore of '${client.name}' fails while it stores its last piece, so its result is undecided. Restore again with the same options, or open the database at ${path}, to finish it`,
+      'STORAGE_UNAVAILABLE',
+      err,
+    )
   }
 
   private async lastCommit(file: SideFile): Promise<UploadSource> {
@@ -259,10 +288,10 @@ export class FileRestore implements StoredRestore {
       await opened?.copy.abandon()
       await this.uploads?.stop()
       await opened?.file.close().catch(() => undefined)
+      if (!this.keepsFiles) await removeSideFiles(this.path)
       if (this.keepsPieces) return
-      await removeSideFiles(this.path)
-      const { client, shared } = this.parts
-      await deleteRestoredPieces(client, shared.writerId, this.claim.firstPiece).catch(() => undefined)
+      const { client, writerId } = this.parts
+      await deleteRestoredPieces(client, writerId, this.claim.firstPiece).catch(() => undefined)
     } finally {
       this.parts.onEnded()
     }

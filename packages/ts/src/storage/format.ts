@@ -109,6 +109,14 @@ export interface PieceTrailer {
  */
 export type RootProof = (bytes: Uint8Array) => Buffer
 
+/**
+ * Lets a node read a root whose key it lacks, so that it can keep the pieces of that root in the store. A node uses the
+ * fields of such a root for that purpose only, because no proof confirms them.
+ *
+ * @internal
+ */
+export const ANY_KEY = null
+
 function corrupt(message: string): StorageError {
   return new StorageError(message, 'STORAGE_CORRUPT')
 }
@@ -315,18 +323,18 @@ class RootReader {
  * Checks the proof of a root and returns its fields.
  *
  * @param bytes - The encoded root.
- * @param proof - The function that computes the proof.
+ * @param proof - The function that computes the proof, or {@link ANY_KEY} to leave out the check.
  * @returns The root.
  * @throws A `StorageError` with `STORAGE_CORRUPT` when the proof or a field is wrong.
  * @internal
  */
-export function decodeRoot(bytes: Uint8Array, proof: RootProof): StoredRoot {
+export function decodeRoot(bytes: Uint8Array, proof: RootProof | typeof ANY_KEY): StoredRoot {
   const buffer = bufferOver(bytes)
   if (buffer.length <= PROOF_BYTES) throw corrupt('A root in the object store is shorter than its fields')
   const body = buffer.subarray(0, buffer.length - PROOF_BYTES)
   const reader = new RootReader(body)
   if (reader.uint32() !== FORMAT_VERSION) throw corrupt('The object store holds a root in an unknown format')
-  if (!timingSafeEqual(proof(body), buffer.subarray(body.length))) {
+  if (proof !== ANY_KEY && !timingSafeEqual(proof(body), buffer.subarray(body.length))) {
     throw corrupt('A root in the object store fails its check, so it is damaged or comes from another key')
   }
   const flags = reader.uint32()

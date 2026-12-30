@@ -1,4 +1,3 @@
-import { randomBytes } from 'node:crypto'
 import type { ResolvedStorageLimits } from '../core/storage/options.js'
 import type { PageStore } from '../core/storage/types.js'
 import { ByteBudget } from './byte-budget.js'
@@ -49,8 +48,6 @@ export class SharedTotal {
  * @internal
  */
 export class SharedStorage {
-  /** Identifies this process as a writer in every piece that it stores. */
-  readonly writerId = randomBytes(16).toString('hex')
   readonly limiter: RequestLimiter
   readonly blocks = new BlockCache(BLOCK_CACHE_BYTES)
   private readonly uploadMemory = new ByteBudget(UPLOAD_MEMORY_BYTES)

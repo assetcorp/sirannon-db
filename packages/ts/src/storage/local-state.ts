@@ -4,6 +4,7 @@ import * as v from 'valibot'
 import { StorageError } from '../core/storage/errors.js'
 
 const VERSION = 1
+const RESERVED_INDICES = 16
 const hexId = v.pipe(v.string(), v.regex(/^[0-9a-f]{32}$/))
 const pieceIndex = v.pipe(v.number(), v.safeInteger(), v.minValue(0))
 
@@ -17,11 +18,23 @@ const STATE = v.object({
     v.regex(/^\d{1,19}$/),
     v.transform((text: string) => BigInt(text)),
   ),
-  writers: v.array(hexId),
+  writers: v.array(v.object({ id: hexId, lastPiece: pieceIndex })),
   nextPiece: pieceIndex,
   rootPiece: v.nullable(pieceIndex),
   root: v.nullable(v.string()),
 })
+
+/**
+ * One open of a database on this node, which writes to the store under a separate identifier.
+ *
+ * @internal
+ */
+export interface LocalWriter {
+  /** The writer ID in the pieces of the open. */
+  id: string
+  /** The highest index that the open can send a piece to. */
+  lastPiece: number
+}
 
 /**
  * What a node records on disk about a stored database, next to the database file.
@@ -37,14 +50,27 @@ export interface LocalState {
   phase: 'entering' | 'active' | 'leaving'
   /** The term of this writer. */
   term: bigint
-  /** The writer IDs of every process on this node that can hold unfinished pieces in the store. */
-  writers: string[]
+  /** Every open on this node whose late requests can store a piece at the next index or after it. */
+  writers: LocalWriter[]
   /** The first index that this node can write to. */
   nextPiece: number
   /** The piece that holds the root, or `null` before the first one. */
   rootPiece: number | null
   /** The encoded root that every absent page on disk belongs to, or `null` before the first one. */
   root: Buffer | null
+}
+
+/**
+ * Returns the record of an open that can send pieces up to some indices after the next one. The disk holds these indices
+ * before the first request to them, so that a later open recognises a request that arrives late.
+ *
+ * @param id - The writer ID of the open.
+ * @param nextPiece - The next index that the open writes to.
+ * @returns The record.
+ * @internal
+ */
+export function reservedWriter(id: string, nextPiece: number): LocalWriter {
+  return { id, lastPiece: nextPiece + RESERVED_INDICES }
 }
 
 /**

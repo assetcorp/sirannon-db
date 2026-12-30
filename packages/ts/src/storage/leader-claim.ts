@@ -73,7 +73,7 @@ async function claimOnce({ client, state, adoption, leader, writerId }: LeaderCl
   const highestTerm = trailers.reduce((highest, { term }) => (term > highest ? term : highest), state.term)
   const term = highestTerm < leader.term ? leader.term : highestTerm + 1n
   await state.record({ term })
-  await state.addWriter(writerId)
+  await state.reserve(writerId, last.index + 1)
   const root: StoredRoot = {
     ...state.root,
     term,

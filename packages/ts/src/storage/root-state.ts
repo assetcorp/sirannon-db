@@ -1,7 +1,7 @@
 import { StorageError } from '../core/storage/errors.js'
 import type { GroupRoot } from '../core/storage/group.js'
 import { decodeRoot, encodeRoot, type PieceRecord, type RootProof, type StoredRoot, TRAILER_BYTES } from './format.js'
-import { type LocalState, writeLocalState } from './local-state.js'
+import { type LocalState, reservedWriter, writeLocalState } from './local-state.js'
 import { type BlockCache, PageIndex } from './page-index.js'
 import { encodePieceEnd } from './piece-format.js'
 import { PieceTable } from './piece-table.js'
@@ -27,6 +27,7 @@ export class RootState {
   private lastUpload: Promise<unknown> = Promise.resolve()
   private readonly reserved = new Set<number>()
   private readonly writerProof = new WriterProof()
+  private saved: LocalState
 
   /**
    * @param client - The client of the database.
@@ -45,6 +46,7 @@ export class RootState {
     if (local.root === null) {
       throw new StorageError(`The state file of ${path} holds no root`, 'STORAGE_CORRUPT')
     }
+    this.saved = local
     const root = decodeRoot(local.root, proof)
     this.current = new PageIndex(client, cache, root)
     this.pieces = new PieceTable(root.pieces)
@@ -96,7 +98,17 @@ export class RootState {
    * @param writerId - The identifier of the writer in a piece.
    */
   isOwnWriter(writerId: string): boolean {
-    return this.local.writers.includes(writerId)
+    return this.local.writers.some(({ id }) => id === writerId)
+  }
+
+  /** Whether the state file holds the newest root. It holds an earlier one after a failure of the disk. */
+  get isSaved(): boolean {
+    return this.saved.root === this.local.root
+  }
+
+  /** The piece that holds the root in the state file, from which this node starts after a restart. */
+  get savedRootPiece(): number {
+    return this.saved.rootPiece ?? 0
   }
 
   /** The bytes of each piece that the newest root uses. */
@@ -131,10 +143,21 @@ export class RootState {
    */
   record(change: Partial<Pick<LocalState, 'phase' | 'term'>>): Promise<void> {
     return this.inTurn(async () => {
-      await writeLocalState(this.path, { ...this.local, ...change })
-      this.local = { ...this.local, ...change }
+      await this.save(change)
       if (change.term !== undefined) this.indicesChecked = false
     })
+  }
+
+  /**
+   * Writes the state file, and then makes the same change in memory.
+   *
+   * @param change - The fields to replace.
+   */
+  protected async save(change: Partial<LocalState>): Promise<void> {
+    const saved = { ...this.local, ...change }
+    await writeLocalState(this.path, saved)
+    this.saved = saved
+    this.local = { ...this.local, ...change }
   }
 
   private inTurn(change: () => Promise<void>): Promise<void> {
@@ -144,17 +167,17 @@ export class RootState {
   }
 
   /**
-   * Records a writer before its first request to the store, so that this node recognises the pieces of an upload that a
-   * crash stops.
+   * Records an index durably before a request to store a piece there, so that a later open recognises the pieces that a
+   * crash leaves in flight. The disk holds several indices ahead, so most calls write nothing.
    *
-   * @param writerId - The identifier of the writer.
+   * @param writerId - The identifier of this writer.
+   * @param piece - The index.
    */
-  addWriter(writerId: string): Promise<void> {
+  reserve(writerId: string, piece: number): Promise<void> {
     return this.inTurn(async () => {
-      if (this.local.writers.includes(writerId)) return
-      const writers = [...this.local.writers, writerId]
-      await writeLocalState(this.path, { ...this.local, writers })
-      this.local = { ...this.local, writers }
+      if (this.saved.writers.some(({ id, lastPiece }) => id === writerId && lastPiece >= piece)) return
+      const others = this.local.writers.filter(({ id }) => id !== writerId)
+      await this.save({ writers: [...others, reservedWriter(writerId, piece)] })
     })
   }
 
@@ -232,6 +255,7 @@ export class RootState {
     for (let index = this.local.nextPiece; index <= highest; index++) {
       if (taken.has(index)) continue
       const empty = encodePieceEnd([], null, author.term, author.writerId)
+      await this.reserve(author.writerId, index)
       await storePiece(this.client, index, empty)
       this.pieces.setLength(index, empty.length)
     }
@@ -306,23 +330,24 @@ export class RootState {
    *
    * @param found - The root, its piece, and its encoded bytes.
    * @param table - The bytes of each piece that the root uses.
-   * @param writerId - The identifier of this writer.
+   * @param writerId - The identifier of this writer, or `null` for a root of another node.
    * @throws The error of the disk when the state file cannot take the root. The root in memory is the new one even
    * then, so the caller must keep every page and every piece.
    */
-  advance(found: FoundRoot, table: PieceTable, writerId: string): Promise<void> {
+  advance(found: FoundRoot, table: PieceTable, writerId: string | null): Promise<void> {
     return this.inTurn(async () => {
       this.take(found, table)
-      const phase = this.local.phase === 'entering' && found.root.complete ? 'active' : this.local.phase
+      const { phase, nextPiece, writers } = this.local
+      const late = writers.filter(({ id, lastPiece }) => id !== writerId && lastPiece >= nextPiece)
       this.local = {
         ...this.local,
         databaseId: found.root.databaseId,
-        phase,
-        writers: [writerId],
+        phase: phase === 'entering' && found.root.complete ? 'active' : phase,
+        writers: writerId === null ? late : [...late, reservedWriter(writerId, nextPiece)],
         rootPiece: found.piece,
         root: found.bytes,
       }
-      await writeLocalState(this.path, this.local)
+      await this.save({})
     })
   }
 

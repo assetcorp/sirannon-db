@@ -228,6 +228,9 @@ jobs:
           src/__tests__/integration/encryption/key-secrecy.test.ts
           src/__tests__/integration/encryption/key-change-continuity.test.ts
           src/__tests__/integration/execution-timeouts
+          src/__tests__/integration/object-storage/stored-databases.test.ts
+          src/__tests__/integration/object-storage/stored-copies.test.ts
+          src/__tests__/integration/object-storage/storage-moves.test.ts
         env:
           SIRANNON_REQUIRE_SIRANNON_SQLITE: '1'
 
@@ -314,5 +317,8 @@ jobs:
           src/__tests__/integration/encryption/key-secrecy.test.ts
           src/__tests__/integration/encryption/key-change-continuity.test.ts
           src/__tests__/integration/execution-timeouts
+          src/__tests__/integration/object-storage/stored-databases.test.ts
+          src/__tests__/integration/object-storage/stored-copies.test.ts
+          src/__tests__/integration/object-storage/storage-moves.test.ts
         env:
           SIRANNON_REQUIRE_SIRANNON_SQLITE: '1'

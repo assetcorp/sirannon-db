@@ -32,11 +32,15 @@ const binding = builtSirannonSqliteBindingPath()
 const externalEtcd = process.env.SIRANNON_ETCD_ENDPOINT
 const SECOND_REPORT_WINDOW_MS = 7000
 
-it.skipIf(!binding)(
-  'returns to service with every confirmed write after a former primary with an unconfirmed write rejoins a later term',
-  () =>
+it.skipIf(!binding).each([
+  { featureLevel: 6, startsSecondTerm: true, unconfirmed: UNCONFIRMED.slice(0, 1) },
+  { featureLevel: 7, startsSecondTerm: true, unconfirmed: UNCONFIRMED },
+  { featureLevel: 7, startsSecondTerm: false, unconfirmed: UNCONFIRMED },
+] as const)(
+  'returns to service with every confirmed write after a former primary with an unconfirmed write rejoins a later term: %o',
+  options =>
     onEtcd(async (directory, hosts) => {
-      const { cluster, link, confirmed } = await returnFormerPrimary(directory, hosts, { startsSecondTerm: true })
+      const { cluster, link, confirmed } = await returnFormerPrimary(directory, hosts, options)
       try {
         await saveAtMajority(cluster, 'after')
         await everyCopyInSync(cluster)
@@ -49,7 +53,7 @@ it.skipIf(!binding)(
 )
 
 it.skipIf(!binding)(
-  'accepts no write and reports NO_SAFE_PRIMARY once from each voter that cannot prove that it holds every confirmed write',
+  'accepts no write at level 6 and reports NO_SAFE_PRIMARY once from each voter that cannot prove that it holds every confirmed write',
   () =>
     onEtcd(async (directory, hosts) => {
       const { cluster, groupId, link, other, confirmed } = await returnFormerPrimary(directory, hosts, {
@@ -71,14 +75,14 @@ it.skipIf(!binding)(
     }),
 )
 
-it.skipIf(!binding)(
-  'keeps a former primary that lacks the durability commit out of duty while an operator marks every other voter as faulted',
-  () =>
+it.skipIf(!binding).each([6, 7] as const)(
+  'keeps a former primary that lacks the durability commit out of duty at level %i while an operator marks every other voter as faulted',
+  featureLevel =>
     onEtcd(async (directory, hosts) => {
       const { cluster, groupId, link, promoted, other, confirmed } = await stopFormerPrimaryWithUnconfirmedWrites(
         directory,
         hosts,
-        { startsSecondTerm: true, unconfirmed: UNCONFIRMED },
+        { featureLevel, startsSecondTerm: true, unconfirmed: UNCONFIRMED },
       )
       try {
         await cluster.openNode(0)

@@ -21,8 +21,8 @@ export const UNCONFIRMED = ['unconfirmed-1', 'unconfirmed-2', 'unconfirmed-3', '
 export type Cluster = ReturnType<typeof pageCluster>
 export type FeatureLevel = Parameters<Cluster['openNode']>[1]
 
-export function groupPreferring(voter: string): string {
-  for (let i = 0; i < 100; i++) if (preferredVoter(`orders-${i}`) === voter) return `orders-${i}`
+export function groupPreferring(voter: string, voters = ids): string {
+  for (let i = 0; i < 100; i++) if (preferredVoter(`orders-${i}`, voters) === voter) return `orders-${i}`
   throw new Error(`No group ID prefers ${voter}`)
 }
 
@@ -113,7 +113,7 @@ export function expectConfirmedThenAfter(directory: string, confirmed: string[],
 
 interface FormerPrimaryOptions {
   startsSecondTerm: boolean
-  unconfirmed?: string[]
+  unconfirmed?: readonly string[]
   featureLevel?: FeatureLevel
   beforeLoss?: (cluster: Cluster, groupId: string) => Promise<string[]>
 }

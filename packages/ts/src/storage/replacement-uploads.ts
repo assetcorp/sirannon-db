@@ -33,6 +33,8 @@ export class ReplacementUploads {
    * @param shared - The limits of the registry.
    * @param options - The options of the database.
    * @param authorize - Confirms that this node can write to the store.
+   * @param mostFailures - The number of uploads that can fail one after another while the store gives no answer. The
+   * uploads have no such limit by default.
    */
   constructor(
     private readonly file: SideFile,
@@ -40,6 +42,7 @@ export class ReplacementUploads {
     private readonly shared: SharedStorage,
     options: ResolvedStorage,
     private readonly authorize: () => Promise<void>,
+    private readonly mostFailures = Number.POSITIVE_INFINITY,
   ) {
     const mostPendingBytes = Math.max(options.uploadPendingBytes, LEAST_PENDING_BYTES)
     this.threshold = Math.min(mostPendingBytes / 2, MOST_BYTES_BEFORE_UPLOAD)
@@ -83,7 +86,8 @@ export class ReplacementUploads {
       this.file.noteCache()
     } catch (err) {
       this.failures++
-      if (err instanceof StorageError && err.code === 'STORAGE_UNAVAILABLE') return
+      const isOutage = err instanceof StorageError && err.code === 'STORAGE_UNAVAILABLE'
+      if (isOutage && this.failures < this.mostFailures) return
       this.stoppedBy =
         err instanceof StorageError
           ? err

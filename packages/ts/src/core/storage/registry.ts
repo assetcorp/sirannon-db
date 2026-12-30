@@ -57,6 +57,15 @@ export class StorageRegistry {
     return (await this.get()).clearCache(path)
   }
 
+  /**
+   * Releases the files of a closed database, so that a restore can replace them.
+   *
+   * @param path - The path of the database file.
+   */
+  async releaseFiles(path: string): Promise<void> {
+    await (await this.engine)?.releaseFiles(path)
+  }
+
   /** Uploads the pages that wait in closed databases, then releases every file. */
   async close(): Promise<void> {
     const engine = await this.engine?.catch(() => null)

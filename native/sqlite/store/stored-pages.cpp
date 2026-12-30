@@ -188,6 +188,18 @@ bool StoredFile::IsInteriorPage(uint32_t page, const uint8_t* data, std::vector<
   return page == 1 || kind == kInteriorIndexPage || kind == kInteriorTablePage;
 }
 
+void StoredFile::Describe(const uint32_t* pages, size_t count, const uint8_t* data, CollectedPages* result) {
+  uint32_t page_size = map.PageSize();
+  std::vector<uint8_t> scratch;
+  result->digests.resize(count * SIRANNON_DIGEST_BYTES);
+  result->interior.resize(count);
+  for (size_t i = 0; i < count; i++) {
+    const uint8_t* image = data + i * page_size;
+    sirannon_store_digest(pages[i], image, int(page_size), result->digests.data() + i * SIRANNON_DIGEST_BYTES);
+    result->interior[i] = IsInteriorPage(pages[i], image, &scratch);
+  }
+}
+
 int StoredFile::Collect(uint32_t limit, bool with_data, bool with_backlog, CollectedPages* result) {
   uint32_t page_size = map.PageSize();
   uint32_t count = map.PageCount();

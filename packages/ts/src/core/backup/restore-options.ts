@@ -1,5 +1,6 @@
 import type { SQLiteDriver } from '../driver/types.js'
 import type { EncryptionOptions } from '../encryption/types.js'
+import type { StorageOptions } from '../storage/types.js'
 import type { BackupDestination } from './destination.js'
 
 /** The number of change pieces in one batch when the caller sets none.
@@ -85,6 +86,13 @@ export interface BackupRestoreOptions {
    * opens the rebuilt file under this key, so the result holds ciphertext under the same key as the backups.
    */
   encryption?: EncryptionOptions
+  /**
+   * The object store that Sirannon rebuilds the database in. Open the database with the same `storage` options after the
+   * restore. Set `storage.name`, and use a driver that you create with `objectStorage` on. When the store holds a
+   * database under that name, the restore fails with `STORAGE_CONFLICT` unless you set
+   * {@link BackupRestoreOptions.replaceExisting}.
+   */
+  storage?: StorageOptions
 }
 
 /** The report of one finished restore.

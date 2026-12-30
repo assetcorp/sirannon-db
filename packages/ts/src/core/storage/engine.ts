@@ -2,6 +2,7 @@ import type { DatabaseSnapshot } from '../backup/database-snapshot.js'
 import type { KeptLog } from '../backup/kept-log.js'
 import type { SQLiteConnection, SQLiteDriver } from '../driver/types.js'
 import type { ReplacementRequest, StoredReplacement } from './replacement.js'
+import type { StoredRestore, StoredRestoreRequest } from './restore.js'
 import type { StorageHold, StorageLimits, StorageOptions, StorageStatus } from './types.js'
 
 /**
@@ -180,6 +181,21 @@ export interface StorageEngine {
    * @returns The number of bytes that the removal frees.
    */
   clearCache(path: string): Promise<number>
+  /**
+   * Starts to rebuild a database from its backups in the store. The caller releases the files at the path first.
+   *
+   * @param request - The settings of the database, and the length of the full copy.
+   * @returns The restore, which the caller publishes or discards.
+   * @throws A `StorageError` with `STORAGE_CONFLICT` when the store holds a database under the same name that the
+   * restore can keep.
+   */
+  startRestore(request: StoredRestoreRequest): Promise<StoredRestore>
+  /**
+   * Releases the files of a closed database, and leaves the pages that wait for an upload on disk.
+   *
+   * @param path - The path of the database file.
+   */
+  releaseFiles(path: string): Promise<void>
   /** Uploads the pages that wait in closed databases, then releases every file. */
   close(): Promise<void>
 }

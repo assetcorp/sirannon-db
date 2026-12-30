@@ -307,13 +307,13 @@ export class DatabaseUploads {
     this.schedule.suspend()
     if (!skipsLastUpload && this.wantsLastUpload()) await this.schedule.run().catch(() => undefined)
     this.ending.abort()
+    this.commits = null
     while (this.fixing !== null) await this.fixing.catch(() => undefined)
     await this.checkpoints.free()
     const { host, guard } = this
     this.guard = null
     await guard?.release()
     this.host = null
-    this.commits = null
     if (host !== null && this.hasWork) this.closedAt = await host.withWriter(readCommitPosition).catch(() => null)
   }
 

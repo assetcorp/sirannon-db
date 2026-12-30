@@ -55,6 +55,7 @@ public:
               uint8_t* failed);
   void Fail(const uint32_t* pages, size_t count, int code);
   int Collect(uint32_t limit, bool with_data, bool with_backlog, CollectedPages* result);
+  void Describe(const uint32_t* pages, size_t count, const uint8_t* data, CollectedPages* result);
   void Settle(const uint32_t* pages, size_t count, bool stored);
   std::vector<uint32_t> Candidates(uint32_t limit, bool interior);
   int Remove(const uint32_t* pages, size_t count, const uint8_t* digests, uint32_t* removed);

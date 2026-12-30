@@ -362,7 +362,8 @@ export class StoredFile implements StoredDatabase {
     if (this.releasing === null) this.native.abandon()
   }
 
-  private release(): Promise<void> {
+  /** Closes the files, and leaves the pages that wait for an upload on disk. */
+  release(): Promise<void> {
     this.releasing ??= this.closeFiles()
     return this.releasing
   }

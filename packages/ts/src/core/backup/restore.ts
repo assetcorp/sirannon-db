@@ -1,20 +1,13 @@
-import { rename, rm, stat } from 'node:fs/promises'
+import { stat } from 'node:fs/promises'
 import { SirannonError } from '../errors.js'
-import { assembleStoredFile } from './assemble.js'
 import type { BackupChainChange } from './chain.js'
 import { DEFAULT_CHAIN_NAME, readBackupChains } from './chain.js'
 import { planBackupRestore } from './chain-queries.js'
-import { checkpointLog } from './checkpoint.js'
 import { reportQuietly } from './cycle-callbacks.js'
 import { DEFAULT_DESTINATION_TIMEOUT_MS, destinationWithDeadline } from './destination-deadline.js'
-import {
-  applyChangeBatch,
-  assertChangePiecesRunOn,
-  countDatabasePages,
-  type RebuiltDatabaseOpener,
-} from './restore-apply.js'
+import { applyChangeBatch, assertChangePiecesRunOn, countDatabasePages } from './restore-apply.js'
 import { detachFromSourceHistory } from './restore-as-new.js'
-import { readRebuiltHeader, rebuiltDatabaseOpener } from './restore-keyed.js'
+import { readRebuiltHeader } from './restore-keyed.js'
 import {
   type BackupRestoreOptions,
   type BackupRestoreProgress,
@@ -22,6 +15,8 @@ import {
   DEFAULT_RESTORE_BATCH_SIZE,
   MAX_RESTORE_BATCH_SIZE,
 } from './restore-options.js'
+import { storedRebuildTarget } from './restore-stored-target.js'
+import { localRebuildTarget } from './restore-target.js'
 
 function assertBatchSize(batchSize: number): void {
   if (!Number.isInteger(batchSize) || batchSize < 1 || batchSize > MAX_RESTORE_BATCH_SIZE) {
@@ -30,30 +25,6 @@ function assertBatchSize(batchSize: number): void {
       'BACKUP_ERROR',
     )
   }
-}
-
-const BUILD_SUFFIX = '.restoring'
-
-async function removeLogBeside(path: string): Promise<void> {
-  await rm(`${path}-wal`, { force: true }).catch(() => {})
-  await rm(`${path}-shm`, { force: true }).catch(() => {})
-}
-
-async function removeDatabaseAndLog(path: string): Promise<void> {
-  await rm(path, { force: true }).catch(() => {})
-  await removeLogBeside(path)
-}
-
-async function foldLogIntoDatabase(openRebuilt: RebuiltDatabaseOpener, path: string): Promise<boolean> {
-  const existing = await stat(path).catch(() => undefined)
-  if (!existing) return true
-  const log = await stat(`${path}-wal`).catch(() => undefined)
-  if (!log || log.size === 0) return true
-  const conn = await openRebuilt(path).catch(() => undefined)
-  if (!conn) return false
-  const folded = await checkpointLog(conn).catch(() => undefined)
-  await conn.close().catch(() => undefined)
-  return folded?.emptied === true
 }
 
 async function assertPathIsFree(destPath: string, replaceExisting: boolean): Promise<void> {
@@ -114,6 +85,12 @@ function batchesOf(changes: readonly BackupChainChange[], batchSize: number): Ba
  * and the log that Sirannon writes for one batch of change pieces, whose size
  * `batchSize` sets.
  *
+ * With `storage` set, Sirannon builds the database in that object store, while
+ * the disk holds only the pages in use. An earlier database under the same name
+ * is complete in the store until the last step of the restore. When a restore
+ * fails, Sirannon deletes the pieces that it stores. After a crash, the next
+ * node that writes to that name deletes them.
+ *
  * @param options - The destination to read from, the moment to restore to, and the path for the result.
  * @returns The chain that Sirannon reads, the moment that the rebuilt database reflects, and the counts of what the restore fetches and applies.
  *
@@ -132,11 +109,13 @@ export async function restoreBackup(options: BackupRestoreOptions): Promise<Back
   const plan = planBackupRestore(chains, options.moment ?? Date.now())
   assertChangePiecesRunOn(plan.changes, plan.chainId)
 
-  const destPath = options.destPath
+  const { destPath, storage } = options
   await assertPathIsFree(destPath, options.replaceExisting === true)
-  const buildPath = `${destPath}${BUILD_SUFFIX}`
-  await removeDatabaseAndLog(buildPath)
-  const openRebuilt = rebuiltDatabaseOpener(options.driver, options.encryption)
+  const target =
+    storage === undefined
+      ? await localRebuildTarget(options)
+      : await storedRebuildTarget(options, storage, plan.base.bytesWritten)
+  const { path: buildPath, openRebuilt } = target
 
   let piecesFetched = 0
   let bytesFetched = 0
@@ -153,7 +132,7 @@ export async function restoreBackup(options: BackupRestoreOptions): Promise<Back
     })
 
   try {
-    await assembleStoredFile(destination, plan.base, buildPath, (pieces, bytes) => {
+    await target.takeFullCopy(destination, plan.base, (pieces, bytes) => {
       piecesFetched = pieces
       bytesFetched = bytes
       reportProgress('full-copy')
@@ -189,13 +168,11 @@ export async function restoreBackup(options: BackupRestoreOptions): Promise<Back
 
     await countDatabasePages(openRebuilt, buildPath)
     if (options.asNewDatabase === true) await detachFromSourceHistory(openRebuilt, buildPath)
-    const logFoldedIn = await foldLogIntoDatabase(openRebuilt, destPath)
-    if (logFoldedIn) await removeLogBeside(destPath)
-    else await removeDatabaseAndLog(destPath)
-    await rename(buildPath, destPath)
+    await target.install()
   } catch (err) {
-    await removeDatabaseAndLog(buildPath)
-    throw err
+    throw await target.discard(err)
+  } finally {
+    await target.close()
   }
 
   const finishedAt = Date.now()

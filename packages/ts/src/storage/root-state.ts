@@ -1,5 +1,5 @@
 import { StorageError } from '../core/storage/errors.js'
-import { decodeRoot, encodeRoot, type PieceRecord, type RootProof, type StoredRoot } from './format.js'
+import { decodeRoot, encodeRoot, type PieceRecord, type RootProof, type StoredRoot, TRAILER_BYTES } from './format.js'
 import { type LocalState, writeLocalState } from './local-state.js'
 import { type BlockCache, PageIndex } from './page-index.js'
 import { encodePieceEnd } from './piece-format.js'
@@ -24,8 +24,6 @@ export class RootState {
   private lastChange: Promise<void> = Promise.resolve()
   private lastUpload: Promise<unknown> = Promise.resolve()
   private readonly reserved = new Set<number>()
-  /** Whether each upload stores a root in its last piece. */
-  readonly writesRoots: boolean = true
 
   /**
    * @param client - The client of the database.
@@ -39,7 +37,7 @@ export class RootState {
     private readonly cache: BlockCache,
     private readonly path: string,
     readonly proof: RootProof,
-    private local: LocalState,
+    protected local: LocalState,
   ) {
     if (local.root === null) {
       throw new StorageError(`The state file of ${path} holds no root`, 'STORAGE_CORRUPT')
@@ -47,6 +45,14 @@ export class RootState {
     const root = decodeRoot(local.root, proof)
     this.current = new PageIndex(client, cache, root)
     this.pieces = new PieceTable(root.pieces)
+    if (local.rootPiece !== null && !root.pieces.some(({ piece }) => piece === local.rootPiece)) {
+      this.pieces.setLength(local.rootPiece, local.root.length + TRAILER_BYTES)
+    }
+  }
+
+  /** Whether each upload stores a root in its last piece. */
+  get writesRoots(): boolean {
+    return true
   }
 
   /** The index of the newest root. */
@@ -251,19 +257,29 @@ export class RootState {
    */
   advance(found: FoundRoot, table: PieceTable, writerId: string): Promise<void> {
     return this.inTurn(async () => {
-      this.current = new PageIndex(this.client, this.cache, found.root)
-      this.pieces = table
+      this.take(found, table)
       const phase = this.local.phase === 'entering' && found.root.complete ? 'active' : this.local.phase
       this.local = {
         ...this.local,
         databaseId: found.root.databaseId,
         phase,
         writers: [writerId],
-        nextPiece: Math.max(this.local.nextPiece, found.piece + 1),
         rootPiece: found.piece,
         root: found.bytes,
       }
       await writeLocalState(this.path, this.local)
     })
+  }
+
+  /**
+   * Makes an index the newest one in memory.
+   *
+   * @param found - The description of the pages, and the last piece of the upload.
+   * @param table - The bytes of each piece that the index uses.
+   */
+  protected take(found: FoundRoot, table: PieceTable): void {
+    this.current = new PageIndex(this.client, this.cache, found.root)
+    this.pieces = table
+    this.local = { ...this.local, nextPiece: Math.max(this.local.nextPiece, found.piece + 1) }
   }
 }

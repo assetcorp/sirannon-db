@@ -65,6 +65,23 @@ export async function discardReplacement(path: string): Promise<void> {
 }
 
 /**
+ * Deletes every local file of a stored database, so that an ordinary database file can take its path.
+ *
+ * @param path - The path of the database file.
+ * @returns `true` when the path holds a stored database, and `false` when the call finds none and changes nothing.
+ * @internal
+ */
+export async function removeStoredFiles(path: string): Promise<boolean> {
+  if ((await sizeOf(pageMapPath(path))) === null && !(await hasReplacement(path))) return false
+  await rm(localStatePath(replacementPath(path)), { force: true })
+  await discardReplacement(path)
+  for (const file of [path, localStatePath(path)]) await rm(file, { force: true })
+  await removeSideFiles(path)
+  await syncDirectory(path)
+  return true
+}
+
+/**
  * Returns whether a replacement is complete, so that it takes the place of the database file.
  *
  * @param path - The path of the database file.

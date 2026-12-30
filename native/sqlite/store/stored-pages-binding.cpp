@@ -69,6 +69,7 @@ private:
   Napi::Value Install(const Napi::CallbackInfo& info);
   Napi::Value Fail(const Napi::CallbackInfo& info);
   Napi::Value Collect(const Napi::CallbackInfo& info);
+  Napi::Value Describe(const Napi::CallbackInfo& info);
   Napi::Value Settle(const Napi::CallbackInfo& info);
   Napi::Value Candidates(const Napi::CallbackInfo& info);
   Napi::Value Remove(const Napi::CallbackInfo& info);
@@ -94,6 +95,7 @@ Napi::Function StoredPages::Init(Napi::Env env) {
     InstanceMethod<&StoredPages::Install>("install"),
     InstanceMethod<&StoredPages::Fail>("fail"),
     InstanceMethod<&StoredPages::Collect>("collect"),
+    InstanceMethod<&StoredPages::Describe>("describe"),
     InstanceMethod<&StoredPages::Settle>("settle"),
     InstanceMethod<&StoredPages::Candidates>("candidates"),
     InstanceMethod<&StoredPages::Remove>("remove"),
@@ -245,6 +247,33 @@ Napi::Value StoredPages::Collect(const Napi::CallbackInfo& info) {
         object.Set("data", ToBuffer(env, result.data));
         return object;
       });
+  return task->Start();
+}
+
+Napi::Value StoredPages::Describe(const Napi::CallbackInfo& info) {
+  Napi::Uint32Array pages;
+  if (!PagesAt(info, 0, &pages)) return info.Env().Undefined();
+  size_t count = pages.ElementLength();
+  if (info.Length() != 2 || !info[1].IsBuffer() ||
+      info[1].As<Napi::Buffer<uint8_t>>().Length() != count * store->Status().page_size) {
+    Napi::TypeError::New(info.Env(), "Expected the bytes of each page").ThrowAsJavaScriptException();
+    return info.Env().Undefined();
+  }
+  const uint32_t* numbers = pages.Data();
+  const uint8_t* data = info[1].As<Napi::Buffer<uint8_t>>().Data();
+  auto* task = new StoredFileTask<CollectedPages>(
+      info.Env(), store,
+      [numbers, count, data](StoredFile& file, CollectedPages& result) {
+        file.Describe(numbers, count, data, &result);
+        return SQLITE_OK;
+      },
+      [](Napi::Env env, CollectedPages& result) -> Napi::Value {
+        Napi::Object object = Napi::Object::New(env);
+        object.Set("digests", ToBuffer(env, result.digests));
+        object.Set("interior", ToBuffer(env, result.interior));
+        return object;
+      });
+  for (size_t i = 0; i < 2; i++) task->Keep(info[i]);
   return task->Start();
 }
 

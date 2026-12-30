@@ -17,6 +17,7 @@ import { SirannonHooks } from './sirannon-hooks.js'
 import { type OfflineOutcome, takeDatabaseOffline } from './sirannon-offline.js'
 import { closeEveryDatabase } from './sirannon-shutdown.js'
 import { StorageRegistry } from './storage/registry.js'
+import type { StorageOptions } from './storage/types.js'
 import type { DatabaseOptions, SirannonOptions } from './types.js'
 
 /**
@@ -200,7 +201,7 @@ export class Sirannon extends SirannonHooks {
    * Sirannon reopens the database even after a failed action.
    *
    * @param id - The identifier of the database to take offline.
-   * @param action - The function that Sirannon calls with the database file path and its key once the database is closed.
+   * @param action - The function that Sirannon calls once the database is closed, with the path of its file, its key, and its storage options with a name in the store.
    * @returns Whether the action returned, the value that it returned or the error that it threw, and any error that the reopen threw.
    * @throws A `DatabaseNotFoundError` when no database is open under the identifier, a `ReadOnlyError` when the database is read-only, a `ReplicationError` with `REPLICATION_ACTIVE` while a replication engine writes to the database, or the close error when the close fails.
    *
@@ -208,7 +209,7 @@ export class Sirannon extends SirannonHooks {
    */
   async withDatabaseOffline<T>(
     id: string,
-    action: (path: string, encryption?: EncryptionOptions) => Promise<T>,
+    action: (path: string, encryption?: EncryptionOptions, storage?: StorageOptions) => Promise<T>,
   ): Promise<OfflineOutcome<T>> {
     this.ensureRunning()
     const db = this.dbs.get(id)
@@ -224,7 +225,12 @@ export class Sirannon extends SirannonHooks {
     const work = takeDatabaseOffline({
       database: db,
       path: opened.path,
-      action: path => action(path, opened.options?.encryption),
+      action: async path => {
+        const { encryption, storage } = opened.options ?? {}
+        if (storage === undefined) return action(path, encryption)
+        await this.storage.releaseFiles(path)
+        return action(path, encryption, { ...storage, name: storage.name ?? id })
+      },
       reopen: async () => {
         this.opening.delete(id)
         try {

@@ -56,6 +56,7 @@ export class DraftIndex {
   private highestPage: number
   private interior: Map<number, Buffer> | null = null
   private interiorChanged = false
+  private hasTooManyInteriorPages = false
 
   /**
    * @param base - The index of the newest root, or `null` before the first one.
@@ -143,6 +144,7 @@ export class DraftIndex {
   }
 
   private get listsInterior(): boolean {
+    if (this.hasTooManyInteriorPages) return false
     return this.basePages === 0 || (this.base !== null && this.base.root.interiorCount > 0)
   }
 
@@ -174,6 +176,10 @@ export class DraftIndex {
       else if (listed) interior.delete(page)
       else continue
       this.interiorChanged = true
+    }
+    if (interior !== null && interior.size > MAX_INTERIOR_ENTRIES) {
+      this.hasTooManyInteriorPages = true
+      interior.clear()
     }
     await this.writeOldestBlocks()
   }
@@ -296,7 +302,7 @@ export class DraftIndex {
       this.table.release(base.interior.readUInt32BE(0), base.interiorCount * INTERIOR_ENTRY_BYTES)
     }
     const count = this.interior.size
-    if (count === 0 || count > MAX_INTERIOR_ENTRIES) return { interiorCount: 0, interior: NO_ENTRY }
+    if (count === 0) return { interiorCount: 0, interior: NO_ENTRY }
     const block = Buffer.alloc(count * INTERIOR_ENTRY_BYTES)
     let at = 0
     for (const [page, entry] of [...this.interior].sort(([a], [b]) => a - b)) {

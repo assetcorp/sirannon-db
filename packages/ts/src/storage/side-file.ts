@@ -112,6 +112,12 @@ export class SideFile {
     shared.onCacheGrowth()
   }
 
+  /** Removes uploaded pages above the limit from disk, and resolves once the disk is within it. */
+  async trimCache(): Promise<void> {
+    await this.trimmer.trim(this.parts.cacheBytes())
+    this.countCache()
+  }
+
   private countCache(): void {
     if (this.closing !== null) return
     const { stored, pageSize } = this.native.status()

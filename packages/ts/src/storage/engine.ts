@@ -8,11 +8,13 @@ import {
   resolveStorageLimits,
   resolveStorageOptions,
 } from '../core/storage/options.js'
+import type { StoredRestore, StoredRestoreRequest } from '../core/storage/restore.js'
 import type { StorageLimits } from '../core/storage/types.js'
 import { ClosedCaches } from './closed-caches.js'
+import { FileRestore } from './file-restore.js'
 import { rootProof } from './format.js'
 import { hostedDriver } from './hosted-driver.js'
-import { loadNativePages, type NativePagesConstructor } from './native-pages.js'
+import { loadNativeLayer, type NativeLayer } from './native-pages.js'
 import { type EntryRequest, openStoredFiles, prepareEntry } from './open-stored.js'
 import { SharedStorage } from './shared-storage.js'
 import { StoreClient } from './store-client.js'
@@ -22,7 +24,9 @@ const KEPT_SHARE = 0.9
 const PARALLEL_CLOSES = 16
 const DEFAULT_WRITER_THREADS = 4
 
-interface CheckedRequest extends Omit<StoredDatabaseRequest, 'options'> {
+type EngineRequest = Omit<StoredDatabaseRequest, 'moveStoreCopy'>
+
+type Checked<Request extends EngineRequest> = Omit<Request, 'options'> & {
   options: ResolvedStorage
   startHost: NonNullable<SQLiteDriver['startWriterHost']>
 }
@@ -30,23 +34,25 @@ interface CheckedRequest extends Omit<StoredDatabaseRequest, 'options'> {
 class RegistryStorage implements StorageEngine {
   private readonly shared: SharedStorage
   private readonly databases = new Map<string, StoredFile>()
+  private readonly restores = new Set<FileRestore>()
   private readonly closedCaches: ClosedCaches
   private readonly turns = new Map<string, Promise<void>>()
   private trimming = false
   private ended = false
 
   constructor(
-    private readonly Native: NativePagesConstructor,
+    private readonly layer: NativeLayer,
     limits: ResolvedStorageLimits,
     writerThreads: number,
   ) {
     this.shared = new SharedStorage(limits, writerThreads, () => this.trimToLimit())
-    this.closedCaches = new ClosedCaches(Native, path => this.databases.has(path))
+    this.closedCaches = new ClosedCaches(layer.Native, path => this.databases.has(path))
     process.on('exit', this.abandonAll)
   }
 
   private readonly abandonAll = (): void => {
     for (const database of this.databases.values()) database.abandon()
+    for (const restore of this.restores) restore.interrupt()
   }
 
   private async inTurn<T>(path: string, operation: () => Promise<T>): Promise<T> {
@@ -63,7 +69,7 @@ class RegistryStorage implements StorageEngine {
     }
   }
 
-  private check(request: StoredDatabaseRequest): CheckedRequest {
+  private check<Request extends EngineRequest>(request: Request): Checked<Request> {
     const options = resolveStorageOptions(request.id, request.options)
     const startHost = request.driver.startWriterHost
     if (startHost === undefined) {
@@ -86,7 +92,7 @@ class RegistryStorage implements StorageEngine {
     await this.inTurn(checked.path, async () => prepareEntry(await this.entryRequest(checked)))
   }
 
-  private async entryRequest({ path, options, encryptionKey }: CheckedRequest): Promise<EntryRequest> {
+  private async entryRequest({ path, options, encryptionKey }: Checked<EngineRequest>): Promise<EntryRequest> {
     const key = encryptionKey === undefined ? null : await encryptionKey()
     const proof = rootProof(key)
     key?.fill(0)
@@ -99,15 +105,39 @@ class RegistryStorage implements StorageEngine {
     }
   }
 
-  private async openInTurn(request: CheckedRequest): Promise<StoredDatabase> {
-    const { path, options, startHost } = request
+  private assertClosed(path: string): StoredFile | undefined {
     const held = this.databases.get(path)
-    if (held?.isOpen) {
-      throw new StorageError(
-        `This registry has the database at ${path} open under another identifier`,
-        'STORAGE_CONFLICT',
-      )
-    }
+    if (!held?.isOpen) return held
+    throw new StorageError(`This registry has the database at ${path} open`, 'STORAGE_CONFLICT')
+  }
+
+  releaseFiles(databasePath: string): Promise<void> {
+    const path = resolve(databasePath)
+    return this.inTurn(path, async () => {
+      await this.assertClosed(path)?.release()
+    })
+  }
+
+  async startRestore(request: StoredRestoreRequest): Promise<StoredRestore> {
+    const checked = this.check(request)
+    return this.inTurn(checked.path, async () => {
+      await this.assertClosed(checked.path)?.release()
+      const { driver: base, startHost, path, encryptionKey, options, copyBytes, replacesExisting } = checked
+      const { client, proof } = await this.entryRequest(checked)
+      const restore: FileRestore = await FileRestore.start({
+        layer: this.layer,
+        shared: this.shared,
+        ...{ base, startHost, path, encryptionKey, options, copyBytes, replacesExisting, client, proof },
+        onEnded: () => this.restores.delete(restore),
+      })
+      this.restores.add(restore)
+      return restore
+    })
+  }
+
+  private async openInTurn(request: Checked<StoredDatabaseRequest>): Promise<StoredDatabase> {
+    const { path, options, startHost } = request
+    const held = this.assertClosed(path)
     if (held?.released) await held.released.catch(() => undefined)
     const database = this.databases.get(path) ?? (await this.openFiles(request))
     const driver = hostedDriver({
@@ -124,8 +154,9 @@ class RegistryStorage implements StorageEngine {
     return database
   }
 
-  private async openFiles(request: CheckedRequest): Promise<StoredFile> {
+  private async openFiles(request: Checked<StoredDatabaseRequest>): Promise<StoredFile> {
     const { shared } = this
+    const { Native } = this.layer
     const { id, path, options, startHost, encryptionKey, moveStoreCopy } = request
     this.closedCaches.scan(dirname(path)).then(
       () => this.trimToLimit(),
@@ -136,7 +167,7 @@ class RegistryStorage implements StorageEngine {
     const files = await openStoredFiles({
       ...entry,
       cache: shared.blocks,
-      Native: this.Native,
+      Native,
       wake: () => serve(),
       moveStoreCopy,
       openLocalFile: () =>
@@ -153,7 +184,7 @@ class RegistryStorage implements StorageEngine {
       client: entry.client,
       shared,
       options,
-      Native: this.Native,
+      Native,
       inTurn: operation => this.inTurn(path, operation),
       onReleased: bytesOnDisk => {
         this.databases.delete(path)
@@ -230,5 +261,5 @@ export async function createStorageEngine(
   writerThreads = DEFAULT_WRITER_THREADS,
 ): Promise<StorageEngine> {
   const resolved = resolveStorageLimits(limits)
-  return new RegistryStorage(await loadNativePages(bindingPath), resolved, writerThreads)
+  return new RegistryStorage(await loadNativeLayer(bindingPath), resolved, writerThreads)
 }

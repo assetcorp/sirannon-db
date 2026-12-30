@@ -28,7 +28,7 @@ interface RestoreRequest {
 async function rebuildDatabase(request: RestoreRequest): Promise<void> {
   const { sirannon, runs, databaseId, location } = request
   try {
-    const outcome = await sirannon.withDatabaseOffline(databaseId, async (destPath, encryption) => {
+    const outcome = await sirannon.withDatabaseOffline(databaseId, async (destPath, encryption, storage) => {
       await discardStagedChain(location.stagingDir)
       return restoreBackup({
         destination: location.destination,
@@ -36,6 +36,7 @@ async function rebuildDatabase(request: RestoreRequest): Promise<void> {
         driver: request.driver,
         destPath,
         ...(encryption === undefined ? {} : { encryption }),
+        ...(storage === undefined ? {} : { storage }),
         replaceExisting: true,
         moment: request.moment,
         ...(location.destinationTimeoutMs === undefined ? {} : { destinationTimeoutMs: location.destinationTimeoutMs }),

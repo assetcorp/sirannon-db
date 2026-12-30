@@ -3,10 +3,14 @@ import { selectMaxRowChangeHlc } from '../system-catalog/index.js'
 import { canonicaliseForChecksum } from './canonicalise.js'
 import type { ColumnVersions } from './column-versions/types.js'
 import { HLC } from './hlc.js'
-import { keyBinding, lookupData, type RowKey, rowKeyMatch } from './row-identity.js'
+import { keyBinding, lookupData, type RowKey, rowKeyMatch, spelledRealColumns } from './row-identity.js'
 import { findRowByPk } from './row-lookup.js'
 import type { ReplicationChange } from './types.js'
 import { IDENTIFIER_RE, validateIdentifier } from './validators.js'
+
+function valueSql(column: string, reals: Set<string> | null): string {
+  return reals?.has(column) ? 'CAST(? AS REAL)' : '?'
+}
 
 export class RowWriter {
   constructor(
@@ -51,7 +55,8 @@ export class RowWriter {
     const columns = Object.keys(data).filter(validateIdentifier)
     if (columns.length === 0) return
 
-    const placeholders = columns.map(() => '?').join(', ')
+    const reals = spelledRealColumns(this.key, data, change.rowId)
+    const placeholders = columns.map(c => valueSql(c, reals)).join(', ')
     const colNames = columns.map(c => `"${c}"`).join(', ')
     const values = columns.map(c => (this.key.columns.includes(c) ? keyBinding(data[c]) : data[c]))
 
@@ -81,11 +86,12 @@ export class RowWriter {
     const setValues: unknown[] = []
 
     const pkSet = new Set(pkColumns)
+    const reals = spelledRealColumns(this.key, sourceData, change.rowId)
 
     for (const [col, val] of Object.entries(sourceData)) {
       if (!validateIdentifier(col)) continue
       if (pkSet.has(col) && canonicaliseForChecksum(val) === canonicaliseForChecksum(wherePkSource[col])) continue
-      setClauses.push(`"${col}" = ?`)
+      setClauses.push(`"${col}" = ${valueSql(col, reals)}`)
       setValues.push(pkSet.has(col) ? keyBinding(val) : val)
     }
 

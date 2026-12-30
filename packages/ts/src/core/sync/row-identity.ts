@@ -24,6 +24,8 @@ export interface RowKey {
   match?: KeyMatch
   real: Set<string>
   numeric: Set<string>
+  /** The columns in which SQLite stores 7 and 7.0 as different types. */
+  untyped: Set<string>
 }
 
 /**
@@ -57,7 +59,13 @@ export async function declaredKey(tx: SQLiteConnection, table: string, keys?: Ma
       .filter(col => !anyKeepsText || !isAny(col.type))
       .map(col => col.name),
   )
-  const key = { columns, aliases, captured, real, numeric }
+  const untyped = new Set(
+    info
+      .filter(col => !/INT|CHAR|CLOB|TEXT/i.test(col.type))
+      .filter(col => /^$|BLOB/i.test(col.type) || (anyKeepsText && isAny(col.type)))
+      .map(col => col.name),
+  )
+  const key = { columns, aliases, captured, real, numeric, untyped }
   keys?.set(table, key)
   return key
 }
@@ -222,19 +230,44 @@ export async function deletedRowIds(
 ): Promise<{ sent: string; stored: string }> {
   if (key.aliases.length) return { sent: change.rowId, stored: change.rowId }
   const image = lookupData(change, key)
-  const sent = spellsRowId(key, image, change.rowId)
-    ? change.rowId
-    : ((await imageRowId(tx, key, image)) ?? change.rowId)
+  const sent =
+    spelledRealColumns(key, image, change.rowId) !== null
+      ? change.rowId
+      : ((await imageRowId(tx, key, image)) ?? change.rowId)
   if (!existing || spellsRowId(key, existing, sent)) return { sent, stored: sent }
-  return { sent, stored: (await storedRowId(tx, key, change.table, existing)) ?? sent }
+  return { sent, stored: (await storedRowId(tx, key, change.table, image)) ?? sent }
 }
 
-function spellsRowId(key: RowKey, image: Row, rowId: string): boolean {
-  if (key.real.size) return false
-  const spelt = key.columns.every(
-    col => isWhole(image[col]) || (typeof image[col] === 'string' && !key.numeric.has(col)),
-  )
-  return spelt && key.columns.map(col => image[col]).join('-') === rowId
+function spellsRowId(key: RowKey, row: Row, rowId: string): boolean {
+  if (key.columns.some(col => key.untyped.has(col) && isWhole(row[col]))) return false
+  return spelledRealColumns(key, row, rowId) !== null
+}
+
+/**
+ * Returns the key columns in which the source row holds a whole number as a floating-point value, such as 7.0. A decoded
+ * image holds the same number for 7 and 7.0, so the function finds the type in the row's identity.
+ *
+ * @param key - The key in the current schema.
+ * @param image - The row whose key values the identity spells.
+ * @param rowId - The identity.
+ * @returns The columns, or null when the identity spells other values or when SQLite can convert a value of the key.
+ * @internal
+ */
+export function spelledRealColumns(key: RowKey, image: Row, rowId: string): Set<string> | null {
+  const reals = new Set<string>()
+  let rest = `-${rowId}`
+  for (const col of key.columns) {
+    const value = image[col]
+    if (key.real.has(col) || (!isWhole(value) && (typeof value !== 'string' || key.numeric.has(col)))) return null
+    let text = `-${value}`
+    if (typeof value === 'number' && key.untyped.has(col) && rest.startsWith(`${text}.0`)) {
+      text += '.0'
+      reals.add(col)
+    }
+    if (!rest.startsWith(text)) return null
+    rest = rest.slice(text.length)
+  }
+  return rest === '' ? reals : null
 }
 
 function isWhole(value: unknown): boolean {
@@ -250,7 +283,7 @@ function valueAt(row: Row | null, column: string): unknown {
 }
 
 function deletedKey({ table, oldData, primaryKey }: ReplicationChange, columns: readonly string[]): Row {
-  const image: Row = {}
+  const image: Row = Object.create(null)
   for (const column of columns) {
     const old = valueAt(oldData, column)
     const value = old ?? valueAt(primaryKey, column) ?? old

@@ -59,4 +59,7 @@ This file holds the terms this repository uses with a fixed meaning, so a conver
 - A **root** is the record at the end of an upload that identifies the committed state and points at the index with the location of every page.
 - The **disk cache** holds the pages that Sirannon can remove from disk, because a root holds the same version. Call it the disk cache, because SQLite's page cache is in memory.
 - **Look-ahead** finds the next pages of an index lookup or a scan so that Sirannon can fetch them in parallel.
+- A **hold** keeps the pieces of one root in the store until it ends, so that a developer can copy them to another name or store.
+- A **lineage** is the identity of one database file across its roots. A key change and a compaction each write a new file, so each one starts another lineage.
 - A **storage group** is a replication group whose members share one stored database.
+- The **owner** of a stored database is the process that writes to it, while other processes on the same machine can open it read-only.

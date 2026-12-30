@@ -19,6 +19,7 @@ Sirannon {
   has(id: string): boolean
   databases(): Map<string, Database>
   registryMigrations(): async -> List<Migration>
+  clearStorageCache(path: string): async -> number          -- see 10-object-storage.md
   shutdown(): async -> void
 
   onBeforeQuery(hook): DisposeFn
@@ -112,6 +113,10 @@ Database {
   compact(): async -> CompactionResult
   storageStatus(): StorageStatus or null                    -- see 10-object-storage.md
   changeStorage(storage: StorageOptions or null): async -> StorageStatus or null  -- see 10-object-storage.md
+  uploadToStorage(): async -> void                          -- see 10-object-storage.md
+  holdStorage(options: { expiresInMs: number }): async -> StorageHold  -- see 10-object-storage.md
+  releaseStorageHold(holdId: string): async -> void         -- see 10-object-storage.md
+  clearStorageCache(): async -> number                      -- see 10-object-storage.md
 
   onBeforeQuery(hook): DisposeFn
   onAfterQuery(hook): DisposeFn
@@ -141,7 +146,7 @@ DatabaseOptions {
 ExecuteResult { changes: number, lastInsertRowId: number or bigint }
 Params        = Map<string, any> or List<any>
 
-QueryWithColumnsOptions { readConcern?, executionTimeoutMs?: number, maxRows?: number, maxBytes?: number }
+QueryWithColumnsOptions { readConcern?, executionTimeoutMs?: number, localPagesOnly?: boolean, maxRows?: number, maxBytes?: number }
 QueryWithColumnsResult  { columns: List<ColumnDetail>, rows: List<List<any>>, truncated: 'rows' or 'bytes' or null }   -- ColumnDetail: see 01-driver.md
 ```
 
@@ -161,6 +166,7 @@ QueryWithColumnsResult  { columns: List<ColumnDetail>, rows: List<List<any>>, tr
 - While a replication engine is attached, `execute`, `executeBatch`, `executeTransaction`, `transaction`, `migrate`, and `rollback` must run through that engine, and the engine must run a write from outside a `transaction` callback only while the writer holds no open transaction. Inside the callback, a call through the database must join the callback's transaction, a failing statement that the callback catches must undo only its own writes and change-log entries, and a read must return the callback's uncommitted writes.
 - **query options** carry `writeConcern` and `readConcern`. The core layer passes them to hooks and, for a replication execution target, to the replication engine, which enforces their meaning (see [03-replication.md](03-replication.md)). Plain core execution does not otherwise act on them.
 - **executionTimeoutMs** in the options of `query`, `queryOne`, `queryWithColumns`, `execute`, `executeBatch`, `executeTransaction`, `transaction`, and `bulkLoad` limits how long the call executes; see [Execution Time Limits](#execution-time-limits).
+- **localPagesOnly** in the options of `query`, `queryOne`, and `queryWithColumns` limits a read to the pages on the local disk; see [Object Storage](10-object-storage.md#reads).
 - **close** stops CDC polling, cancels scheduled backups, drains pending grouped writes, captures the change log a final time, closes the pool, and runs close listeners. Afterwards every method fails with `DATABASE_CLOSED`. While a device-sync snapshot load is in progress, reads and writes fail with `SNAPSHOT_IN_PROGRESS` (see [08-device-sync.md](08-device-sync.md)).
 
 ---
@@ -812,6 +818,7 @@ BackupRunReport {
   destinationName: string
   startedAt:       number
   finishedAt:      number
+  capturedAt?:     number                  -- the newest commit in a full copy of a stored database
   durationMs:      number
   copyMs:          number
   transferMs:      number
@@ -923,7 +930,7 @@ An implementation runs every turn where the options carry no `replicationGroup`.
 
 `'replica'` resolves to the lowest eligible node identifier other than the primary, and to the primary where the group offers no other eligible node. `'primary'` resolves to the node the group names primary where that node is eligible, and to no node otherwise. An object resolves to the identifier it carries where `readMembership` reports that node eligible, and to no node otherwise.
 
-`readMembership` reports the node the group names primary and the nodes eligible to take the backup. A source backed by a cluster coordinator reports as eligible only the nodes in the group's in-sync set that the group records as neither draining, repairing, nor faulted (see [09-failover.md](09-failover.md#replication-group-and-node-identity)). A source backed by a cluster coordinator must report the group's `primaryTerm`.
+`readMembership` reports the node the group names primary and the nodes eligible to take the backup. A source backed by a cluster coordinator reports as eligible only the nodes in the group's in-sync set that hold a live session and that the group records as neither draining, repairing, nor faulted (see [09-failover.md](09-failover.md#replication-group-and-node-identity)). A source backed by a cluster coordinator must report the group's `primaryTerm`.
 
 An implementation must give each full copy the `term` that `readMembership` reported as `primaryTerm` at the start of the turn in which the implementation took that copy. Where `readMembership` reports a `primaryTerm` above the `term` of the chain that the node holds, the implementation must start a fresh chain with a full copy. An implementation must treat a chain without a `term` as term zero.
 

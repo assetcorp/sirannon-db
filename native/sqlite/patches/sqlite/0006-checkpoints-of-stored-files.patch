@@ -1,0 +1,96 @@
+Do not delete: this patch changes SQLite3 Multiple Ciphers
+(https://github.com/utelle/SQLite3MultipleCiphers), Copyright (c) 2019-2026
+Ulrich Telle, MIT licence. NOTICE at the repository root contains the licence text.
+When an open read limits a checkpoint, SQLite skips every page that has a later
+frame past that limit, although the log also holds an earlier frame of the page
+that the checkpoint can copy. The database file then mixes commits until a later
+checkpoint copies the whole log. An upload to an object store reads that file,
+so it needs a file that holds one commit. For a file whose VFS answers
+SIRANNON_FCNTL_COPIES_WHOLE_COMMITS, the checkpoint therefore copies the last
+frame of each page before the limit. Every other file has SQLite's behaviour.
+
+--- a/sqlite3.c
++++ b/sqlite3.c
+@@ -69034,11 +69034,10 @@
+ */
+-static int walIteratorInit(Wal *pWal, u32 nBackfill, WalIterator **pp){
++static int walIteratorInit(Wal *pWal, u32 nBackfill, u32 iLast, u32 nPage, WalIterator **pp){
+   int iFirstPage;                 /* First 32KB *-shm page to visit */
+   int iLastPage;                  /* Last 32KB *-shm page to visit */
+   u32 iZero;                      /* Frame before first frame to visit */
+   WalIterator *p;                 /* Return value */
+   int nSegment;                   /* Number of segments to merge */
+-  u32 iLast;                      /* Last frame in log */
+   sqlite3_int64 nByte;            /* Number of bytes to allocate */
+   sqlite3_int64 nExtra;           /* Number of bytes to allocate */
+   int i;                          /* Iterator variable */
+@@ -69050,16 +69049,15 @@
+   ** it only runs if there is actually content in the log (mxFrame>0).  */
+   assert( pWal->ckptLock && pWal->hdr.mxFrame>0 );
+
+-  iLast = pWal->hdr.mxFrame;
+   iFirstPage = walFramePage(nBackfill+1);
+   iLastPage = walFramePage(iLast);
+   iZero = iFirstPage ? (HASHTABLE_NPAGE_ONE+(iFirstPage-1)*HASHTABLE_NPAGE) : 0;
+
+-  if( (iLast-iZero)*sizeof(ht_slot)>pWal->hdr.nPage*sizeof(u32) ){
++  if( (iLast-iZero)*sizeof(ht_slot)>nPage*sizeof(u32) ){
+     /* Algorithm WALITER-2 */
+     nSegment = 1;
+     eAlg = 2;
+-    nByte = SZ_WALITERATOR(nSegment) + pWal->hdr.nPage * sizeof(u32);
++    nByte = SZ_WALITERATOR(nSegment) + nPage * sizeof(u32);
+     nExtra = 0;
+   }else{
+     /* Algorithm WALITER-1 */
+@@ -69077,7 +69075,7 @@
+   memset(p, 0, nByte);
+   p->nSegment = nSegment;
+   if( eAlg==2 ){
+-    p->nPagemap = pWal->hdr.nPage;
++    p->nPagemap = nPage;
+     p->aSegment[0].aPgno = ((u32*)&p->aSegment[1]) - 1;
+     assert( (u8*)&(p->aSegment[0].aPgno[0]) == (u8*)&(p->aSegment[0].iZero) );
+     /* ^-- verifies tag-20260903-1 */
+@@ -69282,6 +69280,30 @@
+   assert( pInfo->aReadMark[0]==0 );
+ }
+
++#include "store/sirannon-store.h"
++
++static int sirannonFindCheckpointEnd(Wal *pWal, u32 mxSafeFrame, u32 *piLast, u32 *pnPage){
++  int copiesWholeCommits = 0;
++  u8 aSize[4];
++  u32 nPage;
++  int rc;
++  *piLast = pWal->hdr.mxFrame;
++  *pnPage = pWal->hdr.nPage;
++  if( mxSafeFrame>=pWal->hdr.mxFrame ) return SQLITE_OK;
++  sqlite3OsFileControl(pWal->pDbFd, SIRANNON_FCNTL_COPIES_WHOLE_COMMITS, &copiesWholeCommits);
++  if( !copiesWholeCommits ) return SQLITE_OK;
++  rc = sqlite3OsRead(pWal->pWalFd, aSize, sizeof(aSize), walFrameOffset(mxSafeFrame, walPagesize(pWal))+4);
++  if( rc!=SQLITE_OK ) return rc;
++  nPage = sqlite3Get4byte(aSize);
++  if( nPage==0 ){
++    WalIndexHdr *pLive = (WalIndexHdr*)walIndexHdr(pWal);
++    return memcmp(pLive->aSalt, pWal->hdr.aSalt, sizeof(pWal->hdr.aSalt)) ? SQLITE_OK : SQLITE_CORRUPT_BKPT;
++  }
++  *piLast = mxSafeFrame;
++  *pnPage = nPage;
++  return SQLITE_OK;
++}
++
+ /*
+ ** Copy as much content as we can from the WAL back into the database file
+ ** in response to an sqlite3_wal_checkpoint() request or the equivalent.
+@@ -69369,7 +69391,9 @@
+
+     /* Allocate the iterator */
+     if( pInfo->nBackfill<mxSafeFrame ){
+-      rc = walIteratorInit(pWal, pInfo->nBackfill, &pIter);
++      u32 iLast;
++      rc = sirannonFindCheckpointEnd(pWal, mxSafeFrame, &iLast, &mxPage);
++      if( rc==SQLITE_OK ) rc = walIteratorInit(pWal, pInfo->nBackfill, iLast, mxPage, &pIter);
+       assert( rc==SQLITE_OK || pIter==0 );
+     }
+

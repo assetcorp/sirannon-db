@@ -2,7 +2,7 @@ import { randomUUID } from 'node:crypto'
 import type { PageLayout, PagePosition } from '../../core/driver/pages.js'
 import type { PagePart } from '../../transport/grpc/generated/replication.js'
 import { PageEncoder } from '../../transport/grpc/page-transfer.js'
-import { markCoordinatorSyncReady } from '../engine/coordinator-membership.js'
+import { markCoordinatorSyncReady, requiresCoordinatorRejoinSync } from '../engine/coordinator-membership.js'
 import { resetJoinerForCopy } from '../engine/copy-proof.js'
 import { markRepairingBeforeCopy } from '../engine/local-membership.js'
 import { reportEngineError } from '../engine/report-error.js'
@@ -143,7 +143,8 @@ export class PageCopies {
           return
         }
         await this.group.replace(image, copy.id, peer, state.primaryTerm)
-        engine.rejoin.copiedTerm = state.primaryTerm
+        const rejoins = requiresCoordinatorRejoinSync(engine, engine.coordinatorState)
+        engine.rejoin.copiedTerm = rejoins ? state.primaryTerm : null
       }
       if (this.request !== copy) return
       this.group.check(peer, state.primaryTerm)

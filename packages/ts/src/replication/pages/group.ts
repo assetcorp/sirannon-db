@@ -8,7 +8,11 @@ import { PageDecoder } from '../../transport/grpc/page-transfer.js'
 import { PAGE_FEATURE_LEVEL } from '../coordinator/group-rules.js'
 import { awaitsTakeover } from '../coordinator/takeover-rules.js'
 import type { ReplicationGroupState } from '../coordinator/types.js'
-import { reconcileInSyncSet } from '../engine/coordinator-membership.js'
+import {
+  admitRejoinedNodeIfReady,
+  reconcileInSyncSet,
+  requiresCoordinatorRejoinSync,
+} from '../engine/coordinator-membership.js'
 import type { ReplicationEngine } from '../engine/engine.js'
 import { removeLaggingReplicas } from '../engine/in-sync-lag.js'
 import { applyRegistryMigrations } from '../engine/replicated-migrations.js'
@@ -237,9 +241,19 @@ export class PageGroup {
       await applyRegistryMigrations(engine)
       await reconcileInSyncSet(engine)
       await removeLaggingReplicas(engine)
-    } else if (transport.admitted(peer) && !this.joined) {
-      await this.copies.join(peer)
+    } else if (transport.admitted(peer)) {
+      if (!this.joined) await this.copies.join(peer)
+      else if (this.owesRepairCopy(state))
+        await transport.refusePeer(peer, new ReplicationError('The repairing replica needs a full copy'))
+      else await admitRejoinedNodeIfReady(engine)
     }
+  }
+
+  private owesRepairCopy(state: ReplicationGroupState) {
+    const { rejoin } = this.engine
+    const repairing = requiresCoordinatorRejoinSync(this.engine, state)
+    if (!repairing) rejoin.copiedTerm = null
+    return repairing && rejoin.copiedTerm !== state.primaryTerm
   }
 
   private async activate(state: ReplicationGroupState) {

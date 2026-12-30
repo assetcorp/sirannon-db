@@ -44,6 +44,18 @@ function ownWritesThrough(path: string): bigint {
   return row?.top ?? 0n
 }
 
+function plantUnreadableChange(path: string, rowId: string): bigint {
+  writeSqlite(path, [
+    [
+      `INSERT INTO _sirannon_changes (table_name, operation, row_id, new_data, node_id, tx_id, hlc)
+       SELECT 'notes', 'INSERT', ?, '{"id":', value, ?, ? || value FROM _sirannon_meta WHERE key = 'node_id'`,
+      [rowId, rowId, `${'0'.repeat(12)}-0000-`],
+    ],
+  ])
+  const [planted] = readSqlite<{ seq: bigint }>(path, 'SELECT max(seq) AS seq FROM _sirannon_changes')
+  return planted.seq
+}
+
 function hlcAhead(aheadMs: number, nodeId: string): string {
   return `${(Date.now() + aheadMs).toString(16).padStart(12, '0')}-0000-${nodeId}`
 }
@@ -156,22 +168,10 @@ describe('a device pushing its own writes', () => {
   it('reports each change that no parser can read once, and pushes the changes around it', async () => {
     const server = await startSyncServer()
     const device = await openDevice(server.url)
-    const plant = (rowId: string) =>
-      writeSqlite(device.path, [
-        [
-          `INSERT INTO _sirannon_changes (table_name, operation, row_id, new_data, node_id, tx_id, hlc)
-           SELECT 'notes', 'INSERT', ?, '{"id":', value, ?, ? || value FROM _sirannon_meta WHERE key = 'node_id'`,
-          [rowId, rowId, `${'0'.repeat(12)}-0000-`],
-        ],
-      ])
     await device.db.execute("INSERT INTO notes (id, body) VALUES (1, 'before')")
-    plant('8')
+    const first = plantUnreadableChange(device.path, '8')
     await device.db.execute("INSERT INTO notes (id, body) VALUES (2, 'after')")
-    plant('9')
-    const planted = readSqlite<{ seq: bigint }>(
-      device.path,
-      "SELECT seq FROM _sirannon_changes WHERE row_id IN ('8', '9') ORDER BY seq",
-    )
+    const planted = [first, plantUnreadableChange(device.path, '9')]
 
     const reports: string[] = []
     const controller = device.sync({
@@ -183,17 +183,48 @@ describe('a device pushing its own writes', () => {
     await controller.start()
     await eventually(async () => (await controller.status()).pushCaughtUp, 'the outbox draining')
     await eventually(() => reports.length === planted.length, 'a report of each unreadable change')
-    for (const [index, { seq }] of planted.entries()) {
+    for (const [index, seq] of planted.entries()) {
       expect(reports[index]).toContain(`Change ${seq} in the change log holds a row of table 'notes'`)
     }
     const drained = await controller.status()
-    expect([drained.lastError?.message, drained.lastPushedSeq]).toEqual([reports[1], planted[1].seq])
+    expect([drained.lastError?.message, drained.lastPushedSeq]).toEqual([reports[1], planted[1]])
 
     await device.db.execute("INSERT INTO notes (id, body) VALUES (3, 'later')")
     await eventually(() => countOf(server.path, 'notes') === 3, 'the later change reaching the server')
     await eventually(async () => (await controller.status()).lastError === null, 'the report clearing')
     expect(reports).toHaveLength(planted.length)
     expect(sameRows(device.path, server.path, 'notes')).toBe(true)
+  })
+
+  it('reports a change that no parser can read once its cursor is past it, although the server refuses the next push', async () => {
+    let pushes = 0
+    const server = await startSyncServer({
+      hooks: {
+        onBeforePush: () => {
+          pushes += 1
+          if (pushes > 1) throw new HookDeniedError('beforePush', 'This device is over its daily quota')
+        },
+      },
+    })
+    const device = await openDevice(server.url)
+    const passed = plantUnreadableChange(device.path, '8')
+    await device.db.execute("INSERT INTO notes (id, body) VALUES (1, 'accepted')")
+    const ahead = plantUnreadableChange(device.path, '9')
+    await device.db.execute("INSERT INTO notes (id, body) VALUES (2, 'refused')")
+
+    const reports: string[] = []
+    const controller = device.sync({
+      batchSize: 1,
+      onStatusChange: ({ lastError }) => {
+        if (lastError !== null) reports.push(lastError.message)
+      },
+    })
+    await controller.start()
+    await eventually(() => pushes > 3, 'the server refusing the push several times')
+
+    expect((await controller.status()).lastError?.code).toBe('HOOK_DENIED')
+    expect(reports.filter(report => report.includes(`Change ${passed} in the change log`))).toHaveLength(1)
+    expect(reports.filter(report => report.includes(`Change ${ahead} in the change log`))).toEqual([])
   })
 
   it('drains a backlog larger than one batch at the smallest and the largest batch size that the server accepts', async () => {

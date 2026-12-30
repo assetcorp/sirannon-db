@@ -1,7 +1,7 @@
 import type { SQLiteConnection } from '../driver/types.js'
 import { type CaptureTriggerRow, ensureChangesTable, ensureReplacedRowsTable } from '../system-catalog/index.js'
 import { readCaptureShape } from './capture-shape.js'
-import { dropCdcTriggers, installCdcTriggers, TEXT_AS_STRING_CASE } from './trigger-sql.js'
+import { dropCdcTriggers, installCdcTriggers, TEXT_AS_STRING_INSERT_END } from './trigger-sql.js'
 
 /**
  * Returns the tables whose change-capture triggers come from a version of Sirannon that records the TEXT of a SQLite
@@ -12,7 +12,9 @@ import { dropCdcTriggers, installCdcTriggers, TEXT_AS_STRING_CASE } from './trig
  * @internal
  */
 export function tablesWithEarlierTriggers(triggers: readonly CaptureTriggerRow[]): string[] {
-  return triggers.filter(trigger => !trigger.sql.includes(TEXT_AS_STRING_CASE)).map(trigger => trigger.tbl_name)
+  return triggers
+    .filter(trigger => !trigger.sql.trimEnd().endsWith(TEXT_AS_STRING_INSERT_END))
+    .map(trigger => trigger.tbl_name)
 }
 
 /**

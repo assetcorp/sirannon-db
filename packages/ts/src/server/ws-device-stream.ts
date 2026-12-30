@@ -27,7 +27,7 @@ export class DeviceChangeStream {
   private mode: 'live' | 'catchup'
   private grouper: TransactionGrouper | null = null
   private catchupFrom: bigint
-  private readonly window: DeviceWindow
+  private window: DeviceWindow
   private processedSeq: bigint
   private heldSeq: bigint | null = null
   private lastQueuedTxId: string | undefined
@@ -130,6 +130,19 @@ export class DeviceChangeStream {
     this.grouper = null
     this.deps.packer?.clear()
     this.socketWatch.stop()
+  }
+
+  /** Streams only the changes after `seq` from here on, and discards every change that the stream has yet to send. */
+  restartAfter(seq: bigint): void {
+    this.deps.packer?.clear()
+    this.grouper = null
+    this.heldSeq = null
+    this.lastQueuedTxId = undefined
+    this.midTransaction = false
+    this.catchupFrom = this.processedSeq = this.liveFloorSeq = seq
+    this.window = new DeviceWindow(seq, this.deps.maxUnacknowledgedChanges, this.deps.logGaps)
+    this.mode = 'live'
+    this.halted = false
   }
 
   /** Starts checking the socket on a timer while it holds unsent bytes, after the server wrote another frame to it. */

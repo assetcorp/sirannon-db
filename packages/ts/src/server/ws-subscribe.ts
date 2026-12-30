@@ -301,7 +301,7 @@ async function subscribeResuming(
   let primed: PrimedSubscription
   let boundary: bigint
   let resync: boolean
-  let goLive: () => void
+  let goLive: (replayFailed: boolean) => void
   let subscription: Subscription | null = null
   try {
     await state.database.watch(table)
@@ -319,9 +319,10 @@ async function subscribeResuming(
 
     let removeBatchEnd = (): void => {}
     let cancelled = false
-    goLive = () => {
+    goLive = replayFailed => {
       if (cancelled) return
-      grouper.flush(boundaryEndsTransaction)
+      if (replayFailed) grouper.discard()
+      else grouper.flush(boundaryEndsTransaction)
       primed.goLive()
       removeBatchEnd = ctx.manager.addBatchEndListener(atTxBoundary => {
         grouper.flush(atTxBoundary)
@@ -348,13 +349,15 @@ async function subscribeResuming(
     throw err
   }
 
+  let replayFailed = false
   if (!resync) {
     try {
       const tracker = ctx.tracker
       await ctx.read(conn => primed.replay(tracker, conn, table, filter, boundary))
     } catch {
+      replayFailed = true
       if (!state.database.closed) deps.sendSubscribed(conn, id, boundary.toString(), ctx.epoch, true)
     }
   }
-  goLive()
+  goLive(replayFailed)
 }

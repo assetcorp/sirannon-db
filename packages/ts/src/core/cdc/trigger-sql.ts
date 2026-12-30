@@ -27,8 +27,9 @@ const TRIGGER_SUFFIXES = ['insert', 'update', 'delete', 'insert_conflicts', 'upd
 const STAMP_COLUMNS = ', node_id, tx_id, hlc'
 const STAMP_VALUES = ", '', '', ''"
 const STAGED = `"${REPLACED_ROWS_TABLE}"`
-/** The case of a capture trigger that records TEXT as a JSON string, which the triggers of 0.5.8 lack. @internal */
-export const TEXT_AS_STRING_CASE = "WHEN 'text' THEN"
+const AFTER_TEXT_CASE = 'ELSE NULL END'
+/** The end of an insert trigger that records TEXT as a JSON string, where the triggers of 0.5.8 end with a column. @internal */
+export const TEXT_AS_STRING_INSERT_END = `${AFTER_TEXT_CASE})${STAMP_VALUES});\nEND`
 
 interface CdcTriggerDefinition {
   name: string
@@ -236,7 +237,7 @@ function buildJsonObject(columns: string[], ref: string): string {
         `iif(${ident} > 0, '${POSITIVE_INFINITY_LITERAL}', '-${POSITIVE_INFINITY_LITERAL}'), ` +
         `printf('${FULL_PRECISION_REAL_FORMAT}', ${ident}))) ` +
         `WHEN 'blob' THEN json_object('__sirannon_blob', hex(${ident})) ` +
-        `${TEXT_AS_STRING_CASE} ${ident} || '' ELSE NULL END`
+        `WHEN 'text' THEN ${ident} || '' ${AFTER_TEXT_CASE}`
       )
     })
     .join(', ')

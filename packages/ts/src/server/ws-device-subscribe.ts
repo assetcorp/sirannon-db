@@ -87,8 +87,9 @@ export async function subscribeDevice(
             return
           }
           if (err instanceof UnreadableChangeError) {
-            stream.stop()
-            deps.sendSubscribed(conn, id, tracker.cursor.toString(), ctx.epoch, true, deps.maxUnacknowledgedChanges)
+            const resyncedThrough = tracker.cursor
+            stream.restartAfter(resyncedThrough)
+            deps.sendSubscribed(conn, id, resyncedThrough.toString(), ctx.epoch, true, deps.maxUnacknowledgedChanges)
             return
           }
           deps.closeFaulted(conn)

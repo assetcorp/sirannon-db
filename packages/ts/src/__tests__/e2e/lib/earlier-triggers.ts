@@ -1,6 +1,6 @@
 import BetterSqlite3 from 'better-sqlite3'
 
-const TEXT_CASE = /WHEN 'text' THEN (.+?) \|\| '' ELSE NULL END/g
+const TEXT_CASE = /WHEN 'text' THEN ((?:NEW|OLD|"[^"]+")\."[^"]+") \|\| '' ELSE NULL END/g
 
 export function captureTriggers(path: string): { name: string; sql: string }[] {
   const raw = new BetterSqlite3(path, { readonly: true, fileMustExist: true })
@@ -29,5 +29,6 @@ export function storeEarlierTriggers(path: string): void {
   } finally {
     raw.close()
   }
-  if (captureTriggers(path).some(({ sql }) => sql.includes("'text'"))) throw new Error('A trigger still records text')
+  if (captureTriggers(path).some(({ sql }) => sql.includes("|| '' ELSE NULL END")))
+    throw new Error('A trigger still records text')
 }

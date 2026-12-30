@@ -82,9 +82,8 @@ export class DatabaseCdcController {
     this.openSnapshotConnection = deps.openSnapshotConnection
     this.stamps = new WriteStamps(deps.acquireWriter, () => deps.retention.recordsChanges())
     deps.retention.hold(() => this.unreadPosition())
-    this.resyncNotice = new ResyncNotice(deps.replicationEngines, deps.signal, () =>
-      this.subscriptionManager?.reportError(new CDCError(RESYNC_MESSAGE)),
-    )
+    const report = () => this.subscriptionManager?.reportError(new CDCError(RESYNC_MESSAGE))
+    this.resyncNotice = new ResyncNotice(deps.replicationEngines, deps.signal, () => this.feed !== null, report)
   }
 
   /** The signal that fires when this database may hold changes that a change poller has not read yet. */

@@ -41,6 +41,7 @@ export class PushLoop {
   private nextAttemptAt = 0
   private readonly unreadable = new Map<bigint, Error>()
   private reportedThrough = 0n
+  private durableCursor = 0n
   cursor = 0n
 
   constructor(
@@ -70,11 +71,18 @@ export class PushLoop {
    * brings the device's schema up to date.
    */
   async drainFully(port: DeviceSyncPort): Promise<void> {
+    try {
+      await this.pushEveryBatch(port)
+    } finally {
+      this.reportUnreadable()
+    }
+  }
+
+  private async pushEveryBatch(port: DeviceSyncPort): Promise<void> {
     let retriedAfterMigration = false
     for (;;) {
       try {
         if (await this.pushNextBatch(port)) continue
-        this.reportUnreadable()
         return
       } catch (err) {
         if (!(err instanceof RemoteError) || err.code !== 'MIGRATION_REQUIRED') throw err
@@ -115,6 +123,7 @@ export class PushLoop {
   }
 
   private async handleFailure(err: unknown): Promise<void> {
+    this.reportUnreadable()
     this.hooks.recordError(err)
     this.consecutiveFailures += 1
     const delay = jitteredBackoff(this.config.intervalMs, this.consecutiveFailures, this.config.maxRetryDelayMs)
@@ -157,14 +166,16 @@ export class PushLoop {
   private async moveCursor(port: DeviceSyncPort, seq: bigint): Promise<void> {
     this.cursor = seq
     await port.setPushCursor(seq)
+    this.durableCursor = seq
     port.protectUnpushedChanges(seq)
   }
 
   private reportUnreadable(): void {
     for (const [seq, error] of this.unreadable) {
+      if (seq > this.durableCursor) continue
+      this.unreadable.delete(seq)
       this.reportedThrough = seq
       this.hooks.recordError(error)
     }
-    this.unreadable.clear()
   }
 }

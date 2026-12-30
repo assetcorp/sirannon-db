@@ -122,8 +122,9 @@ describe('a database whose triggers record the text of a JSON function as JSON',
     const db = await registry.open('reopened', file)
     await db.execute(DOCS_DDL)
     await db.execute('CREATE TABLE "keyless" (body TEXT, code TEXT UNIQUE)')
-    await db.watch('docs')
-    await db.watch('keyless')
+    await db.execute('CREATE TABLE typed (kind TEXT, payload TEXT)')
+    await db.execute("CREATE UNIQUE INDEX texts ON typed (CASE kind WHEN 'text' THEN payload ELSE NULL END)")
+    for (const table of ['docs', 'keyless', 'typed']) await db.watch(table)
     await registry.close('reopened')
     const expected = captureTriggers(file)
     storeEarlierTriggers(file)
@@ -139,6 +140,7 @@ describe('a database whose triggers record the text of a JSON function as JSON',
     await reopened.execute('INSERT INTO docs VALUES (2, json_array(2), json_array(2))')
     await reopened.execute("INSERT INTO keyless VALUES (json('{}'), 'a')")
     await reopened.execute("INSERT OR REPLACE INTO keyless VALUES (json('[]'), 'a')")
+    await reopened.execute("INSERT INTO typed VALUES ('text', json('null'))")
     const logged = readRaw<{ old_data: string | null; new_data: string | null }>(
       file,
       'SELECT old_data, new_data FROM _sirannon_changes ORDER BY seq',
@@ -149,6 +151,7 @@ describe('a database whose triggers record the text of a JSON function as JSON',
       [null, { body: '{}', code: 'a' }],
       [{ body: '{}', code: 'a' }, null],
       [null, { body: '[]', code: 'a' }],
+      [null, { kind: 'text', payload: 'null' }],
     ])
   })
 

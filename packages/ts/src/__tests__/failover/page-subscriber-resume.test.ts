@@ -1,5 +1,7 @@
 import { randomUUID } from 'node:crypto'
 import { join } from 'node:path'
+import { InterceptingCall, type Interceptor, status } from '@grpc/grpc-js'
+import type { ITxnRequest } from 'etcd3'
 import { expect, it } from 'vitest'
 import type { SirannonServer } from '../../server/server.js'
 import { listenOnLoopback } from '../e2e/lib/listening-server.js'
@@ -33,7 +35,35 @@ const UNACKNOWLEDGED_LIMIT = 10
 const INTERNAL_ERROR = 1011
 const SHORT_RETENTION = { cdcRetention: 400, cdcPollInterval: 5 }
 const FEWER_READS_WITHIN_RETENTION = { ...SHORT_RETENTION, cdcPollInterval: 100 }
+const READS_AFTER_RETENTION = { ...SHORT_RETENTION, cdcPollInterval: 3_000 }
 const retentionOf = (i: number) => (i === 2 ? FEWER_READS_WITHIN_RETENTION : SHORT_RETENTION)
+
+class RefusedGroupReads {
+  refusing = false
+  refused = 0
+
+  constructor(private readonly groupKey: string) {}
+
+  readonly intercept: Interceptor = (options, nextCall) => {
+    const call = nextCall(options)
+    if (!options.method_definition.path.endsWith('/Txn')) return new InterceptingCall(call)
+    let refuses = false
+    return new InterceptingCall(call, {
+      sendMessage: (request: ITxnRequest, forward) => {
+        const keys = request.success?.map(op => op.request_range?.key?.toString()) ?? []
+        refuses = this.refusing && keys.includes(this.groupKey)
+        if (refuses) this.refused += 1
+        forward(request)
+      },
+      start: (metadata, _listener, next) => {
+        next(metadata, {
+          onReceiveStatus: (result, forward) =>
+            forward(refuses ? { ...result, code: status.PERMISSION_DENIED, details: 'etcdserver: refused' } : result),
+        })
+      },
+    })
+  }
+}
 
 function subscribersOf({ registries, engines }: Cluster, groupId: string) {
   const servers: SirannonServer<{ userId: string }>[] = []
@@ -264,6 +294,41 @@ it.skipIf(!binding).each([
         await stopAll(cluster)
       }
     }),
+)
+
+it.skipIf(!binding)('tells a subscription to read again once the coordinator answers, although no write follows', () =>
+  onEtcd(async (directory, hosts) => {
+    const groupId = groupPreferring(ids[0])
+    const keyPrefix = randomUUID()
+    const cluster = pageCluster(hosts, keyPrefix, groupId, directory)
+    const { engines, openNode, until } = cluster
+    const { subscribeInProcess, close } = subscribersOf(cluster, groupId)
+    const coordinator = new RefusedGroupReads(`${keyPrefix}/clusters/${clusterId}/groups/${groupId}`)
+    cluster.interceptCoordinator(2, coordinator.intercept)
+    const retained = () =>
+      readRowsInSeparateProcess(join(directory, `${ids[2]}.db`), 'SELECT seq FROM _sirannon_changes').length
+    try {
+      for (const i of ids.keys())
+        await openNode(i, i === 0 ? 6 : undefined, {}, i === 2 ? READS_AFTER_RETENTION : SHORT_RETENTION)
+      await everyCopyInSync(cluster)
+      await engines[0].execute(CREATE_ITEMS, [], all)
+      await engines[0].database.watch('items')
+      const inProcess = await subscribeInProcess(2)
+      coordinator.refusing = true
+      for (const label of CONFIRMED) await engines[0].execute(INSERT_ITEM, [label], all)
+      await until(() => retained() === 0 && coordinator.refused > 0)
+      await new Promise(resolve => setTimeout(resolve, READS_AFTER_RETENTION.cdcPollInterval * 2))
+      expect(inProcess.errors).toEqual([])
+
+      coordinator.refusing = false
+      await until(() => inProcess.errors.length > 0)
+      expect(await inProcess.rowsAtError[0]).toEqual(CONFIRMED.map(label => ({ label })))
+      expect(inProcess.errors).toMatchObject([{ code: 'CDC_ERROR' }])
+    } finally {
+      await close()
+      await stopAll(cluster)
+    }
+  }),
 )
 
 it.skipIf(!binding)(

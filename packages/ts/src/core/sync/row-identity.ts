@@ -20,6 +20,7 @@ export interface RowKey {
   aliases: string[]
   match?: KeyMatch
   real: Set<string>
+  numeric: Set<string>
 }
 
 /**
@@ -44,7 +45,12 @@ export async function declaredKey(tx: SQLiteConnection, table: string, keys?: Ma
       .filter(col => !/INT|CHAR|CLOB|TEXT|BLOB/i.test(col.type) && /REAL|FLOA|DOUB/i.test(col.type))
       .map(col => col.name),
   )
-  const key = { columns, aliases, real }
+  const numeric = new Set(
+    info
+      .filter(col => /INT/i.test(col.type) || !/^$|^ANY$|CHAR|CLOB|TEXT|BLOB|REAL|FLOA|DOUB/i.test(col.type))
+      .map(col => col.name),
+  )
+  const key = { columns, aliases, real, numeric }
   keys?.set(table, key)
   return key
 }
@@ -118,8 +124,20 @@ export async function storedRowId(
   const match = await rowKeyMatch(tx, key, table)
   const existing = await (
     await tx.prepare(`SELECT CAST(${pkRef(key.columns, source)} AS TEXT) AS id FROM ${source} WHERE ${match.predicate}`)
-  ).get<{ id: string }>(...match.columns.map(col => image[col]))
+  ).get<{ id: string }>(...match.columns.map(col => keyBinding(image[col])))
   return existing?.id ?? null
+}
+
+/**
+ * Returns the value that a lookup binds for one key value. A whole number binds as an integer, so that SQLite compares
+ * it with a text key by the same digits.
+ *
+ * @param value - The key value.
+ * @returns The value to bind.
+ * @internal
+ */
+export function keyBinding(value: unknown): unknown {
+  return typeof value === 'number' && Number.isSafeInteger(value) ? BigInt(value) : value
 }
 
 /**
@@ -161,8 +179,13 @@ async function imageRowId(tx: SQLiteConnection, key: RowKey, image: Row, raw?: s
       values.push(`$."${col}"`)
       return 'CAST(json_extract(image, ?) AS TEXT)'
     }
-    values.push(typeof value === 'number' && Number.isSafeInteger(value) && !key.real.has(col) ? BigInt(value) : value)
-    return key.real.has(col) && typeof value === 'number' ? 'CAST(CAST(? AS REAL) AS TEXT)' : 'CAST(? AS TEXT)'
+    const real = key.real.has(col)
+    values.push(real ? value : keyBinding(value))
+    if (typeof value === 'string' && (real || key.numeric.has(col))) {
+      const number = `CAST(v AS ${real ? 'REAL' : 'NUMERIC'})`
+      return `(SELECT CASE WHEN ${number} = v THEN CAST(${number} AS TEXT) ELSE v END FROM (SELECT ? AS v))`
+    }
+    return real && typeof value === 'number' ? 'CAST(CAST(? AS REAL) AS TEXT)' : 'CAST(? AS TEXT)'
   })
   const sql =
     (raw ? 'WITH original(image) AS (VALUES (?)) ' : '') +
@@ -200,8 +223,11 @@ export async function deletedRowIds(
 }
 
 function spellsRowId(key: RowKey, image: Row, rowId: string): boolean {
-  const parts = key.columns.map(col => image[col])
-  return parts.every(part => typeof part === 'string' || isWhole(part)) && !key.real.size && parts.join('-') === rowId
+  if (key.real.size) return false
+  const spelt = key.columns.every(
+    col => isWhole(image[col]) || (typeof image[col] === 'string' && !key.numeric.has(col)),
+  )
+  return spelt && key.columns.map(col => image[col]).join('-') === rowId
 }
 
 function isWhole(value: unknown): boolean {
@@ -212,41 +238,43 @@ function isKeyValue(value: unknown): boolean {
   return ['string', 'number', 'bigint'].includes(typeof value) || value instanceof Uint8Array
 }
 
+function valueAt(row: Row | null, column: string): unknown {
+  return row !== null && Object.hasOwn(row, column) ? row[column] : undefined
+}
+
+function deletedKey({ table, oldData, primaryKey }: ReplicationChange, columns: readonly string[]): Row {
+  const image: Row = {}
+  for (const column of columns) {
+    const old = valueAt(oldData, column)
+    const value = old ?? valueAt(primaryKey, column) ?? old
+    if (value === undefined && !Object.hasOwn(primaryKey, column))
+      throw new BatchValidationError(`A delete from table '${table}' lacks a value for the key column '${column}'`)
+    if (value == null ? !oldData : !isKeyValue(value))
+      throw new BatchValidationError(
+        `A delete from table '${table}' holds neither text, a number, nor bytes in the key column '${column}'`,
+      )
+    image[column] = value ?? null
+  }
+  return image
+}
+
 /**
- * Returns the values that identify the row before a change. A delete without `oldData` identifies its row by
- * `primaryKey`.
+ * Returns the values that identify the row before a change. A delete takes each key value that its `oldData` lacks
+ * from its `primaryKey`.
  *
  * @param change - The incoming row change.
  * @param key - The table's key.
  * @returns The lookup image, including a signed 64-bit rowid for a keyless table.
- * @throws {@link BatchValidationError} when a delete has no `oldData` and its `primaryKey` lacks a value for a key
- * column, or when the `rowId` of a keyless table's row is no signed 64-bit integer.
+ * @throws {@link BatchValidationError} when both `oldData` and `primaryKey` of a delete lack a key column, or when the
+ * `rowId` of a keyless table's row is no signed 64-bit integer.
  * @internal
  */
 export function lookupData(change: ReplicationChange, key: RowKey): Row {
   if (!key.aliases.length) {
-    if (change.operation !== 'delete') return change.oldData ?? change.newData ?? {}
-    if (change.oldData) {
-      const { oldData } = change
-      const invalid = key.columns.find(column => oldData[column] != null && !isKeyValue(oldData[column]))
-      if (invalid === undefined) return oldData
-      throw new BatchValidationError(
-        `A delete from table '${change.table}' has an old row whose key column '${invalid}' holds neither text, a number, nor bytes`,
-      )
-    }
-    const missing = key.columns.find(column => !Object.hasOwn(change.primaryKey, column))
-    if (missing !== undefined)
-      throw new BatchValidationError(
-        `A delete from table '${change.table}' has no old row, and its primaryKey lacks the key column '${missing}'`,
-      )
-    const invalid = key.columns.find(column => !isKeyValue(change.primaryKey[column]))
-    if (invalid !== undefined)
-      throw new BatchValidationError(
-        `A delete from table '${change.table}' has no old row, and its primaryKey holds neither text, a number, nor bytes in the key column '${invalid}'`,
-      )
-    return change.primaryKey
+    if (change.operation === 'delete') return deletedKey(change, key.columns)
+    return change.oldData ?? change.newData ?? {}
   }
-  if (!/^-?(?:0|[1-9]\d{0,18})$/.test(change.rowId)) throw new BatchValidationError('Invalid SQLite rowid')
+  if (!/^(?:0|-?[1-9]\d{0,18})$/.test(change.rowId)) throw new BatchValidationError('Invalid SQLite rowid')
   const rowid = BigInt(change.rowId)
   if (BigInt.asIntN(64, rowid) !== rowid)
     throw new BatchValidationError('SQLite rowid is outside the signed 64-bit range')

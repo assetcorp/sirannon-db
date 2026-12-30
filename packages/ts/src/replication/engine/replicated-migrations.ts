@@ -151,9 +151,9 @@ async function apply<T>(
           steps.checksumFilled = (conn, row) => record(conn, row, 'up')
           const outcome = await fn(tx)
           if (begun || historyWritten) {
+            if (begun) await schema.flushRows(tx)
             await engine.log.stampChanges(tx, before, txId)
             seq = await engine.log.getLocalSeq()
-            await engine.log.updateColumnVersions(tx, before, seq)
             await schema.end(tx)
             if (replicatesPages(engine.coordinatorState)) last = schema
             if (

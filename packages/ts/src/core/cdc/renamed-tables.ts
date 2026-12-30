@@ -24,11 +24,29 @@ export type TableStep =
   | { readonly kind: 'drop'; readonly table: string }
   | { readonly kind: 'rename'; readonly from: string; readonly to: string }
 
-interface TrackedTable<R> {
+/**
+ * Holds the calls through which {@link RenamedTables} reads the records of a table and keeps them in step with it.
+ *
+ * @internal
+ */
+export interface TableRecordsAccess<R> {
+  /** Returns the records that Sirannon holds for a table from before the migration, or `null` without any. */
+  find(table: string): Promise<R | null>
+  /** Has the records refer to a column of their table by its new name. */
+  renameColumn?(records: R, from: string, to: string): Promise<void> | void
+}
+
+interface TrackedTable {
   name: string
-  records: R | null
   readonly created: boolean
-  dropped: boolean
+  readonly columnRenames: [from: string, to: string][]
+}
+
+interface HeldRecords<R> {
+  readonly records: R
+  readonly originalName: string
+  lastName: string
+  table: TrackedTable | null
 }
 
 /**
@@ -58,20 +76,27 @@ export async function tableStepOf(conn: SQLiteConnection, change: SchemaChange):
 /**
  * Tracks which records of Sirannon belong to which table while one migration creates, drops, and renames tables.
  *
- * Records follow their table through each rename. A table that the migration puts under the name of a dropped table
- * takes over that table's records, and so does a table that the migration creates and puts under the name of a table
- * that it renames away, so that a rebuilt table keeps its records in either order of the rebuild.
+ * Records follow their table through each rename for as long as the table exists. Once the migration drops the table,
+ * its records move to the table that has its original name, or else to the table that has its last name, unless that
+ * table has separate records. A rebuilt table therefore keeps its records whether the migration copies the rows into
+ * the new table before or after it renames the old one.
  *
  * @internal
  */
 export class RenamedTables<R extends NonNullable<unknown>> {
-  private readonly present = new Map<string, TrackedTable<R>>()
-  private readonly departed = new Map<string, TrackedTable<R>>()
+  private readonly present = new Map<string, TrackedTable>()
+  private readonly mentioned = new Set<string>()
+  private held: HeldRecords<R>[] = []
 
   /**
-   * @param find - Returns the records that Sirannon holds for a table from before the migration, or `null` without any.
+   * @param access - The calls that read the records and keep them in step.
+   * @param existing - The tables that exist before the migration, in lower case, which
+   * {@link RenamedTables.replacements} leaves out.
    */
-  constructor(private readonly find: (table: string) => Promise<R | null>) {}
+  constructor(
+    private readonly access: TableRecordsAccess<R>,
+    private readonly existing: ReadonlySet<string> = new Set(),
+  ) {}
 
   /**
    * Records one step once SQLite executes it.
@@ -80,19 +105,36 @@ export class RenamedTables<R extends NonNullable<unknown>> {
    * @returns A promise that settles once the tracker holds the step.
    */
   async record(step: TableStep): Promise<void> {
-    if (step.kind === 'create') return this.create(step.table)
-    const from = step.kind === 'rename' ? step.from : step.table
-    const table = await this.tableAt(from)
-    if (table === undefined) return
-    this.present.delete(from.toLowerCase())
-    this.departed.set(from.toLowerCase(), table)
-    if (step.kind !== 'rename') {
-      table.dropped = true
-      return
+    if (step.kind === 'create') await this.tableAt(step.table, true)
+    else {
+      const from = step.kind === 'rename' ? step.from : step.table
+      const table = await this.tableAt(from)
+      if (table === undefined) return
+      this.present.delete(from.toLowerCase())
+      if (step.kind === 'rename') {
+        table.name = step.to
+        this.place(table)
+      } else {
+        const entry = this.held.find(candidate => candidate.table === table)
+        if (entry !== undefined) Object.assign(entry, { table: null, lastName: table.name })
+      }
     }
-    table.name = step.to
-    table.records ??= this.takeOver(step.to, table.created)
-    this.present.set(step.to.toLowerCase(), table)
+    await this.moveFromDroppedTables()
+  }
+
+  /**
+   * Records that the migration renames a column.
+   *
+   * @param name - The present name of the column's table, in any letter case.
+   * @param from - The column's name before the rename.
+   * @param to - The column's name after the rename.
+   * @returns A promise that settles once the records of the table refer to the new name.
+   */
+  async renameColumn(name: string, from: string, to: string): Promise<void> {
+    const table = await this.tableAt(name)
+    const entry = this.held.find(candidate => candidate.table === table)
+    if (entry !== undefined) await this.access.renameColumn?.(entry.records, from, to)
+    else table?.columnRenames.push([from, to])
   }
 
   /**
@@ -102,7 +144,8 @@ export class RenamedTables<R extends NonNullable<unknown>> {
    * @returns The records, or `null` without any.
    */
   async recordsAt(name: string): Promise<R | null> {
-    return (await this.tableAt(name))?.records ?? null
+    const table = await this.tableAt(name)
+    return this.held.find(entry => entry.table === table)?.records ?? null
   }
 
   /**
@@ -112,16 +155,37 @@ export class RenamedTables<R extends NonNullable<unknown>> {
    * @param records - The records, or `null` for a table without any.
    */
   assign(name: string, records: R | null): void {
-    this.present.set(name.toLowerCase(), { name, records, created: false, dropped: false })
+    const key = name.toLowerCase()
+    const table = this.present.get(key) ?? { name, created: false, columnRenames: [] }
+    this.place(table)
+    this.held = this.held.filter(
+      entry => entry.table !== table && (entry.table !== null || entry.originalName.toLowerCase() !== key),
+    )
+    if (records !== null) this.held.push({ records, originalName: name, lastName: name, table })
   }
 
   /**
    * Returns every table that has records at present, out of the tables that the migration changes.
    *
-   * @returns The present name and the records of each table.
+   * @returns The present name and the records of each table, and whether the migration creates the table.
    */
-  tablesWithRecords(): { name: string; records: R }[] {
-    return [...this.present.values()].flatMap(({ name, records }) => (records === null ? [] : [{ name, records }]))
+  tablesWithRecords(): { name: string; records: R; created: boolean }[] {
+    return this.held.flatMap(({ table, records }) =>
+      table === null ? [] : [{ name: table.name, records, created: table.created }],
+    )
+  }
+
+  /**
+   * Returns every table that the migration creates under the original name of a table that exists under another name.
+   *
+   * @returns The present name of each new table, and the records of the table whose original name it has.
+   */
+  replacements(): { name: string; records: R }[] {
+    return this.held.flatMap(({ table, originalName, records }) => {
+      const replacement = this.present.get(originalName.toLowerCase())
+      if (table === null || replacement?.created !== true || this.hasRecords(replacement)) return []
+      return [{ name: replacement.name, records }]
+    })
   }
 
   /**
@@ -131,31 +195,40 @@ export class RenamedTables<R extends NonNullable<unknown>> {
    * @returns `true` when a step of the migration refers to the name.
    */
   covers(name: string): boolean {
-    return this.present.has(name.toLowerCase()) || this.departed.has(name.toLowerCase())
+    return this.mentioned.has(name.toLowerCase())
   }
 
-  private async create(name: string): Promise<void> {
+  private hasRecords(table: TrackedTable): boolean {
+    return this.held.some(entry => entry.table === table)
+  }
+
+  private place(table: TrackedTable): void {
+    this.present.set(table.name.toLowerCase(), table)
+    this.mentioned.add(table.name.toLowerCase())
+  }
+
+  private async tableAt(name: string, creates = false): Promise<TrackedTable | undefined> {
     const key = name.toLowerCase()
-    if (this.present.has(key)) return
-    const vacated = this.departed.has(key)
-    const records = vacated ? this.takeOver(name, true) : await this.find(name)
-    this.present.set(key, { name, records, created: vacated || records === null, dropped: false })
-  }
-
-  private takeOver(name: string, created: boolean): R | null {
-    const previous = this.departed.get(name.toLowerCase())
-    if (previous === undefined || !(created || previous.dropped)) return null
-    const { records } = previous
-    previous.records = null
-    return records
-  }
-
-  private async tableAt(name: string): Promise<TrackedTable<R> | undefined> {
-    const key = name.toLowerCase()
-    if (this.present.has(key) || this.departed.has(key)) return this.present.get(key)
-    const table = { name, records: await this.find(name), created: false, dropped: false }
-    this.present.set(key, table)
+    const known = this.present.get(key)
+    if (known !== undefined) return known
+    const vacated = this.mentioned.has(key)
+    if (vacated && !creates) return undefined
+    const table = { name, created: creates && (vacated || !this.existing.has(key)), columnRenames: [] }
+    const records = vacated ? null : await this.access.find(name)
+    this.place(table)
+    if (records !== null) this.held.push({ records, originalName: name, lastName: name, table })
     return table
+  }
+
+  private async moveFromDroppedTables(): Promise<void> {
+    for (const name of ['originalName', 'lastName'] as const) {
+      for (const entry of this.held) {
+        const table = entry.table === null ? this.present.get(entry[name].toLowerCase()) : undefined
+        if (table === undefined || this.hasRecords(table)) continue
+        entry.table = table
+        for (const [from, to] of table.columnRenames) await this.access.renameColumn?.(entry.records, from, to)
+      }
+    }
   }
 }
 

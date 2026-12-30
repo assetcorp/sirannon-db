@@ -8,7 +8,7 @@ import {
 } from '../system-catalog/index.js'
 import { canonicaliseForChecksum } from './canonicalise.js'
 import { HLC } from './hlc.js'
-import { lookupData, type RowKey, rowKeyMatch } from './row-identity.js'
+import { keyBinding, lookupData, type RowKey, rowKeyMatch } from './row-identity.js'
 import { findRowByPk } from './row-lookup.js'
 import type { ReplicationChange } from './types.js'
 import { IDENTIFIER_RE, validateIdentifier } from './validators.js'
@@ -100,7 +100,7 @@ export class RowWriter {
 
     if (setClauses.length === 0 || !pkColumns.length) return
     const stmt = await tx.prepare(`UPDATE "${change.table}" SET ${setClauses.join(', ')} WHERE ${match.predicate}`)
-    await stmt.run(...setValues, ...pkColumns.map(col => wherePkSource[col]))
+    await stmt.run(...setValues, ...pkColumns.map(col => keyBinding(wherePkSource[col])))
   }
 
   async applyAfterSameTransaction(
@@ -131,7 +131,7 @@ export class RowWriter {
 
     if (!pkColumns.length) return
     const stmt = await tx.prepare(`DELETE FROM "${change.table}" WHERE ${match.predicate}`)
-    await stmt.run(...pkColumns.map(col => sourceData[col]))
+    await stmt.run(...pkColumns.map(col => keyBinding(sourceData[col])))
   }
 
   async recordColumnVersions(

@@ -117,6 +117,80 @@ describe.each(forms)('a table with an expiry rule that %s migration rebuilds', (
     ])
     expect(rulesOf('without-column')).toEqual([])
   })
+
+  it.each([
+    [
+      'follow a renamed table when the migration creates another table under its old name',
+      ['ALTER TABLE sessions RENAME TO past', 'CREATE TABLE sessions (id INTEGER PRIMARY KEY, expires_at INTEGER)'],
+      ['past(expires_at, milliseconds)'],
+      ['past 7', 'sessions 7'],
+    ],
+    [
+      'follow a renamed table when an existing table takes its old name',
+      [
+        'CREATE TABLE IF NOT EXISTS owners (id INTEGER)',
+        'ALTER TABLE sessions RENAME TO past',
+        'ALTER TABLE owners RENAME TO sessions',
+      ],
+      ['past(expires_at, milliseconds)'],
+      ['past 7'],
+    ],
+    [
+      'move to the existing table that takes the place of a dropped table',
+      [
+        'ALTER TABLE owners ADD COLUMN expires_at INTEGER',
+        'ALTER TABLE sessions RENAME TO past',
+        'ALTER TABLE owners RENAME TO sessions',
+        'DROP TABLE past',
+      ],
+      ['sessions(expires_at, milliseconds)'],
+      ['sessions 7'],
+    ],
+    [
+      'stay with a table that the migration rebuilds through a name with a hyphen, reusing the name of the index',
+      [
+        'ALTER TABLE sessions RENAME TO "sessions-old"',
+        'CREATE TABLE sessions (id INTEGER PRIMARY KEY, expires_at INTEGER)',
+        'DROP INDEX sessions_expiry',
+        'CREATE INDEX sessions_expiry ON sessions (expires_at)',
+        'DROP TABLE "sessions-old"',
+      ],
+      ['sessions(expires_at, milliseconds)'],
+      ['sessions 7'],
+    ],
+  ])('has its rule and its change capture %s', async (_case, statements, rules, logged) => {
+    const db = await openWithExpiry('moved')
+    await db.migrate([SESSIONS])
+    await db.watch('sessions')
+    await db.migrate([SESSIONS, { version: 2, name: 'move', up: migrationOf(statements) }])
+    expect(rulesOf('moved')).toEqual(rules)
+
+    const tables = readRaw<{ name: string }>(
+      workspace.path('moved'),
+      "SELECT name FROM sqlite_master WHERE name IN ('past', 'sessions') ORDER BY name",
+    )
+    for (const { name } of tables) await db.execute(`INSERT INTO ${name} (id) VALUES (7)`)
+    expect(loggedTables('moved')).toEqual(logged)
+  })
+
+  it.each([
+    ['a renamed table', ['ALTER TABLE sessions RENAME TO past', "DROP INDEX 'sessions_expiry'"]],
+    ['a renamed expiry column', [RENAME_EXPIRY_COLUMN, 'DROP INDEX sessions_expiry']],
+    [
+      'a renamed table that stays beside its replacement',
+      [
+        'ALTER TABLE sessions RENAME TO past',
+        'CREATE TABLE sessions (id INTEGER PRIMARY KEY, expires_at INTEGER)',
+        'DROP INDEX sessions_expiry',
+      ],
+    ],
+  ])('refuses to drop the last index that the rule of %s uses', async (_case, statements) => {
+    const db = await openWithExpiry('index')
+    await db.migrate([SESSIONS])
+    const refused = db.migrate([SESSIONS, { version: 2, name: 'drop_index', up: migrationOf(statements) }])
+    await expect(refused).rejects.toThrow(/'sessions_expiry' is the last index that the expiry rule/)
+    expect(rulesOf('index')).toEqual(['sessions(expires_at, milliseconds)'])
+  })
 })
 
 describe('the records of two tables in one migration', () => {
@@ -139,7 +213,7 @@ ALTER TABLE tokens RENAME TO grants;`,
     expect(rulesOf('pragma')).toEqual(['grants(until, seconds)', 'sessions(expires_at, milliseconds)'])
   })
 
-  it('capture the writes of the table that keeps its identity, and leave out those of an unwatched replacement or an archive', async () => {
+  it('capture the writes of a renamed table and of its new replacement, and leave out those of an older replacement', async () => {
     const steps = {
       replaced: ['ALTER TABLE sessions RENAME TO archive', 'ALTER TABLE owners RENAME TO sessions'],
       archived: [
@@ -162,6 +236,6 @@ ALTER TABLE tokens RENAME TO grants;`,
       await db.execute('UPDATE sessions SET id = 5')
     }
     expect(loggedTables('replaced')).toEqual(['sessions 1', 'archive 2', 'archive 4'])
-    expect(loggedTables('archived')).toEqual(['sessions 1', 'sessions 3', 'sessions 5'])
+    expect(loggedTables('archived')).toEqual(['sessions 1', 'archive 2', 'sessions 3', 'archive 4', 'sessions 5'])
   })
 })

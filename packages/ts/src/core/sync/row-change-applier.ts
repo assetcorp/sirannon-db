@@ -68,6 +68,7 @@ export class RowChangeApplier {
   ): Promise<void> {
     const { sent, stored } = await deletedRowIds(tx, key, received, existing)
     const change = { ...received, rowId: stored }
+    let deleted = true
     if (!existing) await rows.recordTombstone(tx, change)
     else if (await written(tally, change.table, stored)) await rows.applyAfterSameTransaction(tx, change, existing)
     else {
@@ -78,8 +79,9 @@ export class RowChangeApplier {
       }
       await rows.applyRemoteChange(tx, accepted)
       await rows.recordColumnVersions(tx, accepted, accepted.newData)
-      if (accepted.operation === 'delete' && sent !== stored) await rows.recordTombstone(tx, { ...change, rowId: sent })
+      deleted = accepted.operation === 'delete'
     }
+    if (deleted && sent !== stored) await rows.recordTombstone(tx, { ...change, rowId: sent })
     for (const rowId of [stored, sent]) tally.writtenRows.add(`${change.table}\u0000${rowId}`)
     tally.applied++
   }

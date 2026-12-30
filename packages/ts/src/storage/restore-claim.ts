@@ -7,6 +7,7 @@ import { PieceTaken } from './piece-writer.js'
 import { RestoredState } from './restored-state.js'
 import { claim, emptyRoot, findNewestRoot, readTrailer } from './root-discovery.js'
 import type { ListedPiece, StoreClient } from './store-client.js'
+import { claimHold } from './writer-proof.js'
 
 const PARALLEL_REQUESTS = 8
 const CLAIM_TRIES = 5
@@ -114,7 +115,7 @@ export async function claimRestore(request: RestoreClaimRequest): Promise<Restor
         rootPiece: firstPiece,
         root: bytes,
       })
-      return { state, firstPiece, newestTerm, holds }
+      return { state, firstPiece, newestTerm, holds: firstPiece === 0 ? holds : [...holds, claimHold(firstPiece)] }
     } catch (err) {
       if (!(err instanceof PieceTaken)) throw err
       if (attempt === CLAIM_TRIES) {

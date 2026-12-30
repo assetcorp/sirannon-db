@@ -74,6 +74,7 @@ StorageHold {
 - An open must fail with `STORAGE_UNSUPPORTED` for an in-memory database, for a database opened by a URI path, and when the driver or the file system cannot hold absent pages.
 - When `path` holds no file and the store holds a complete root under `name`, the open must use the newest such root and must fetch only the pages that it needs.
 - That open must publish a root with a term one higher before its node uploads any other piece.
+- That root must record a [hold](#holds) on its piece that lasts 10 minutes, so that an earlier writer finds the piece at the next index that it writes to.
 - An open must fail with `STORAGE_CONFLICT` when the store holds only incomplete roots of another node under `name`.
 - An open must fail with `STORAGE_CONFLICT` when `path` holds an ordinary database file with pages and the store holds a piece of another database under `name`.
 - An open must fail with `STORAGE_CONFLICT` when the local file belongs to another name in the store.
@@ -128,6 +129,8 @@ A process can open a stored database with `readOnly` and `storage` while another
 - An implementation must write every piece through `writePieceIfAbsent` under an index higher than every index that it finds in use.
 - An implementation must write the piece with the root after every other piece of the upload.
 - When another writer's piece holds an index with the same or a higher term, an implementation must stop its uploads and writes with `STORAGE_CONFLICT`. It must otherwise use a higher index.
+- A writer proves that it is the newest one when it lists the store and finds no such piece, and each upload that it completes within 5 minutes of its last proof is another proof from the start of that upload.
+- When the last proof is older than 5 minutes at the end of an upload, a writer must list the store before it reports the upload as complete.
 - Each upload must continue from the newest root that the node holds, and it must fail with `STORAGE_CORRUPT` when the store lacks the piece of that root.
 - When the pending pages reach `maxPendingBytes` for the database or the registry, the next write must fail with `STORAGE_PENDING_LIMIT` and commit none of its changes.
 - `uploadToStorage()` must resolve once the store holds every write that commits before the call.

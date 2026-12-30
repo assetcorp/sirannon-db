@@ -69,6 +69,7 @@ export type UploadState = Pick<
   | 'exclusively'
   | 'addWriter'
   | 'checkIndices'
+  | 'confirmNewest'
   | 'noteStopped'
   | 'advance'
 >
@@ -195,6 +196,7 @@ export class Uploader {
         return bytes
       },
     )
+    await this.state.confirmNewest(piece, { term: root.term, writerId: this.writerId })
     await this.state.advance({ piece, root, bytes }, draft.table, this.writerId)
     for (const pages of draft.collected.splice(0)) {
       this.native.settle(

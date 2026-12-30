@@ -7,7 +7,8 @@ import { encodePieceEnd } from './piece-format.js'
 import { PieceTable } from './piece-table.js'
 import { type PieceAuthor, PieceTaken, storePiece } from './piece-writer.js'
 import { type FoundRoot, readTrailer } from './root-discovery.js'
-import type { StoreClient } from './store-client.js'
+import type { ListedPiece, StoreClient } from './store-client.js'
+import { WriterProof } from './writer-proof.js'
 
 const INDEX_CHECK_TRIES = 5
 
@@ -25,6 +26,7 @@ export class RootState {
   private lastChange: Promise<void> = Promise.resolve()
   private lastUpload: Promise<unknown> = Promise.resolve()
   private readonly reserved = new Set<number>()
+  private readonly writerProof = new WriterProof()
 
   /**
    * @param client - The client of the database.
@@ -164,16 +166,46 @@ export class RootState {
    * @throws A `StorageError` with `STORAGE_CONFLICT` when another node writes to the database.
    */
   async checkIndices(author: PieceAuthor): Promise<void> {
+    this.writerProof.start()
     if (this.indicesChecked) return
     for (let attempt = 1; ; attempt++) {
       try {
+        this.writerProof.start()
         await this.fillIndices(author)
         this.indicesChecked = true
+        this.writerProof.confirm()
         return
       } catch (err) {
         if (!(err instanceof PieceTaken)) throw err
         if (attempt === INDEX_CHECK_TRIES) throw this.conflict(err)
       }
+    }
+  }
+
+  /**
+   * Confirms, after an upload stores its root, that no other writer has a later piece. The call lists the store only
+   * when the last confirmation is minutes old, because another node can take over the database and delete its first piece
+   * in that time.
+   *
+   * @param piece - The piece that holds the root.
+   * @param author - The term and the identifier of this writer.
+   * @throws A `StorageError` with `STORAGE_CONFLICT` when another node writes to the database.
+   */
+  async confirmNewest(piece: number, author: PieceAuthor): Promise<void> {
+    if (!this.writerProof.lasts) {
+      this.writerProof.start()
+      await this.refuseOtherWriters(
+        (await this.client.list()).filter(({ index }) => index > piece),
+        author,
+      )
+    }
+    this.writerProof.confirm()
+  }
+
+  private async refuseOtherWriters(later: readonly ListedPiece[], author: PieceAuthor): Promise<void> {
+    for (const piece of later) {
+      const { term, writerId } = await readTrailer(this.client, piece)
+      if (!this.isOwnWriter(writerId) && term >= author.term) throw this.conflict()
     }
   }
 
@@ -188,10 +220,7 @@ export class RootState {
   private async fillIndices(author: PieceAuthor): Promise<void> {
     const listed = await this.client.list()
     const later = listed.filter(({ index }) => index >= this.local.nextPiece)
-    for (const piece of later) {
-      const { term, writerId } = await readTrailer(this.client, piece)
-      if (!this.isOwnWriter(writerId) && term >= author.term) throw this.conflict()
-    }
+    await this.refuseOtherWriters(later, author)
     if (!listed.some(({ index }) => index === this.rootPiece)) {
       throw new StorageError(
         `The object store lacks piece ${this.rootPiece} of '${this.client.name}', which holds the newest root of this node`,

@@ -78,6 +78,10 @@ export class ReplacementState implements UploadState {
     return this.database.checkIndices(author)
   }
 
+  confirmNewest(piece: number, author: PieceAuthor): Promise<void> {
+    return this.database.confirmNewest(piece, author)
+  }
+
   noteStopped(highestPiece?: number): void {
     this.database.noteStopped(highestPiece)
   }

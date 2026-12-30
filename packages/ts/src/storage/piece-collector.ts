@@ -1,4 +1,4 @@
-import { findRootAt } from './root-discovery.js'
+import { readRoot } from './root-discovery.js'
 import type { RootState } from './root-state.js'
 import type { StoreClient } from './store-client.js'
 
@@ -82,16 +82,31 @@ export class PieceCollector {
     const roots = new Set([...holds, ...pinned])
     roots.delete(state.rootPiece)
     for (const piece of this.heldPieces.keys()) if (!roots.has(piece)) this.heldPieces.delete(piece)
+    const unread = [...roots].filter(piece => !this.heldPieces.has(piece))
+    if (unread.length > 0) await this.readHeldRoots(state, unread, pinned)
     const kept = new Set(roots)
-    for (const rootPiece of roots) {
-      let pieces = this.heldPieces.get(rootPiece)
-      if (pieces === undefined) {
-        const { root } = await findRootAt(this.client, state.proof, rootPiece)
-        pieces = root.pieces.filter(({ liveBytes }) => liveBytes > 0).map(({ piece }) => piece)
-        this.heldPieces.set(rootPiece, pieces)
-      }
-      for (const piece of pieces) kept.add(piece)
-    }
+    for (const pieces of this.heldPieces.values()) for (const piece of pieces) kept.add(piece)
     return kept
+  }
+
+  private async readHeldRoots(
+    state: RootState,
+    rootPieces: readonly number[],
+    pinned: readonly number[],
+  ): Promise<void> {
+    const listed = new Map((await this.client.list()).map(piece => [piece.index, piece]))
+    for (const rootPiece of rootPieces) {
+      const piece = listed.get(rootPiece)
+      if (piece === undefined && !pinned.includes(rootPiece)) {
+        this.heldPieces.set(rootPiece, [])
+        continue
+      }
+      const { root } = await readRoot(this.client, state.proof, piece ?? { index: rootPiece, byteLength: 0 })
+      const used = root.pieces.filter(({ liveBytes }) => liveBytes > 0)
+      this.heldPieces.set(
+        rootPiece,
+        used.map(record => record.piece),
+      )
+    }
   }
 }

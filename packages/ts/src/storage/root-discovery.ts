@@ -15,6 +15,7 @@ import {
 import { decodeDirectory, decodeTrailer, encodePieceEnd } from './piece-format.js'
 import { type PieceAuthor, PieceTaken, storePiece } from './piece-writer.js'
 import type { ListedPiece, StoreClient } from './store-client.js'
+import { claimHold } from './writer-proof.js'
 
 const TAIL_BYTES = 64 * 1024
 const PARALLEL_TAILS = 8
@@ -289,8 +290,14 @@ export async function takeOverNewestRoot(
           'STORAGE_CORRUPT',
         )
       }
-      const root = { ...found.root, term: found.root.term + 1n, pieces: withUnusedPieces(found.root, pieces) }
-      return await claim(client, last.index + 1, root, writerId, proof)
+      const next = last.index + 1
+      const root = {
+        ...found.root,
+        term: found.root.term + 1n,
+        pieces: withUnusedPieces(found.root, pieces),
+        holds: [...found.root.holds.filter(({ expiresAt }) => expiresAt > Date.now()), claimHold(next)],
+      }
+      return await claim(client, next, root, writerId, proof)
     } catch (err) {
       const deletedMeanwhile = err instanceof StorageError && err.code === 'STORAGE_UNAVAILABLE'
       if (attempt === DISCOVERY_TRIES || !(err instanceof PieceTaken || deletedMeanwhile)) {

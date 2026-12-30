@@ -6,8 +6,17 @@ static const char kStoredVfsName[] = "sirannon-stored";
 static const char kCipherVfsPrefix[] = "multipleciphers-";
 static const int kWrappedIoVersion = 2;
 
-static std::mutex registry_mutex;
-static std::unordered_map<std::string, std::shared_ptr<StoredFile>> registry;
+struct StoredFileRegistry {
+  std::mutex mutex;
+  std::map<std::string, std::shared_ptr<StoredFile>> files;
+};
+
+static StoredFileRegistry& RegistryWithoutExitHandler() {
+  alignas(StoredFileRegistry) static unsigned char memory[sizeof(StoredFileRegistry)];
+  static StoredFileRegistry* registry = new (memory) StoredFileRegistry();
+  return *registry;
+}
+
 static sqlite3_vfs* wrapped_vfs = nullptr;
 static sqlite3_vfs stored_vfs;
 
@@ -112,23 +121,26 @@ static int OpenConnection(sqlite3_vfs*, const char* name, sqlite3_file* file, in
 }
 
 std::shared_ptr<StoredFile> FindStoredFile(const char* path) {
-  std::lock_guard<std::mutex> lock(registry_mutex);
-  auto entry = registry.find(path);
-  return entry == registry.end() ? nullptr : entry->second;
+  StoredFileRegistry& registry = RegistryWithoutExitHandler();
+  std::lock_guard<std::mutex> lock(registry.mutex);
+  auto entry = registry.files.find(path);
+  return entry == registry.files.end() ? nullptr : entry->second;
 }
 
 bool RegisterStoredFile(const std::shared_ptr<StoredFile>& store) {
-  std::lock_guard<std::mutex> lock(registry_mutex);
-  return registry.emplace(store->Path(), store).second;
+  StoredFileRegistry& registry = RegistryWithoutExitHandler();
+  std::lock_guard<std::mutex> lock(registry.mutex);
+  return registry.files.emplace(store->Path(), store).second;
 }
 
 void UnregisterStoredFile(const std::string& path) {
-  std::lock_guard<std::mutex> lock(registry_mutex);
-  registry.erase(path);
+  StoredFileRegistry& registry = RegistryWithoutExitHandler();
+  std::lock_guard<std::mutex> lock(registry.mutex);
+  registry.files.erase(path);
 }
 
 int UseStoredFileLayer(sqlite3_vfs** real) {
-  std::lock_guard<std::mutex> lock(registry_mutex);
+  std::lock_guard<std::mutex> lock(RegistryWithoutExitHandler().mutex);
   if (!wrapped_vfs) {
     sqlite3_vfs* current = sqlite3_vfs_find(nullptr);
     if (!current) return SQLITE_NOTFOUND;

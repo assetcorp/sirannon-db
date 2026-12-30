@@ -11,8 +11,9 @@ import { loopbackEndpoint } from '../e2e/lib/loopback.js'
 import { closeListener, listenOnLoopback } from '../e2e/lib/tcp-relay.js'
 import { builtSirannonSqliteBindingPath } from '../helpers/sirannon-sqlite.js'
 import { cleanupRunResources, failoverRunPrefix, startEtcdCluster } from './docker.js'
-import { clusterId, ids, pageCluster } from './page-cluster.js'
+import { clusterId, ids, onEtcd, pageCluster } from './page-cluster.js'
 import { readRowsInSeparateProcess } from './read-rows.js'
+import { everyCopyInSync, groupPreferring, INSERT_ITEM, labelsIn, seedGroup, stopAll } from './takeover-scenarios.js'
 
 const binding = builtSirannonSqliteBindingPath()
 const groupId = DATABASE_ID
@@ -150,4 +151,33 @@ it.skipIf(!binding)(
       await rm(directory, { force: true, recursive: true })
     }
   },
+)
+
+it.skipIf(!binding)(
+  'rebuilds a replica through a full copy when an operator clears its fault and marks it repairing',
+  () =>
+    onEtcd(async (directory, hosts) => {
+      const replica = ids[2]
+      const groupFor = groupPreferring(ids[0])
+      const cluster = pageCluster(hosts, randomUUID(), groupFor, directory)
+      const { coordinators, engines, until } = cluster
+      const setReplica = (flags: { faulted: boolean; repairing?: boolean }) =>
+        coordinators[0].updateNodeMaintenance({ clusterId, groupId: groupFor, nodeId: replica, ...flags })
+      const fileOfReplica = async () => (await stat(join(directory, `${replica}.db`))).ino
+      try {
+        await seedGroup(cluster, directory, groupFor, 6)
+        await everyCopyInSync(cluster)
+        await setReplica({ faulted: true })
+        await engines[0].execute(INSERT_ITEM, ['during-the-fault'], majority)
+        await until(() => labelsIn(directory, replica).includes('during-the-fault'))
+        const faultedFile = await fileOfReplica()
+        await setReplica({ faulted: false, repairing: true })
+        await everyCopyInSync(cluster)
+        expect(await fileOfReplica()).not.toBe(faultedFile)
+        await engines[0].execute(INSERT_ITEM, ['after-the-repair'], all)
+      } finally {
+        await stopAll(cluster)
+      }
+      for (const nodeId of ids) expect(labelsIn(directory, nodeId)).toEqual(['during-the-fault', 'after-the-repair'])
+    }),
 )

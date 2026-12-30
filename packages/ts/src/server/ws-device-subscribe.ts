@@ -1,6 +1,6 @@
-import { needsResync } from '../core/cdc/primed-subscription.js'
+import { UnreadableChangeError } from '../core/cdc/logged-row.js'
+import { liesOutsideLog, missesChanges, readLogExtent } from '../core/cdc/resume-check.js'
 import { filteredChange } from '../core/cdc/subscription.js'
-import { selectMaxAssignedChangeSeq } from '../core/system-catalog/index.js'
 import type { ChangeEvent, Subscription } from '../core/types.js'
 import { DEVICE_CURSOR_DROPPED_REASON, storedDeviceCursor, WS_CLOSE_DEVICE_CURSOR_DROPPED } from './device-cursors.js'
 import type { CDCContext } from './ws-cdc.js'
@@ -51,16 +51,15 @@ export async function subscribeDevice(
     const storedCursor = await ctx.read(conn => storedDeviceCursor(conn, deviceId))
     if (storedCursor !== null && sinceSeq !== undefined && storedCursor <= sinceSeq) logBound = () => null
     epoch = ctx.epoch
-    const logEnd =
-      sinceSeq === undefined ? 0n : await ctx.read(conn => selectMaxAssignedChangeSeq(conn, tracker.changeLogTable))
+    const extent = sinceSeq === undefined ? null : await ctx.read(conn => readLogExtent(conn, tracker))
     boundary = tracker.cursor
 
-    if (sinceSeq === undefined) {
+    if (sinceSeq === undefined || extent === null) {
       resync = false
     } else {
       const minSeq = await ctx.read(conn => tracker.getMinSeq(conn))
       const foreignEpoch = clientEpoch !== undefined && clientEpoch !== ctx.epoch
-      resync = foreignEpoch || sinceSeq > logEnd || needsResync(sinceSeq, minSeq, boundary)
+      resync = foreignEpoch || liesOutsideLog(sinceSeq, extent) || missesChanges(sinceSeq, minSeq, boundary, extent)
     }
 
     const suppress = (event: ChangeEvent): boolean => event.origin === deviceId || event.origin === undefined
@@ -87,6 +86,12 @@ export async function subscribeDevice(
             conn.close(WS_CLOSE_DEVICE_CURSOR_DROPPED, err.message)
             return
           }
+          if (err instanceof UnreadableChangeError) {
+            const resyncedThrough = tracker.cursor
+            stream.restartAfter(resyncedThrough)
+            deps.sendSubscribed(conn, id, resyncedThrough.toString(), ctx.epoch, true, deps.maxUnacknowledgedChanges)
+            return
+          }
           deps.closeFaulted(conn)
         },
         readLog: (afterSeq, upToSeq, limit) =>
@@ -98,6 +103,7 @@ export async function subscribeDevice(
             return events
           }),
         logCursor: () => ctx.tracker.cursor,
+        logGaps: () => ctx.tracker.gaps,
         logCursorAtTxBoundary: () => ctx.tracker.pollEndedAtTxBoundary,
         transform: event => {
           if (suppress(event)) return null

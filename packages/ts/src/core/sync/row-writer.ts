@@ -1,6 +1,7 @@
 import type { SQLiteConnection } from '../driver/types.js'
 import { selectMaxRowChangeHlc } from '../system-catalog/index.js'
 import { canonicaliseForChecksum } from './canonicalise.js'
+import type { VersionWriteMode } from './column-versions/row-versions.js'
 import type { ColumnVersions } from './column-versions/types.js'
 import { HLC } from './hlc.js'
 import { keyBinding, lookupData, type RowKey, rowKeyMatch, spelledRealColumns } from './row-identity.js'
@@ -10,6 +11,18 @@ import { IDENTIFIER_RE, validateIdentifier } from './validators.js'
 
 function valueSql(column: string, reals: Set<string> | null): string {
   return reals?.has(column) ? 'CAST(? AS REAL)' : '?'
+}
+
+function sameValue(a: unknown, b: unknown): boolean {
+  return canonicaliseForChecksum(a) === canonicaliseForChecksum(b)
+}
+
+function changedValues({ oldData, newData }: ReplicationChange): Record<string, unknown> {
+  const changed: Record<string, unknown> = Object.create(null)
+  for (const [column, value] of Object.entries(newData ?? {})) {
+    if (oldData === null || !sameValue(value, oldData[column])) changed[column] = value
+  }
+  return changed
 }
 
 export class RowWriter {
@@ -110,13 +123,7 @@ export class RowWriter {
       await this.recordColumnVersions(change, null)
       return
     }
-    const before = change.oldData
-    const changed: Record<string, unknown> = {}
-    for (const [column, value] of Object.entries(change.newData)) {
-      if (before === null || canonicaliseForChecksum(value) !== canonicaliseForChecksum(before[column])) {
-        changed[column] = value
-      }
-    }
+    const changed = changedValues(change)
     await this.applyRemoteChange(tx, { ...change, newData: { ...existingRow, ...changed } })
     await this.recordColumnVersions(change, changed)
   }
@@ -133,10 +140,26 @@ export class RowWriter {
 
   async recordColumnVersions(change: ReplicationChange, data: Record<string, unknown> | null): Promise<void> {
     if (change.operation === 'delete') return this.retireKey(change, change.rowId)
-    if (!data) return
+    if (data) await this.recordWrite(change, Object.keys(data), 'replace')
+  }
+
+  async recordMergedColumnVersions(
+    change: ReplicationChange,
+    stored: Record<string, unknown>,
+    merged: Record<string, unknown>,
+  ): Promise<void> {
+    const changed = changedValues(change)
+    const written = Object.keys(merged).filter(column => {
+      const value = merged[column]
+      return !sameValue(value, stored[column]) || (column in changed && sameValue(value, changed[column]))
+    })
+    await this.recordWrite(change, written, 'newer')
+  }
+
+  private async recordWrite(change: ReplicationChange, columns: string[], mode: VersionWriteMode): Promise<void> {
     const { table: tableName, rowId, hlc, nodeId } = change
-    const written = Object.keys(data).filter(validateIdentifier)
+    const written = columns.filter(validateIdentifier)
     const tableColumns = this.key.captured
-    await this.versions.recordWrite({ tableName, rowId, written, tableColumns, version: { hlc, nodeId } }, 'replace')
+    await this.versions.recordWrite({ tableName, rowId, written, tableColumns, version: { hlc, nodeId } }, mode)
   }
 }

@@ -55,6 +55,7 @@ export class PrimedLiveDelivery {
     const boundary = tracker.cursor
     const boundaryEndsTransaction = tracker.pollEndedAtTxBoundary
     subscription = manager.subscribe(this.table, undefined, event => primed.onLiveEvent(event))
+    if (tracker.subscribersNeedAfter === null) tracker.startSubscribersAfter(sinceSeq)
 
     try {
       await this.run(() => primed.replayTables(tracker, this.conn, [this.table], undefined, boundary))

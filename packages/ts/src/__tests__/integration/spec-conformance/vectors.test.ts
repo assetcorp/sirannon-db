@@ -89,6 +89,7 @@ describe('spec HLC vectors', () => {
 
 interface VectorChange {
   nodeId: string
+  operation?: ReplicationChange['operation']
   oldData?: Record<string, unknown>
   newData?: Record<string, unknown>
 }
@@ -121,7 +122,7 @@ interface ConflictVectors {
 function buildChange(v: VectorChange): ReplicationChange {
   return {
     table: '',
-    operation: 'update',
+    operation: v.operation ?? 'update',
     rowId: '',
     primaryKey: {},
     hlc: '',

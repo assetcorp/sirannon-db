@@ -1,13 +1,14 @@
+import { liesOutsideLog, missesChanges, readLogExtent } from '../core/cdc/resume-check.js'
 import { TransactionGrouper } from '../core/cdc/transaction-grouper.js'
 import type { SubscribeHookContext } from '../core/hooks/types.js'
-import { highestMigrationVersion, selectMaxAssignedChangeSeq } from '../core/system-catalog/index.js'
+import { highestMigrationVersion } from '../core/system-catalog/index.js'
 import type { ChangeEvent, Subscription } from '../core/types.js'
 import { DEVICE_SYNC_NOT_ACCEPTED_MESSAGE, TABLE_SUBSCRIPTION_NOT_ACCEPTED_MESSAGE } from './http-common.js'
 import type { AckResponse } from './protocol.js'
 import { decodeBoundParams } from './protocol.js'
 import { isValidDeviceId, isValidSchemaVersion, schemaVersionGateRefusal } from './sync-protocol.js'
 import type { CDCContext, CdcContextRegistry } from './ws-cdc.js'
-import { needsResync, PrimedSubscription } from './ws-cdc-resume.js'
+import { PrimedSubscription } from './ws-cdc-resume.js'
 import type { WSConnection, WSSendOutcome } from './ws-connection.js'
 import type { ConnectionState } from './ws-connection-state.js'
 import { subscribeDevice } from './ws-device-subscribe.js'
@@ -300,27 +301,28 @@ async function subscribeResuming(
   let primed: PrimedSubscription
   let boundary: bigint
   let resync: boolean
-  let goLive: () => void
+  let goLive: (replayFailed: boolean) => void
   let subscription: Subscription | null = null
   try {
     await state.database.watch(table)
     const tracker = ctx.tracker
-    const logEnd = await ctx.read(conn => selectMaxAssignedChangeSeq(conn, tracker.changeLogTable))
+    const extent = await ctx.read(conn => readLogExtent(conn, tracker))
 
     const grouper = new TransactionGrouper(event => deps.sendChange(conn, id, event) !== 'dropped')
     const deliver = (event: ChangeEvent): WSSendOutcome => (grouper.receive(event) ? 'sent' : 'dropped')
     boundary = ctx.tracker.cursor
     const boundaryEndsTransaction = ctx.tracker.pollEndedAtTxBoundary
     const foreignEpoch = clientEpoch !== undefined && clientEpoch !== ctx.epoch
-    const cursorOutsideLog = foreignEpoch || sinceSeq > logEnd
+    const cursorOutsideLog = foreignEpoch || liesOutsideLog(sinceSeq, extent)
     primed = new PrimedSubscription(cursorOutsideLog ? boundary : sinceSeq, deliver, () => deps.handleOverload(conn))
     const sub = ctx.manager.subscribe(table, filter, event => primed.onLiveEvent(event))
 
     let removeBatchEnd = (): void => {}
     let cancelled = false
-    goLive = () => {
+    goLive = replayFailed => {
       if (cancelled) return
-      grouper.flush(boundaryEndsTransaction)
+      if (replayFailed) grouper.discard()
+      else grouper.flush(boundaryEndsTransaction)
       primed.goLive()
       removeBatchEnd = ctx.manager.addBatchEndListener(atTxBoundary => {
         grouper.flush(atTxBoundary)
@@ -340,20 +342,22 @@ async function subscribeResuming(
     }
 
     const minSeq = await ctx.read(conn => tracker.getMinSeq(conn))
-    resync = cursorOutsideLog || needsResync(sinceSeq, minSeq, boundary)
+    resync = cursorOutsideLog || missesChanges(sinceSeq, minSeq, boundary, extent)
     deps.sendSubscribed(conn, id, boundary.toString(), ctx.epoch, resync)
   } catch (err) {
     if (subscription) deps.detachSubscription(conn, id, subscription)
     throw err
   }
 
+  let replayFailed = false
   if (!resync) {
     try {
       const tracker = ctx.tracker
       await ctx.read(conn => primed.replay(tracker, conn, table, filter, boundary))
     } catch {
+      replayFailed = true
       if (!state.database.closed) deps.sendSubscribed(conn, id, boundary.toString(), ctx.epoch, true)
     }
   }
-  goLive()
+  goLive(replayFailed)
 }

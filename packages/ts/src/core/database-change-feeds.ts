@@ -1,8 +1,10 @@
 import type { ChangeLogFollower } from './cdc/change-log-followers.js'
 import type { ChangeLogBound } from './cdc/change-log-holds.js'
 import type { DatabaseChangeSignal } from './cdc/change-signal.js'
+import type { ChangeTracker } from './cdc/change-tracker.js'
 import { DatabaseBackups } from './database-backups.js'
 import type { SQLiteConnection } from './driver/types.js'
+import type { ChangeEvent } from './types.js'
 
 /**
  * Gives an open database the calls through which the server's change feeds read its change log, maintain its change
@@ -85,6 +87,29 @@ export class DatabaseChangeFeeds extends DatabaseBackups {
       return Promise.reject(err)
     }
     return this.runtime.cdc.readChangeLog(read)
+  }
+
+  /**
+   * Polls a change feed's tracker, and reports when the replication group deletes changes that this node has yet to
+   * poll, which can happen while a replica is away for longer than the change log's retention.
+   *
+   * @param tracker - The feed's tracker.
+   * @param onMissed - Called when the feed's subscribers have to read their data again.
+   * @returns The changes that the log holds above the tracker's cursor.
+   * @internal
+   */
+  async pollChangeLog(tracker: ChangeTracker, onMissed: () => void): Promise<ChangeEvent[]> {
+    this.ensureNotClosed()
+    return this.runtime.cdc.pollChangeLog(tracker, onMissed)
+  }
+
+  /**
+   * Tells each subscription that has to read its table again to do so, because this node serves reads.
+   *
+   * @internal
+   */
+  noteReadsServed(): void {
+    this.runtime.cdc.noteReadsServed()
   }
 
   /**

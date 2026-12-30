@@ -1,5 +1,6 @@
 import { startChangeFeed } from '../core/cdc/change-feed.js'
 import { ChangeTracker } from '../core/cdc/change-tracker.js'
+import { UnreadableChangeError } from '../core/cdc/logged-row.js'
 import type { ServerRetentionOptions } from '../core/cdc/server-retention.js'
 import { SubscriptionManager } from '../core/cdc/subscription.js'
 import type { Database } from '../core/database.js'
@@ -59,7 +60,11 @@ export class CdcContextRegistry {
   private readonly feeds = new Map<string, DatabaseFeed>()
   private closed = false
 
-  constructor(sirannon: Sirannon, retention: ServerRetentionOptions = {}) {
+  constructor(
+    sirannon: Sirannon,
+    retention: ServerRetentionOptions = {},
+    private readonly reconnectClients: (databaseId: string) => void = () => {},
+  ) {
     this.sirannon = sirannon
     this.removeRetention = sirannon.serverRetention.register(retention)
   }
@@ -129,14 +134,22 @@ export class CdcContextRegistry {
       throw error
     }
 
+    const resyncSubscribers = (): void => {
+      this.closeDatabase(database.id)
+      this.reconnectClients(database.id)
+    }
     const feed = startChangeFeed({
       tracker,
       manager,
       signal: database.changeSignal,
       intervalMs: database.cdcPollInterval,
-      readChanges: () => read(conn => tracker.poll(conn)),
+      readChanges: () => database.pollChangeLog(tracker, resyncSubscribers),
       onChangesRead: () => database.noteChangeLogProgress(),
-      onFailure: (_error, consecutiveFailures) => consecutiveFailures < MAX_CONSECUTIVE_POLL_FAILURES,
+      onFailure: (error, consecutiveFailures) => {
+        if (!(error instanceof UnreadableChangeError)) return consecutiveFailures < MAX_CONSECUTIVE_POLL_FAILURES
+        resyncSubscribers()
+        return false
+      },
     })
     readUpTo = () => feed.position
     const releaseHold = database.holdFileConnection({
@@ -149,6 +162,7 @@ export class CdcContextRegistry {
       tracker,
       pause: () => feed.pause(),
       resume: () => feed.resume(),
+      resyncSubscribers,
     })
     entry.context = {
       read,

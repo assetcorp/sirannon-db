@@ -2,8 +2,6 @@ import { PrimedSubscription as CorePrimedSubscription } from '../core/cdc/primed
 import type { ChangeEvent } from '../core/types.js'
 import type { WSSendOutcome } from './ws-connection.js'
 
-export { needsResync } from '../core/cdc/primed-subscription.js'
-
 export class PrimedSubscription extends CorePrimedSubscription {
   constructor(
     sinceSeq: bigint,

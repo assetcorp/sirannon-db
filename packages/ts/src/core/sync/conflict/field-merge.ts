@@ -14,8 +14,8 @@ type ColumnVersionGetter = (table: string, rowId: string) => Promise<Map<string,
  * changes. For each column that both sides changed, the resolver compares the
  * remote HLC with that column's stamp from `getColumnVersions`, and it takes
  * the remote value when the remote stamp is higher, or equal with a higher
- * node ID. When the row has no column stamps, the resolver applies whole-row
- * {@link LWWResolver}.
+ * node ID. For a remote delete, and for a row without column stamps, the
+ * resolver applies whole-row {@link LWWResolver}.
  *
  * @public
  */
@@ -34,6 +34,7 @@ export class FieldMergeResolver implements ConflictResolver {
    * @returns The version to keep, or the merged row.
    */
   async resolve(ctx: ConflictContext): Promise<ConflictResolution> {
+    if (ctx.remoteChange.operation === 'delete') return this.lww.resolve(ctx)
     const columnVersions = await this.getColumnVersions(ctx.table, ctx.rowId)
 
     if (columnVersions.size === 0) {

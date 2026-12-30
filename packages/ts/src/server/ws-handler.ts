@@ -72,7 +72,8 @@ export class WSHandler<Identity = unknown> {
     this.maxUnacknowledgedChanges = options?.maxUnacknowledgedChanges ?? DEFAULT_MAX_UNACKNOWLEDGED_CHANGES
     this.socketResumeBytes = Math.ceil((options?.maxBackpressureBytes ?? DEFAULT_MAX_BACKPRESSURE_BYTES) / 2)
     this.resolveExecutionTarget = options?.resolveExecutionTarget
-    this.cdc = new CdcContextRegistry(sirannon, toChangeRetentionOptions(options))
+    const reconnectClients = (databaseId: string) => this.databaseSockets.closeForResync(databaseId)
+    this.cdc = new CdcContextRegistry(sirannon, toChangeRetentionOptions(options), reconnectClients)
     this.opening = new OpeningMessages(this.maxPayloadLength)
     this.stopObservingCloses = sirannon.onDatabaseClose(({ databaseId }) => {
       if (this.closed) return

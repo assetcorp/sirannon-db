@@ -46,7 +46,32 @@ export function encodeTaggedValues(value: unknown): unknown {
   return out
 }
 
-function setOwnValue(target: Record<string, unknown>, key: string, value: unknown): void {
+/**
+ * Returns whether a JSON value is a tagged integer or a tagged BLOB with a valid payload.
+ *
+ * @param value - The parsed JSON value.
+ * @returns `true` for a valid envelope.
+ * @internal
+ */
+export function isTaggedValue(value: unknown): boolean {
+  if (value === null || typeof value !== 'object' || Array.isArray(value)) return false
+  const [entry, ...others] = Object.entries(value)
+  if (entry === undefined || others.length > 0) return false
+  const [tag, payload] = entry
+  if (typeof payload !== 'string') return false
+  if (tag === INT_TAG) return INT_PAYLOAD_RE.test(payload)
+  return tag === BLOB_TAG && payload.length % 2 === 0 && HEX_BYTES_RE.test(payload)
+}
+
+/**
+ * Sets one property of an object, `__proto__` included, as an ordinary property of the object.
+ *
+ * @param target - The object to change.
+ * @param key - The property's key.
+ * @param value - The value to store.
+ * @internal
+ */
+export function setOwnValue(target: Record<string, unknown>, key: string, value: unknown): void {
   if (key === '__proto__') {
     Object.defineProperty(target, key, { value, enumerable: true, writable: true, configurable: true })
     return

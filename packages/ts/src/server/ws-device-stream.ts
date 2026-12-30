@@ -3,6 +3,7 @@ import type { ChangeEvent } from '../core/types.js'
 import type { FrameAppendOutcome } from './ws-device-frames.js'
 import { DeviceSocketWatch } from './ws-device-socket-watch.js'
 import type { DeviceStreamDeps } from './ws-device-stream-deps.js'
+import { DeviceWindow } from './ws-device-window.js'
 
 export const DEFAULT_MAX_UNACKNOWLEDGED_CHANGES = 1_000
 
@@ -26,10 +27,9 @@ export class DeviceChangeStream {
   private mode: 'live' | 'catchup'
   private grouper: TransactionGrouper | null = null
   private catchupFrom: bigint
-  private highestQueuedSeq: bigint
+  private window: DeviceWindow
   private processedSeq: bigint
   private heldSeq: bigint | null = null
-  private ackedSeq: bigint
   private lastQueuedTxId: string | undefined
   private midTransaction = false
   private draining = false
@@ -48,9 +48,8 @@ export class DeviceChangeStream {
     this.storedCursor = deps.storedCursor
     this.mode = startMode
     this.catchupFrom = baselineSeq
-    this.highestQueuedSeq = baselineSeq
     this.processedSeq = baselineSeq
-    this.ackedSeq = baselineSeq
+    this.window = new DeviceWindow(baselineSeq, deps.maxUnacknowledgedChanges, deps.logGaps)
     this.liveFloorSeq = baselineSeq
     this.socketWatch = new DeviceSocketWatch(
       { buffered: deps.socketBuffered, congested: deps.socketCongested, flush: deps.flushSocket },
@@ -112,9 +111,7 @@ export class DeviceChangeStream {
   onAck(seq: bigint): void {
     if (this.storedCursor === null || seq > this.storedCursor) this.storedCursor = seq
     if (this.halted) return
-    if (seq > this.ackedSeq) {
-      this.ackedSeq = seq
-    }
+    this.window.acknowledged(seq)
     if (this.mode === 'catchup') {
       this.requestDrain()
     }
@@ -135,6 +132,19 @@ export class DeviceChangeStream {
     this.socketWatch.stop()
   }
 
+  /** Streams only the changes after `seq` from here on, and discards every change that the stream has yet to send. */
+  restartAfter(seq: bigint): void {
+    this.deps.packer?.clear()
+    this.grouper = null
+    this.heldSeq = null
+    this.lastQueuedTxId = undefined
+    this.midTransaction = false
+    this.catchupFrom = this.processedSeq = this.liveFloorSeq = seq
+    this.window = new DeviceWindow(seq, this.deps.maxUnacknowledgedChanges, this.deps.logGaps)
+    this.mode = 'live'
+    this.halted = false
+  }
+
   /** Starts checking the socket on a timer while it holds unsent bytes, after the server wrote another frame to it. */
   watchSocket(): void {
     if (this.halted || this.deps.socketBuffered() === 0) return
@@ -152,15 +162,11 @@ export class DeviceChangeStream {
     return this.grouper
   }
 
-  private windowClosed(): boolean {
-    return this.highestQueuedSeq - this.ackedSeq > BigInt(this.deps.maxUnacknowledgedChanges)
-  }
-
   private deliver(event: ChangeEvent): boolean {
     if (this.halted) return false
 
     const startsTransaction = event.txId === undefined || event.txId !== this.lastQueuedTxId
-    if (this.windowClosed() && (this.deps.pacing === 'perEvent' || startsTransaction)) {
+    if (this.window.closed && (this.deps.pacing === 'perEvent' || startsTransaction)) {
       this.enterCatchup()
       return false
     }
@@ -174,9 +180,7 @@ export class DeviceChangeStream {
     }
 
     this.lastQueuedTxId = event.txId
-    if (event.seq > this.highestQueuedSeq) {
-      this.highestQueuedSeq = event.seq
-    }
+    this.window.queued(event.seq)
     if (event.seq > this.processedSeq) {
       this.processedSeq = event.seq
     }
@@ -232,7 +236,8 @@ export class DeviceChangeStream {
   }
 
   private resumePosition(): bigint {
-    return this.processedSeq > this.highestQueuedSeq ? this.processedSeq : this.highestQueuedSeq
+    const { highestQueuedSeq } = this.window
+    return this.processedSeq > highestQueuedSeq ? this.processedSeq : highestQueuedSeq
   }
 
   /**
@@ -258,7 +263,7 @@ export class DeviceChangeStream {
    * an acknowledgement that the device never sends.
    */
   private readGateClosed(): boolean {
-    if (!this.windowClosed()) return false
+    if (!this.window.closed) return false
     return this.deps.pacing === 'perEvent' || !this.midTransaction
   }
 

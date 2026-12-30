@@ -10,6 +10,7 @@ import {
   sameRows,
   sleep,
   startSyncServer,
+  writeSqlite,
 } from './harness.js'
 import { forwardEverything, type HostileAnswer, startHostileServer } from './hostile-server.js'
 
@@ -82,6 +83,15 @@ describe('a device downloading a snapshot', () => {
     expect(metaValue(device.path, 'device_sync_pull_epoch')).toMatch(/^[0-9a-f]+$/)
     const settled = await controller.status()
     expect([settled.state, settled.resyncRequired, settled.lastError]).toEqual(['running', false, null])
+
+    writeSqlite(server.path, [
+      [
+        `INSERT INTO _sirannon_changes (table_name, operation, row_id, new_data) VALUES ('notes', 'UPDATE', '1', '{"id":')`,
+      ],
+    ])
+    await eventually(() => outcomes.length === 2, 'the snapshot that follows a change that no parser can read')
+    await eventually(async () => (await controller.status()).state === 'running', 'the restart after the snapshot')
+    expect([outcomes[1], (await controller.status()).resyncRequired]).toEqual([USABLE, false])
 
     await controller.downloadSnapshot()
     expect(fromController.at(-1)).toBe(SEEDED + 1)

@@ -1,10 +1,6 @@
 import { invokeCallerCallback } from '../caller-callbacks.js'
-import {
-  changedAtToEventTimestamp,
-  decodeTaggedValues,
-  encodeTaggedValues,
-  eventTimestampToChangedAt,
-} from '../cdc/encoding.js'
+import { changedAtToEventTimestamp, encodeTaggedValues, eventTimestampToChangedAt } from '../cdc/encoding.js'
+import { decodeLoggedRow } from '../cdc/logged-row.js'
 import type { SQLiteConnection } from '../driver/types.js'
 import {
   deleteStagedChangesUpToSeq,
@@ -178,8 +174,8 @@ function rowToReplicationChange(row: StagedChangeRow): ReplicationChange {
     hlc: row.hlc,
     txId: row.tx_id,
     nodeId: row.node_id,
-    newData: row.new_data === null ? null : (decodeTaggedValues(JSON.parse(row.new_data)) as Record<string, unknown>),
-    oldData: row.old_data === null ? null : (decodeTaggedValues(JSON.parse(row.old_data)) as Record<string, unknown>),
+    newData: row.new_data === null ? null : decodeLoggedRow(row.new_data, row),
+    oldData: row.old_data === null ? null : decodeLoggedRow(row.old_data, row),
   }
 }
 
@@ -187,9 +183,8 @@ function rowToChangeEvent(row: StagedChangeRow): ChangeEvent {
   return {
     type: row.operation as ChangeEvent['type'],
     table: row.table_name,
-    row: row.new_data === null ? {} : (decodeTaggedValues(JSON.parse(row.new_data)) as Record<string, unknown>),
-    oldRow:
-      row.old_data === null ? undefined : (decodeTaggedValues(JSON.parse(row.old_data)) as Record<string, unknown>),
+    row: row.new_data === null ? {} : decodeLoggedRow(row.new_data, row),
+    oldRow: row.old_data === null ? undefined : decodeLoggedRow(row.old_data, row),
     seq: BigInt(row.seq),
     timestamp: changedAtToEventTimestamp(row.changed_at),
     rowId: row.row_id,

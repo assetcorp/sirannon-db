@@ -8,7 +8,8 @@ import { ReplicationGroupCommitter } from './group-commit.js'
 type WithConnection = <T>(work: (conn: SQLiteConnection) => Promise<T>) => Promise<T>
 type Admission = <T>(work: (lease: WithConnection) => Promise<T>) => Promise<T>
 type TransactionHook = <T>(conn: SQLiteConnection, transaction: WithTransaction<T>) => Promise<T>
-type WithTransaction<T> = (beforeCommit: (tx: SQLiteConnection) => Promise<void>) => Promise<T>
+type TransactionStep = (tx: SQLiteConnection) => Promise<void>
+type WithTransaction<T> = (beforeCommit: TransactionStep, beforeStatements: TransactionStep) => Promise<T>
 export const commitHooks = new WeakMap<SQLiteConnection, TransactionHook>()
 const groups = new WeakMap<
   SQLiteConnection,
@@ -87,8 +88,9 @@ function leasedWriter(
   let group: ReplicationGroupCommitter | undefined
   function commit<T>(conn: SQLiteConnection, work: (tx: SQLiteConnection) => Promise<T>, grouped = false) {
     const hook = commitHooks.get(writer)
-    const transaction = (finish?: (tx: SQLiteConnection) => Promise<void>) => {
+    const transaction = (finish?: TransactionStep, begin?: TransactionStep) => {
       const run = async (tx: SQLiteConnection) => {
+        if (begin) await begin(tx)
         const result = await scoped(tx, true, work)
         if (finish) await finish(tx)
         return result

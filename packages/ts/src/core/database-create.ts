@@ -239,7 +239,7 @@ export async function createDatabaseRuntime(
       retention,
     )
     if (!readOnly) {
-      await cdc.stamps.noteCapturedTables(pool.acquireWriter())
+      await cdc.stamps.noteCapturedTables(options?.replicated === true)
       if (await snapshotLoadPending(pool.acquireWriter())) sync.seedSnapshotGate()
     }
     const groupCommitter = new GroupCommitter(writerLock, {

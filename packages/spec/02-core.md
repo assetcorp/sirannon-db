@@ -304,7 +304,7 @@ IntegerEnvelope { "__sirannon_int":  string }   -- exact decimal, 1 to 19 digits
 BlobEnvelope    { "__sirannon_blob": string }   -- uppercase hexadecimal, two digits per byte
 ```
 
-An integer inside the safe range is a plain JSON number; an integer outside it takes an `IntegerEnvelope`. Every BLOB takes a `BlobEnvelope`; an empty string encodes an empty BLOB. All other value types keep their natural JSON form. A consumer treats a JSON object with exactly one key, `__sirannon_int` or `__sirannon_blob` and a string value, as an envelope and decodes it; envelopes appear only where a column value is expected, so a stored TEXT value that resembles one serialises as a JSON string and cannot collide. An implementation must reject a malformed envelope payload, and must neither bind nor decode it. [Query result rows and bind parameters](05-server.md#value-encoding), change events, and device-sync change batches all use this encoding.
+An integer inside the safe range is a plain JSON number; an integer outside it takes an `IntegerEnvelope`. Every BLOB takes a `BlobEnvelope`; an empty string encodes an empty BLOB. All other value types keep their natural JSON form. An implementation must encode a TEXT value as a JSON string, including a value that a SQLite JSON function returns. A consumer treats a JSON object with exactly one key, `__sirannon_int` or `__sirannon_blob` and a string value, as an envelope and decodes it; envelopes appear only where a column value is expected, so a stored TEXT value that resembles one serialises as a JSON string and cannot collide. An implementation must reject a malformed envelope payload, and must neither bind nor decode it. [Query result rows and bind parameters](05-server.md#value-encoding), change events, and device-sync change batches all use this encoding.
 
 ---
 
@@ -332,6 +332,8 @@ CREATE TABLE _sirannon_changes (
 ```
 
 `changed_at` is seconds since the Unix epoch. The `node_id`, `tx_id`, and `hlc` columns are always present and carry the sync metadata described in [08-device-sync.md](08-device-sync.md); an unstamped local change has all three empty. Implementations create indexes on `changed_at`, `node_id`, and `hlc`.
+
+When a column value in the change log is a JSON array, a JSON boolean, or a JSON object that is not a valid envelope, an implementation must decode it as the TEXT of that JSON. It must decode a JSON number in a column with TEXT affinity as the TEXT of that number. When an implementation cannot parse a change, it must report the change to every affected subscriber or device, and it must deliver the changes after it.
 
 ### Triggers
 
@@ -423,6 +425,13 @@ SubscriptionOptions {
 
 A subscription must not wait for what its callback returns. An error the callback throws must not stop delivery to any other subscriber, and neither must a failure of what it returns. An implementation must pass each of those to `onError` where the subscription declares one, and must drop each one otherwise. An implementation must drop an error thrown by `onError`.
 
+An implementation must pass one `CDC_ERROR` to the `onError` of every active subscription when the [resumption rules](05-server.md#subscription-resumption) require `resync: true` for the highest sequence that it has read for those subscriptions. It must check this at two points:
+
+- After a full copy replaces the database, it must check with the epoch of the replaced database.
+- From replication feature level 6, it must check at each read of the change log, before it delivers the changes that it reads.
+
+The implementation must hold the error until the node serves `majority` reads. It must keep each subscription open and must deliver at least every change above the sequence that is the highest assigned at the check.
+
 A filter holds key-value pairs, and a row matches when it holds the filter's value under every key. The subscription evaluates the filter against the row before the change and against the row after it. What the subscriber receives follows from the two results:
 
 | Before | After | Delivered |
@@ -475,7 +484,7 @@ Opening a live query must watch the statement's table, read once, and subscribe 
 
 Each live query owns a temporary probe table whose columns match the declared types and collations of the base table. For each transaction, the implementation must write the row before and after every change into that table, then run the `WHERE` clause of the statement and select list over those rows. Affinity, collation, and `ORDER BY` therefore match a read of the base table.
 
-The implementation must run the read a second time in three cases: a transaction carries more changes than the result has rows, a `LIMIT` window loses a row the held rows cannot replace, or buffered changes exceed `maxTransactionChanges` or an implementation-defined byte bound. `revalidating` is true for the duration of that read, and the previous rows remain readable. `rereadJitterMs` bounds a random delay before it.
+The implementation must run the read a second time in three cases: a transaction carries more changes than the result has rows, a `LIMIT` window loses a row the held rows cannot replace, or buffered changes exceed `maxTransactionChanges` or an implementation-defined byte bound. It must also run the read again when a full copy replaces the database, and when a check at a read of the change log requires a `CDC_ERROR` for [subscriptions](#change-events-and-subscriptions). `revalidating` is true for the duration of that read, and the previous rows remain readable. `rereadJitterMs` bounds a random delay before it.
 
 A live query maintains the result of a single-table statement. `live` must fail with `CDC_ERROR` for a join, an aggregate, `GROUP BY`, `HAVING`, `DISTINCT`, a compound `SELECT`, a window function, a subquery, or `LIMIT` without `ORDER BY`.
 
@@ -485,7 +494,7 @@ A statement can name the `rowid` as `rowid`, `oid`, or `_rowid_` wherever the ta
 
 ## System Catalogue
 
-Sirannon keeps its internal tables under the `_sirannon_` prefix: `_sirannon_changes` (above), `_sirannon_meta` (a `key TEXT PRIMARY KEY, value TEXT NOT NULL` store), `_sirannon_migrations` (below), `_sirannon_expiry_rules` (see [Row Expiry](#row-expiry)), `_sirannon_replaced_rows` (the rows that a `REPLACE` is about to delete, described under [Triggers](#triggers)), and the replication and device-sync tables defined in [03-replication.md](03-replication.md) and [08-device-sync.md](08-device-sync.md). The meta table holds `cdc_epoch`, `node_id`, `hlc_clock`, `stamp_floor_seq`, `change_log_server_settings`, `change_log_unserved_since`, the device-sync cursor keys, and the replication keys. A live query adds one temporary table under the same prefix and drops it when the query closes. To check change capture for [Write Concern](03-replication.md#write-concern), a primary may add a temporary table under the same prefix and temporary triggers whose names begin with `_sirannon_trg_`.
+Sirannon keeps its internal tables under the `_sirannon_` prefix: `_sirannon_changes` (above), `_sirannon_meta` (a `key TEXT PRIMARY KEY, value TEXT NOT NULL` store), `_sirannon_migrations` (below), `_sirannon_expiry_rules` (see [Row Expiry](#row-expiry)), `_sirannon_replaced_rows` (the rows that a `REPLACE` is about to delete, described under [Triggers](#triggers)), and the replication and device-sync tables defined in [03-replication.md](03-replication.md) and [08-device-sync.md](08-device-sync.md). The meta table holds `cdc_epoch`, `node_id`, `hlc_clock`, `stamp_floor_seq`, `change_log_server_settings`, `change_log_unserved_since`, `change_log_gaps`, the device-sync cursor keys, and the replication keys. A live query adds one temporary table under the same prefix and drops it when the query closes. To check change capture for [Write Concern](03-replication.md#write-concern), a primary may add a temporary table under the same prefix and temporary triggers whose names begin with `_sirannon_trg_`.
 
 ---
 

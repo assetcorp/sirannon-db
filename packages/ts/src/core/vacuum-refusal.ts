@@ -5,7 +5,7 @@ import { guardedStatement } from './prepared-statements.js'
 import { assertSqlAllowed } from './sql-guard.js'
 import { LEADING_COMMENTS_PATTERN } from './sql-statement-start.js'
 import { declaredKey } from './sync/row-identity.js'
-import { selectCapturedTableNames } from './system-catalog/sqlite-catalog.js'
+import { selectCapturedTableNames } from './system-catalog/capture-triggers.js'
 
 const VACUUM_STATEMENT_RE = new RegExp(`${LEADING_COMMENTS_PATTERN}vacuum\\b`, 'i')
 

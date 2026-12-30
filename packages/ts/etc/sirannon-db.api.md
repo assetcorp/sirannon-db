@@ -407,6 +407,8 @@ export class ChangeTracker {
     // @internal
     adoptTable(conn: SQLiteConnection, table: string): Promise<CaptureShape>;
     // @internal (undocumented)
+    changeLogReady(conn: SQLiteConnection): Promise<boolean>;
+    // @internal (undocumented)
     get changeLogTable(): string;
     // @internal
     get cursor(): bigint;
@@ -414,6 +416,8 @@ export class ChangeTracker {
     followRename(conn: SQLiteConnection, from: string, to: string): Promise<void>;
     // @internal
     forgetDroppedTable(conn: SQLiteConnection, table: string): Promise<void>;
+    // @internal
+    gaps: readonly ChangeLogGap[];
     // @internal
     getMinSeq(conn: SQLiteConnection): Promise<bigint | null>;
     // @internal (undocumented)
@@ -424,6 +428,8 @@ export class ChangeTracker {
     pruneDroppedTables(conn: SQLiteConnection, tables: readonly string[]): Promise<void>;
     // @internal (undocumented)
     readSinceTables(conn: SQLiteConnection, tables: readonly string[], afterSeq: bigint, upToSeq: bigint, limit: number): Promise<ChangeEvent[]>;
+    // @internal (undocumented)
+    readSubscribersNeedAfter(conn: SQLiteConnection): Promise<bigint>;
     // @internal
     refreshAllTriggersUsingConnection(conn: SQLiteConnection, rebuilt?: ReadonlySet<string>): Promise<void>;
     // @internal
@@ -431,7 +437,11 @@ export class ChangeTracker {
     // @internal (undocumented)
     seekToLatest(conn: SQLiteConnection): Promise<void>;
     // @internal
+    startSubscribersAfter(seq: bigint | null): void;
+    // @internal
     stopCapturing(conn: SQLiteConnection, table: string): Promise<void>;
+    // @internal
+    get subscribersNeedAfter(): bigint | null;
     unwatch(conn: SQLiteConnection, table: string): Promise<void>;
     watch(conn: SQLiteConnection, table: string): Promise<void>;
     // @internal
@@ -705,7 +715,11 @@ export class DatabaseChangeFeeds extends DatabaseBackups {
     // @internal
     noteDeviceAcknowledgements(): void;
     // @internal
+    noteReadsServed(): void;
+    // @internal
     noteRowVersionsAllowed(): void;
+    // @internal
+    pollChangeLog(tracker: ChangeTracker, onMissed: () => void): Promise<ChangeEvent[]>;
     // @internal
     readChangeLog<T>(read: (conn: SQLiteConnection) => Promise<T>): Promise<T>;
     // @internal

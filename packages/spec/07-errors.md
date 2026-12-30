@@ -42,7 +42,7 @@ An implementation provides a base error type carrying a `code` string. When an e
 | `TRANSACTION_CLOSED` | A call reached a `Transaction` after its callback returned or threw. |
 | `WRITER_HELD_BY_CALLBACK` | A call through the database needed the writer while a `transaction` callback held it, on a runtime that cannot tell the calls that the callback makes apart from other callers. |
 | `HOOK_DENIED` | A hook rejected the operation. |
-| `CDC_ERROR` | The change-data-capture pipeline hit an unrecoverable error. |
+| `CDC_ERROR` | Change capture, a subscription, or a live query failed, or a subscriber must read its table again. |
 | `BACKUP_ERROR` | A backup operation failed. |
 | `BACKUP_UNSUPPORTED` | The driver provides no backup engine, the runtime carries no stepped backup interface, or a database asked to capture its change log holds none. |
 | `BACKUP_RESTARTED` | SQLite returned the copy to page one more often than the restart limit allows, or the copy reached no further across the no-progress step limit. |

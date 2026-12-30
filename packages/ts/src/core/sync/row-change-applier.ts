@@ -59,10 +59,7 @@ export class RowChangeApplier {
       await rows.applyAfterSameTransaction(tx, change, existing)
     } else {
       accepted = await this.resolveRow(tx, rows, change, existing, change.rowId, resolver, tally)
-      if (accepted) {
-        await rows.applyRemoteChange(tx, accepted)
-        await rows.recordColumnVersions(accepted, accepted.newData)
-      }
+      if (accepted) await writeResolved(tx, rows, change, existing, accepted)
     }
     if (!accepted) tally.skipped++
     else {
@@ -91,8 +88,7 @@ export class RowChangeApplier {
         tally.skipped++
         return
       }
-      await rows.applyRemoteChange(tx, accepted)
-      await rows.recordColumnVersions(accepted, accepted.newData)
+      await writeResolved(tx, rows, change, existing, accepted)
       deleted = accepted.operation === 'delete'
     }
     if (deleted && sent !== stored) await rows.recordTombstone({ ...change, rowId: sent })
@@ -211,6 +207,18 @@ export class RowChangeApplier {
       newData: { ...existing, ...resolution.mergedData },
     }
   }
+}
+
+async function writeResolved(
+  tx: SQLiteConnection,
+  rows: RowWriter,
+  change: ReplicationChange,
+  stored: Row,
+  accepted: ReplicationChange,
+): Promise<void> {
+  await rows.applyRemoteChange(tx, accepted)
+  if (accepted === change || !accepted.newData) await rows.recordColumnVersions(accepted, accepted.newData)
+  else await rows.recordMergedColumnVersions(change, stored, accepted.newData)
 }
 
 async function acceptsAbsent(

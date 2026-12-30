@@ -3,6 +3,7 @@ import { replicationPages } from '../../core/driver/pages.js'
 import { selectPageCommitVersion } from '../../core/system-catalog/page-commit-version-meta.js'
 import { insertPageCommit } from '../../core/system-catalog/page-commits-table.js'
 import { COMMIT_VERSION_FEATURE_LEVEL } from '../coordinator/group-rules.js'
+import { lacksVersionFloor } from '../coordinator/page-record.js'
 import type { ReplicationGroupState } from '../coordinator/types.js'
 import { FIRST_PRIMARY_TERM } from '../engine/constants.js'
 import type { ReplicationEngine } from '../engine/engine.js'
@@ -22,6 +23,8 @@ import { recordCommitVersion } from './position-reports.js'
  * When the new durability point has a lower sequence than the previous one, the node raises its highest assigned
  * sequence to the previous one before it confirms a write. The first primary of a group whose feature level includes
  * recorded versions also commits the version at once, so that its database holds one before any other voter copies it.
+ * A primary that restores the version floor to the group's record commits a version above that floor at once, so that its
+ * database holds one that the voters compare.
  *
  * @param group - The primary's page group.
  * @param state - The group state in which this node is the primary.
@@ -46,13 +49,16 @@ export async function startPageTerm(group: PageGroup, state: ReplicationGroupSta
     const tables = await engine.log.getTablesInFkOrder(engine.writerConn)
     for (const table of tables) await engine.tracker.adoptTable(engine.writerConn, table)
   }
+  let restoresVersionFloor = false
   await updateInSyncSetFromCurrent(engine, {
     purpose: 'the first page commit of the term',
     known: state,
     primaryTerm: state.primaryTerm,
     change: base => {
       if (base.durabilityPointSeq > history.sequenceFloor) history.sequenceFloor = base.durabilityPointSeq
-      return base.pageSnapshotId === snapshot &&
+      restoresVersionFloor = lacksVersionFloor(base)
+      return !restoresVersionFloor &&
+        base.pageSnapshotId === snapshot &&
         base.durabilityCommitId === start.commitId &&
         base.durabilityPointSeq === start.sequence
         ? null
@@ -76,7 +82,7 @@ export async function startPageTerm(group: PageGroup, state: ReplicationGroupSta
   engine.inSync.acknowledgedSeq = start.sequence
   history.bind(state.primaryTerm)
   group.storage.reconcile()
-  if (history.sequenceFloor > start.sequence || (await lacksFirstVersion(engine, state)))
+  if (restoresVersionFloor || history.sequenceFloor > start.sequence || (await lacksFirstVersion(engine, state)))
     await commitTermStart(group, state.primaryTerm)
   if (epoch === group.epoch && engine.history.termStartTerm === state.primaryTerm) engine.syncState.phase = 'ready'
 }

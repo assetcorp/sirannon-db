@@ -64,11 +64,15 @@ export function olderHostedSessions(
  * Returns the first session that {@link olderHostedSessions} finds.
  *
  * @param sessions - Every live session in the group's cluster.
- * @returns The session, or undefined when every shared node supports page replication.
+ * @param required - The feature level that every shared node has to support.
+ * @returns The session, or undefined when every shared node supports that level.
  * @internal
  */
-export function olderHostedSession(sessions: Iterable<CoordinatorNodeSession>): CoordinatorNodeSession | undefined {
-  return olderHostedSessions(sessions)[0]
+export function olderHostedSession(
+  sessions: Iterable<CoordinatorNodeSession>,
+  required: number,
+): CoordinatorNodeSession | undefined {
+  return olderHostedSessions(sessions, required)[0]
 }
 
 /**

@@ -1,5 +1,5 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
-import { restoreBackup } from '../../../backup/index.js'
+import { backupPiecesSafeToDelete, planBackupRestore, restoreBackup } from '../../../backup/index.js'
 import { betterSqlite3 } from '../../../drivers/better-sqlite3/index.js'
 import { addOrders, type CycleNode, changeRecords, createOrders, openCycleNode } from './cycle-harness.js'
 import {
@@ -161,6 +161,29 @@ describe('planning a restore', () => {
     expect(codeOf(broken)).toBe('BACKUP_CHAIN_BROKEN')
     expect(broken.message).toContain(`Chain '${chainId}' is missing change piece 2`)
     expect(names(beforeGap.changes)).toEqual([newerChanges[0]?.name])
+  })
+
+  it('restores a group from the whole chain of a term, and keeps that chain while the other one has a gap', async () => {
+    const { node, older, newer } = await twoChains()
+    const olderBase = older[0]
+    const newerBase = newer[0]
+    if (!olderBase || newerBase?.finishedAt === undefined) throw new Error('a chain holds no full copy')
+    node.destination.remove(`${CHAIN_LIST_NAME}.${newerBase.chainId}`, 2)
+    const chainsWithOlderTerm = async (olderTerm: number) =>
+      (await node.db.backupChain()).map(chain => {
+        const term = chain.chainId === newerBase.chainId ? 4 : olderTerm
+        return chain.base ? { ...chain, base: { ...chain.base, term } } : chain
+      })
+
+    const sharedTerm = await chainsWithOlderTerm(4)
+    expect(planBackupRestore(sharedTerm, Date.now()).chainId).toBe(olderBase.chainId)
+    expect(planBackupRestore(sharedTerm, newerBase.finishedAt).chainId).toBe(newerBase.chainId)
+    const deletable = names(backupPiecesSafeToDelete(sharedTerm, { restorableFrom: newerBase.finishedAt }))
+    expect(deletable.filter(name => names(older).includes(name))).toEqual([])
+
+    const earlierTerm = await chainsWithOlderTerm(3)
+    const failure = await failureOf(Promise.resolve().then(() => planBackupRestore(earlierTerm, Date.now())))
+    expect(codeOf(failure)).toBe('BACKUP_CHAIN_BROKEN')
   })
 })
 

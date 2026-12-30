@@ -72,12 +72,19 @@ function ranks({ storeId, commitVersionFloor }: ReplicationGroupState, recorded:
   return recorded.storeId === storeId && commitVersionFloor !== undefined && recorded.version > commitVersionFloor
 }
 
+function precedesFloor({ storeId, commitVersionFloor }: ReplicationGroupState, recorded: PageCommitVersion | null) {
+  if (!recorded) return true
+  return recorded.storeId === storeId && commitVersionFloor !== undefined && recorded.version <= commitVersionFloor
+}
+
 /**
  * Returns whether this node's history is at least as new as the commit that another voter reports.
  *
  * In a group whose feature level includes recorded versions, the versions decide first, because each primary holds every
- * confirmed write of the primaries before it and records a higher version than they do. A version from another store, or
- * one at or below the group's floor, has no such order, so this node's history has to include the reported commit.
+ * confirmed write of the primaries before it and records a higher version than they do. A database with a version above the
+ * group's floor is therefore newer than one that records no version, and newer than one with a version from the same store
+ * at or below the floor. A version from another store has no such order, and neither do two versions at or below the
+ * floor, so this node's history then has to include the reported commit.
  *
  * When neither database records a version, the group's durability commit has to be in this node's history. A report from
  * below the durability point is then no higher, because a primary that lowers that point raises its assigned sequence to
@@ -100,8 +107,8 @@ export async function includesReport(
     const recorded = await selectPageCommitVersion(history.engine.writerConn)
     const recordedRanks = recorded !== null && ranks(state, recorded)
     const reportedRanks = reported !== null && ranks(state, reported)
-    if (recordedRanks && !reported) return true
-    if (reportedRanks && !recorded) return false
+    if (recordedRanks && precedesFloor(state, reported)) return true
+    if (reportedRanks && precedesFloor(state, recorded)) return false
     if (recordedRanks && reportedRanks && recorded.version !== reported.version)
       return recorded.version > reported.version
     if (recorded || reported) return history.contains(position.commitId, position.sequence)

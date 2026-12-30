@@ -75,22 +75,22 @@ export function assertMemberFeatureLevels(
 /**
  * Returns the group state after a raise of its feature level, which needs a live session from every member that
  * supports the new level. The raise also records the current term as one in which the in-sync set held a majority,
- * because a record that a lower level wrote can lack that fact. A raise to level 6 also needs every shared node in
- * the cluster to support level 6, because any of them can hold the controller lease and rewrite the group's record.
- * Every raise removes the voters' takeover reports, because a report holds the fields of the level at which its voter
- * sends it. The raise to level 7 also records the newest version in the coordinator's store, so that the voters compare
- * only the versions that a primary records after the raise.
+ * because a record that a lower level wrote can lack that fact. A raise to level 6 or 7 also needs every shared node in
+ * the cluster to support the new level, because any of them can hold the controller lease and rewrite the group's record
+ * without the fields that its release lacks. Every raise removes the voters' takeover reports, because a report holds the
+ * fields of the level at which its voter sends it. The raise to level 7 also records the newest version in the
+ * coordinator's store, so that the voters compare only the versions that a primary records after the raise.
  *
  * @param state - The group state that the coordinator holds.
  * @param input - The level to raise the group to.
  * @param sessionFor - Returns a member's live session, or null when the member holds none.
- * @param clusterSessions - Every live session in the group's cluster, which a raise to level 6 reads.
+ * @param clusterSessions - Every live session in the group's cluster, which a raise to level 6 or 7 reads.
  * @param nowMs - The time to record as the state's last change.
  * @param newestVersion - The newest version in the coordinator's store when the coordinator reads `state`.
  * @returns The new state, or `state` itself when the group is already at that level. While a shared node of an
  * earlier release holds a live session, a pending upgrade to level 6 returns a state without that upgrade.
  * @throws RangeError for a level lower than the group's, for a member without a live session that supports it, and
- * for an upgrade to level 6 that would start while a shared node of an earlier release holds a live session.
+ * for a raise to level 6 or 7 while a shared node that lacks the level holds a live session.
  *
  * @internal
  */
@@ -108,7 +108,8 @@ export function nextFeatureLevelState(
     )
   }
   if (input.featureLevel === state.featureLevel) return state
-  const older = input.featureLevel === PAGE_FEATURE_LEVEL ? olderHostedSession(clusterSessions) : undefined
+  const older =
+    input.featureLevel >= PAGE_FEATURE_LEVEL ? olderHostedSession(clusterSessions, input.featureLevel) : undefined
   if (state.pageUpgrade) {
     if (input.featureLevel !== PAGE_FEATURE_LEVEL) throw new RangeError('The group has a pending upgrade snapshot')
     return pageUpgradeState(state, input, sessionFor, nowMs, older)
@@ -117,6 +118,10 @@ export function nextFeatureLevelState(
   if (input.featureLevel === PAGE_FEATURE_LEVEL) return pageUpgradeState(state, input, sessionFor, nowMs, older)
   if (input.featureLevel > PAGE_FEATURE_LEVEL && state.featureLevel < PAGE_FEATURE_LEVEL)
     throw new RangeError('A group must switch to page replication at level 6 first')
+  if (older)
+    throw new RangeError(
+      `Node '${older.nodeId}' supports feature level ${older.featureLevel}, lower than the requested level ${input.featureLevel}, and while it holds a live session it can take the controller lease and rewrite the group's record without the fields of that level`,
+    )
   const inSyncMajorityTerm = state.inSyncMajorityTerm > state.primaryTerm ? state.inSyncMajorityTerm : state.primaryTerm
   const { historyTails: _cleared, ...rest } = state
   return {

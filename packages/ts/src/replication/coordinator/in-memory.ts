@@ -272,8 +272,9 @@ export class InMemoryClusterCoordinator implements ClusterCoordinator {
     if (input.durabilityPointSeq !== undefined) {
       assertNonNegativeSeq(input.durabilityPointSeq, 'durabilityPointSeq')
     }
-    return this.transitionGroup(input.clusterId, input.groupId, state => nextInSyncSetState(state, input, this.now()))
-      .state
+    return this.transitionGroup(input.clusterId, input.groupId, state =>
+      nextInSyncSetState(state, input, this.now(), this.lastGroupStateVersion),
+    ).state
   }
 
   async admitNodeToInSyncSet(input: AdmitNodeToInSyncSetInput): Promise<ReplicationGroupState | null> {
@@ -283,9 +284,8 @@ export class InMemoryClusterCoordinator implements ClusterCoordinator {
     assertNonEmpty(input.sourceNodeId, 'sourceNodeId')
     assertNonNegativeSeq(input.appliedSeq, 'appliedSeq')
 
-    return this.transitionGroup(input.clusterId, input.groupId, state =>
-      nextAdmittedInSyncState(state, input, this.now()),
-    ).state
+    return this.transitionGroup(input.clusterId, input.groupId, s => nextAdmittedInSyncState(s, input, this.now()))
+      .state
   }
 
   async updateNodeMaintenance(input: UpdateNodeMaintenanceInput): Promise<ReplicationGroupState | null> {

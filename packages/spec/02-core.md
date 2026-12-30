@@ -423,6 +423,8 @@ SubscriptionOptions {
 
 A subscription must not wait for what its callback returns. An error the callback throws must not stop delivery to any other subscriber, and neither must a failure of what it returns. An implementation must pass each of those to `onError` where the subscription declares one, and must drop each one otherwise. An implementation must drop an error thrown by `onError`.
 
+When a full copy replaces the database, an implementation must pass one `CDC_ERROR` to the `onError` of every active subscription if the [resumption rules](05-server.md#subscription-resumption) require `resync: true` for the highest sequence that it has read for those subscriptions and the epoch of the replaced database. The implementation must keep each subscription open and must deliver at least every change above the copy's highest assigned sequence.
+
 A filter holds key-value pairs, and a row matches when it holds the filter's value under every key. The subscription evaluates the filter against the row before the change and against the row after it. What the subscriber receives follows from the two results:
 
 | Before | After | Delivered |
@@ -485,7 +487,7 @@ A statement can name the `rowid` as `rowid`, `oid`, or `_rowid_` wherever the ta
 
 ## System Catalogue
 
-Sirannon keeps its internal tables under the `_sirannon_` prefix: `_sirannon_changes` (above), `_sirannon_meta` (a `key TEXT PRIMARY KEY, value TEXT NOT NULL` store), `_sirannon_migrations` (below), `_sirannon_expiry_rules` (see [Row Expiry](#row-expiry)), `_sirannon_replaced_rows` (the rows that a `REPLACE` is about to delete, described under [Triggers](#triggers)), and the replication and device-sync tables defined in [03-replication.md](03-replication.md) and [08-device-sync.md](08-device-sync.md). The meta table holds `cdc_epoch`, `node_id`, `hlc_clock`, `stamp_floor_seq`, `change_log_server_settings`, `change_log_unserved_since`, the device-sync cursor keys, and the replication keys. A live query adds one temporary table under the same prefix and drops it when the query closes. To check change capture for [Write Concern](03-replication.md#write-concern), a primary may add a temporary table under the same prefix and temporary triggers whose names begin with `_sirannon_trg_`.
+Sirannon keeps its internal tables under the `_sirannon_` prefix: `_sirannon_changes` (above), `_sirannon_meta` (a `key TEXT PRIMARY KEY, value TEXT NOT NULL` store), `_sirannon_migrations` (below), `_sirannon_expiry_rules` (see [Row Expiry](#row-expiry)), `_sirannon_replaced_rows` (the rows that a `REPLACE` is about to delete, described under [Triggers](#triggers)), and the replication and device-sync tables defined in [03-replication.md](03-replication.md) and [08-device-sync.md](08-device-sync.md). The meta table holds `cdc_epoch`, `node_id`, `hlc_clock`, `stamp_floor_seq`, `change_log_server_settings`, `change_log_unserved_since`, `change_log_gaps`, the device-sync cursor keys, and the replication keys. A live query adds one temporary table under the same prefix and drops it when the query closes. To check change capture for [Write Concern](03-replication.md#write-concern), a primary may add a temporary table under the same prefix and temporary triggers whose names begin with `_sirannon_trg_`.
 
 ---
 

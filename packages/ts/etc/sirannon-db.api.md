@@ -705,7 +705,11 @@ export class DatabaseChangeFeeds extends DatabaseBackups {
     // @internal
     noteDeviceAcknowledgements(): void;
     // @internal
+    noteReadsServed(): void;
+    // @internal
     noteRowVersionsAllowed(): void;
+    // @internal
+    pollChangeLog(tracker: ChangeTracker, onMissed: () => void): Promise<ChangeEvent[]>;
     // @internal
     readChangeLog<T>(read: (conn: SQLiteConnection) => Promise<T>): Promise<T>;
     // @internal

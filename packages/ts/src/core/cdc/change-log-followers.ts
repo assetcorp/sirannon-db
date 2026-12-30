@@ -1,6 +1,9 @@
 import type { SQLiteConnection } from '../driver/types.js'
-import { selectMaxAssignedChangeSeq, selectTableExists } from '../system-catalog/index.js'
+import { selectTableExists } from '../system-catalog/index.js'
+import type { ChangeEvent } from '../types.js'
 import type { ChangeTracker } from './change-tracker.js'
+import { findCdcEpoch } from './epoch.js'
+import { liesOutsideLog, missesChanges, readLogExtent } from './resume-check.js'
 
 /**
  * A change feed that reads a database's change log through a separate tracker, such as the server's feed for its
@@ -16,21 +19,59 @@ export interface ChangeLogFollower {
   pause(): Promise<void>
   /** Lets the feed read again. */
   resume(): void
+  /** Tells the feed's subscribers to read their data again, because they can hold or miss changes that differ from the installed log. */
+  resyncSubscribers(): void
 }
 
 /**
- * Moves a tracker's cursor back to the last change of the log that a full copy installed, when the cursor lies past
- * it, so that the tracker's subscribers receive every change after the installed one. A cursor at or before that
- * change stays, because the installed log holds the changes that the tracker has yet to poll.
+ * Moves a tracker's cursor to the end of the log that a full copy installs, when the cursor is past that end or counts
+ * the changes of another log, so that the tracker's subscribers receive every later change. Any other cursor stays,
+ * because the tracker has yet to poll the changes above it.
  *
  * @param tracker - The tracker to move.
  * @param conn - A connection to the database that holds the installed log.
+ * @param replacedEpoch - The epoch of the replaced database, or null when it stores none.
+ * @returns True when the tracker's subscribers have to read their data again, by the rules that a subscriber's resume follows.
  * @internal
  */
-export async function rewindToInstalledLog(tracker: ChangeTracker, conn: SQLiteConnection): Promise<void> {
-  const table = tracker.changeLogTable
-  const end = (await selectTableExists(conn, table)) ? await selectMaxAssignedChangeSeq(conn, table) : 0n
-  if (end < tracker.cursor) await tracker.seekToLatest(conn)
+export async function rewindToInstalledLog(
+  tracker: ChangeTracker,
+  conn: SQLiteConnection,
+  replacedEpoch: string | null,
+): Promise<boolean> {
+  const { changeLogTable, cursor } = tracker
+  const holdsLog = await selectTableExists(conn, changeLogTable)
+  const extent = holdsLog ? await readLogExtent(conn, tracker) : { end: 0n, gaps: [] }
+  const readsAnotherLog = replacedEpoch !== null || cursor > 0n
+  const foreignEpoch = readsAnotherLog && (await findCdcEpoch(conn)) !== replacedEpoch
+  if (foreignEpoch || extent.end < cursor) await tracker.seekToLatest(conn)
+  if (foreignEpoch || liesOutsideLog(cursor, extent)) return true
+  return missesChanges(cursor, holdsLog ? await tracker.getMinSeq(conn) : null, extent.end, extent)
+}
+
+/**
+ * Polls a tracker on a node of a page group, where the primary can delete changes that this node has yet to poll. A
+ * replica that is away for longer than the retention can install a change and its deletion together.
+ *
+ * @param tracker - The tracker to poll.
+ * @param conn - The connection to read through.
+ * @param onMissed - Called when the log lacks changes above the tracker's cursor, so that the subscribers have to read again.
+ * @returns The changes that the log holds above the cursor.
+ * @internal
+ */
+export async function pollPageGroupLog(
+  tracker: ChangeTracker,
+  conn: SQLiteConnection,
+  onMissed: () => void,
+): Promise<ChangeEvent[]> {
+  const { cursor } = tracker
+  const events = await tracker.poll(conn)
+  if (cursor === 0n || events[0]?.seq === cursor + 1n) return events
+  const extent = await readLogExtent(conn, tracker)
+  if (extent.end <= cursor || !missesChanges(cursor, await tracker.getMinSeq(conn), extent.end, extent)) return events
+  if (events.length === 0) await tracker.seekToLatest(conn)
+  onMissed()
+  return events
 }
 
 /**
@@ -41,6 +82,7 @@ export async function rewindToInstalledLog(tracker: ChangeTracker, conn: SQLiteC
  */
 export class ChangeLogFollowers {
   private readonly followers = new Set<ChangeLogFollower>()
+  private readonly resyncing = new Set<ChangeLogFollower>()
 
   /**
    * Registers a feed.
@@ -52,6 +94,7 @@ export class ChangeLogFollowers {
     this.followers.add(follower)
     return () => {
       this.followers.delete(follower)
+      this.resyncing.delete(follower)
     }
   }
 
@@ -61,16 +104,22 @@ export class ChangeLogFollowers {
   }
 
   /**
-   * Moves every feed's cursor back to the end of the installed log, as {@link rewindToInstalledLog} does.
+   * Moves every feed's cursor to the end of the installed log, as {@link rewindToInstalledLog} does.
    *
    * @param conn - A connection to the database that holds the installed log.
+   * @param replacedEpoch - The epoch of the replaced database, or null when it stores none.
    */
-  async rewindToInstalledLog(conn: SQLiteConnection): Promise<void> {
-    for (const follower of [...this.followers]) await rewindToInstalledLog(follower.tracker, conn)
+  async rewindToInstalledLog(conn: SQLiteConnection, replacedEpoch: string | null): Promise<void> {
+    for (const follower of [...this.followers]) {
+      if (await rewindToInstalledLog(follower.tracker, conn, replacedEpoch)) this.resyncing.add(follower)
+    }
   }
 
-  /** Lets every feed read again. */
+  /** Lets every feed read again, and tells the subscribers of each feed that needs it to read their data again. */
   resume(): void {
     for (const follower of [...this.followers]) follower.resume()
+    const resyncing = [...this.resyncing]
+    this.resyncing.clear()
+    for (const follower of resyncing) follower.resyncSubscribers()
   }
 }

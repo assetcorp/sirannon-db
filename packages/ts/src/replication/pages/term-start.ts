@@ -79,7 +79,9 @@ export async function startPageTerm(group: PageGroup, state: ReplicationGroupSta
   engine.inSync.acknowledgedSeq = start.sequence
   history.bind(state.primaryTerm)
   if (owesVersion || history.sequenceFloor > start.sequence) await commitTermStart(group, state.primaryTerm)
-  if (epoch === group.epoch && engine.history.termStartTerm === state.primaryTerm) engine.syncState.phase = 'ready'
+  if (epoch !== group.epoch || engine.history.termStartTerm !== state.primaryTerm) return
+  engine.syncState.phase = 'ready'
+  engine.database.noteReadsServed()
 }
 
 async function commitTermStart({ engine }: PageGroup, term: bigint): Promise<void> {

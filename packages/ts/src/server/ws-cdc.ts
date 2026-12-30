@@ -59,7 +59,11 @@ export class CdcContextRegistry {
   private readonly feeds = new Map<string, DatabaseFeed>()
   private closed = false
 
-  constructor(sirannon: Sirannon, retention: ServerRetentionOptions = {}) {
+  constructor(
+    sirannon: Sirannon,
+    retention: ServerRetentionOptions = {},
+    private readonly reconnectClients: (databaseId: string) => void = () => {},
+  ) {
     this.sirannon = sirannon
     this.removeRetention = sirannon.serverRetention.register(retention)
   }
@@ -129,12 +133,16 @@ export class CdcContextRegistry {
       throw error
     }
 
+    const resyncSubscribers = (): void => {
+      this.closeDatabase(database.id)
+      this.reconnectClients(database.id)
+    }
     const feed = startChangeFeed({
       tracker,
       manager,
       signal: database.changeSignal,
       intervalMs: database.cdcPollInterval,
-      readChanges: () => read(conn => tracker.poll(conn)),
+      readChanges: () => database.pollChangeLog(tracker, resyncSubscribers),
       onChangesRead: () => database.noteChangeLogProgress(),
       onFailure: (_error, consecutiveFailures) => consecutiveFailures < MAX_CONSECUTIVE_POLL_FAILURES,
     })
@@ -149,6 +157,7 @@ export class CdcContextRegistry {
       tracker,
       pause: () => feed.pause(),
       resume: () => feed.resume(),
+      resyncSubscribers,
     })
     entry.context = {
       read,

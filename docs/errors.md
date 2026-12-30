@@ -40,7 +40,7 @@ The server leaves its file paths out of every reply. For `DATABASE_OPEN_FAILED`,
 | - | `WRITER_HELD_BY_CALLBACK` | On the wa-sqlite or Expo driver, a caller reads, writes, migrates, backs up, or calls `watch` or `live` through the database while a `transaction` callback holds the writer; make the callback's reads and writes through its `Transaction` handle |
 | `HookDeniedError` | `HOOK_DENIED` | A before-hook throws to refuse the operation |
 | `RequestDeniedError` | the code you supply | Your `authenticate` hook throws it to refuse a request with a status and code that you choose |
-| `CDCError` | `CDC_ERROR` | Change data capture fails, or Sirannon cannot maintain a live query for the statement |
+| `CDCError` | `CDC_ERROR` | Change data capture fails, Sirannon cannot maintain a live query for the statement, or a subscriber on a replica has to read its table again |
 | `BackupError` | `BACKUP_ERROR` | A backup fails |
 | - | `BACKUP_UNSUPPORTED` | The driver has no backup engine, or the database has no write-ahead log to capture |
 | - | `BACKUP_RESTARTED` | Writes from another connection restart the copy from page one more often than the limit allows |

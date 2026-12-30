@@ -239,7 +239,10 @@ export class Transaction {
       deadline === null || deadline.remainingMs() === undefined
         ? () => executeBatch(this.conn, sql, paramsBatch, undefined, check)
         : () => deadline.run(timeLimitMs => executeBatch(this.conn, sql, paramsBatch, timeLimitMs, check))
-    const write = () => this.inOrder(() => this.aroundBatch(sql, () => this.followRules(sql, statements)))
+    const write = () =>
+      this.inOrder(() =>
+        paramsBatch?.length === 0 ? statements() : this.aroundBatch(sql, () => this.followRules(sql, statements)),
+      )
     const results = this.meter
       ? await this.meter.track(sql, write, batchWriteOutcome, failedStatementOutcome)
       : await write()

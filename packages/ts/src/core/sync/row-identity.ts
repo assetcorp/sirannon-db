@@ -2,6 +2,7 @@ import { pkRef } from '../cdc/conflict-sql.js'
 import type { SQLiteConnection } from '../driver/types.js'
 import { trustedStatement } from '../prepared-statements.js'
 import { availableRowidAliases, escId } from '../sql-identifiers.js'
+import { selectTableIsStrict } from '../system-catalog/schema-objects.js'
 import { primaryKeyColumns, TABLE_XINFO_HIDDEN, tableColumnsWithGenerated } from '../system-catalog/sqlite-catalog.js'
 import { canonicaliseForChecksum } from './canonicalise.js'
 import { BatchValidationError } from './errors.js'
@@ -48,9 +49,12 @@ export async function declaredKey(tx: SQLiteConnection, table: string, keys?: Ma
       .map(col => col.name),
   )
   const captured = info.filter(col => col.hidden === TABLE_XINFO_HIDDEN.ordinary).map(col => col.name)
+  const isAny = (type: string) => /^ANY$/i.test(type)
+  const anyKeepsText = info.some(col => isAny(col.type)) && (await selectTableIsStrict(tx, table))
   const numeric = new Set(
     info
-      .filter(col => /INT/i.test(col.type) || !/^$|^ANY$|CHAR|CLOB|TEXT|BLOB|REAL|FLOA|DOUB/i.test(col.type))
+      .filter(col => /INT/i.test(col.type) || !/^$|CHAR|CLOB|TEXT|BLOB|REAL|FLOA|DOUB/i.test(col.type))
+      .filter(col => !anyKeepsText || !isAny(col.type))
       .map(col => col.name),
   )
   const key = { columns, aliases, captured, real, numeric }
@@ -132,8 +136,8 @@ export async function storedRowId(
 }
 
 /**
- * Returns the value that a lookup binds for one key value. A whole number binds as an integer, so that SQLite compares
- * it with a text key by the same digits.
+ * Returns the value that a write or a lookup binds for one key value. A whole number binds as an integer, so that SQLite
+ * stores it in a text key and compares it with one by the same digits.
  *
  * @param value - The key value.
  * @returns The value to bind.

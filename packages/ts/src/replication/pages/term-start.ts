@@ -70,8 +70,17 @@ export async function startPageTerm(group: PageGroup, state: ReplicationGroupSta
   engine.history.termStartSeq = engine.history.assignedBeforeTerm = start.sequence
   engine.inSync.acknowledgedSeq = start.sequence
   history.bind(state.primaryTerm)
-  engine.syncState.phase = 'ready'
-  if (history.sequenceFloor > start.sequence) await engine.writerConn.transaction(async () => {})
+  if (history.sequenceFloor > start.sequence) await raiseSequence(group, state.primaryTerm)
+  if (epoch === group.epoch && engine.history.termStartTerm === state.primaryTerm) engine.syncState.phase = 'ready'
+}
+
+async function raiseSequence({ engine }: PageGroup, term: bigint): Promise<void> {
+  try {
+    await engine.writerConn.transaction(async () => {})
+  } catch (error) {
+    if (engine.history.termStartTerm === term) engine.history.termStartTerm = null
+    throw error
+  }
 }
 
 async function commitReplacement(group: PageGroup, state: ReplicationGroupState): Promise<void> {

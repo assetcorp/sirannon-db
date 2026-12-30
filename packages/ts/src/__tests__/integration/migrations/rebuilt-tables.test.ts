@@ -184,12 +184,62 @@ describe.each(forms)('a table with an expiry rule that %s migration rebuilds', (
         'DROP INDEX sessions_expiry',
       ],
     ],
+    [
+      'a renamed table that an earlier CREATE TABLE IF NOT EXISTS leaves unchanged',
+      [
+        'CREATE TABLE IF NOT EXISTS sessions (id INTEGER)',
+        'ALTER TABLE sessions RENAME TO past',
+        'CREATE TABLE sessions (id INTEGER PRIMARY KEY, expires_at INTEGER)',
+        'DROP INDEX sessions_expiry',
+      ],
+    ],
   ])('refuses to drop the last index that the rule of %s uses', async (_case, statements) => {
     const db = await openWithExpiry('index')
     await db.migrate([SESSIONS])
     const refused = db.migrate([SESSIONS, { version: 2, name: 'drop_index', up: migrationOf(statements) }])
     await expect(refused).rejects.toThrow(/'sessions_expiry' is the last index that the expiry rule/)
     expect(rulesOf('index')).toEqual(['sessions(expires_at, milliseconds)'])
+  })
+})
+
+describe('a schema change that SQLite never commits', () => {
+  const loggedImages = (name: string) =>
+    readRaw<{ image: string }>(
+      workspace.path(name),
+      'SELECT new_data AS image FROM _sirannon_changes ORDER BY seq',
+    ).map(row => JSON.parse(row.image))
+
+  it.each([
+    'DROP TABLE sessions',
+    'ALTER TABLE sessions RENAME TO past',
+  ])('leaves the rule and the change capture of its table in place when %s has an empty batch', async statement => {
+    const db = await openWithExpiry('empty')
+    await db.migrate([SESSIONS])
+    await db.watch('sessions')
+    expect(await db.executeBatch(statement, [])).toEqual([])
+    expect(await db.transaction(tx => tx.executeBatch(statement, []))).toEqual([])
+    expect(rulesOf('empty')).toEqual(['sessions(expires_at, milliseconds)'])
+
+    await db.execute('ALTER TABLE sessions ADD COLUMN note TEXT')
+    await db.execute("INSERT INTO sessions (id, note) VALUES (1, 'kept')")
+    expect(loggedImages('empty')).toEqual([{ id: 1, owner: null, expires_at: null, note: 'kept' }])
+  })
+
+  it('leaves the change capture of its table in place when its transaction calls migrate and rolls back', async () => {
+    const db = await openWithExpiry('rolled-back')
+    await db.migrate([SESSIONS])
+    await db.watch('sessions')
+    const later = { version: 2, name: 'later', up: 'CREATE TABLE later (id INTEGER)' }
+    const refused = db.transaction(async tx => {
+      await tx.execute('ALTER TABLE sessions RENAME TO past')
+      await db.migrate([SESSIONS, later])
+    })
+    await expect(refused).rejects.toThrow()
+    expect(rulesOf('rolled-back')).toEqual(['sessions(expires_at, milliseconds)'])
+
+    await db.execute('ALTER TABLE sessions ADD COLUMN note TEXT')
+    await db.execute("INSERT INTO sessions (id, note) VALUES (1, 'kept')")
+    expect(loggedImages('rolled-back')).toEqual([{ id: 1, owner: null, expires_at: null, note: 'kept' }])
   })
 })
 

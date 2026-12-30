@@ -3,6 +3,7 @@ import { dropCaptureCountTriggers, refreshMissedCaptureTriggers } from '../../co
 import { pageWriter } from '../../core/driver/pages.js'
 import type { SQLiteConnection } from '../../core/driver/types.js'
 import { CHANGES_TABLE, isReservedIdentifier } from '../../core/internal-tables.js'
+import type { MigrationExpiryRules } from '../../core/row-expiry/expiry-rules.js'
 import { assertSqlAllowed } from '../../core/sql-guard.js'
 import { maxChangeBytes } from '../../core/sync/change-bytes.js'
 import {
@@ -88,6 +89,8 @@ export class PrimarySchemaWrite {
   readonly effects: SchemaChangeEffects = { undo: [], droppedTables: [] }
   /** Whether the transaction ran a schema change. */
   sawSchemaChange = false
+  /** The expiry rules of the migration step that this transaction executes, or `null` outside a migration step. */
+  migrationRules: MigrationExpiryRules | null = null
   private cursor = 0n
   private stamp: string | undefined
   missedCapture = false
@@ -342,7 +345,9 @@ export class PrimarySchemaWrite {
     const { cursor, stamp } = this
     const drops = this.effects.droppedTables.slice()
     const { schemaVersion, schemaVersionStale, sawSchemaChange, missedCapture, tables } = this
+    const restoreRules = this.migrationRules?.restorePoint()
     return () => {
+      restoreRules?.()
       for (const revert of this.effects.undo.splice(undo).reverse()) revert()
       this.effects.droppedTables.splice(0, this.effects.droppedTables.length, ...drops)
       this.cursor = cursor

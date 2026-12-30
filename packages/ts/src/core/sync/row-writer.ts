@@ -53,7 +53,7 @@ export class RowWriter {
 
     const placeholders = columns.map(() => '?').join(', ')
     const colNames = columns.map(c => `"${c}"`).join(', ')
-    const values = columns.map(c => data[c])
+    const values = columns.map(c => (this.key.columns.includes(c) ? keyBinding(data[c]) : data[c]))
 
     const stmt = await tx.prepare(`INSERT INTO "${change.table}" (${colNames}) VALUES (${placeholders})`)
     await stmt.run(...values)
@@ -86,7 +86,7 @@ export class RowWriter {
       if (!validateIdentifier(col)) continue
       if (pkSet.has(col) && canonicaliseForChecksum(val) === canonicaliseForChecksum(wherePkSource[col])) continue
       setClauses.push(`"${col}" = ?`)
-      setValues.push(val)
+      setValues.push(pkSet.has(col) ? keyBinding(val) : val)
     }
 
     if (setClauses.length === 0 || !pkColumns.length) return

@@ -115,6 +115,7 @@ async function apply<T>(
               await schema.begin(tx)
             }
             const rules = await MigrationExpiryRules.read(tx)
+            schema.migrationRules = rules
             const recordRule = (change: ExpiryRuleChange) =>
               insertExpiryChange(tx, CHANGES_TABLE, change, { nodeId: engine.nodeId, txId, hlc: engine.hlc.now() })
             const handle = new ReplicationTransaction(tx, {
@@ -136,6 +137,7 @@ async function apply<T>(
               await rules.settle(recordRule)
             } finally {
               handle.end()
+              schema.migrationRules = null
             }
           }
           const record: NonNullable<MigrationSteps['recorded']> = async (_conn, row, direction) => {

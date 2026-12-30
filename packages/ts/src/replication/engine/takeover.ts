@@ -20,10 +20,11 @@ import { selectHistoryTail } from './full-copy-restart.js'
 import { servesItsData } from './internal-types.js'
 import { noteUnsettledTakeover, reportUnsettledTakeover } from './unsettled-takeover.js'
 
-const attemptedVersions = new WeakMap<ReplicationEngine, string>()
+const attempts = new WeakMap<ReplicationEngine, string>()
 
-function versionKey(state: ReplicationGroupState): string {
-  return `${state.storeId}/${state.version.toString()}`
+function attemptKey(engine: ReplicationEngine, state: ReplicationGroupState, lease: string): string {
+  const draining = state.drainingNodeIds.includes(engine.nodeId)
+  return `${state.storeId}/${state.version}/${lease}/${draining}`
 }
 
 async function holdsHistoryTail(
@@ -78,13 +79,14 @@ async function pursueTakeover(engine: ReplicationEngine, state: ReplicationGroup
   const lease = engine.host ? engine.host.liveLease : engine.nodeSessionLeaseId
   if (!config || !coordinator?.recordHistoryTail || !coordinator.admitTakeoverCandidate || !lease) return
   if (!engine.running || !reportsHistoryTail(state, engine.nodeId)) return
-  if (attemptedVersions.get(engine) === versionKey(state)) return reportUnsettledTakeover(engine, state)
+  const attempt = attemptKey(engine, state, lease)
+  if (attempts.get(engine) === attempt) return reportUnsettledTakeover(engine, state)
   const pages = pageGroups.get(engine)
   const point = pages?.active() ? pages.history.current : undefined
   if (pages?.active()) {
     if (!point || !state.durabilityCommitId) return
   } else if (!servesItsData(engine.syncState.phase) || !(await engine.log.isSyncCompleted())) return
-  attemptedVersions.set(engine, versionKey(state))
+  attempts.set(engine, attempt)
   const tail = point ? undefined : await selectHistoryTail(engine)
   const position = point && (await reportedPosition(engine, point))
   const recorded = currentHistoryTail(state, engine.nodeId)
@@ -106,7 +108,11 @@ async function pursueTakeover(engine: ReplicationEngine, state: ReplicationGroup
   const proof = await takeoverProof(engine, state)
   if (!proof && pages?.active()) noteUnsettledTakeover(engine, state)
   if (state.drainingNodeIds.includes(engine.nodeId)) return
-  if (!proof || !engine.running || engine.coordinatorState !== state) return
+  if (!proof || !engine.running) return
+  if (engine.coordinatorState !== state) {
+    attempts.delete(engine)
+    return
+  }
   const admitted = await coordinator.admitTakeoverCandidate({ ...target, ...proof, expectedVersion: state.version })
   if (admitted && engine.running) applyCoordinatorState(engine, admitted)
 }
@@ -128,7 +134,7 @@ export async function reportFromOutsideInSyncSet(engine: ReplicationEngine): Pro
   try {
     await pursueTakeover(engine, state)
   } catch (error) {
-    attemptedVersions.delete(engine)
+    attempts.delete(engine)
     throw error
   }
 }

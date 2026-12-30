@@ -126,7 +126,12 @@ export async function settleMigrationRenames(
   const watched = captured.filter(({ from }) => tracker.watchedTableNamed(from) !== undefined)
   if (watched.every(({ from, to }) => from === to)) return null
   const restore = tracker.restorePoint()
-  for (const { from } of watched) await tracker.forgetDroppedTable(conn, from)
-  for (const { to } of watched) await tracker.adoptTable(conn, to)
+  try {
+    for (const { from } of watched) await tracker.forgetDroppedTable(conn, from)
+    for (const { to } of watched) await tracker.adoptTable(conn, to)
+  } catch (error) {
+    restore()
+    throw error
+  }
   return restore
 }

@@ -129,6 +129,7 @@ export class DatabaseWriteController {
                 batchWriteOutcome,
                 runInTransaction,
                 deadline,
+                paramsBatch?.length !== 0,
               )
             }),
           ),
@@ -170,6 +171,7 @@ export class DatabaseWriteController {
                 writeOutcome,
                 runWriterTransaction,
                 deadline,
+                paramsBatch?.length !== 0,
               )
             },
             restoreBeforeNextWrite: restore => writerLock.repairBeforeNextHold(restore),
@@ -290,6 +292,7 @@ export class DatabaseWriteController {
     measure: QueryOutcomeMeasure<T>,
     runInTransaction: WriterTransactionRunner,
     deadline: ExecutionDeadline | null,
+    executesStatement: boolean,
   ): Promise<T> {
     const { observer, cdc } = this.deps
     const { schemaChanges, stamps } = cdc
@@ -299,7 +302,9 @@ export class DatabaseWriteController {
       runInTransaction(writer, async txConn => {
         const opening = stamps.open(txConn, runInTransaction)
         if (opening !== null) await opening.catch(rethrowWithoutLateRowCounts)
-        const value = await runTransactionStatement(txConn, () => schemaChanges.run(txConn, sql, () => run(txConn)))
+        const value = await runTransactionStatement(txConn, () =>
+          executesStatement ? schemaChanges.run(txConn, sql, () => run(txConn)) : run(txConn),
+        )
         countsBeforeCommit = rowCountsOf(measure(value))
         const stamping = stamps.close(txConn, runInTransaction)
         if (stamping !== null) await stamping.catch(rethrowWithoutLateRowCounts)

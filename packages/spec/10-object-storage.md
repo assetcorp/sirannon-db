@@ -221,6 +221,8 @@ Root           = format (uint32) || flags (uint32) || database ID (16 bytes) || 
 - `number` must be the page number, zero for the interior block, and the position of the block in its level, from zero, for every other block.
 - `root length` must be zero in a piece without a root.
 - A writer must choose a random `writer ID` each time that it opens the database. Before its first request to store a piece, it must save that ID and the highest index of the request on disk, so that a later open can recognise a piece that arrives late.
+- When the disk holds no recorded root of the database, the first piece of an open or of a move into the store may precede that record. That piece must hold only a root, and the writer must save the record before its next request to store a piece. A crash before the record is safe, because the next writer either uses the same index, where the store accepts only one of the two pieces, or finds the earlier piece and uses a higher index.
+- The pieces of a restore may precede that record until the restore publishes its complete root. Each of them must have a `term` of zero, which is below the `term` of every open database, so a node that uploads one and finds such a piece uses a higher index.
 - When the result of a request to store a piece is unknown, or when the store holds a piece at that index, the writer must compare the whole content of the stored piece with the content of its request before it counts the request as successful.
 
 **Index**

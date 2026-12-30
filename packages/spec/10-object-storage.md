@@ -272,6 +272,7 @@ A storage group is a replication group whose members share one stored database. 
 - A replica must verify that root before it treats a page as stored.
 - A replica must use a root only when its file holds the commit of that root and the root has the lineage and at least the `order` of its newest root.
 - A voter with absent pages must count towards write concerns, admission, restart proofs, and promotion while its disk holds every commit after the newest root that it verifies.
+- A replica should keep the pages on disk that it reads and writes to become the primary, and should fetch them again after they leave the disk, so that the group can promote it during an outage of the store.
 - When the store lacks a piece of a replica's newest root, that replica must delete its local files and join as a new replica.
 - When that replica holds changes that it cannot read, it must report `STORAGE_PAGE_ABSENT` before it joins.
 
@@ -285,6 +286,7 @@ A storage group is a replication group whose members share one stored database. 
 **Closed groups**
 
 - A pooled node must upload the pending pages of a closed group that it leads, whether the pool or the application closes it.
+- After it opens a group only for that upload, the primary should close the group again once every in-sync member and every connected member acknowledges its latest write. A disconnected member outside the in-sync set must not delay that close, so that one absent voter leaves places in the pool for the other uploads.
 - When a pooled node reopens a group, its verified root and its pending pages must count as its complete copy.
 
 ### Moving a group

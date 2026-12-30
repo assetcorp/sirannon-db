@@ -207,6 +207,15 @@ export interface GroupStorage {
    * database has a plan while a write waits, and a closed one has the plan that its close leaves.
    */
   readonly uploadPlan: UploadPlan | null
+  /** A number that grows each time that uploaded pages leave the disk. */
+  readonly removals: number
+  /**
+   * Reads from the database on a reader connection, so that a slow store delays no write of the group.
+   *
+   * @param work - The reads.
+   * @returns `true` after the reads, and `false` while a key change or a compaction replaces the file.
+   */
+  read(work: (conn: SQLiteConnection) => Promise<void>): Promise<boolean>
   /**
    * Moves an ordinary database file into the store. Reads and writes wait only while the connections open again.
    *

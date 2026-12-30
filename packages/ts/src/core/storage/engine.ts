@@ -74,6 +74,8 @@ export interface StoredDatabase {
   readonly driver: SQLiteDriver
   /** The database as a member of a replication group. */
   readonly member: StorageMember
+  /** Returns a number that grows each time that uploaded pages leave the disk. */
+  countRemovals(): number
   /**
    * Starts the uploads of the database.
    *

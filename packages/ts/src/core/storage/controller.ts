@@ -87,6 +87,11 @@ export class DatabaseStorageController implements StoredCopySource {
     return this.current === null ? this.planAfterClose : this.current.member.uploadPlan
   }
 
+  /** A number that grows each time that uploaded pages leave the disk. */
+  get removals(): number {
+    return this.current?.countRemovals() ?? 0
+  }
+
   /**
    * Registers a function that the controller calls when the database moves in or out of the mode, or changes its name.
    * The function returns the call that removes the registration.

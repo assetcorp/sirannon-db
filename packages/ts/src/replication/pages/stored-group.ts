@@ -12,6 +12,7 @@ import { reportEngineError } from '../engine/report-error.js'
 import type { ReplicationAck } from '../types.js'
 import type { Point } from './copy-log.js'
 import type { PageGroup } from './group.js'
+import { PromotionPages } from './promotion-pages.js'
 import { GroupStorageLeader } from './storage-leader.js'
 
 const FIRST_RETRY_DELAY_MS = 1_000
@@ -33,6 +34,7 @@ export class StoredGroup {
   private readonly replicaPieces = new Map<string, number>()
   private readonly roots = new Map<string, ReceivedRoot>()
   private readonly separateLeader: StorageLeader
+  private readonly promotionPages: PromotionPages
   private leader?: GroupStorageLeader
   private led?: StorageMember
   private adopted?: { member: StorageMember; piece: number }
@@ -48,6 +50,7 @@ export class StoredGroup {
    */
   constructor(private readonly group: PageGroup) {
     this.storage = group.engine.database.groupStorage
+    this.promotionPages = new PromotionPages(this.storage, group.engine.nodeId)
     this.separateLeader = {
       term: 1n,
       noteCommit: () => {},
@@ -185,6 +188,7 @@ export class StoredGroup {
     if (this.installing || Date.now() < this.retryAt || !this.group.engine.running) return
     this.busy = true
     void this.advance()
+      .then(() => (this.group.joined || this.leadsGroup ? this.promotionPages.keep() : undefined))
       .then(() => {
         this.failures = 0
       })

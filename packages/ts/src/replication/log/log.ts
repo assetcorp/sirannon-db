@@ -136,6 +136,10 @@ export class ReplicationLog {
     return this.state.recoverMaxObservedHlc(this.changesTable)
   }
 
+  recoverInstalledHlc(): Promise<string | null> {
+    return this.state.recoverInstalledHlc(this.changesTable)
+  }
+
   getPosition(): Promise<bigint> {
     return this.state.getPosition(this.changesTable)
   }

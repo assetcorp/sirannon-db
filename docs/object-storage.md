@@ -252,7 +252,7 @@ A group needs page replication for this, which starts at feature level 6. On a g
 
 `confirmWrites: 'store'` applies on top of the write concern. The write returns once the replicas that its write concern requires and the store both hold it.
 
-An outage of the store changes no primary and removes no replica from the in-sync set. The primary confirms writes through its replicas as usual, up to `maxPendingBytes`.
+An outage of the store changes no primary and removes no replica from the in-sync set. The primary confirms writes through its replicas as usual, up to `maxPendingBytes`. When the primary fails during the outage, a replica can take over, because each replica keeps the pages for that on disk. The new primary then follows [the rules for an outage](#during-an-outage-of-the-store), so a read or a write that needs an absent page fails with `STORAGE_UNAVAILABLE`.
 
 Some operations work differently in a group:
 

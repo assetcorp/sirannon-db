@@ -261,6 +261,7 @@ return merge(merged)
 - Each node must keep its identity, peer progress, sync state, and rollback history outside the shared image.
 - Each node must protect local copies of row data with the database's encryption.
 - The primary must persist a unique ID with each commit, even when the change-log sequence stays the same.
+- The first page commit of a group must store a [clock](#hybrid-logical-clock-hlc) at or past the latest timestamp in the file, so that a later primary can start from that clock without a read of every column version.
 - For a full copy, the primary must send one committed snapshot with its commit ID.
 - For each subsequent commit, the primary must send the previous ID and the final contents of each changed page in one [page transfer](04-transport.md#page-transfers).
 - The primary must preserve the database's encryption on every page.

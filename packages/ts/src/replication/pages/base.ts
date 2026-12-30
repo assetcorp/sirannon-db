@@ -2,7 +2,7 @@ import { randomBytes } from 'node:crypto'
 import { ensureCdcEpoch } from '../../core/cdc/epoch.js'
 import { replicationPages } from '../../core/driver/pages.js'
 import type { SQLiteConnection } from '../../core/driver/types.js'
-import { STAGED_CHANGES_TABLE } from '../../core/internal-tables.js'
+import { CHANGES_TABLE, STAGED_CHANGES_TABLE } from '../../core/internal-tables.js'
 import { NODE_ID_META_KEY } from '../../core/sync/stamper.js'
 import {
   deletePeerStates,
@@ -23,6 +23,7 @@ import {
   ROW_EXPIRY_FEATURE_LEVEL,
 } from '../coordinator/group-rules.js'
 import type { ReplicationEngine } from '../engine/engine.js'
+import { StateOps } from '../log/state.js'
 import { withReplicationLease } from '../node/pooled-writer.js'
 import { keepRolledBackChanges } from './kept-changes.js'
 import type { Installation } from './staging.js'
@@ -49,7 +50,8 @@ async function settleVersionLayout(tx: SQLiteConnection, level: number): Promise
 
 /**
  * Records the first page commit without the source node's local replication state. The column versions take the form
- * that every release at the group's feature level can read.
+ * that every release at the group's feature level can read. The stored clock is at or past every timestamp in the file,
+ * so a later primary can start from that clock without a read of every version.
  * @param tx - The transaction that prepares a new group or an upgrade snapshot.
  * @param id - The ID of the first page commit.
  * @param level - The feature level of the group that receives the pages.
@@ -58,6 +60,7 @@ async function settleVersionLayout(tx: SQLiteConnection, level: number): Promise
  */
 export async function commitBase(tx: SQLiteConnection, id: string, level: number) {
   await settleVersionLayout(tx, level)
+  await new StateOps(tx).persistLatestHlc(CHANGES_TABLE)
   await deletePeerStates(tx)
   await deleteSyncState(tx)
   await deleteLocalHistory(tx)

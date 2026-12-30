@@ -45,6 +45,21 @@ export async function recoverHlcFromDurableState(engine: ReplicationEngine): Pro
   engine.hlc.receive(maxObserved)
 }
 
+/**
+ * Advances the engine's in-memory HLC past the latest timestamp in a file from page replication, before the node's first
+ * write as primary. For a database in an object store, the function starts from the clock in the file, because a read of
+ * every version can fetch many pages.
+ *
+ * @param engine - The engine of the new primary.
+ * @returns A promise that settles once the clock is past every timestamp in the file.
+ * @internal
+ */
+export async function recoverHlcFromInstalledPages(engine: ReplicationEngine): Promise<void> {
+  if (engine.database.groupStorage.member === null) return recoverHlcFromDurableState(engine)
+  const latest = await engine.log.recoverInstalledHlc()
+  if (latest !== null) engine.hlc.receive(latest)
+}
+
 function isLocalPrimary(engine: ReplicationEngine): boolean {
   return engine.isCoordinatorMode() ? engine.coordinatorAuthority : engine.config.topology.role === 'primary'
 }

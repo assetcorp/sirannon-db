@@ -16,6 +16,8 @@ export class CacheTrimmer {
   private trimming: Promise<number> | null = null
   private limit = 0
   private stopped = false
+  /** A number that grows each time that uploaded pages leave the disk. */
+  removals = 0
 
   /**
    * @param native - The native layer that holds the pages.
@@ -76,6 +78,7 @@ export class CacheTrimmer {
           .filter(page => !this.isFetching(page))
         const freed = pages.length === 0 ? 0 : await this.remove(pages)
         removed += freed
+        if (freed > 0) this.removals++
         idleRounds = freed === 0 ? idleRounds + 1 : 0
       }
     }

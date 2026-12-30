@@ -12,7 +12,7 @@ import { DatabaseUploads } from './database-uploads.js'
 import { FailureLog, unconfirmedWrite } from './failure-log.js'
 import { FileReplacement } from './file-replacement.js'
 import { removeLocalState } from './local-state.js'
-import type { NativePages } from './native-pages.js'
+import type { NativePages, NativePagesStatus } from './native-pages.js'
 import { phaseFrom } from './open-stored.js'
 import { PageFetcher, writerBasis } from './page-fetcher.js'
 import { fetchAbsentPages } from './page-return.js'
@@ -53,6 +53,7 @@ export class StoredFile implements StoredDatabase {
   private releasing: Promise<void> | null = null
   private startsEmpty: boolean
   private discards = false
+  private lastCounts: NativePagesStatus | null = null
 
   constructor(private readonly parts: StoredFileParts) {
     const { native, state, client, shared, options } = parts
@@ -99,6 +100,8 @@ export class StoredFile implements StoredDatabase {
   /** Returns the last failure of a fetch, or `null` when the last fetch succeeds. */
   readonly lastFetchFailure = (): unknown => this.failures.lastFetch
 
+  readonly countRemovals = (): number => this.trimmer.removals
+
   /** Whether connections use the database. */
   get isOpen(): boolean {
     return this.hosted !== null
@@ -129,16 +132,15 @@ export class StoredFile implements StoredDatabase {
    * @param use - The options and the key of the open.
    */
   open(driver: SQLiteDriver, use: StoredFileUse): void {
-    const { client } = this.parts
-    const { options } = use
-    if (options.name !== client.name) {
+    const { client, path } = this.parts
+    if (use.options.name !== client.name) {
       throw new StorageError(
-        `The database at ${this.parts.path} is stored under '${client.name}', so it cannot open under '${options.name}'`,
+        `The database at ${path} is stored under '${client.name}', so it cannot open under '${use.options.name}'`,
         'STORAGE_CONFLICT',
       )
     }
     this.uploads.prepareReopen(use.waitsForGroup)
-    this.apply(options)
+    this.apply(use.options)
     this.use = use
     this.hosted = driver
     this.fetchPathsToRows()
@@ -250,14 +252,13 @@ export class StoredFile implements StoredDatabase {
 
   status(): StorageStatus {
     const { root, rootPiece, phase } = this.state
-    const { pageSize, stored, pending, logFrames, logFramesCopied } = this.native.status()
-    const { latest } = this.failures
+    const { pageSize, stored, pending, logFrames, logFramesCopied } = this.lastCounts ?? this.native.status()
     return {
       state: phase,
       uploadedPiece: root.complete ? rootPiece : null,
       pendingBytes: (pending + Math.max(0, logFrames - logFramesCopied)) * pageSize,
       cachedBytes: stored * pageSize,
-      ...(latest ? { lastError: { ...latest } } : {}),
+      ...(this.failures.latest ? { lastError: { ...this.failures.latest } } : {}),
     }
   }
 
@@ -381,16 +382,15 @@ export class StoredFile implements StoredDatabase {
       await this.uploads.stop()
       await this.fetcher.settled()
       await this.trimmer.stop()
-      const { stored, pageSize } = this.native.status()
-      bytesOnDisk = stored * pageSize
+      this.lastCounts = this.native.status()
+      bytesOnDisk = this.lastCounts.stored * this.lastCounts.pageSize
       try {
         await convert?.()
       } finally {
         await this.native.close()
       }
-      if (convert) bytesOnDisk = 0
       if (this.discards) await removeStoredFiles(this.parts.path)
-      if (this.discards) bytesOnDisk = 0
+      if (convert || this.discards) bytesOnDisk = 0
     } finally {
       shared.cachedBytes.set(this, 0)
       onReleased(bytesOnDisk)

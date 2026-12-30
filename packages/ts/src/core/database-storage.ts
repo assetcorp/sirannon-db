@@ -115,8 +115,16 @@ export class DatabaseStorage extends DatabaseColumnQueries {
    * @internal
    */
   get groupStorage(): GroupStorage {
-    const { storage, storageMover } = this.runtime
+    const { pool, storage, storageMover } = this.runtime
     return {
+      get removals() {
+        return storage.removals
+      },
+      read: async work => {
+        if (pool.suspended) return false
+        await pool.withReader(work)
+        return true
+      },
       get storeName() {
         return storage.storeName
       },

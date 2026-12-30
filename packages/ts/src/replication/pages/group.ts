@@ -16,7 +16,7 @@ import { updateInSyncSetFromCurrent } from '../engine/in-sync-updates.js'
 import { applyRegistryMigrations } from '../engine/replicated-migrations.js'
 import { reportEngineError } from '../engine/report-error.js'
 import { checkRestartProof } from '../engine/restart-proof.js'
-import { recoverHlcFromDurableState, restartUnfinishedFirstCopy } from '../engine/startup.js'
+import { recoverHlcFromInstalledPages, restartUnfinishedFirstCopy } from '../engine/startup.js'
 import { reportFromOutsideInSyncSet } from '../engine/takeover.js'
 import { ReplicationError } from '../errors.js'
 import { commitHooks, withReplicationLease } from '../node/pooled-writer.js'
@@ -266,7 +266,7 @@ export class PageGroup {
       this.replaced = false
     }
     const start = current
-    await recoverHlcFromDurableState(engine)
+    await recoverHlcFromInstalledPages(engine)
     if (engine.tracker) {
       const tables = await engine.log.getTablesInFkOrder(engine.writerConn)
       for (const table of tables) await engine.tracker.adoptTable(engine.writerConn, table)

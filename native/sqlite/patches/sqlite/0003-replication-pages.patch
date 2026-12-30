@@ -85,7 +85,7 @@ Ulrich Telle, MIT licence. NOTICE at the repository root contains the licence te
 +  }
 +  if( verify ) return SQLITE_OK;
 +  DbPage *page = 0;
-+  rc = sqlite3PagerGet(pager, pgno, &page, 0);
++  rc = sqlite3PagerGet(pager, pgno, &page, pgno==1 ? 0 : PAGER_GET_NOCONTENT);
 +  if( rc==SQLITE_OK ){
 +    rc = sqlite3PagerWrite(page);
 +    if( rc==SQLITE_OK ){

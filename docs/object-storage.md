@@ -161,7 +161,7 @@ A move into the mode uploads every page before it removes any page from the disk
 
 When the store fails during a move into the mode, `changeStorage` fails with `STORAGE_UNAVAILABLE` and the database keeps working from the disk. Sirannon tries the upload again in the background, and a repeated call with the same options resolves once the move ends.
 
-After the move, pass the matching `storage` option at the next `open`, or leave it out for a database that is out of the mode. When a restart interrupts a move, open the database with the same `storage` option and Sirannon will finish the move.
+After the move, pass the matching `storage` option at the next `open`, or leave it out for a database that is out of the mode. When a restart interrupts a move, open the database with the same `storage` option and Sirannon will finish the move. After a move out of the mode, that open can return an ordinary database, for which `storageStatus()` returns `null`.
 
 A move into the mode fails with `STORAGE_CONFLICT` while another process has the file open.
 
@@ -242,7 +242,9 @@ await restoreBackup({
 })
 ```
 
-Without `replaceExisting`, the restore fails with `STORAGE_CONFLICT` when the store holds a database under that name.
+Without `replaceExisting`, the restore fails with `STORAGE_CONFLICT` when the store holds a database under that name. A restore over a database keeps the pieces of its [holds](#copy-a-database-inside-the-store) until each hold ends, whichever key the restored database has.
+
+The store can fail at the last step of a restore, so that Sirannon cannot tell whether the store holds the result. The restore then fails with `STORAGE_UNAVAILABLE` and keeps what it stores. Repeat the restore with the same options, or open the database at `destPath`, to finish it.
 
 ## Replication groups
 
@@ -257,6 +259,7 @@ An outage of the store changes no primary and removes no replica from the in-syn
 Some operations work differently in a group:
 
 - `changeStorage` moves only the node that you call it on, so call it on each node. The primary has to enter the mode first, because a replica waits for an upload of the primary before it removes any page.
+- A group that shares one name keeps one key, because every node installs the same encrypted pages, and `changeEncryption` fails on its nodes. To use another key, restore a backup with `asNewDatabase: true`, change the key of that database, and [start a new group](replication.md#starting-a-group-from-a-backup) from it under another name in the store.
 - Call `uploadToStorage`, `holdStorage`, and `releaseStorageHold` on the primary. A replica with the primary's name refuses them with `STORAGE_UNSUPPORTED`.
 - A replica that is away for long can find that the store lacks pieces of its old state. It then deletes its local files and joins the group again from the newest state, which needs the store to be in reach.
 - An engine that you create without a `ReplicationNode` needs a separate name in the store for each node. Create it with `new ReplicationEngine(db, config)`, because the engine refuses a separate writer connection in this mode with `STORAGE_UNSUPPORTED`.

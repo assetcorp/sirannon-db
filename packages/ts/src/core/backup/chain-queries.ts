@@ -64,6 +64,10 @@ function hasGapUpTo(chain: UsableChain, moment: number): boolean {
   return firstMissingSequence(changesUpTo(chain, moment)) !== undefined
 }
 
+function ranksLowerForGap(chain: UsableChain, moment: number): boolean {
+  return chain.base.term !== undefined && hasGapUpTo(chain, moment)
+}
+
 function isWholeAtEveryMoment(chain: UsableChain): boolean {
   const { changes } = chain
   const isInOrder = changes.every(({ capturedAt }, i) => capturedAt >= (changes[i - 1]?.capturedAt ?? capturedAt))
@@ -76,7 +80,7 @@ function chainFor(chains: readonly UsableChain[], moment: number): UsableChain |
     .sort(
       (left, right) =>
         (right.base.term ?? 0) - (left.base.term ?? 0) ||
-        Number(hasGapUpTo(left, moment)) - Number(hasGapUpTo(right, moment)) ||
+        Number(ranksLowerForGap(left, moment)) - Number(ranksLowerForGap(right, moment)) ||
         newestWrites(right, moment) - newestWrites(left, moment) ||
         right.base.finishedAt - left.base.finishedAt,
     )[0]
@@ -90,7 +94,9 @@ function chainFor(chains: readonly UsableChain[], moment: number): UsableChain |
  * every full copy with one. Several chains can share that term, because two
  * nodes of a group can each start a chain while the backups move from one node
  * to the other. Among those chains, Sirannon prefers the ones without a gap up
- * to that moment, and takes the chain with the newest record up to it.
+ * to that moment, and takes the chain with the newest record up to it. Chains
+ * without a term come from one node, so Sirannon takes the newest of them even
+ * when it has a gap, and the plan then fails.
  *
  * The plan also states the moment that the restored database reflects, which
  * is the capture time of its last piece. Each change piece holds every write
@@ -99,8 +105,8 @@ function chainFor(chains: readonly UsableChain[], moment: number): UsableChain |
  *
  * This throws `BACKUP_CHAIN_BROKEN` where no full copy finished at or before
  * the moment. It throws the same code, with the sequence number of the missing
- * piece, where every chain of that term has a gap before that moment, since a
- * restore that stops at the gap loses every write after it.
+ * piece, where the chain that Sirannon takes has a gap before that moment,
+ * since a restore that stops at the gap loses every write after it.
  *
  * @param chains - The chains at a destination, as {@link readBackupChains} returns them.
  * @param moment - The moment to restore to, in epoch milliseconds.
@@ -148,8 +154,8 @@ export function planBackupRestore(chains: readonly BackupChain[], moment: number
  * which is each chain of a lower term than the one that a restore to that
  * moment selects, and each chain of the same term without a newer record. When
  * the selected chain has a gap after that moment, the list leaves out each
- * other chain of the same term that is whole, because a restore to a later
- * moment can read it.
+ * other chain of the same term without a gap up to that moment, because a
+ * restore to a later moment can read it.
  *
  * @param chains - The chains at a destination, as {@link readBackupChains} returns them.
  * @param options - The earliest moment that a restore must still reach.
@@ -167,7 +173,8 @@ export function backupPiecesSafeToDelete(
     if (kept === undefined || restorableFrom === undefined || chain === kept) return false
     const termsAhead = (kept.base.term ?? 0) - (chain.base.term ?? 0)
     if (termsAhead !== 0) return termsAhead > 0
-    if (!isWholeAtEveryMoment(kept) && !hasGapUpTo(chain, restorableFrom)) return false
+    const canGiveWay = kept.base.term !== undefined && !isWholeAtEveryMoment(kept)
+    if (canGiveWay && !hasGapUpTo(chain, restorableFrom)) return false
     return newestWrites(chain, Number.POSITIVE_INFINITY) <= newestWrites(kept, restorableFrom)
   }
 

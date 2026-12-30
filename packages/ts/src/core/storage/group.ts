@@ -184,13 +184,16 @@ export interface GroupCopy {
 
 /**
  * How a database of a replication group moves into the object store. The primary uses the newest root in the store, or
- * stores the first one at its newest commit, and a replica uses a root that the primary sends.
+ * stores the first one at its newest commit, and a replica uses a root that the primary sends. A node of a group without
+ * page replication stores a separate copy under the database ID that belongs to the node, and `replacesCopy` lets it
+ * replace the complete copy that it stores before the loss of its disk.
  *
  * @internal
  */
 export type GroupEntry =
   | { leader: Pick<StorageLeader, 'term' | 'contains'>; commit: GroupCommit & { order: bigint } }
   | { root: GroupRoot }
+  | { databaseId: string; replacesCopy: boolean }
 
 /**
  * The object storage mode of one open database, as its replication group uses it.
@@ -219,8 +222,8 @@ export interface GroupStorage {
   /**
    * Moves an ordinary database file into the store. Reads and writes wait only while the connections open again.
    *
-   * @param entry - The root to start from. Omit it for a group without page replication, whose nodes each store a
-   * separate copy.
+   * @param entry - The root to start from, or the copy of this node. Omit it for a group without a coordinator, whose
+   * nodes each store a separate copy.
    */
   enter(entry?: GroupEntry): Promise<void>
   /**

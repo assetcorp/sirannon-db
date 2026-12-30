@@ -8,10 +8,12 @@ import type {
 } from '../../core/storage/group.js'
 import { selectPageCommit, selectPageCommitRowids } from '../../core/system-catalog/page-commits-table.js'
 import { hasInSyncMajority } from '../coordinator/group-rules.js'
+import type { ReplicationGroupState } from '../coordinator/types.js'
 import { reportEngineError } from '../engine/report-error.js'
 import type { ReplicationAck } from '../types.js'
 import type { Point } from './copy-log.js'
 import type { PageGroup } from './group.js'
+import { memberCopyEntry } from './member-copy.js'
 import { PromotionPages } from './promotion-pages.js'
 import { GroupStorageLeader } from './storage-leader.js'
 
@@ -42,6 +44,7 @@ export class StoredGroup {
   private busy = false
   private again = false
   private installing = false
+  private entering?: GroupRoot
   private failures = 0
   private retryAt = 0
 
@@ -237,7 +240,7 @@ export class StoredGroup {
     const { group, primary, state, storage } = this
     if (!state || primary === undefined || state.pageUpgrade) return
     const isPrimary = primary === group.engine.nodeId
-    if (!group.active()) return this.advanceWithoutPages(isPrimary, primary)
+    if (!group.active()) return this.advanceWithoutPages(isPrimary, primary, state)
     if (isPrimary) {
       if (!this.leadsGroup) return
       if (storage.member === null) return this.enterAtNewestCommit(state.primaryTerm)
@@ -253,18 +256,30 @@ export class StoredGroup {
     }
     const root = this.rootOf(primary, state.primaryTerm)
     if (root === undefined) return
-    if (storage.member === null) await storage.enter({ root })
+    if (storage.member === null) await this.enterAt(root, primary)
     await this.adopt(root, primary)
   }
 
-  private async advanceWithoutPages(isPrimary: boolean, primary: string): Promise<void> {
+  private async enterAt(root: GroupRoot, primary: string): Promise<void> {
+    this.entering = root
+    try {
+      await this.storage.enter({ root })
+      this.entering = undefined
+    } catch (error) {
+      this.entering = undefined
+      if (this.group.joined && this.primary === primary) await this.group.report(primary, true).catch(() => undefined)
+      throw error
+    }
+  }
+
+  private async advanceWithoutPages(isPrimary: boolean, primary: string, state: ReplicationGroupState): Promise<void> {
     if (!isPrimary && this.sharesNameWith(primary)) {
       throw new StorageError(
         'A group without page replication needs a separate name in the object store for each node',
         'STORAGE_UNSUPPORTED',
       )
     }
-    if (this.storage.member === null) await this.storage.enter()
+    if (this.storage.member === null) await this.storage.enter(memberCopyEntry(this.group.engine, state))
   }
 
   private async enterAtNewestCommit(term: bigint): Promise<void> {
@@ -309,13 +324,19 @@ export class StoredGroup {
   }
 
   /**
-   * Returns the piece whose root this node uses, which the primary needs before it deletes older pieces.
+   * Returns the piece whose root this node uses, which the primary needs before it deletes older pieces. A replica whose
+   * file is outside the store needs only the root with which it will enter, so one that fails to enter keeps no older
+   * piece in the store.
    *
    * @param peer - The node ID of the primary.
-   * @returns The index of the piece, or `undefined` when this node shares no uploads with that peer.
+   * @returns The index of the piece, or `undefined` when this node shares no uploads with that peer or waits for a copy.
    */
   pieceInUse(peer: string): number | undefined {
-    return this.sharesNameWith(peer) ? this.storage.member?.oldestPieceInUse : undefined
+    if (!this.sharesNameWith(peer)) return undefined
+    const { member } = this.storage
+    if (member !== null) return member.oldestPieceInUse
+    if (this.installing || !this.group.joined) return undefined
+    return (this.entering ?? this.roots.get(peer)?.root)?.piece
   }
 
   /**

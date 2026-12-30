@@ -170,7 +170,7 @@ A process can open a stored database with `readOnly` and `storage` while another
 - Reads and writes must proceed during a move.
 - A move into the mode must upload the whole database before it removes a page from disk.
 - A move out of the mode must fetch every absent page, must leave a complete SQLite database file, and must leave the pieces in the store.
-- An open must resume a move that a restart interrupts.
+- An open must resume a move that a restart interrupts. When `path` holds the complete ordinary file of a move out of the mode, an open with `storage` must use that file as an ordinary database, because it can hold later writes than the store.
 - For a database in the mode, a call with the same store and name must change the limits and the upload schedule.
 - For a database in the mode, a call with another store or name must fail with `STORAGE_CONFLICT`.
 
@@ -183,6 +183,8 @@ A process can open a stored database with `readOnly` and `storage` while another
 - `restoreBackup` must accept `storage`, and must then write the finished database to the store with at most `cacheBytes` and the pending pages on disk.
 - That restore must fail with `STORAGE_CONFLICT` when the store holds a database under `name`, unless `replaceExisting` is true.
 - With `replaceExisting`, the earlier database under `name` must serve its nodes until the restore publishes its complete root.
+- That restore must keep each root under a hold of the earlier database and the pieces of that root until the hold ends, also when the restored database has another key.
+- When the result of the request that stores the complete root is unknown, the restore must fail with `STORAGE_UNAVAILABLE` and keep its local files and its pieces. A repeated restore with the same options must succeed, and an open of the path must finish the restore.
 - A key change and a compaction must publish their replacement in one root, and must need no more local disk than `cacheBytes` and the pending pages.
 - `maxSizeBytes` must limit the size of the whole database.
 
@@ -218,7 +220,8 @@ Root           = format (uint32) || flags (uint32) || database ID (16 bytes) || 
 - `level` must be 0 for a page, `0xffffffff` for the interior block, and the level of the block for every other block.
 - `number` must be the page number, zero for the interior block, and the position of the block in its level, from zero, for every other block.
 - `root length` must be zero in a piece without a root.
-- A writer must use one random `writer ID` from its start to its end.
+- A writer must choose a random `writer ID` each time that it opens the database. Before its first request to store a piece, it must save that ID and the highest index of the request on disk, so that a later open can recognise a piece that arrives late.
+- When the result of a request to store a piece is unknown, or when the store holds a piece at that index, the writer must compare the whole content of the stored piece with the content of its request before it counts the request as successful.
 
 **Index**
 
@@ -235,7 +238,7 @@ Root           = format (uint32) || flags (uint32) || database ID (16 bytes) || 
 **Root**
 
 - Bit 0 of `flags` must be 1 in a complete root, and bit 1 must be 1 in a root of a replacement file that is yet to take the place of the database. A writer must set every other bit to zero.
-- `database ID` must be random, and only a restore may write a root with another `database ID` under a name that is in use.
+- `database ID` must be random, except in a coordinated group without page replication. There, it must be the first 16 bytes of SHA-256 over the JSON array of the cluster ID, the group ID, and the node ID, without whitespace. Only a restore may write a root with another `database ID` under a name that is in use.
 - `lineage` must be random for each database file.
 - The piece records must include every piece that holds a page or an index block of the root, together with the piece that holds the root.
 - `live bytes` must be the number of bytes in the piece that the root refers to, and a record with zero live bytes may include a piece that the writer is yet to delete.
@@ -243,7 +246,7 @@ Root           = format (uint32) || flags (uint32) || database ID (16 bytes) || 
 - The proof of a plaintext database must be SHA-256 over the preceding root bytes.
 - In a replication group with page replication, `commit ID` and `sequence` must be the [page position](03-replication.md#page-replication), and `order` must be the position of that commit in the history of the group.
 - In every other database, `commit ID` must be random, `sequence` must be the highest change-log sequence, and `order` must be zero.
-- For the primary of a storage group, `term` must be the `primaryTerm`.
+- For the primary of a storage group, `term` must be the `primaryTerm`. When the store holds a piece of another writer whose `term` is equal or higher, the primary must use one above the highest `term` in the store, so that the uploads of that writer fail.
 - A reader without local state must choose the complete root with the highest piece index.
 
 ---
@@ -256,6 +259,7 @@ A storage group is a replication group whose members share one stored database. 
 - A storage group must use [page replication](03-replication.md#page-replication).
 - A group without page replication must use a separate `name` for each member, and a member must report `STORAGE_UNSUPPORTED` when it shares its name with the primary of such a group.
 - A member with a separate `name` must upload its copy without delaying or refusing a write of the primary.
+- In a group without page replication, an in-sync replica that enters the store may replace the earlier copy under its `database ID`. It must keep every piece of that copy until its new root is complete. A primary must report `STORAGE_CONFLICT` when the store holds a complete copy under its `name`.
 
 **Uploads**
 
@@ -313,5 +317,5 @@ message StorageRoot {
 - `SyncRequestPayload` must carry `optional string storage_name` in field 10.
 - `SyncCompletePayload` must carry `StorageRoot storage_root` in field 9, which the primary must set only when the replica opens that root as its copy.
 - `PagePart` must carry `optional StorageRoot storage_root` in field 13, which the primary must set only in `compact_part`, on a single part with empty `data` and an empty `checksum`.
-- `AckPayload` must carry `optional int64 storage_piece` in field 11, which a replica must set to the lowest root piece that it or one of its open reads uses.
+- `AckPayload` must carry `optional int64 storage_piece` in field 11, which a replica must set to the lowest root piece that it or one of its open reads uses. A replica whose complete copy is an ordinary file must set the field to the piece of the root with which it will enter the store.
 - `byte_length` must be the length of the piece that holds the root.

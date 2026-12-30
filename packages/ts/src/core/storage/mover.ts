@@ -117,7 +117,7 @@ export class StorageMover {
   /**
    * Moves the ordinary file of a replication group into the store with the options that the database has for the move.
    *
-   * @param entry - The root to start from, or nothing for a group whose nodes each store a separate copy.
+   * @param entry - The root to start from, or the copy of this node. Omit it for a group without a coordinator.
    */
   async enterGroup(entry?: GroupEntry): Promise<void> {
     await this.earlierReplacement()

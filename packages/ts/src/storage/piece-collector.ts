@@ -43,12 +43,13 @@ export class PieceCollector {
   /**
    * Deletes every piece that the newest root, a hold, and the other nodes leave unused. A piece that the store fails to
    * delete stays in the table, and the next call tries it again. The call deletes nothing while the disk holds an
-   * earlier root, because this node needs the pieces of that root after a restart.
+   * earlier root, because this node needs the pieces of that root after a restart. It also deletes nothing until a
+   * database is complete in the store, because the unused pieces can hold an earlier complete copy.
    *
    * @param state - The newest root of the database.
    */
   async collect(state: RootState): Promise<void> {
-    if (!state.isSaved) return
+    if (!state.isSaved || state.phase === 'entering') return
     const { pinned, oldestOfGroup } = this.rootsInUse()
     const unused = this.unusedByGroup(state, oldestOfGroup)
     if (unused.length === 0) return

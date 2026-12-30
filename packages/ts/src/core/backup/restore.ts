@@ -89,7 +89,10 @@ function batchesOf(changes: readonly BackupChainChange[], batchSize: number): Ba
  * the disk holds only the pages in use. An earlier database under the same name
  * is complete in the store until the last step of the restore. When a restore
  * fails, Sirannon deletes the pieces that it stores. After a crash, the next
- * node that writes to that name deletes them.
+ * node that writes to that name deletes them. When the store leaves the result
+ * of that last step unknown, the restore fails with `STORAGE_UNAVAILABLE` and
+ * keeps its files and its pieces, so that a repeated call with the same options
+ * or an open of the database can finish it.
  *
  * @param options - The destination to read from, the moment to restore to, and the path for the result.
  * @returns The chain that Sirannon reads, the moment that the rebuilt database reflects, and the counts of what the restore fetches and applies.

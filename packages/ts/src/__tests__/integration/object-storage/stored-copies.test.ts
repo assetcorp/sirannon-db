@@ -291,6 +291,7 @@ describe.skipIf(binding === null)('copies of a stored database', () => {
         destination,
         driver: storedDriver(),
         destPath,
+        replaceExisting: true,
         storage: { store: scene.store, name, cacheBytes: MIB },
       })
     const { writePieceIfAbsent } = scene.store
@@ -304,6 +305,10 @@ describe.skipIf(binding === null)('copies of a stored database', () => {
 
     for (const ending of ['restore', 'open']) {
       const disk = scene.emptyDisk()
+      const ordinary = scene.registry()
+      const earlier = await ordinary.open(ending, disk)
+      await earlier.execute('CREATE TABLE earlier (id INTEGER PRIMARY KEY)')
+      await ordinary.close(ending)
       writes = 0
       scene.store.writePieceIfAbsent = async (...piece) => {
         const answer = await writePieceIfAbsent(...piece)
@@ -317,6 +322,7 @@ describe.skipIf(binding === null)('copies of a stored database', () => {
       scene.store.outage = false
       scene.store.writePieceIfAbsent = writePieceIfAbsent
       orders.expectInStore(scene.store.piecesOf(ending), null)
+      expect(await codeOf(scene.registry().open(ending, disk))).toBe('STORAGE_REQUIRED')
 
       if (ending === 'restore') await restore(disk, ending)
       const db = await scene.registry().open(ending, disk, scene.options(null, { name: ending }))

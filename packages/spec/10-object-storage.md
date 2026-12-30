@@ -79,7 +79,7 @@ StorageHold {
 - An open must fail with `STORAGE_CONFLICT` when `path` holds an ordinary database file with pages and the store holds a piece of another database under `name`.
 - An open must fail with `STORAGE_CONFLICT` when the local file belongs to another name in the store.
 - An open must fail with `STORAGE_CORRUPT` when the store holds pieces but no root under `name`.
-- An open without `storage` must fail with `STORAGE_REQUIRED` when the local file has absent pages.
+- An open without `storage` must fail with `STORAGE_REQUIRED` when the local file has absent pages, and when an unfinished restore into the store is waiting to replace that file.
 - An implementation must write the local file in a form that SQLite refuses to open as a database.
 - After a restart, an open must keep the pending pages on disk and upload them.
 
@@ -184,7 +184,7 @@ A process can open a stored database with `readOnly` and `storage` while another
 - That restore must fail with `STORAGE_CONFLICT` when the store holds a database under `name`, unless `replaceExisting` is true.
 - With `replaceExisting`, the earlier database under `name` must serve its nodes until the restore publishes its complete root.
 - That restore must keep each root under a hold of the earlier database and the pieces of that root until the hold ends, also when the restored database has another key.
-- When the result of the request that stores the complete root is unknown, the restore must fail with `STORAGE_UNAVAILABLE` and keep its local files and its pieces. A repeated restore with the same options must succeed, and an open of the path must finish the restore.
+- When the result of the request that stores the complete root is unknown, the restore must fail with `STORAGE_UNAVAILABLE` and keep its local files and its pieces. A repeated restore with the same options must succeed, and an open of the path with `storage` must finish the restore. Until then, a move of the database at that path into the store must fail with `STORAGE_CONFLICT`.
 - A key change and a compaction must publish their replacement in one root, and must need no more local disk than `cacheBytes` and the pending pages.
 - `maxSizeBytes` must limit the size of the whole database.
 

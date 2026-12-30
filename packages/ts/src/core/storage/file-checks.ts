@@ -3,6 +3,7 @@ import type { SQLiteDriver } from '../driver/types.js'
 import { StorageError } from './errors.js'
 
 const PAGE_MAP_SUFFIX = '-pages'
+const REPLACEMENT_STATE_SUFFIX = '.sirannon-replacement-root'
 
 /**
  * The database file that {@link assertStorableFile} and {@link assertWholeFile} check.
@@ -40,16 +41,25 @@ export function assertStorableFile({ id, path, walMode }: CheckedFile): void {
 }
 
 /**
- * Checks that the file of a database without the storage option holds every page.
+ * Checks that the file of a database without the storage option holds every page, and that no unfinished restore into
+ * an object store is waiting to replace it.
  *
  * @param file - The database file.
- * @throws A `StorageError` with `STORAGE_REQUIRED` when the object store holds pages that the file lacks.
+ * @throws A `StorageError` with `STORAGE_REQUIRED` when the object store holds pages that the file lacks, and when such
+ * a restore is next to the file.
  */
 export async function assertWholeFile({ id, path, driver }: CheckedFile): Promise<void> {
   if (driver.files === undefined || !isPlainFilePath(path)) return
-  if (!(await driver.files.exists(`${path}${PAGE_MAP_SUFFIX}`))) return
-  throw new StorageError(
-    `The file of database '${id}' lacks pages that the object store holds, so open it with the storage option`,
-    'STORAGE_REQUIRED',
-  )
+  if (await driver.files.exists(`${path}${PAGE_MAP_SUFFIX}`)) {
+    throw new StorageError(
+      `The file of database '${id}' lacks pages that the object store holds, so open it with the storage option`,
+      'STORAGE_REQUIRED',
+    )
+  }
+  if (await driver.files.exists(`${path}${REPLACEMENT_STATE_SUFFIX}`)) {
+    throw new StorageError(
+      `A restore of database '${id}' into the object store is unfinished, so open it with the storage option to finish it`,
+      'STORAGE_REQUIRED',
+    )
+  }
 }

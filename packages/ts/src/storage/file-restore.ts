@@ -248,7 +248,7 @@ export class FileRestore implements StoredRestore {
     }
     const { client, path } = this.parts
     return new StorageError(
-      `The restore of '${client.name}' fails while it stores its last piece, so its result is undecided. Restore again with the same options, or open the database at ${path}, to finish it`,
+      `The restore of '${client.name}' fails while it stores its last piece, so its result is undecided. Restore again with the same options, or open the database at ${path} with the storage option, to finish it`,
       'STORAGE_UNAVAILABLE',
       err,
     )

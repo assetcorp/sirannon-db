@@ -125,7 +125,7 @@ A runtime whose writer isolation differs may raise further internal codes for th
 |------|-------------|
 | `INVALID_STORAGE` | A `storage` option or `storageLimits` fails validation, or the store lacks an operation that the mode needs. |
 | `STORAGE_UNSUPPORTED` | The driver, the file system, or the kind of database cannot use object storage. |
-| `STORAGE_REQUIRED` | The local file has absent pages, and the open has no `storage` option. |
+| `STORAGE_REQUIRED` | The local file has absent pages or an unfinished restore next to it, and the open has no `storage` option. |
 | `STORAGE_UNAVAILABLE` | A call needs the store, and the store fails or passes the deadline. |
 | `STORAGE_PAGE_ABSENT` | A read with `localPagesOnly` needs an absent page, or a replica cannot read every change that it holds. |
 | `STORAGE_PENDING_LIMIT` | The pending pages reach their limit, and the write commits none of its changes. |

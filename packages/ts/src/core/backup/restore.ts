@@ -92,7 +92,8 @@ function batchesOf(changes: readonly BackupChainChange[], batchSize: number): Ba
  * node that writes to that name deletes them. When the store leaves the result
  * of that last step unknown, the restore fails with `STORAGE_UNAVAILABLE` and
  * keeps its files and its pieces, so that a repeated call with the same options
- * or an open of the database can finish it.
+ * or an open of the database with the same `storage` can finish it. Until then,
+ * an open without `storage` fails with `STORAGE_REQUIRED`.
  *
  * @param options - The destination to read from, the moment to restore to, and the path for the result.
  * @returns The chain that Sirannon reads, the moment that the rebuilt database reflects, and the counts of what the restore fetches and applies.

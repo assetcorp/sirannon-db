@@ -244,7 +244,7 @@ await restoreBackup({
 
 Without `replaceExisting`, the restore fails with `STORAGE_CONFLICT` when the store holds a database under that name. A restore over a database keeps the pieces of its [holds](#copy-a-database-inside-the-store) until each hold ends, whichever key the restored database has.
 
-The store can fail at the last step of a restore, so that Sirannon cannot tell whether the store holds the result. The restore then fails with `STORAGE_UNAVAILABLE` and keeps what it stores. Repeat the restore with the same options, or open the database at `destPath`, to finish it.
+The store can fail at the last step of a restore, so that Sirannon cannot tell whether the store holds the result. The restore then fails with `STORAGE_UNAVAILABLE` and keeps what it stores. Repeat the restore with the same options, or open the database at `destPath` with the same `storage` options, to finish it. Until then, Sirannon refuses to open that path without `storage`, because the finished restore replaces the file there.
 
 ## Replication groups
 

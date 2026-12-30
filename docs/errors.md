@@ -99,7 +99,7 @@ Sirannon raises each of these codes as a `StorageError`, and the `cause` contain
 | --- | --- | --- |
 | `INVALID_STORAGE` | An option is out of range, the store lacks a function that the mode needs, or the database is outside WAL mode | Correct the options |
 | `STORAGE_UNSUPPORTED` | The driver lacks `objectStorage: true`, the database is in memory or opens by URI, the file system cannot free the space of single pages, or a replica receives a call that only the primary can perform | Change the setup, or make the call on the primary |
-| `STORAGE_REQUIRED` | A caller opens the local file of a database in the mode without the `storage` option | Pass the `storage` option with the store and the name of that database |
+| `STORAGE_REQUIRED` | A caller opens the local file of a database in the mode, or a path with an unfinished restore into the store, without the `storage` option | Pass the `storage` option with the store and the name of that database |
 | `STORAGE_UNAVAILABLE` | A call needs the store, and the store fails or passes `requestTimeoutMs` | Try again; read the row first when you repeat a write under `confirmWrites: 'store'`, because the local disk can hold it |
 | `STORAGE_PENDING_LIMIT` | The waiting writes reach `maxPendingBytes`, so the write changes nothing | Send the write again once the store answers and `pendingBytes` falls |
 | `STORAGE_PAGE_ABSENT` | A read with `localPagesOnly` needs a page that the disk lacks, or a replica holds changes that it cannot read | Send the read without `localPagesOnly`; a replica joins its group again without any action |

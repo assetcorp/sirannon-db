@@ -19,6 +19,7 @@ import { holdsStoredFiles, isOutOfStore, prepareGroupEntry } from './group-entry
 import { hostedDriver } from './hosted-driver.js'
 import { loadNativeLayer, type NativeLayer } from './native-pages.js'
 import { type EntryRequest, openStoredFiles, prepareEntry } from './open-stored.js'
+import { hasReplacement } from './replacement-files.js'
 import { RootCopy } from './root-copy.js'
 import { SharedStorage } from './shared-storage.js'
 import { StoreClient } from './store-client.js'
@@ -97,6 +98,12 @@ class RegistryStorage implements StorageEngine {
   async prepareMove(request: StoredDatabaseRequest, group?: GroupEntry): Promise<void> {
     const checked = this.check(request)
     await this.inTurn(checked.path, async () => {
+      if (await hasReplacement(checked.path)) {
+        throw new StorageError(
+          `A restore into the object store is unfinished at ${checked.path}, so close the database and open it with the storage option to finish the restore`,
+          'STORAGE_CONFLICT',
+        )
+      }
       const entry = await this.entryRequest(checked)
       await (group === undefined ? prepareEntry(entry) : prepareGroupEntry(entry, group))
     })

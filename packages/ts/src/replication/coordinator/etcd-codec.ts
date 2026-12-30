@@ -43,6 +43,7 @@ export interface SerializedReplicationGroupState {
   currentPrimary: CoordinatorPrimary | null
   primaryTerm: string
   durabilityPointSeq?: string
+  commitVersionFloor?: string
   inSyncNodeIds: string[]
   drainingNodeIds: string[]
   repairingNodeIds: string[]
@@ -102,7 +103,8 @@ export interface GroupStateStamp {
 }
 
 export function serializeGroupState(state: ReplicationGroupState): string {
-  const { pendingVoterNodeIds, featureLevel, inSyncMajorityTerm, historyTails, version, storeId, ...rest } = state
+  const { pendingVoterNodeIds, featureLevel, inSyncMajorityTerm, historyTails, version, storeId, ...fields } = state
+  const { commitVersionFloor, ...rest } = fields
   const tails = Object.entries(historyTails ?? {})
   const serialized: SerializedReplicationGroupState = {
     ...rest,
@@ -110,6 +112,7 @@ export function serializeGroupState(state: ReplicationGroupState): string {
     votingDataBearingNodeIds: [...state.votingDataBearingNodeIds],
     primaryTerm: state.primaryTerm.toString(),
     durabilityPointSeq: state.durabilityPointSeq.toString(),
+    ...(commitVersionFloor === undefined ? {} : { commitVersionFloor: commitVersionFloor.toString() }),
     inSyncNodeIds: [...state.inSyncNodeIds],
     drainingNodeIds: [...state.drainingNodeIds],
     repairingNodeIds: [...state.repairingNodeIds],
@@ -142,6 +145,7 @@ const SERIALIZED_GROUP_STATE_SCHEMA = v.object({
   durabilityPointSeq: v.optional(SEQUENCE_SCHEMA),
   durabilityCommitId: v.optional(PAGE_ID),
   pageSnapshotId: v.optional(PAGE_ID),
+  commitVersionFloor: v.optional(SEQUENCE_SCHEMA),
   pageUpgrade: v.optional(
     v.object({
       id: PAGE_ID,
@@ -179,12 +183,18 @@ const SERIALIZED_GROUP_STATE_SCHEMA = v.object({
         hlc: v.optional(v.string()),
         txId: v.optional(v.string()),
         pagePosition: v.optional(
-          v.object({
-            commitId: PAGE_ID,
-            sequence: SEQUENCE_SCHEMA,
-            commitTerm: v.optional(SEQUENCE_SCHEMA),
-            commitStoreId: v.optional(v.pipe(v.string(), v.minLength(1))),
-          }),
+          v.pipe(
+            v.object({
+              commitId: PAGE_ID,
+              sequence: SEQUENCE_SCHEMA,
+              commitVersion: v.optional(SEQUENCE_SCHEMA),
+              commitStoreId: v.optional(v.pipe(v.string(), v.minLength(1))),
+            }),
+            v.check(
+              ({ commitVersion, commitStoreId }) => (commitVersion === undefined) === (commitStoreId === undefined),
+              'A recorded version requires the ID of the store that assigns it',
+            ),
+          ),
         ),
       }),
     ),
@@ -219,9 +229,10 @@ export function parseGroupState(raw: string, stamp: GroupStateStamp): Replicatio
       issues: result.issues.map(issue => `${v.getDotPath(issue) ?? '(record)'}: ${issue.message}`),
     })
   }
-  const { historyTails, ...value } = result.output
+  const { historyTails, commitVersionFloor, ...value } = result.output
   return {
     ...value,
+    ...(commitVersionFloor === undefined ? {} : { commitVersionFloor: BigInt(commitVersionFloor) }),
     ...(historyTails
       ? {
           historyTails: Object.fromEntries(

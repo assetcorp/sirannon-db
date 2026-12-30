@@ -16,10 +16,10 @@ export interface RecordedHistoryTail {
   txId?: string
   /**
    * Holds the installed commit and its sequence in a group that copies pages. From feature level 7, it also holds the
-   * primary term that the voter's database records and the ID of the store that assigns that term, where the database
-   * records them.
+   * version of the group's state that the voter's database records and the ID of the store that assigns that version,
+   * where the database records them. It is absent from that level when the voter's file holds no completed copy.
    */
-  pagePosition?: { commitId: string; sequence: string; commitTerm?: string; commitStoreId?: string }
+  pagePosition?: { commitId: string; sequence: string; commitVersion?: string; commitStoreId?: string }
 }
 
 /**
@@ -39,8 +39,9 @@ export interface RecordHistoryTailInput {
   /** Holds the voter's newest history transaction, or is absent when its change log holds none. */
   historyTail?: { hlc: string; txId: string }
   /**
-   * Reports the installed commit and its sequence, including zero for an empty log. A voter adds the primary term that
-   * its database records and the ID of the store that assigns that term, and it sets both of those fields or neither.
+   * Reports the installed commit and its sequence, including zero for an empty log. A voter adds the version of the
+   * group's state that its database records and the ID of the store that assigns that version, and it sets both of those
+   * fields or neither. From feature level 7, a voter whose file holds no completed copy omits the position.
    */
   pagePosition?: RecordedHistoryTail['pagePosition']
 }

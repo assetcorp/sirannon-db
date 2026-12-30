@@ -4,15 +4,11 @@ import { replicatesPages } from '../coordinator/page-record.js'
 import type { ReplicationGroupState } from '../coordinator/types.js'
 import { CoordinatorError, TopologyError } from '../errors.js'
 import { pageGroups } from '../pages/registry.js'
-import {
-  applyCoordinatorState,
-  canWriteRowVersions,
-  errorDetails,
-  hasCurrentPrimaryAuthorityFor,
-} from './coordinator-authority.js'
+import { applyCoordinatorState, canWriteRowVersions, errorDetails } from './coordinator-authority.js'
 import type { ReplicationEngine } from './engine.js'
 import { acceptsGroupState, assertSupportedFeatureLevel } from './group-state-version.js'
 import { updateInSyncSetFromCurrent } from './in-sync-updates.js'
+import { holdsPrimaryAuthorityFor } from './primary-duty.js'
 
 /**
  * Returns true when the group state that this node last read counts the node among the group's voters or pending
@@ -54,7 +50,7 @@ export function keepCoordinatorState(engine: ReplicationEngine, state: Replicati
   const wroteVersions = canWriteRowVersions(engine)
   if (!acceptsGroupState(engine, state)) return
   engine.coordinatorState = state
-  engine.coordinatorAuthority = hasCurrentPrimaryAuthorityFor(engine, state)
+  engine.coordinatorAuthority = holdsPrimaryAuthorityFor(engine, state)
   if (!wroteVersions && canWriteRowVersions(engine)) engine.database.noteRowVersionsAllowed()
 }
 
@@ -188,7 +184,8 @@ export async function applyCoordinatorRestartRules(
  * Marks this replica repairing before it asks for a full copy, so that the group never promotes the replica while the
  * copy replaces its rows and admits it again only once the copy has finished in the current term. A copy that rebuilds
  * the replica because the group's repairing flag asked for it writes nothing, because that flag belongs to the operator
- * who set it, and a write here would undo an operator who cleared it.
+ * who set it, and a write here would undo an operator who cleared it. A replica that copies pages writes nothing while
+ * the group's state marks it repairing, for the same reason and because it asks for the copy again after each refusal.
  *
  * @param engine - The replica's engine.
  * @returns A promise that settles once the coordinator shows the replica repairing, or at once outside coordinator
@@ -206,6 +203,7 @@ export async function markRepairingBeforeCopy(engine: ReplicationEngine): Promis
   if (!isGroupMember(known, engine.nodeId)) {
     throw new TopologyError(`Node '${engine.nodeId}' is not a member of replication group '${config.groupId}'`)
   }
+  if (replicatesPages(known) && known.repairingNodeIds.includes(engine.nodeId)) return
   const updated = await writeLocalRepairing(engine, known)
   if (updated) applyCoordinatorState(engine, updated)
 }

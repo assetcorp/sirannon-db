@@ -182,8 +182,9 @@ export function pageUpgradeState(
   const saved = [...pageUpgrade.saved, nodeId]
   if (!pageUpgrade.inSync.every(id => saved.includes(id)))
     return { ...rest, updatedAtMs, pageUpgrade: { ...pageUpgrade, saved, sequence: String(sequence) } }
+  const { historyTails: _cleared, ...raised } = rest
   return {
-    ...rest,
+    ...raised,
     updatedAtMs,
     featureLevel: PAGE_FEATURE_LEVEL,
     pageSnapshotId: pageUpgrade.id,

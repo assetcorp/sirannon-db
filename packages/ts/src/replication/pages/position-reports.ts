@@ -1,10 +1,11 @@
+import type { PagePosition } from '../../core/driver/pages.js'
 import type { SQLiteConnection } from '../../core/driver/types.js'
 import {
-  type PageCommitTerm,
-  selectPageCommitTerm,
-  upsertPageCommitTerm,
-} from '../../core/system-catalog/page-commit-term-meta.js'
-import { COMMIT_TERM_FEATURE_LEVEL } from '../coordinator/group-rules.js'
+  type PageCommitVersion,
+  selectPageCommitVersion,
+  upsertPageCommitVersion,
+} from '../../core/system-catalog/page-commit-version-meta.js'
+import { COMMIT_VERSION_FEATURE_LEVEL } from '../coordinator/group-rules.js'
 import type { ReplicationGroupState } from '../coordinator/types.js'
 import { reportEngineError } from '../engine/report-error.js'
 import { noteRestartReport } from '../engine/restart-proof.js'
@@ -12,27 +13,28 @@ import type { ReplicationAck } from '../types.js'
 import type { PageHistory } from './history.js'
 
 /**
- * The latest commit in a voter's history, and the primary term that the voter's database records for it.
+ * The latest commit in a voter's history, and the version of the group's state that the voter's database records.
  * @internal
  */
 export interface PageReport {
-  readonly commitId: string
-  readonly sequence: bigint
-  /** The term, or null when the voter's database records none. */
-  readonly term: PageCommitTerm | null
+  /** The latest commit, or null when the voter's file holds no completed copy. */
+  readonly position: PagePosition | null
+  /** The version, or null when the voter's database records none. */
+  readonly version: PageCommitVersion | null
 }
 
 /**
- * Records the primary's term in the transaction of a page commit, in a group whose feature level includes commit terms.
+ * Records the version of the group's state in the transaction of a page commit, in a group whose feature level includes
+ * recorded versions.
  *
  * @param tx - The primary's transaction.
  * @param state - The group state in which this node is the primary.
- * @returns True once the transaction holds the term, and false for a group below that level.
+ * @returns True once the transaction holds the version, and false for a group below that level.
  * @internal
  */
-export async function recordCommitTerm(tx: SQLiteConnection, state: ReplicationGroupState | null): Promise<boolean> {
-  if (!state || state.featureLevel < COMMIT_TERM_FEATURE_LEVEL) return false
-  await upsertPageCommitTerm(tx, { term: state.primaryTerm, storeId: state.storeId })
+export async function recordCommitVersion(tx: SQLiteConnection, state: ReplicationGroupState | null): Promise<boolean> {
+  if (!state || state.featureLevel < COMMIT_VERSION_FEATURE_LEVEL) return false
+  await upsertPageCommitVersion(tx, { version: state.version, storeId: state.storeId })
   return true
 }
 
@@ -43,14 +45,14 @@ export async function recordCommitTerm(tx: SQLiteConnection, state: ReplicationG
  * higher, so a node that compares it never misses a confirmed write.
  *
  * @param conn - The connection that holds the voter's database image.
- * @returns The recorded term and the ID of the store that assigns it, or no fields when the database records none.
+ * @returns The recorded version and the ID of the store that assigns it, or no fields when the database records none.
  * @internal
  */
-export async function commitTermFields(
+export async function commitVersionFields(
   conn: SQLiteConnection,
-): Promise<{ commitTerm?: bigint; commitStoreId?: string }> {
-  const recorded = await selectPageCommitTerm(conn)
-  return recorded ? { commitTerm: recorded.term, commitStoreId: recorded.storeId } : {}
+): Promise<{ commitVersion?: bigint; commitStoreId?: string }> {
+  const recorded = await selectPageCommitVersion(conn)
+  return recorded ? { commitVersion: recorded.version, commitStoreId: recorded.storeId } : {}
 }
 
 /**
@@ -66,14 +68,18 @@ export async function holdsDurabilityCommit(history: PageHistory, state: Replica
   return durabilityCommitId === undefined || history.contains(durabilityCommitId, durabilityPointSeq)
 }
 
+function ranks({ storeId, commitVersionFloor }: ReplicationGroupState, recorded: PageCommitVersion): boolean {
+  return recorded.storeId === storeId && commitVersionFloor !== undefined && recorded.version > commitVersionFloor
+}
+
 /**
  * Returns whether this node's history is at least as new as the commit that another voter reports.
  *
- * The recorded terms decide first in a group whose feature level includes them, because each primary holds every
- * confirmed write of the terms before its term. Two stores can assign the same term to different primaries, so
- * this node's history has to include the commit when the terms are equal or come from different stores.
+ * In a group whose feature level includes recorded versions, the versions decide first, because each primary holds every
+ * confirmed write of the primaries before it and records a higher version than they do. A version from another store, or
+ * one at or below the group's floor, has no such order, so this node's history has to include the reported commit.
  *
- * Without a recorded term on either side, the group's durability commit has to be in this node's history. A report from
+ * When neither database records a version, the group's durability commit has to be in this node's history. A report from
  * below the durability point is then no higher, because a primary that lowers that point raises its assigned sequence to
  * the previous one before it confirms a write, so a voter below the point holds no confirmed write that this node lacks.
  *
@@ -86,20 +92,31 @@ export async function holdsDurabilityCommit(history: PageHistory, state: Replica
 export async function includesReport(
   history: PageHistory,
   state: ReplicationGroupState,
-  report: PageReport,
+  { position, version: reported }: PageReport,
 ): Promise<boolean> {
-  if (state.featureLevel >= COMMIT_TERM_FEATURE_LEVEL) {
-    const recorded = await selectPageCommitTerm(history.engine.writerConn)
-    const reported = report.term
-    if (recorded || reported) {
-      if (!recorded || !reported) return recorded !== null
-      if (recorded.storeId === reported.storeId && recorded.term !== reported.term) return recorded.term > reported.term
-      return history.contains(report.commitId, report.sequence)
-    }
+  const comparesVersions = state.featureLevel >= COMMIT_VERSION_FEATURE_LEVEL
+  if (!position) return comparesVersions
+  if (comparesVersions) {
+    const recorded = await selectPageCommitVersion(history.engine.writerConn)
+    const recordedRanks = recorded !== null && ranks(state, recorded)
+    const reportedRanks = reported !== null && ranks(state, reported)
+    if (recordedRanks && !reported) return true
+    if (reportedRanks && !recorded) return false
+    if (recordedRanks && reportedRanks && recorded.version !== reported.version)
+      return recorded.version > reported.version
+    if (recorded || reported) return history.contains(position.commitId, position.sequence)
   }
   if (!(await holdsDurabilityCommit(history, state))) return false
-  if (state.durabilityCommitId !== undefined && report.sequence < state.durabilityPointSeq) return true
-  return history.contains(report.commitId, report.sequence)
+  if (state.durabilityCommitId !== undefined && position.sequence < state.durabilityPointSeq) return true
+  return history.contains(position.commitId, position.sequence)
+}
+
+function restartReport({ commitId, ackedSeq, commitVersion, commitStoreId }: ReplicationAck): PageReport | null {
+  if (commitId === undefined || (commitVersion === undefined) !== !commitStoreId) return null
+  const version =
+    commitVersion !== undefined && commitStoreId ? { version: commitVersion, storeId: commitStoreId } : null
+  if (commitId) return { position: { commitId, sequence: ackedSeq }, version }
+  return ackedSeq === 0n && !version ? { position: null, version } : null
 }
 
 /**
@@ -108,7 +125,7 @@ export async function includesReport(
  * @param history - The restarted primary's page history, whose engine awaits the proof.
  * @param state - The group state in which this node is the primary.
  * @param peer - The voter that sends the report.
- * @param ack - The report. The function ignores one that holds either a commit term or a store ID without the other.
+ * @param ack - The report. The function ignores one that holds either a version or a store ID without the other.
  * @internal
  */
 export function receiveRestartReport(
@@ -121,10 +138,10 @@ export function receiveRestartReport(
   const proof = engine.inSync.restartProof
   const opening = transport.remoteIds.get(peer)
   const lease = engine.host?.peerLease(engine, peer)
-  const { commitId, commitTerm, commitStoreId } = ack
-  if (!proof || !opening || !lease || !commitId || (commitTerm === undefined) !== !commitStoreId) return
-  const term = commitTerm !== undefined && commitStoreId ? { term: commitTerm, storeId: commitStoreId } : null
-  void includesReport(history, state, { commitId, sequence: ack.ackedSeq, term })
+  const report = restartReport(ack)
+  if (!proof || !opening || !lease || !report) return
+  if (!report.position && state.featureLevel < COMMIT_VERSION_FEATURE_LEVEL) return
+  void includesReport(history, state, report)
     .then(async includes => {
       const counts = includes && (await holdsDurabilityCommit(history, state))
       if (

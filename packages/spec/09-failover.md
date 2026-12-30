@@ -38,6 +38,7 @@ From feature level 4, a process that hosts several groups must register one node
 - A hosted node must refuse to start a group below level 4.
 - A group must record the session lease under which each in-sync node joined the set, and a recorded node counts towards a majority only while its live session holds that lease.
 - A node with a new session must prove its position before the primary admits that session.
+- When the ID of the coordinator's store changes, a node must replace its session, and it must hold no primary duty in the new store until it proves its restart under the new session.
 - The coordinator must advance the last term in which the in-sync set held a majority only in a write that checks that a majority of the voters hold their recorded leases.
 - A node must prove the restart of each hosted group, and recover it, independently of its other groups.
 - A node must limit outstanding client writes across its groups to `maxPendingWrites`, a positive integer with a default of 1,024.
@@ -175,18 +176,31 @@ Each group records a `featureLevel`, which is 1 in a group state written without
 - It must count a report as no higher than its history when that history includes the reported commit at the reported sequence, or when the reported sequence is lower than the group's durability point.
 - It must treat every other report as higher.
 - A voter that lacks the durability commit must record its takeover report, and below level 7 it must not ask the coordinator to admit it.
-- From level 7, the first commit that a primary makes in each term must record the term and the ID of the coordinator's store in the database, and the primary must make that commit before it confirms a write.
-- Before a node creates a group, it must remove a term that the database records for another group.
-- From level 7, each voter must send the recorded term and store ID as `commitTerm` and `commitStoreId` in its restart and takeover reports.
-- From level 7, a restarted primary or a takeover candidate must compare the recorded terms first, where a copy without a recorded term has the lowest term.
-- A lower term is a lower report, and a higher term is a higher report.
-- For equal terms, or for terms from different stores, a report is no higher only when the node's history includes the reported commit.
-- When neither copy records a term, the node must follow the rules for level 6.
+- From level 7, a primary must record in the database the version of the group's state that it holds and the ID of the coordinator's store, in its first commit of each term and in its first commit after a raise to level 7.
+- The primary must make its first commit of a term before it confirms a write in that term.
+- The first primary of a group that starts at level 7 must make that commit as soon as the coordinator records the group.
+- Before a node creates a group, it must remove a version that the database records for another group.
+- The write that raises a group to level 7 must record `commitVersionFloor`, which is the newest version in the coordinator's store when the coordinator reads the replaced state.
+- The write that creates a group at level 7 must record a `commitVersionFloor` of 0, and every later write of the group's state must keep the recorded value.
+- The write that raises a group's feature level must clear every recorded takeover report.
+- Each voter whose database records a version must send that version and its store ID as `commitVersion` and `commitStoreId` in its restart and takeover reports at every level, and the coordinator must record them from level 7.
+- A recorded version ranks only when it comes from the group's current store and is higher than `commitVersionFloor`.
+- When both versions rank, a lower version is a lower report, and a higher version is a higher report.
+- When both versions rank and are equal, a report is no higher only when the node's history includes the reported commit.
+- When one version ranks and the other copy records none, the copy without a version is lower.
+- When neither copy records a version, the node must follow the rules for level 6.
+- In every other case, a report is no higher only when the node's history includes the reported commit.
+- From level 7, a restarted primary or a takeover candidate whose database records no version from the coordinator's current store must count `n - m + 1` reports from the other voters that are not faulted, or a report from each of them when fewer remain.
+- That count must include the repairing voters, and neither the record of an in-sync majority nor a report from one in-sync voter can replace it.
+- A higher report from a repairing voter must not count, and it must not make the restarted primary mark itself repairing.
+- From level 7, a repairing voter must also send restart and takeover reports, and a voter whose file holds no completed copy must report that it holds no position, which is a lower report.
+- The coordinator must refuse to admit a takeover candidate that counts fewer reports than these rules require.
 - From level 7, a takeover candidate that lacks the durability commit must also count the reports of at least `n - m` other voters, and the coordinator must refuse to admit it with fewer.
 - A promoted voter that holds its recorded in-sync lease must start its term even when it lacks the durability commit, and it must record its latest commit as the new durability point.
 - The coordinator must accept a durability point with a lower sequence only in the write that records the start of a term.
 - Before it confirms a write, a primary that lowered the durability point must raise its highest assigned change-log sequence to at least that of the previous durability point.
-- When every voter that is neither repairing nor faulted holds a live session and a takeover report, and none of them can count enough reports, each of those voters must report `NO_SAFE_PRIMARY` as a replication error once for each version of the group's state.
+- Below level 7, when every voter that is neither repairing nor faulted holds a live session and a takeover report, and none of them can count enough reports, each of those voters must report `NO_SAFE_PRIMARY` as a replication error once for each version of the group's state.
+- From level 7, when every voter that is not faulted holds a live session and has a report under it, and no voter can count enough reports, the restarted primary and each takeover candidate must report `NO_SAFE_PRIMARY` as a replication error once for each version of the group's state.
 - The primary must record the commit ID with the durability point at the start of each term.
 - The primary must count only acknowledgements from the current group opening that prove the required commit or a verified successor.
 - For admission, the primary must verify both the durability point and the latest commit that it confirmed.

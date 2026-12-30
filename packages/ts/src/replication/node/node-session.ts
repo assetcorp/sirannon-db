@@ -2,18 +2,17 @@ import { setTimeout as delay } from 'node:timers/promises'
 import type { WriteGate } from '../../core/worker/gate.js'
 import type { ClusterRecords } from '../coordinator/cluster-records.js'
 import type { EtcdClusterCoordinator } from '../coordinator/etcd.js'
-import { type EtcdClusterStore, GROUPS_PER_AUTHORITY_READ } from '../coordinator/etcd-cluster-store.js'
+import type { EtcdClusterStore } from '../coordinator/etcd-cluster-store.js'
 import { FIRST_FEATURE_LEVEL } from '../coordinator/group-rules.js'
 import type { CoordinatorWatchDisposer, RegisterNodeSessionInput, ReplicationGroupState } from '../coordinator/types.js'
 import { applyCoordinatorState, noteCoordinatorContact } from '../engine/coordinator-authority.js'
 import type { ReplicationEngine } from '../engine/engine.js'
-import { applyCoordinatorRestartRules } from '../engine/local-membership.js'
-import { beginRestartProof } from '../engine/restart-proof.js'
 import type { CoordinatorControllerConfig } from '../types.js'
 import { AuthorityReads } from './authority-reads.js'
 import type { BackupLimit } from './backup-limit.js'
 import { ClusterController } from './cluster-controller.js'
 import { GroupSchedule } from './group-schedule.js'
+import { SessionProofs } from './session-proofs.js'
 
 const STOPPING_VIEW_POLL_MS = 10
 
@@ -38,6 +37,8 @@ export class NodeSession {
   private disposeContact: CoordinatorWatchDisposer | undefined
   private timer: ReturnType<typeof setInterval> | undefined
   private restoring: Promise<void> | null = null
+  private leaseStore: string | null = null
+  private leavesStore = false
   private needsMembershipRead = false
   private storedRegistration?: RegisterNodeSessionInput
   private levelBeforeLowering?: number
@@ -45,9 +46,7 @@ export class NodeSession {
   private checkingSession = false
   private stoppingMarked = false
   private stoppingWrite: Promise<unknown> = Promise.resolve()
-  private readonly pendingProofs = new Set<string>()
-  private readonly retryProofs = new Set<string>()
-  private readonly proving = new Map<string, Promise<void>>()
+  private readonly proofs: SessionProofs
 
   constructor(
     readonly store: EtcdClusterStore,
@@ -59,7 +58,22 @@ export class NodeSession {
     readonly writes: WriteGate,
     readonly backups: BackupLimit,
   ) {
-    this.authority = new AuthorityReads(store, registration.nodeId, () => this.lease)
+    this.authority = new AuthorityReads(
+      store,
+      registration.nodeId,
+      () => this.lease,
+      storeId => {
+        this.leaveStore(storeId)
+        return this.holdsSessionIn(storeId)
+      },
+    )
+    this.proofs = new SessionProofs(
+      registration.nodeId,
+      this.authority,
+      this,
+      groupId => this.groups.get(groupId)?.engine,
+      report,
+    )
     this.controller = new ClusterController(
       store,
       coordinator,
@@ -74,9 +88,13 @@ export class NodeSession {
   }
 
   get liveLease(): string | null {
-    return this.lease && this.records?.sessions.get(this.registration.nodeId)?.lease.id === this.lease
-      ? this.lease
-      : null
+    const { lease, records } = this
+    if (!lease || !records || !this.holdsSessionIn(records.storeId)) return null
+    return records.sessions.get(this.registration.nodeId)?.lease.id === lease ? lease : null
+  }
+
+  holdsSessionIn(storeId: string): boolean {
+    return this.lease !== null && this.leaseStore === storeId
   }
 
   get featureLevel(): number {
@@ -135,31 +153,42 @@ export class NodeSession {
     await this.register()
     this.disposeWatch = await this.store.watch((view, id) => this.changed(view, id))
     this.timer = setInterval(() => {
-      if (!this.restoring) {
-        const recovery = this.retryRegistration()
-        if (recovery)
-          this.restoring = recovery.catch(this.report).finally(() => {
-            this.restoring = null
-          })
-      }
+      this.restore()
       if (this.lease) {
         this.controller.tick()
-        for (const id of this.retryProofs) this.pendingProofs.add(id)
-        this.retryProofs.clear()
-        this.resumeProofs()
+        this.proofs.retry()
       }
     }, interval)
     this.timer.unref()
+  }
+
+  private restore(): void {
+    if (this.restoring) return
+    const recovery = this.retryRegistration()
+    if (recovery)
+      this.restoring = recovery.catch(this.report).finally(() => {
+        this.restoring = null
+      })
+  }
+
+  private leaveStore(storeId: string): void {
+    const { lease } = this
+    if (this.stopped || !lease || this.leaseStore === storeId) return
+    this.leavesStore = true
+    this.lose(lease)
+    void this.disposeContact?.()
+    this.restore()
   }
 
   private changed(view: ClusterRecords, id?: string): void {
     if (this.stopped) return
     const replaced = this.records !== view
     this.records = view
+    if (replaced) this.leaveStore(view.storeId)
     this.controller.changed(view, id)
     if (id === undefined) {
       this.checkOwnership()
-      this.resumeProofs()
+      this.proofs.resume()
       this.updatePeers(view)
       for (const [group, attached] of this.groups) this.refresh(group, attached, true)
       if (replaced) this.idleChanged?.()
@@ -177,7 +206,7 @@ export class NodeSession {
       if (this.needsMembershipRead) return this.readMembership(this.lease)
       return this.registration === this.storedRegistration ? undefined : this.storeFeatureLevel()
     }
-    if (!this.records?.sessions.has(this.registration.nodeId)) return this.register()
+    if (this.leavesStore || !this.records?.sessions.has(this.registration.nodeId)) return this.register()
   }
 
   private async readMembership(lease: string): Promise<void> {
@@ -208,9 +237,11 @@ export class NodeSession {
       },
     )
     this.lease = id
+    this.leaseStore = this.coordinator.leaseStoreId(id)
+    this.leavesStore = false
     for (const [group, { engine }] of this.groups) {
       engine.nodeSessionLeaseId = id
-      this.pendingProofs.add(group)
+      this.proofs.add(group)
     }
     this.storedRegistration = registration
     this.needsMembershipRead = this.records !== null
@@ -218,52 +249,16 @@ export class NodeSession {
     if (this.needsMembershipRead) await this.readMembership(id)
   }
 
-  private resumeProofs(): void {
-    const lease = this.liveLease
-    if (!lease || this.stopped) return
-    for (const id of this.pendingProofs) {
-      if (this.proving.size >= GROUPS_PER_AUTHORITY_READ) break
-      if (this.proving.has(id)) continue
-      this.pendingProofs.delete(id)
-      const group = this.groups.get(id)
-      if (!group) continue
-      const current = () => !this.stopped && this.liveLease === lease && this.groups.get(id) === group
-      const awaitSessionView = () => {
-        if (!this.stopped && this.lease === lease && this.groups.get(id) === group) this.pendingProofs.add(id)
-      }
-      const proof = this.authority
-        .read(id)
-        .then(async state => {
-          if (!current()) return awaitSessionView()
-          if (!state || state.inSyncSessionLeases?.[this.registration.nodeId] === lease) return
-          const next = await applyCoordinatorRestartRules(group.engine, state)
-          if (!current()) return awaitSessionView()
-          await beginRestartProof(group.engine, next)
-        })
-        .catch(error => {
-          if (!current()) return awaitSessionView()
-          this.retryProofs.add(id)
-          this.report(error)
-        })
-        .finally(() => {
-          this.proving.delete(id)
-          if (this.pendingProofs.size) this.resumeProofs()
-        })
-      this.proving.set(id, proof)
-    }
-  }
-
   owesRestartProof(engine: ReplicationEngine): boolean {
     const id = engine.config.coordinator?.groupId
-    return id !== undefined && (this.pendingProofs.has(id) || this.proving.has(id) || this.retryProofs.has(id))
+    return id !== undefined && this.proofs.owes(id)
   }
 
   private lose(id: string): void {
     if (this.lease !== id) return
     this.lease = null
     this.needsMembershipRead = false
-    this.pendingProofs.clear()
-    this.retryProofs.clear()
+    this.proofs.clear()
     if (this.records) this.updatePeers(this.records)
     this.controller.tick()
     for (const { engine } of this.groups.values()) {
@@ -326,8 +321,7 @@ export class NodeSession {
         const oldest = this.recent.values().next()
         if (!oldest.done) this.recent.delete(oldest.value)
       }
-      this.pendingProofs.delete(id)
-      this.retryProofs.delete(id)
+      this.proofs.forget(id)
     }
   }
 
@@ -379,8 +373,9 @@ export class NodeSession {
     this.stopped = true
     this.schedule.stop()
     clearInterval(this.timer)
+    const proofs = this.proofs.stop()
     await this.restoring
-    await Promise.allSettled(this.proving.values())
+    await proofs
     await this.disposeWatch?.()
     await this.controller.stop()
     await this.disposeContact?.()

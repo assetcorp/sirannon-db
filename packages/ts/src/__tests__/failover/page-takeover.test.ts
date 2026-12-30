@@ -1,13 +1,9 @@
 import { randomUUID } from 'node:crypto'
-import { mkdtemp, rm } from 'node:fs/promises'
-import { tmpdir } from 'node:os'
-import { join } from 'node:path'
 import { setTimeout as delay } from 'node:timers/promises'
 import { expect, it, vi } from 'vitest'
 import type { ChangeEvent } from '../../core/types.js'
 import { builtSirannonSqliteBindingPath } from '../helpers/sirannon-sqlite.js'
-import { cleanupRunResources, failoverRunPrefix, startEtcdCluster } from './docker.js'
-import { saveEtcdBackup, startEtcdFromBackup } from './etcd-restore.js'
+import { saveEtcdBackup, startEtcdFromBackup, withRestorableEtcd } from './etcd-restore.js'
 import { clusterId, ids, onEtcd, pageCluster } from './page-cluster.js'
 import {
   all,
@@ -147,14 +143,11 @@ it.skipIf(!binding)(
 
 it.skipIf(!binding || externalEtcd)(
   'keeps a former primary out of duty when an operator restores an etcd backup from before a later term confirmed writes',
-  async () => {
-    const directory = await mkdtemp(join(tmpdir(), 'page-takeover-'))
-    const prefix = failoverRunPrefix()
-    const keyPrefix = randomUUID()
-    const groupId = groupPreferring(ids[1])
-    const confirmed = ['shared', 'confirmed-1', 'confirmed-2']
-    try {
-      const etcd = await startEtcdCluster(prefix)
+  () =>
+    withRestorableEtcd(async run => {
+      const { directory, etcd, keyPrefix } = run
+      const groupId = groupPreferring(ids[1])
+      const confirmed = ['shared', 'confirmed-1', 'confirmed-2']
       let backup = ''
       const { cluster, link } = await promoteVoterBehindDurabilityPoint(
         directory,
@@ -162,7 +155,7 @@ it.skipIf(!binding || externalEtcd)(
         keyPrefix,
         groupId,
         async () => {
-          backup = await saveEtcdBackup(etcd, directory)
+          backup = await saveEtcdBackup(run)
         },
       )
       try {
@@ -174,7 +167,7 @@ it.skipIf(!binding || externalEtcd)(
         await link.close()
       }
 
-      const restored = pageCluster([await startEtcdFromBackup(prefix, backup)], keyPrefix, groupId, directory)
+      const restored = pageCluster([await startEtcdFromBackup(run, backup)], keyPrefix, groupId, directory)
       await delay(LAPSED_SESSION_MS)
       try {
         for (const i of [1, 0, 2]) await restored.openNode(i)
@@ -188,9 +181,5 @@ it.skipIf(!binding || externalEtcd)(
         await stopAll(restored)
       }
       for (const i of [0, 2]) expect(labelsIn(directory, ids[i])).toEqual(confirmed)
-    } finally {
-      await cleanupRunResources(prefix)
-      await rm(directory, { force: true, recursive: true })
-    }
-  },
+    }),
 )

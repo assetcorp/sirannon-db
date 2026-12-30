@@ -1,6 +1,7 @@
 import type { SetReplicationGroupStateInput } from './group-inputs.js'
 import {
   buildReplicationGroupState,
+  COMMIT_VERSION_FEATURE_LEVEL,
   FIRST_FEATURE_LEVEL,
   groupMemberIds,
   isGroupMember,
@@ -12,6 +13,7 @@ export function prepareGroupOverwrite(
   input: SetReplicationGroupStateInput,
   current: ReplicationGroupState | null,
   now: number,
+  newestVersion: bigint,
 ): { state: ReplicationGroupState; membersToCheck: string[] } {
   if (current?.pageUpgrade) throw new RangeError('The group has a pending upgrade snapshot')
   const previous = current?.featureLevel ?? FIRST_FEATURE_LEVEL
@@ -31,6 +33,8 @@ export function prepareGroupOverwrite(
     now,
     lostSnapshot ? null : undefined,
   )
+  if (featureLevel >= COMMIT_VERSION_FEATURE_LEVEL)
+    state.commitVersionFloor = current?.commitVersionFloor ?? newestVersion
   const members = groupMemberIds(state)
   if (featureLevel === previous) {
     const added = current && featureLevel > FIRST_FEATURE_LEVEL ? members.filter(id => !isGroupMember(current, id)) : []

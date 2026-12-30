@@ -220,6 +220,8 @@ export interface ReplicationGroupState {
   durabilityCommitId?: string
   /** Identifies the snapshot that switched this group to page replication. */
   pageSnapshotId?: string
+  /** Holds the version above which the voters of a group at feature level 7 compare the versions that their databases record. It is 0 for a group that starts at level 7. */
+  commitVersionFloor?: bigint
   /** Records the sessions and the members that have saved the pending snapshot. */
   pageUpgrade?: {
     id: string

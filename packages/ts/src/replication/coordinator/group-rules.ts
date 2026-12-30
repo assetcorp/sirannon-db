@@ -29,7 +29,7 @@ export const REPLICATED_SCHEMA_OBJECTS_FEATURE_LEVEL = 3
 export const ROW_EXPIRY_FEATURE_LEVEL = 5
 export const PAGE_FEATURE_LEVEL = 6
 export const COMPACT_VERSIONS_FEATURE_LEVEL = 7
-export const COMMIT_TERM_FEATURE_LEVEL = 7
+export const COMMIT_VERSION_FEATURE_LEVEL = 7
 const UNSTORED_GROUP_STATE_STAMP = { version: 0n, storeId: '' }
 
 /**
@@ -355,6 +355,7 @@ export function buildReplicationGroupState(
     primaryTerm: input.primaryTerm ?? 0n,
     durabilityPointSeq: base?.sequence ?? input.durabilityPointSeq ?? 0n,
     ...(base ? { pageSnapshotId: base.commitId, durabilityCommitId: base.commitId } : {}),
+    ...(base && featureLevel >= COMMIT_VERSION_FEATURE_LEVEL ? { commitVersionFloor: 0n } : {}),
     inSyncNodeIds,
     drainingNodeIds,
     repairingNodeIds,

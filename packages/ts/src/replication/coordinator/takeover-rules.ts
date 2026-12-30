@@ -1,4 +1,9 @@
-import { COMMIT_TERM_FEATURE_LEVEL, majorityOf, PAGE_FEATURE_LEVEL, SHARED_NODE_FEATURE_LEVEL } from './group-rules.js'
+import {
+  COMMIT_VERSION_FEATURE_LEVEL,
+  majorityOf,
+  PAGE_FEATURE_LEVEL,
+  SHARED_NODE_FEATURE_LEVEL,
+} from './group-rules.js'
 import type { AdmitTakeoverCandidateInput, RecordedHistoryTail, RecordHistoryTailInput } from './takeover-inputs.js'
 import type { ReplicationGroupState } from './types.js'
 
@@ -34,8 +39,8 @@ export function awaitsTakeover(
 }
 
 /**
- * Returns true when a node is a voter that is neither repairing nor faulted, so that its recorded history transaction
- * counts towards another voter's proof.
+ * Returns true when a node is a voter that the coordinator may admit after a takeover, which leaves out the repairing
+ * and the faulted voters.
  *
  * @param state - The group state to check.
  * @param nodeId - The node to check.
@@ -43,7 +48,7 @@ export function awaitsTakeover(
  *
  * @internal
  */
-export function reportsHistoryTail(state: ReplicationGroupState, nodeId: string): boolean {
+export function mayTakeOver(state: ReplicationGroupState, nodeId: string): boolean {
   return (
     state.votingDataBearingNodeIds.includes(nodeId) &&
     !state.repairingNodeIds.includes(nodeId) &&
@@ -52,10 +57,34 @@ export function reportsHistoryTail(state: ReplicationGroupState, nodeId: string)
 }
 
 /**
+ * Returns true when a node is a voter that records its history transaction while the group awaits a takeover. A
+ * repairing voter records one from the feature level that includes recorded versions, because a restored coordinator
+ * can hold an old record that marks a complete copy repairing.
+ *
+ * @param state - The group state to check.
+ * @param nodeId - The node to check.
+ * @returns False for a faulted voter, for a pending voter, and for a node outside the group.
+ *
+ * @internal
+ */
+export function reportsHistoryTail(state: ReplicationGroupState, nodeId: string): boolean {
+  if (state.featureLevel < COMMIT_VERSION_FEATURE_LEVEL) return mayTakeOver(state, nodeId)
+  return state.votingDataBearingNodeIds.includes(nodeId) && !state.faultedNodeIds.includes(nodeId)
+}
+
+function lacksStoreVersion(state: ReplicationGroupState, candidate: string): boolean {
+  if (state.featureLevel < COMMIT_VERSION_FEATURE_LEVEL) return false
+  return currentHistoryTail(state, candidate)?.pagePosition?.commitStoreId !== state.storeId
+}
+
+/**
  * Returns the other voters whose recorded history transactions count towards one candidate's proof, and how many of
  * them the candidate's change log must hold: `n - m + 1` of them, or all of them when fewer remain. A candidate that
  * lacks the group's durability commit needs at least `n - m` of them, however few remain, because the candidate and
  * that many other voters make up `n - m + 1` voters, and every majority includes one of those.
+ *
+ * The repairing voters count only for a candidate whose recorded position holds no version from the coordinator's
+ * current store, in a group whose feature level includes recorded versions.
  *
  * @param state - The group state to read.
  * @param candidate - The voter that would join the in-sync set.
@@ -69,9 +98,8 @@ export function takeoverWitnesses(
   candidate: string,
   holdsDurabilityCommit = true,
 ): { witnesses: string[]; required: number } {
-  const witnesses = state.votingDataBearingNodeIds.filter(
-    nodeId => nodeId !== candidate && reportsHistoryTail(state, nodeId),
-  )
+  const counts = lacksStoreVersion(state, candidate) ? reportsHistoryTail : mayTakeOver
+  const witnesses = state.votingDataBearingNodeIds.filter(nodeId => nodeId !== candidate && counts(state, nodeId))
   const voters = state.votingDataBearingNodeIds.length
   const outsideMajority = voters - majorityOf(voters)
   const required = Math.min(outsideMajority + 1, witnesses.length)
@@ -100,13 +128,13 @@ function isInt64(value: string): boolean {
 
 function isPagePosition(position: ReportedPosition | undefined): position is ReportedPosition {
   if (!position || !/^[0-9a-f]{32}$/.test(position.commitId) || !isInt64(position.sequence)) return false
-  const { commitTerm, commitStoreId } = position
-  if (commitTerm === undefined && commitStoreId === undefined) return true
-  return commitTerm !== undefined && isInt64(commitTerm) && !!commitStoreId && commitStoreId.length <= 256
+  const { commitVersion, commitStoreId } = position
+  if (commitVersion === undefined && commitStoreId === undefined) return true
+  return commitVersion !== undefined && isInt64(commitVersion) && !!commitStoreId && commitStoreId.length <= 256
 }
 
 /**
- * Returns the page position that the group's feature level compares, which leaves out the commit term below level 7.
+ * Returns the page position that the group's feature level compares, which leaves out the recorded version below level 7.
  *
  * @param position - The position that a voter reports or that the coordinator records.
  * @param featureLevel - The group's feature level.
@@ -118,12 +146,12 @@ export function comparedPosition(
   position: ReportedPosition | undefined,
   featureLevel: number,
 ): ReportedPosition | undefined {
-  if (!position || featureLevel >= COMMIT_TERM_FEATURE_LEVEL) return position
+  if (!position || featureLevel >= COMMIT_VERSION_FEATURE_LEVEL) return position
   return { commitId: position.commitId, sequence: position.sequence }
 }
 
 /**
- * Returns whether two page positions hold the same commit, sequence, and recorded term.
+ * Returns whether two page positions hold the same commit, sequence, and recorded version.
  *
  * @param a - The first position.
  * @param b - The second position.
@@ -135,7 +163,7 @@ export function samePosition(a: ReportedPosition | undefined, b: ReportedPositio
   return (
     a?.commitId === b?.commitId &&
     a?.sequence === b?.sequence &&
-    a?.commitTerm === b?.commitTerm &&
+    a?.commitVersion === b?.commitVersion &&
     a?.commitStoreId === b?.commitStoreId
   )
 }
@@ -161,7 +189,8 @@ export function nextHistoryTailState(
   if (!awaitsTakeover(state, liveLease) || !reportsHistoryTail(state, input.nodeId)) return state
   if (liveLease(input.nodeId) !== input.sessionLeaseId) return state
   if (state.featureLevel >= PAGE_FEATURE_LEVEL) {
-    if (input.historyTail || !isPagePosition(input.pagePosition)) return state
+    const lacksPosition = state.featureLevel >= COMMIT_VERSION_FEATURE_LEVEL && !input.pagePosition
+    if (input.historyTail || (!lacksPosition && !isPagePosition(input.pagePosition))) return state
   } else if (input.pagePosition) return state
   const position = comparedPosition(input.pagePosition, state.featureLevel)
   const current = currentHistoryTail(state, input.nodeId)
@@ -198,13 +227,15 @@ export function countedTakeoverWitnesses(
   liveLease: (nodeId: string) => string | undefined,
 ): string[] {
   const { witnesses } = takeoverWitnesses(state, input.nodeId)
+  const { featureLevel } = state
+  const needsPosition = featureLevel >= PAGE_FEATURE_LEVEL && featureLevel < COMMIT_VERSION_FEATURE_LEVEL
   return [...new Set(input.confirmedNodeIds)].filter(nodeId => {
     const tail = currentHistoryTail(state, nodeId)
     return (
       witnesses.includes(nodeId) &&
       tail !== undefined &&
       liveLease(nodeId) === tail.sessionLeaseId &&
-      (state.featureLevel < PAGE_FEATURE_LEVEL || !!tail.pagePosition)
+      (!needsPosition || !!tail.pagePosition)
     )
   })
 }
@@ -229,16 +260,16 @@ export function nextTakeoverAdmissionState(
   nowMs: number,
 ): ReplicationGroupState {
   if (state.version !== input.expectedVersion || !awaitsTakeover(state, liveLease)) return state
-  if (!reportsHistoryTail(state, input.nodeId) || state.drainingNodeIds.includes(input.nodeId)) return state
-  const comparesTerms = state.featureLevel >= COMMIT_TERM_FEATURE_LEVEL
+  if (!mayTakeOver(state, input.nodeId) || state.drainingNodeIds.includes(input.nodeId)) return state
+  const comparesVersions = state.featureLevel >= COMMIT_VERSION_FEATURE_LEVEL
   if (state.featureLevel >= PAGE_FEATURE_LEVEL) {
     const tail = currentHistoryTail(state, input.nodeId)
     if (!tail?.pagePosition || tail.sessionLeaseId !== input.sessionLeaseId) return state
     const belowDurabilityPoint = BigInt(tail.pagePosition.sequence) < state.durabilityPointSeq
-    if (!comparesTerms && (belowDurabilityPoint || input.holdsDurabilityCommit === false)) return state
+    if (!comparesVersions && (belowDurabilityPoint || input.holdsDurabilityCommit === false)) return state
   }
   if (liveLease(input.nodeId) !== input.sessionLeaseId) return state
-  const holdsCommit = !comparesTerms || input.holdsDurabilityCommit === true
+  const holdsCommit = !comparesVersions || input.holdsDurabilityCommit === true
   const { required } = takeoverWitnesses(state, input.nodeId, holdsCommit)
   if (countedTakeoverWitnesses(state, input, liveLease).length < required) return state
   const { historyTails: _cleared, ...rest } = state

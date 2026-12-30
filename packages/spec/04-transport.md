@@ -322,7 +322,8 @@ PagePart {
 - The replica must match the request ID, commit ID, and sequence in `SyncComplete` before it installs a sync snapshot or resumes.
 - In `AckPayload`, the replica must set string field 8, `commit_id`, to the installed commit ID and `acked_seq` to its sequence.
 - The replica must set `batch_id` to the commit ID for a commit and leave it empty for a position report.
-- In a position report, the replica must set optional `int64` field 9, `commit_term`, and optional string field 10, `commit_store_id`, to the term and store ID that its database records, or leave both unset when it records none.
+- In a position report, the replica must set optional `int64` field 9, `commit_version`, and optional string field 10, `commit_store_id`, to the version and store ID that its database records, or leave both unset when it records none.
+- From level 7, a voter whose file holds no completed copy must send an empty `commit_id` and a zero `acked_seq` in its position report.
 
 ### Value Encoding on the Wire
 

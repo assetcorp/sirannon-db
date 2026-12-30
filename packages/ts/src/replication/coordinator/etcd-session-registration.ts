@@ -76,6 +76,7 @@ export async function registerEtcdNodeSession(
         kind: 'node-session',
         clusterId,
         holderId: nodeId,
+        storeId: result.header.cluster_id,
         metadata,
         nodeSession,
       })

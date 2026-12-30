@@ -17,14 +17,12 @@ import type { ConflictResolver, ReplicationStatus, TopologyRole } from '../types
 import { DEFAULT_COORDINATOR_SESSION_TTL_MS } from './constants.js'
 import type { ReplicationEngine } from './engine.js'
 import { acceptsGroupState, errorDetails } from './group-state-version.js'
+import { hasCurrentPrimaryAuthorityFor, holdsPrimaryAuthorityFor } from './primary-duty.js'
 import { readPrivateGroup } from './private-authority.js'
 import { abortTransactionStream } from './transaction-stream.js'
 
 export { errorDetails } from './group-state-version.js'
-
-export function hasCurrentPrimaryAuthorityFor(engine: ReplicationEngine, state: ReplicationGroupState): boolean {
-  return state.currentPrimary?.nodeId === engine.nodeId
-}
+export { hasCurrentPrimaryAuthorityFor } from './primary-duty.js'
 
 export function noteCoordinatorContact(engine: ReplicationEngine): void {
   engine.coordinatorLastContactMs = Date.now()
@@ -81,7 +79,7 @@ export function applyCoordinatorState(engine: ReplicationEngine, next: Replicati
   if (next?.primaryTerm !== previous?.primaryTerm || next?.storeId !== previous?.storeId)
     void abortTransactionStream(engine)
   engine.coordinatorState = next
-  engine.coordinatorAuthority = next ? hasCurrentPrimaryAuthorityFor(engine, next) : false
+  engine.coordinatorAuthority = next ? holdsPrimaryAuthorityFor(engine, next) : false
   if (
     next?.primaryTerm !== previous?.primaryTerm ||
     next?.storeId !== previous?.storeId ||
@@ -91,7 +89,7 @@ export function applyCoordinatorState(engine: ReplicationEngine, next: Replicati
     pageGroups.get(engine)?.changed()
   if (!wroteVersions && canWriteRowVersions(engine)) engine.database.noteRowVersionsAllowed()
   engine.peerTracker.recheckWaiters()
-  if (!next || !wasPrimary || engine.coordinatorAuthority) return false
+  if (!next || !wasPrimary || hasCurrentPrimaryAuthorityFor(engine, next)) return false
   if (next.primaryTerm <= (previous?.primaryTerm ?? 0n)) return false
   engine.coordinatorDemotionHandler?.(next)
   return true

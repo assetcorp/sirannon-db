@@ -13,7 +13,7 @@ import { assertReadyPhase } from '../engine/data-api.js'
 import { ReplicationError } from '../errors.js'
 import type { Point } from './copy-log.js'
 import type { PageGroup } from './group.js'
-import { recordCommitTerm } from './position-reports.js'
+import { recordCommitVersion } from './position-reports.js'
 import { SnapshotWindow } from './snapshot-window.js'
 import { readSnapshot, SNAPSHOT_FLUSH_BYTES, type StagedImage } from './staging.js'
 
@@ -224,7 +224,7 @@ export class PrimaryCompaction implements PageCompaction {
   }
 
   async prepare(target: SQLiteConnection) {
-    await recordCommitTerm(target, this.check())
+    await recordCommitVersion(target, this.check())
     const previous = this.group.history.current
     const copied = await selectPageCommit(target)
     if (

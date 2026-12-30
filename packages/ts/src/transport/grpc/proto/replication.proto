@@ -65,7 +65,7 @@ message AckPayload {
   string copy_request_id = 6;
   optional int64 history_term = 7;
   optional string commit_id = 8;
-  optional int64 commit_term = 9;
+  optional int64 commit_version = 9;
   optional string commit_store_id = 10;
 }
 

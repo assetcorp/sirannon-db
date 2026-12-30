@@ -19,7 +19,7 @@ import { ReplicationError, WriteConcernError } from '../errors.js'
 import { commitHooks } from '../node/pooled-writer.js'
 import type { ReplicationAck } from '../types.js'
 import { type Commit, CopyLog, commitParts, type Follower, type Point } from './copy-log.js'
-import { receiveRestartReport, recordCommitTerm } from './position-reports.js'
+import { receiveRestartReport, recordCommitVersion } from './position-reports.js'
 
 function positionOf({ commitId, sequence, order, time }: Point): Point {
   return { commitId, sequence, order, time }
@@ -80,7 +80,7 @@ export class PageHistory {
         throwNotCurrentPrimary(engine)
       return this.current
     }
-    let termRecorded = false
+    let versionRecorded = false
     commitHooks.set(engine.writerConn, async (conn, transaction) => {
       const previous = check()
       if (this.writer !== conn) {
@@ -91,18 +91,18 @@ export class PageHistory {
       const writes: PrimarySchemaWrite[] = []
       const commitId = randomBytes(16).toString('hex')
       let sequence = previous.sequence
-      let holdsTerm = termRecorded
+      let holdsVersion = versionRecorded
       this.writes = writes
       try {
         const value = await transaction(async tx => {
           check()
           if (this.sequenceFloor > previous.sequence) await upsertMaxAssignedChangeSeq(tx, this.sequenceFloor)
-          if (!termRecorded) holdsTerm = await recordCommitTerm(tx, engine.coordinatorState)
+          if (!versionRecorded) holdsVersion = await recordCommitVersion(tx, engine.coordinatorState)
           sequence = await insertPageCommit(tx, commitId)
           if (sequence < previous.sequence) throw new ReplicationError('The page commit would lower the sequence')
           check()
         })
-        termRecorded = holdsTerm
+        versionRecorded = holdsVersion
         const point = { commitId, sequence, order: previous.order + 1, time: Date.now() }
         try {
           const image = await replicationPages(conn, {
@@ -229,8 +229,8 @@ export class PageHistory {
   receiveAck(peer: string, ack: ReplicationAck) {
     const state = this.engine.coordinatorState
     if (
-      !ack.commitId ||
-      !/^[0-9a-f]{32}$/.test(ack.commitId) ||
+      ack.commitId === undefined ||
+      !/^([0-9a-f]{32})?$/.test(ack.commitId) ||
       ack.ackedSeq < 0n ||
       !state ||
       ack.primaryTerm !== state.primaryTerm ||

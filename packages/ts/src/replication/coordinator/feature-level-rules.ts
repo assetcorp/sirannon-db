@@ -1,6 +1,7 @@
 import {
   assertFeatureLevel,
   assertNonEmpty,
+  COMMIT_VERSION_FEATURE_LEVEL,
   FIRST_FEATURE_LEVEL,
   groupMemberIds,
   PAGE_FEATURE_LEVEL,
@@ -76,12 +77,16 @@ export function assertMemberFeatureLevels(
  * supports the new level. The raise also records the current term as one in which the in-sync set held a majority,
  * because a record that a lower level wrote can lack that fact. A raise to level 6 also needs every shared node in
  * the cluster to support level 6, because any of them can hold the controller lease and rewrite the group's record.
+ * Every raise removes the voters' takeover reports, because a report holds the fields of the level at which its voter
+ * sends it. The raise to level 7 also records the newest version in the coordinator's store, so that the voters compare
+ * only the versions that a primary records after the raise.
  *
  * @param state - The group state that the coordinator holds.
  * @param input - The level to raise the group to.
  * @param sessionFor - Returns a member's live session, or null when the member holds none.
  * @param clusterSessions - Every live session in the group's cluster, which a raise to level 6 reads.
  * @param nowMs - The time to record as the state's last change.
+ * @param newestVersion - The newest version in the coordinator's store when the coordinator reads `state`.
  * @returns The new state, or `state` itself when the group is already at that level. While a shared node of an
  * earlier release holds a live session, a pending upgrade to level 6 returns a state without that upgrade.
  * @throws RangeError for a level lower than the group's, for a member without a live session that supports it, and
@@ -95,6 +100,7 @@ export function nextFeatureLevelState(
   sessionFor: (nodeId: string) => CoordinatorNodeSession | null,
   clusterSessions: Iterable<CoordinatorNodeSession>,
   nowMs: number,
+  newestVersion: bigint,
 ): ReplicationGroupState {
   if (input.featureLevel < state.featureLevel) {
     throw new RangeError(
@@ -112,5 +118,12 @@ export function nextFeatureLevelState(
   if (input.featureLevel > PAGE_FEATURE_LEVEL && state.featureLevel < PAGE_FEATURE_LEVEL)
     throw new RangeError('A group must switch to page replication at level 6 first')
   const inSyncMajorityTerm = state.inSyncMajorityTerm > state.primaryTerm ? state.inSyncMajorityTerm : state.primaryTerm
-  return { ...state, featureLevel: input.featureLevel, inSyncMajorityTerm, updatedAtMs: nowMs }
+  const { historyTails: _cleared, ...rest } = state
+  return {
+    ...rest,
+    featureLevel: input.featureLevel,
+    inSyncMajorityTerm,
+    updatedAtMs: nowMs,
+    ...(input.featureLevel >= COMMIT_VERSION_FEATURE_LEVEL ? { commitVersionFloor: newestVersion } : {}),
+  }
 }

@@ -102,6 +102,7 @@ export async function subscribeDevice(
             return events
           }),
         logCursor: () => ctx.tracker.cursor,
+        logGaps: () => ctx.tracker.gaps,
         logCursorAtTxBoundary: () => ctx.tracker.pollEndedAtTxBoundary,
         transform: event => {
           if (suppress(event)) return null

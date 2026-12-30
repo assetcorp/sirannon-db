@@ -18,7 +18,8 @@ export interface LogExtent {
 }
 
 /**
- * Returns the range of sequences that the changes of a database's log can hold.
+ * Returns the range of sequences that the changes of a database's log can hold, and stores the skipped ranges on the
+ * tracker.
  *
  * @param conn - The connection to read through.
  * @param tracker - The tracker that polls the log.
@@ -27,7 +28,8 @@ export interface LogExtent {
  */
 export async function readLogExtent(conn: SQLiteConnection, tracker: ChangeTracker): Promise<LogExtent> {
   const end = await selectMaxAssignedChangeSeq(conn, tracker.changeLogTable)
-  return { end, gaps: (await selectChangeLogTerm(conn))?.gaps ?? [] }
+  tracker.gaps = (await selectChangeLogTerm(conn))?.gaps ?? []
+  return { end, gaps: tracker.gaps }
 }
 
 /**

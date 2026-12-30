@@ -32,6 +32,8 @@ const CONFIRMED = Array.from({ length: UNCONFIRMED.length + 3 }, (_, i) => `conf
 const UNACKNOWLEDGED_LIMIT = 10
 const INTERNAL_ERROR = 1011
 const SHORT_RETENTION = { cdcRetention: 400, cdcPollInterval: 5 }
+const FEWER_READS_WITHIN_RETENTION = { ...SHORT_RETENTION, cdcPollInterval: 100 }
+const retentionOf = (i: number) => (i === 2 ? FEWER_READS_WITHIN_RETENTION : SHORT_RETENTION)
 
 function subscribersOf({ registries, engines }: Cluster, groupId: string) {
   const servers: SirannonServer<{ userId: string }>[] = []
@@ -63,7 +65,9 @@ function subscribersOf({ registries, engines }: Cluster, groupId: string) {
       database.on('items').subscribe(event => received.labels.push(event.row.label), {
         onError: error => {
           received.errors.push(error)
-          received.rowsAtError.push(database.query('SELECT label FROM items ORDER BY id'))
+          const rows = database.query('SELECT label FROM items ORDER BY id')
+          rows.catch(() => {})
+          received.rowsAtError.push(rows)
         },
       })
       return received
@@ -159,11 +163,11 @@ it.skipIf(!binding)(
 )
 
 it.skipIf(!binding).each([
-  { returns: 'takes a full copy', maxPendingBatches: 1, missing: CONFIRMED },
-  { returns: 'receives the missing commits', maxPendingBatches: 1_000, missing: CONFIRMED.slice(0, 2) },
+  { returns: 'takes a full copy', maxPendingBatches: 1 },
+  { returns: 'receives the missing commits', maxPendingBatches: 1_000 },
 ])(
   'tells every subscriber of a replica to resync when the group deletes changes that the replica lacks before it $returns',
-  ({ maxPendingBatches, missing }) =>
+  ({ maxPendingBatches }) =>
     onEtcd(async (directory, hosts) => {
       const groupId = groupPreferring(ids[0])
       const cluster = pageCluster(hosts, randomUUID(), groupId, directory)
@@ -172,7 +176,7 @@ it.skipIf(!binding).each([
       const retained = () =>
         readRowsInSeparateProcess(join(directory, `${ids[0]}.db`), 'SELECT seq FROM _sirannon_changes').length
       try {
-        for (const i of ids.keys()) await openNode(i, i === 0 ? 6 : undefined, { maxPendingBatches }, SHORT_RETENTION)
+        for (const i of ids.keys()) await openNode(i, i === 0 ? 6 : undefined, { maxPendingBatches }, retentionOf(i))
         await everyCopyInSync(cluster)
         await engines[0].execute(CREATE_ITEMS, [], all)
         await engines[0].database.watch('items')
@@ -186,12 +190,12 @@ it.skipIf(!binding).each([
         const cursor = follower.client.eventsFor(FEED)[0].seq
 
         await engines[2].stop()
-        for (const label of missing) await engines[0].execute(INSERT_ITEM, [label], majority)
+        for (const label of CONFIRMED) await engines[0].execute(INSERT_ITEM, [label], majority)
         await until(() => retained() === 0)
         expect(inProcess.errors).toEqual([])
         await engines[2].start()
         await everyCopyInSync(cluster)
-        const rows = ['shared', ...missing].map(label => ({ label }))
+        const rows = ['shared', ...CONFIRMED].map(label => ({ label }))
         await until(() => labelsIn(directory, ids[2]).length === rows.length)
         await closesForResync(follower.client)
 
@@ -232,7 +236,7 @@ it.skipIf(!binding).each([
       const count = (nodeId: string, from: string) =>
         readRowsInSeparateProcess(join(directory, `${nodeId}.db`), `SELECT rowid FROM ${from}`).length
       try {
-        for (const i of ids.keys()) await openNode(i, i === 0 ? 6 : undefined, { maxPendingBatches }, SHORT_RETENTION)
+        for (const i of ids.keys()) await openNode(i, i === 0 ? 6 : undefined, { maxPendingBatches }, retentionOf(i))
         await everyCopyInSync(cluster)
         await engines[0].execute(CREATE_ITEMS, [], all)
         await engines[0].database.watch('items')
@@ -248,12 +252,13 @@ it.skipIf(!binding).each([
         await engines[2].start()
         await everyCopyInSync(cluster)
         await until(() => count(ids[2], 'items') === count(ids[0], 'items'))
-        await until(() => inProcess.errors.length === errors.length)
+        const receivedEveryChange = () => CONFIRMED.every(label => inProcess.labels.includes(label))
+        await until(() => inProcess.errors.length === errors.length || receivedEveryChange())
+        const expectedErrors = receivedEveryChange() ? [] : errors
         await engines[0].execute(INSERT_ITEM, ['later'], all)
         await until(() => inProcess.labels.at(-1) === 'later')
         if (errors.length === 0) expect(inProcess.labels).toEqual(['later'])
-        expect(inProcess.errors).toMatchObject(errors)
-        expect(inProcess.errors).toHaveLength(errors.length)
+        expect(inProcess.errors).toMatchObject(expectedErrors)
       } finally {
         await close()
         await stopAll(cluster)

@@ -12,6 +12,7 @@ import {
 } from '../system-catalog/index.js'
 import type { ChangeEvent } from '../types.js'
 import { assertCaptureIdentifier, type CaptureShape, readCaptureShape, sameCaptureShape } from './capture-shape.js'
+import type { ChangeLogGap } from './change-log-gaps.js'
 import { pollChanges, readSinceTables } from './change-log-reader.js'
 import { StatementCache } from './statement-cache.js'
 import { triggerMixedByWatchChange } from './trigger-guards.js'
@@ -34,6 +35,8 @@ function later(a: bigint, b: bigint): bigint {
  * @public
  */
 export class ChangeTracker {
+  /** The ranges of sequences that primaries skip, as the log holds them at the last read. @internal */
+  gaps: readonly ChangeLogGap[] = []
   private readonly watched = new WatchedSet()
   private lastSeq = 0n
   private startSeq: bigint | null = null

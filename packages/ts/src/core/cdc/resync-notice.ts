@@ -36,6 +36,14 @@ export class ResyncNotice {
     }
     const authorizeRead = this.engines.writes?.authorizeRead
     if (authorizeRead === undefined) report()
-    else this.signal.detached(() => void authorizeRead().then(report, () => {}))
+    else {
+      const servesReadsAfterCoordinatorAnswers = () => authorizeRead('local')
+      this.signal.detached(
+        () =>
+          void authorizeRead()
+            .then(servesReadsAfterCoordinatorAnswers)
+            .then(report, () => {}),
+      )
+    }
   }
 }

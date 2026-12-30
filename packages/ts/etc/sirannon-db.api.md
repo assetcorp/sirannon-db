@@ -417,6 +417,8 @@ export class ChangeTracker {
     // @internal
     forgetDroppedTable(conn: SQLiteConnection, table: string): Promise<void>;
     // @internal
+    gaps: readonly ChangeLogGap[];
+    // @internal
     getMinSeq(conn: SQLiteConnection): Promise<bigint | null>;
     // @internal (undocumented)
     poll(conn: SQLiteConnection): Promise<ChangeEvent[]>;

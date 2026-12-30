@@ -1,3 +1,4 @@
+import type { ChangeLogGap } from '../core/cdc/change-log-gaps.js'
 import type { ChangeEvent } from '../core/types.js'
 import type { WSSendOutcome } from './ws-connection.js'
 import type { DeviceFramePacker } from './ws-device-frames.js'
@@ -29,6 +30,7 @@ export interface DeviceStreamDeps {
   onFault(err: unknown): void
   readLog(afterSeq: bigint, upToSeq: bigint, limit: number): Promise<ChangeEvent[]>
   logCursor(): bigint
+  logGaps: () => readonly ChangeLogGap[]
   logCursorAtTxBoundary(): boolean
   transform(event: ChangeEvent): ChangeEvent | null
 }

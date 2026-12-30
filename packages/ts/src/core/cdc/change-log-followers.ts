@@ -73,9 +73,11 @@ export async function pollPageGroupLog(
 ): Promise<ChangeEvent[]> {
   const cursor = await tracker.readSubscribersNeedAfter(conn)
   const events = await tracker.poll(conn)
-  if (events[0]?.seq === cursor + 1n || !(await tracker.changeLogReady(conn))) return events
+  const skipsNoSequence = events.at(-1)?.seq === cursor + BigInt(events.length)
+  if (skipsNoSequence || !(await tracker.changeLogReady(conn))) return events
   const extent = await readLogExtent(conn, tracker)
-  if (extent.end <= cursor || !missesChanges(cursor, await tracker.getMinSeq(conn), extent.end, extent)) return events
+  if (events[0]?.seq === cursor + 1n || extent.end <= cursor) return events
+  if (!missesChanges(cursor, await tracker.getMinSeq(conn), extent.end, extent)) return events
   if (events.length === 0) await tracker.seekToLatest(conn)
   onMissed()
   return events

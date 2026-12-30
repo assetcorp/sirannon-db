@@ -194,8 +194,9 @@ export interface SubscriptionOptions {
    * can hold changes that the replication group lacks, or can miss changes
    * that the group holds. Read the table again after that error, because the
    * subscription is open and delivers only later changes. Sirannon reports it
-   * once the replica serves reads. An app without this reporter gets no signal
-   * to read again.
+   * once the replica serves reads. The replica can refuse a read again while the
+   * group changes its primary, so try a refused read until it succeeds. An app
+   * without this reporter gets no signal to read again.
    * Sirannon discards anything that this reporter throws.
    */
   onError?: (error: Error) => void

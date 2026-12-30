@@ -1,13 +1,13 @@
-import { SKIPPED_SEQUENCES_PER_TERM } from '../core/cdc/change-log-gaps.js'
+import type { ChangeLogGap } from '../core/cdc/change-log-gaps.js'
 
 export class DeviceWindow {
-  private readonly skips: { after: bigint; before: bigint }[] = []
   private highest: bigint
   private acked: bigint
 
   constructor(
     baselineSeq: bigint,
     private readonly maxUnacknowledgedChanges: number,
+    private readonly logGaps: () => readonly ChangeLogGap[],
   ) {
     this.highest = baselineSeq
     this.acked = baselineSeq
@@ -18,23 +18,22 @@ export class DeviceWindow {
   }
 
   queued(seq: bigint): void {
-    if (seq <= this.highest) return
-    if (seq > this.acked && seq - this.highest > SKIPPED_SEQUENCES_PER_TERM) {
-      this.skips.push({ after: this.highest, before: seq })
-    }
-    this.highest = seq
+    if (seq > this.highest) this.highest = seq
   }
 
   acknowledged(seq: bigint): void {
     if (seq > this.acked) this.acked = seq
-    while (this.skips[0] && this.skips[0].before <= this.acked) this.skips.shift()
   }
 
   get closed(): boolean {
+    const limit = BigInt(this.maxUnacknowledgedChanges)
     let unacknowledged = this.highest - this.acked
-    for (const { after, before } of this.skips) {
-      unacknowledged -= before - (after > this.acked ? after : this.acked) - 1n
+    if (unacknowledged <= limit) return false
+    for (const { after, through } of this.logGaps()) {
+      const from = after > this.acked ? after : this.acked
+      const to = through < this.highest ? through : this.highest
+      if (to > from) unacknowledged -= to - from
     }
-    return unacknowledged > BigInt(this.maxUnacknowledgedChanges)
+    return unacknowledged > limit
   }
 }

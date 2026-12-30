@@ -49,7 +49,7 @@ export class DeviceChangeStream {
     this.mode = startMode
     this.catchupFrom = baselineSeq
     this.processedSeq = baselineSeq
-    this.window = new DeviceWindow(baselineSeq, deps.maxUnacknowledgedChanges)
+    this.window = new DeviceWindow(baselineSeq, deps.maxUnacknowledgedChanges, deps.logGaps)
     this.liveFloorSeq = baselineSeq
     this.socketWatch = new DeviceSocketWatch(
       { buffered: deps.socketBuffered, congested: deps.socketCongested, flush: deps.flushSocket },

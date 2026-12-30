@@ -3,6 +3,7 @@ import { CHANGES_TABLE, INTERNAL_TABLE_PREFIX } from '../../core/internal-tables
 import type { GroupStorage, StorageMember } from '../../core/storage/group.js'
 import { selectMaxAssignedChangeSeq, selectMaxNodeChangeSeq } from '../../core/system-catalog/changes-table.js'
 import { releaseCachedPages } from '../../core/system-catalog/connection-cache.js'
+import { selectPageCommitVersion } from '../../core/system-catalog/page-commit-version-meta.js'
 import { selectCountPageCommitIds, selectPageCommit } from '../../core/system-catalog/page-commits-table.js'
 import { selectUserTableNames } from '../../core/system-catalog/sqlite-catalog.js'
 import { StateOps } from '../log/state.js'
@@ -45,6 +46,7 @@ export class PromotionPages {
     await selectMaxAssignedChangeSeq(conn)
     await selectMaxNodeChangeSeq(conn, CHANGES_TABLE, this.nodeId)
     await selectPageCommit(conn)
+    await selectPageCommitVersion(conn)
     await selectCountPageCommitIds(conn)
   }
 }

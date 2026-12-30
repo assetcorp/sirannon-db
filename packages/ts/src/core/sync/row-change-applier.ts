@@ -6,7 +6,7 @@ import type { ColumnVersions } from './column-versions/types.js'
 import { resolveConflict } from './conflict/resolve-conflict.js'
 import { BatchValidationError } from './errors.js'
 import { HLC } from './hlc.js'
-import { declaredKey, previousRowId, type RowKey, sameKey, storedRowId } from './row-identity.js'
+import { declaredKey, deletedRowIds, previousRowId, type RowKey, sameKey, storedRowId } from './row-identity.js'
 import { RowWriter } from './row-writer.js'
 import type { ConflictResolver, ReplicationChange } from './types.js'
 import { IDENTIFIER_RE } from './validators.js'
@@ -47,10 +47,11 @@ export class RowChangeApplier {
       return
     }
 
+    if (change.operation === 'delete') return this.remove(tx, rows, key, change, existing, resolver, tally)
+
     let accepted: ReplicationChange | null = change
     if (!existing) {
-      if (change.operation === 'delete') await rows.recordTombstone(change)
-      else if (newData && (await acceptsAbsent(rows, change, change.rowId, change.operation === 'insert'))) {
+      if (newData && (await acceptsAbsent(rows, change, change.rowId, change.operation === 'insert'))) {
         await rows.insertRow(tx, change)
         await rows.recordColumnVersions(change, newData)
       } else accepted = null
@@ -68,6 +69,35 @@ export class RowChangeApplier {
       tally.writtenRows.add(`${change.table}\u0000${change.rowId}`)
       tally.applied++
     }
+  }
+
+  private async remove(
+    tx: SQLiteConnection,
+    rows: RowWriter,
+    key: RowKey,
+    received: ReplicationChange,
+    existing: Row | undefined,
+    resolver: Resolver,
+    tally: ApplyTally,
+  ): Promise<void> {
+    const { sent, stored } = await deletedRowIds(tx, key, received, existing)
+    const change = { ...received, rowId: stored }
+    let deleted = true
+    if (!existing) await rows.recordTombstone(change)
+    else if (await written(tally, change.table, stored)) await rows.applyAfterSameTransaction(tx, change, existing)
+    else {
+      const accepted = await this.resolveRow(tx, rows, change, existing, stored, resolver, tally)
+      if (!accepted) {
+        tally.skipped++
+        return
+      }
+      await rows.applyRemoteChange(tx, accepted)
+      await rows.recordColumnVersions(accepted, accepted.newData)
+      deleted = accepted.operation === 'delete'
+    }
+    if (deleted && sent !== stored) await rows.recordTombstone({ ...change, rowId: sent })
+    for (const rowId of [stored, sent]) tally.writtenRows.add(`${change.table}\u0000${rowId}`)
+    tally.applied++
   }
 
   private async move(

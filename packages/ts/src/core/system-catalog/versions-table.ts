@@ -249,6 +249,19 @@ export async function deleteVersions(conn: SQLiteConnection): Promise<void> {
 }
 
 /**
+ * Returns whether any row of one table has an entry.
+ *
+ * @param conn - The connection to read through.
+ * @param tableId - The table's ID.
+ * @returns `true` when a row of that table has an entry.
+ * @internal
+ */
+export async function selectVersionOfTableExists(conn: SQLiteConnection, tableId: number): Promise<boolean> {
+  const stmt = await trustedStatement(conn, `SELECT 1 AS present FROM ${VERSIONS_TABLE} WHERE table_id = ? LIMIT 1`)
+  return (await stmt.get(tableId)) !== undefined
+}
+
+/**
  * Deletes every entry of one table.
  *
  * @param conn - The writer connection.

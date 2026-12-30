@@ -3,7 +3,7 @@ import { selectMaxRowChangeHlc } from '../system-catalog/index.js'
 import { canonicaliseForChecksum } from './canonicalise.js'
 import type { ColumnVersions } from './column-versions/types.js'
 import { HLC } from './hlc.js'
-import { lookupData, type RowKey, rowKeyMatch } from './row-identity.js'
+import { keyBinding, lookupData, type RowKey, rowKeyMatch } from './row-identity.js'
 import { findRowByPk } from './row-lookup.js'
 import type { ReplicationChange } from './types.js'
 import { IDENTIFIER_RE, validateIdentifier } from './validators.js'
@@ -53,7 +53,7 @@ export class RowWriter {
 
     const placeholders = columns.map(() => '?').join(', ')
     const colNames = columns.map(c => `"${c}"`).join(', ')
-    const values = columns.map(c => data[c])
+    const values = columns.map(c => (this.key.columns.includes(c) ? keyBinding(data[c]) : data[c]))
 
     const stmt = await tx.prepare(`INSERT INTO "${change.table}" (${colNames}) VALUES (${placeholders})`)
     await stmt.run(...values)
@@ -86,12 +86,12 @@ export class RowWriter {
       if (!validateIdentifier(col)) continue
       if (pkSet.has(col) && canonicaliseForChecksum(val) === canonicaliseForChecksum(wherePkSource[col])) continue
       setClauses.push(`"${col}" = ?`)
-      setValues.push(val)
+      setValues.push(pkSet.has(col) ? keyBinding(val) : val)
     }
 
     if (setClauses.length === 0 || !pkColumns.length) return
     const stmt = await tx.prepare(`UPDATE "${change.table}" SET ${setClauses.join(', ')} WHERE ${match.predicate}`)
-    await stmt.run(...setValues, ...pkColumns.map(col => wherePkSource[col]))
+    await stmt.run(...setValues, ...pkColumns.map(col => keyBinding(wherePkSource[col])))
   }
 
   async applyAfterSameTransaction(
@@ -122,7 +122,7 @@ export class RowWriter {
 
     if (!pkColumns.length) return
     const stmt = await tx.prepare(`DELETE FROM "${change.table}" WHERE ${match.predicate}`)
-    await stmt.run(...pkColumns.map(col => sourceData[col]))
+    await stmt.run(...pkColumns.map(col => keyBinding(sourceData[col])))
   }
 
   async recordColumnVersions(change: ReplicationChange, data: Record<string, unknown> | null): Promise<void> {

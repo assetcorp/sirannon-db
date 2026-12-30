@@ -12,12 +12,16 @@ const PAGE_ID_PATTERN = /^[0-9a-f]{32}$/
  * the snapshot ID from its file in the write that records its commit, and the coordinator takes that ID only while the
  * record lacks one. Once the record holds an ID, an update must name that ID or leave it out.
  *
+ * The new durability point can have a lower sequence than the previous one, because the controller can promote an
+ * in-sync voter that lacks an unconfirmed commit of the former primary. A primary sends a commit ID only in this
+ * write, so every other update keeps the durability point.
+ *
  * @param state - The group state that the coordinator holds, at this primary's term and with this primary named.
  * @param input - The primary's update, which names its term, its node ID, its commit ID, and its sequence.
  * @param nowMs - The time of the change.
  * @returns The group state with the new durability point, commit ID, and snapshot ID.
- * @throws RangeError when the update names no term or primary, carries a malformed ID, lowers the durability point,
- * gives no snapshot ID for a record that lacks one, or names a snapshot ID other than the one that the record holds.
+ * @throws RangeError when the update names no term or primary, carries a malformed ID, gives no snapshot ID for a
+ * record that lacks one, or names a snapshot ID other than the one that the record holds.
  * @internal
  */
 export function nextPageDurabilityState(
@@ -31,8 +35,7 @@ export function nextPageDurabilityState(
     !PAGE_ID_PATTERN.test(durabilityCommitId) ||
     input.expectedPrimaryTerm !== state.primaryTerm ||
     !input.expectedPrimaryNodeId ||
-    durabilityPointSeq === undefined ||
-    durabilityPointSeq < state.durabilityPointSeq
+    durabilityPointSeq === undefined
   )
     throw new RangeError('Invalid page durability point')
   if (pageSnapshotId !== undefined && !PAGE_ID_PATTERN.test(pageSnapshotId))

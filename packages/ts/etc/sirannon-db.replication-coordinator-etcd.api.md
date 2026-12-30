@@ -26,6 +26,8 @@ export class EtcdClusterCoordinator implements ClusterCoordinator {
     getGroupForSession(clusterId: string, groupId: string, nodeId: string, leaseId: string): Promise<ReplicationGroupState | null>;
     getLiveNodeSession(clusterId: string, nodeId: string): Promise<CoordinatorNodeSession | null>;
     getReplicationGroupState(clusterId: string, groupId: string): Promise<ReplicationGroupState | null>;
+    // @internal
+    leaseStoreId(leaseId: string): string | null;
     observeLease(id: string, contact: () => void, lost: () => void): CoordinatorWatchDisposer;
     promoteEligibleReplica(input: PromoteEligibleReplicaInput): Promise<ReplicationGroupState>;
     raiseFeatureLevel(input: RaiseFeatureLevelInput): Promise<ReplicationGroupState | null>;

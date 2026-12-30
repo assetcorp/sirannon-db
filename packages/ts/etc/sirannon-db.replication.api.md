@@ -46,6 +46,7 @@ export interface AdmitTakeoverCandidateInput {
     confirmedNodeIds: string[];
     expectedVersion: bigint;
     groupId: string;
+    holdsDurabilityCommit?: boolean;
     nodeId: string;
     sessionLeaseId: string;
 }
@@ -353,6 +354,7 @@ export class PeerTracker {
     restartProgress(sentSeq: bigint): void;
     // (undocumented)
     resumeFrom(nodeId: string, appliedSeq: bigint): void;
+    sentBatch(nodeId: string, batchId: string): InFlightBatch | undefined;
     // (undocumented)
     waitForAll(seq: bigint, timeoutMs: number): Promise<void>;
     // (undocumented)
@@ -410,6 +412,8 @@ export interface RecordedHistoryTail {
     pagePosition?: {
         commitId: string;
         sequence: string;
+        commitVersion?: string;
+        commitStoreId?: string;
     };
     primaryTerm: bigint;
     sessionLeaseId: string;
@@ -425,10 +429,7 @@ export interface RecordHistoryTailInput {
         txId: string;
     };
     nodeId: string;
-    pagePosition?: {
-        commitId: string;
-        sequence: string;
-    };
+    pagePosition?: RecordedHistoryTail['pagePosition'];
     sessionLeaseId: string;
 }
 
@@ -452,6 +453,8 @@ export interface ReplicationAck {
     ackedSeq: bigint;
     batchId: string;
     commitId?: string;
+    commitStoreId?: string;
+    commitVersion?: bigint;
     copyRequestId?: string;
     groupId?: string;
     historyTerm?: bigint;
@@ -701,6 +704,7 @@ export interface ReplicationGroupConfig extends Omit<ReplicationConfig, 'nodeId'
 // @public
 export interface ReplicationGroupState {
     clusterId: string;
+    commitVersionFloor?: bigint;
     compatibility?: CoordinatorCompatibilityMetadata;
     currentPrimary: CoordinatorPrimary | null;
     drainingNodeIds: string[];

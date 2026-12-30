@@ -195,6 +195,37 @@ describe('replication through network faults and restarts', () => {
     await converged(primary, [replica], 'orders', [...lost, ...later])
   })
 
+  it('commits a transaction of many batches once the link carries each acknowledgement later than the sender waits, or pauses for longer than that', async () => {
+    const { scene } = handle
+    const ackTimeoutMs = 300
+    const primary = await scene.primary(PRIMARY, {
+      schema: [DURABLE_ORDERS_SCHEMA],
+      watch: ['orders'],
+      config: { batchIntervalMs: 10, batchSize: 100, ackTimeoutMs },
+    })
+    const proxy = await scene.proxy(primary.port)
+    const replica = await scene.replica(REPLICA, { port: proxy.port, config: { batchIntervalMs: 10 } })
+    await ready(replica)
+    const insertTogether = (from: number, count: number): Promise<unknown> =>
+      primary.engine.executeTransaction([
+        {
+          sql: `WITH RECURSIVE ids(id) AS (SELECT ${from} UNION ALL SELECT id + 1 FROM ids WHERE id < ${from + count - 1})
+            INSERT INTO orders (id, customer, total) SELECT id, 'bulk-' || id, id FROM ids`,
+        },
+      ])
+
+    proxy.delay('to-target', ackTimeoutMs + 150)
+    await insertTogether(1, 1_500)
+    await converged(primary, [replica], 'orders', orders(1, 1_500, 'bulk'))
+    proxy.delay('to-target', 0)
+
+    proxy.stall()
+    await insertTogether(1_501, 3_000)
+    await new Promise(resolve => setTimeout(resolve, ackTimeoutMs * 4))
+    proxy.resume()
+    await converged(primary, [replica], 'orders', orders(1, 4_500, 'bulk'))
+  })
+
   it('redials a primary that restarts on the same endpoint and keeps the writes from before and after', async () => {
     const { scene } = handle
     const first = await scene.primary(PRIMARY, { schema: [DURABLE_ORDERS_SCHEMA], watch: ['orders'] })

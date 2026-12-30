@@ -1,11 +1,12 @@
 import { splitMigrationScript } from '../cdc/migration-statements.js'
+import { RenamedTables, tableStepOf } from '../cdc/renamed-tables.js'
+import { identifierOf, tableChangeOf } from '../cdc/schema-statement.js'
 import type { SQLiteConnection } from '../driver/types.js'
 import { SirannonError } from '../errors.js'
-import { EXPIRY_RULES_TABLE, MIGRATIONS_TABLE } from '../internal-tables.js'
-import { isKeyword, type SqlToken, tokenizeSql } from '../live/sql-tokens.js'
+import { EXPIRY_RULES_TABLE, INTERNAL_TABLE_PREFIX, MIGRATIONS_TABLE } from '../internal-tables.js'
+import { isKeyword, tokenizeSql } from '../live/sql-tokens.js'
 import type { Migration } from '../migrations/types.js'
 import { withoutLeadingComments } from '../sql-statement-start.js'
-import { checkSchemaChange } from '../sync/schema-change.js'
 import {
   deleteExpiryRule,
   type ExpiryRuleRow,
@@ -16,6 +17,7 @@ import {
   selectExpiryRules,
   selectOrdinaryTableName,
   selectTableExists,
+  selectUserTableNames,
   tableIndexList,
   tableInfoRows,
   updateExpiryRuleColumnName,
@@ -25,6 +27,7 @@ import {
 import { type ExpiryPragma, mayHoldSirannonPragma, readExpiryPragma } from './expiry-pragma.js'
 
 const RULE_CHANGING_START_RE = /^(?:ALTER|DROP)\b/i
+const SCHEMA_START_RE = /^(?:CREATE|ALTER|DROP)\b/i
 
 /**
  * Holds what one Sirannon pragma changed: the stored rule of a table, or the table alone when the pragma deleted its
@@ -37,6 +40,13 @@ export interface ExpiryRuleChange {
   column?: string
   unit?: ExpiryUnit
 }
+
+/**
+ * Receives each change to a stored expiry rule that one migration step makes.
+ *
+ * @internal
+ */
+export type RecordExpiryRuleChange = (change: ExpiryRuleChange) => Promise<void>
 
 /**
  * Stores or deletes the rule that a Sirannon pragma asks for, inside the caller's transaction.
@@ -60,8 +70,7 @@ export async function applyExpiryPragma(conn: SQLiteConnection, pragma: ExpiryPr
   const table = await selectOrdinaryTableName(conn, pragma.table)
   if (table === null)
     throw new Error(`sirannon_expire_rows refers to the table '${pragma.table}', which does not exist`)
-  const lower = pragma.column.toLowerCase()
-  const column = (await tableInfoRows(conn, table)).find(row => row.name.toLowerCase() === lower)?.name
+  const column = await storedColumnName(conn, table, pragma.column)
   if (column === undefined) {
     throw new Error(`sirannon_expire_rows refers to the column '${pragma.column}', which the table '${table}' lacks`)
   }
@@ -111,15 +120,10 @@ export async function followExpiryRules<T>(conn: SQLiteConnection, sql: string, 
   const statement = withoutLeadingComments(sql)
   if (!RULE_CHANGING_START_RE.test(statement)) return execute()
   if (!(await selectTableExists(conn, EXPIRY_RULES_TABLE))) return execute()
-  const check = checkSchemaChange(statement)
-  if ('refusal' in check) {
-    const tokens = tokenizeSql(statement)
-    if (isKeyword(tokens[0], 'drop') && isKeyword(tokens[1], 'index')) await assertIndexDropAllowed(conn, tokens)
-    return execute()
-  }
-  const { change } = check
+  const change = tableChangeOf(statement)
+  if (change === null) return execute()
   if (change.kind === 'drop-index') {
-    await assertIndexDropAllowed(conn, tokenizeSql(statement))
+    await assertIndexDropAllowed(conn, droppedIndexName(statement), await selectExpiryRules(conn))
     return execute()
   }
   if (change.kind === 'rename-table') {
@@ -144,21 +148,30 @@ export async function followExpiryRules<T>(conn: SQLiteConnection, sql: string, 
   return execute()
 }
 
-async function assertIndexDropAllowed(conn: SQLiteConnection, tokens: readonly SqlToken[]): Promise<void> {
+function droppedIndexName(statement: string): string | null {
+  const tokens = tokenizeSql(statement)
   let at = 2
   if (isKeyword(tokens[at], 'if') && isKeyword(tokens[at + 1], 'exists')) at += 2
   const qualified = tokens[at + 1]?.kind === 'punct' && tokens[at + 1].value === '.'
-  const name = tokens[qualified ? at + 2 : at]
-  if (name?.kind !== 'word') return
-  const dropped = name.value.toLowerCase()
-  for (const rule of await selectExpiryRules(conn)) {
+  return identifierOf(tokens[qualified ? at + 2 : at])
+}
+
+function lastIndexError(index: string, table: string): SirannonError {
+  return new SirannonError(
+    `The index '${index}' is the last index that the expiry rule of '${table}' uses; remove the rule with PRAGMA sirannon_keep_rows = '${table}' in a migration before you drop the index`,
+    'EXPIRY_RULE_ERROR',
+  )
+}
+
+async function assertIndexDropAllowed(
+  conn: SQLiteConnection,
+  index: string | null,
+  rules: readonly ExpiryRuleRow[],
+): Promise<void> {
+  if (index === null) return
+  for (const rule of rules) {
     const names = await expiryIndexNames(conn, rule.table, rule.column)
-    if (names.length === 1 && names[0].toLowerCase() === dropped) {
-      throw new SirannonError(
-        `The index '${name.value}' is the last index that the expiry rule of '${rule.table}' uses; remove the rule with PRAGMA sirannon_keep_rows = '${rule.table}' in a migration before you drop the index`,
-        'EXPIRY_RULE_ERROR',
-      )
-    }
+    if (names.length === 1 && names[0].toLowerCase() === index.toLowerCase()) throw lastIndexError(index, rule.table)
   }
 }
 
@@ -197,8 +210,7 @@ export async function assertExpiryRulesMatchHistory(
     if (rule === null || (await selectExpiryRule(conn, rule.table)) !== null) continue
     const table = await selectOrdinaryTableName(conn, rule.table)
     if (table === null) continue
-    const lower = rule.column.toLowerCase()
-    if (!(await tableInfoRows(conn, table)).some(row => row.name.toLowerCase() === lower)) continue
+    if ((await storedColumnName(conn, table, rule.column)) === undefined) continue
     throw new SirannonError(
       `The applied migrations declare an expiry rule on '${table}', which the database lacks, because a Sirannon release from before row expiry applied the migration; declare the rule again with PRAGMA sirannon_expire_rows in a new migration`,
       'EXPIRY_RULE_ERROR',
@@ -206,34 +218,180 @@ export async function assertExpiryRulesMatchHistory(
   }
 }
 
+interface TableRule {
+  column: string
+  unit: ExpiryUnit
+}
+
 /**
- * Executes a migration's SQL and applies its Sirannon pragmas in their place among its statements, keeping the
- * expiry rules in step with each schema change. A script without a Sirannon pragma, on a database without expiry
- * rules, reaches SQLite in one call.
+ * Keeps the expiry rules of one migration step in step with the tables that the step rebuilds, so that a table that
+ * the step copies into a new table under the same name keeps its rule.
+ *
+ * @internal
+ */
+export class MigrationExpiryRules {
+  private readonly tables: RenamedTables<TableRule>
+  private stored: readonly ExpiryRuleRow[] = []
+  private indexDropsToCheck = new Map<TableRule, string>()
+
+  private constructor(
+    private readonly conn: SQLiteConnection,
+    existing: ReadonlySet<string>,
+  ) {
+    const find = async (table: string): Promise<TableRule | null> => {
+      const rule = this.stored.find(candidate => candidate.table.toLowerCase() === table.toLowerCase())
+      return rule === undefined ? null : { column: rule.column, unit: rule.unit }
+    }
+    const renameColumn = (rule: TableRule, from: string, to: string): void => {
+      if (rule.column.toLowerCase() === from.toLowerCase()) rule.column = to
+    }
+    this.tables = new RenamedTables({ find, renameColumn }, existing)
+  }
+
+  /**
+   * Reads the tables that the database holds before the step.
+   *
+   * @param conn - The writer connection, inside the step's transaction.
+   * @returns The rules of the step.
+   */
+  static async read(conn: SQLiteConnection): Promise<MigrationExpiryRules> {
+    const existing = await selectUserTableNames(conn, INTERNAL_TABLE_PREFIX)
+    return new MigrationExpiryRules(conn, new Set(existing.map(table => table.toLowerCase())))
+  }
+
+  /**
+   * Returns a function that forgets every statement from this call on, for a step that rolls back to a savepoint.
+   *
+   * @returns The function that restores the rules.
+   */
+  restorePoint(): () => void {
+    const restoreTables = this.tables.restorePoint(rule => {
+      const { column } = rule
+      return () => {
+        rule.column = column
+      }
+    })
+    const indexDrops = new Map(this.indexDropsToCheck)
+    return () => {
+      restoreTables()
+      this.indexDropsToCheck = indexDrops
+    }
+  }
+
+  /**
+   * Returns what `execute` returns for one statement of the step.
+   *
+   * @param sql - The statement.
+   * @param execute - Executes the statement.
+   * @returns What `execute` returns.
+   * @throws {@link SirannonError} with the code `EXPIRY_RULE_ERROR` for a `DROP INDEX` that a rule needs.
+   */
+  async follow<T>(sql: string, execute: () => Promise<T>): Promise<T> {
+    const { conn, tables } = this
+    const statement = withoutLeadingComments(sql)
+    const change = SCHEMA_START_RE.test(statement) ? tableChangeOf(statement) : null
+    if (change === null) return execute()
+    this.stored = await selectExpiryRules(conn)
+    const replaced = new Set(tables.replacements().map(table => table.records))
+    const droppedIndex = change.kind === 'drop-index' ? droppedIndexName(statement) : null
+    await assertIndexDropAllowed(conn, droppedIndex, this.presentRules(replaced))
+    const result = await execute()
+    if (droppedIndex !== null) for (const rule of replaced) this.indexDropsToCheck.set(rule, droppedIndex)
+    const step = await tableStepOf(conn, change)
+    if (step !== null) await tables.record(step)
+    if (change.kind === 'rename-column') await tables.renameColumn(change.table, change.column, change.to)
+    return result
+  }
+
+  private presentRules(replaced: ReadonlySet<TableRule>): ExpiryRuleRow[] {
+    const { tables } = this
+    const stored = this.stored.filter(rule => !tables.covers(rule.table))
+    const moved = tables.tablesWithRecords().filter(({ records }) => !replaced.has(records))
+    return [...stored, ...moved.map(({ name, records }) => ({ ...records, table: name }))]
+  }
+
+  /**
+   * Applies a Sirannon pragma in its place among the step's statements.
+   *
+   * @param pragma - The pragma.
+   * @param recordChange - Receives each rule change, for a primary that sends it to its replicas.
+   * @returns A promise that settles once the rule is in place.
+   */
+  async apply(pragma: ExpiryPragma, recordChange?: RecordExpiryRuleChange): Promise<void> {
+    await this.store(recordChange)
+    const change = await applyExpiryPragma(this.conn, pragma)
+    const { table, column, unit } = change
+    this.tables.assign(table, column === undefined || unit === undefined ? null : { column, unit })
+    await recordChange?.(change)
+  }
+
+  /**
+   * Stores the rule of every table that the step renames or rebuilds under the table's present name, and deletes the
+   * rule of every table that the step drops. Call it after the last statement of the step.
+   *
+   * @param recordChange - Receives each rule change, for a primary that sends it to its replicas.
+   * @returns A promise that settles once the stored rules match the tables.
+   * @throws {@link SirannonError} with the code `EXPIRY_RULE_ERROR` when the step drops the last index of a table that
+   * it renames and replaces, and the renamed table and its rule both remain.
+   */
+  async settle(recordChange?: RecordExpiryRuleChange): Promise<void> {
+    for (const { name, records, created } of this.tables.tablesWithRecords()) {
+      const index = this.indexDropsToCheck.get(records)
+      if (index === undefined || created) continue
+      if ((await expiryIndexNames(this.conn, name, records.column)).length === 0) throw lastIndexError(index, name)
+    }
+    await this.store(recordChange)
+  }
+
+  private async store(recordChange?: RecordExpiryRuleChange): Promise<void> {
+    const { conn, tables } = this
+    const kept = new Map<string, ExpiryRuleRow>()
+    for (const { name, records } of tables.tablesWithRecords()) {
+      const table = await selectOrdinaryTableName(conn, name)
+      const column = table === null ? undefined : await storedColumnName(conn, table, records.column)
+      if (table !== null && column !== undefined) kept.set(table.toLowerCase(), { ...records, table, column })
+    }
+    for (const stored of await selectExpiryRules(conn)) {
+      if (!tables.covers(stored.table)) continue
+      const rule = kept.get(stored.table.toLowerCase())
+      if (rule === undefined) {
+        await deleteExpiryRule(conn, stored.table)
+        await recordChange?.({ table: stored.table })
+      } else if (rule.table === stored.table && rule.column === stored.column && rule.unit === stored.unit) {
+        kept.delete(stored.table.toLowerCase())
+      }
+    }
+    for (const rule of kept.values()) {
+      await upsertExpiryRule(conn, rule)
+      await recordChange?.(rule)
+    }
+  }
+}
+
+async function storedColumnName(conn: SQLiteConnection, table: string, column: string): Promise<string | undefined> {
+  const lower = column.toLowerCase()
+  return (await tableInfoRows(conn, table)).find(row => row.name.toLowerCase() === lower)?.name
+}
+
+/**
+ * Executes a migration's SQL and applies its Sirannon pragmas in their place among its statements. Each expiry rule
+ * follows its table and its column to their new names, and a table that the script rebuilds under the same name keeps
+ * its rule. A script without a Sirannon pragma, on a database without expiry rules, reaches SQLite in one call.
  *
  * @param conn - The writer connection, inside the migration step's transaction.
  * @param sql - The migration's `up` or `down` SQL.
  * @param storesRules - Whether the registry has row expiry; without it, Sirannon applies each pragma without storing
  * or deleting a rule.
- * @param recordChange - Receives each rule change, for a primary that sends it to its replicas.
- * @returns A promise that settles once SQLite has executed the whole script.
+ * @returns A promise that settles once SQLite executes the whole script.
  * @internal
  */
-export async function executeMigrationScript(
-  conn: SQLiteConnection,
-  sql: string,
-  storesRules: boolean,
-  recordChange?: (change: ExpiryRuleChange) => Promise<void>,
-): Promise<void> {
+export async function executeMigrationScript(conn: SQLiteConnection, sql: string, storesRules: boolean): Promise<void> {
   if (!mayHoldSirannonPragma(sql) && !(await selectTableExists(conn, EXPIRY_RULES_TABLE))) return conn.exec(sql)
-  for (const statement of splitMigrationScript(sql)) {
-    const pragma = readExpiryPragma(statement.tokens)
-    if (pragma !== null && typeof pragma !== 'string') {
-      if (!storesRules) continue
-      const change = await applyExpiryPragma(conn, pragma)
-      await recordChange?.(change)
-      continue
-    }
-    await followExpiryRules(conn, statement.text, () => conn.exec(statement.text))
+  const rules = await MigrationExpiryRules.read(conn)
+  for (const { text, tokens } of splitMigrationScript(sql)) {
+    const pragma = readExpiryPragma(tokens)
+    if (pragma === null || typeof pragma === 'string') await rules.follow(text, () => conn.exec(text))
+    else if (storesRules) await rules.apply(pragma)
   }
+  await rules.settle()
 }

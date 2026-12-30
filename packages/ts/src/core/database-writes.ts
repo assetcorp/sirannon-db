@@ -1,6 +1,4 @@
 import { runBulkLoad } from './bulk-load.js'
-import { executeAllowingColumnDrop } from './cdc/column-drop.js'
-import { applyDdlSideEffectsIfRelevant } from './cdc/ddl-handler.js'
 import type { ConnectionPool } from './connection-pool.js'
 import type { DatabaseCdcController } from './database-cdc.js'
 import type { DatabaseObserver, TransactionOutcomes } from './database-observability.js'
@@ -126,14 +124,13 @@ export class DatabaseWriteController {
                 pool.acquireWriter(),
                 sql,
                 txConn =>
-                  executeAllowingColumnDrop(this.deps.cdc.changeTracker, txConn, sql, () =>
-                    deadline === null
-                      ? executeBatch(txConn, sql, paramsBatch)
-                      : deadline.run(timeLimitMs => executeBatch(txConn, sql, paramsBatch, timeLimitMs)),
-                  ),
+                  deadline === null
+                    ? executeBatch(txConn, sql, paramsBatch)
+                    : deadline.run(timeLimitMs => executeBatch(txConn, sql, paramsBatch, timeLimitMs)),
                 batchWriteOutcome,
                 runInTransaction,
                 deadline,
+                paramsBatch?.length !== 0,
               )
             }),
           ),
@@ -170,14 +167,13 @@ export class DatabaseWriteController {
                 writer,
                 sql,
                 txConn =>
-                  executeAllowingColumnDrop(this.deps.cdc.changeTracker, txConn, sql, () =>
-                    deadline === null
-                      ? executeBatchSummary(txConn, sql, paramsBatch)
-                      : deadline.run(timeLimitMs => executeBatchSummary(txConn, sql, paramsBatch, timeLimitMs)),
-                  ),
+                  deadline === null
+                    ? executeBatchSummary(txConn, sql, paramsBatch)
+                    : deadline.run(timeLimitMs => executeBatchSummary(txConn, sql, paramsBatch, timeLimitMs)),
                 writeOutcome,
                 runWriterTransaction,
                 deadline,
+                paramsBatch?.length !== 0,
               )
             },
             restoreBeforeNextWrite: restore => writerLock.repairBeforeNextHold(restore),
@@ -298,26 +294,33 @@ export class DatabaseWriteController {
     measure: QueryOutcomeMeasure<T>,
     runInTransaction: WriterTransactionRunner,
     deadline: ExecutionDeadline | null,
+    executesStatement: boolean,
   ): Promise<T> {
     const { observer, cdc } = this.deps
+    const { schemaChanges, stamps } = cdc
+    const joined = runInTransaction === runInSavepoint
     let countsBeforeCommit: RowCounts | undefined
-    const result = await observer.track(
+    const commit = () =>
+      runInTransaction(writer, async txConn => {
+        const opening = stamps.open(txConn, runInTransaction)
+        if (opening !== null) await opening.catch(rethrowWithoutLateRowCounts)
+        const value = await runTransactionStatement(txConn, () =>
+          executesStatement ? schemaChanges.run(txConn, sql, () => run(txConn)) : run(txConn),
+        )
+        countsBeforeCommit = rowCountsOf(measure(value))
+        const stamping = stamps.close(txConn, runInTransaction)
+        if (stamping !== null) await stamping.catch(rethrowWithoutLateRowCounts)
+        deadline?.remainingMs()
+        return value
+      })
+    return observer.track(
       sql,
-      () =>
-        runInTransaction(writer, async txConn => {
-          const opening = cdc.openStamps(txConn, runInTransaction)
-          if (opening !== null) await opening.catch(rethrowWithoutLateRowCounts)
-          const value = await runTransactionStatement(txConn, () => run(txConn))
-          countsBeforeCommit = rowCountsOf(measure(value))
-          const stamping = cdc.applyStamps(txConn, runInTransaction)
-          if (stamping !== null) await stamping.catch(rethrowWithoutLateRowCounts)
-          deadline?.remainingMs()
-          return value
-        }),
+      async () => {
+        if (!joined) await stamps.prepare(sql)
+        return schemaChanges.within(joined, commit)
+      },
       measure,
       error => countsBeforeCommit ?? failedStatementOutcome(error),
     )
-    await applyDdlSideEffectsIfRelevant(cdc.changeTracker, writer, sql)
-    return result
   }
 }

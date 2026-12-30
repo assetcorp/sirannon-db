@@ -313,5 +313,5 @@ message StorageRoot {
 - `SyncRequestPayload` must carry `optional string storage_name` in field 10.
 - `SyncCompletePayload` must carry `StorageRoot storage_root` in field 9, which the primary must set only when the replica opens that root as its copy.
 - `PagePart` must carry `optional StorageRoot storage_root` in field 13, which the primary must set only in `compact_part`, on a single part with empty `data` and an empty `checksum`.
-- `AckPayload` must carry `optional int64 storage_piece` in field 9, which a replica must set to the lowest root piece that it or one of its open reads uses.
+- `AckPayload` must carry `optional int64 storage_piece` in field 11, which a replica must set to the lowest root piece that it or one of its open reads uses.
 - `byte_length` must be the length of the piece that holds the root.

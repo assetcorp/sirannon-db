@@ -2,8 +2,6 @@ import { assertChangeLogCaptureSupported } from './backup/capture-support.js'
 import { toError } from './caller-callbacks.js'
 import { ChangeLogRetention } from './cdc/change-log-retention.js'
 import { DatabaseChangeSignal } from './cdc/change-signal.js'
-import { executeAllowingColumnDrop } from './cdc/column-drop.js'
-import { applyDdlSideEffectsIfRelevant } from './cdc/ddl-handler.js'
 import { ServerChangeRetention } from './cdc/server-retention.js'
 import { ConnectionPool } from './connection-pool.js'
 import { configuredDriver, connectionPolicy } from './connection-settings.js'
@@ -251,16 +249,14 @@ export async function createDatabaseRuntime(
       cdc,
       retention,
     )
-    if (!readOnly && (await snapshotLoadPending(pool.acquireWriter()))) {
-      sync.seedSnapshotGate()
+    if (!readOnly) {
+      await cdc.stamps.noteCapturedTables(pool.acquireWriter())
+      if (await snapshotLoadPending(pool.acquireWriter())) sync.seedSnapshotGate()
     }
     const groupCommitter = new GroupCommitter(writerLock, {
       acquireWriter: () => pool.acquireWriter(),
-      afterCommit: (writer, sql) => applyDdlSideEffectsIfRelevant(cdc.changeTracker, writer, sql),
-      runUngroupable: (writer, sql, run) => executeAllowingColumnDrop(cdc.changeTracker, writer, sql, run),
-      stampStatements: stampOptions => cdc.stampStatements(stampOptions),
-      stampOpening: () => cdc.stampOpening(),
-      stamps: () => cdc.stamps,
+      schemaChanges: cdc.schemaChanges,
+      stamps: cdc.stamps,
     })
 
     const writes = new DatabaseWriteController({
@@ -282,7 +278,8 @@ export async function createDatabaseRuntime(
       writeGate,
       writerLock,
       changeTracker: () => cdc.changeTracker,
-      stamper: () => cdc.activeStamper,
+      schemaChanges: cdc.schemaChanges,
+      stamps: cdc.stamps,
       rowExpiry: internals?.rowExpiry !== undefined,
     })
     if (!readOnly) await assertRowExpiryLoaded(pool.acquireWriter(), internals?.rowExpiry, id)

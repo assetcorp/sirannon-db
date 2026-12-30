@@ -3,7 +3,8 @@ import type { PageLayout, PagePosition } from '../../core/driver/pages.js'
 import type { GroupRoot, PinnedGroupRoot } from '../../core/storage/group.js'
 import type { PagePart } from '../../transport/grpc/generated/replication.js'
 import { PageEncoder } from '../../transport/grpc/page-transfer.js'
-import { markCoordinatorSyncReady } from '../engine/coordinator-membership.js'
+import { COMMIT_VERSION_FEATURE_LEVEL } from '../coordinator/group-rules.js'
+import { markCoordinatorSyncReady, requiresCoordinatorRejoinSync } from '../engine/coordinator-membership.js'
 import { resetJoinerForCopy } from '../engine/copy-proof.js'
 import { markRepairingBeforeCopy } from '../engine/local-membership.js'
 import { reportEngineError } from '../engine/report-error.js'
@@ -62,6 +63,7 @@ export class PageCopies {
     try {
       if (resume) await this.group.report(peer)
       else if (!upgrade) {
+        if (state.featureLevel >= COMMIT_VERSION_FEATURE_LEVEL) await this.group.report(peer)
         await markRepairingBeforeCopy(engine)
         if (state.repairingNodeIds.includes(engine.nodeId))
           await PageFile.discardInterruptedCopies(engine.database.path, () => this.request === copy)
@@ -141,7 +143,6 @@ export class PageCopies {
           throw new ReplicationError('The primary resumed a different commit')
       } else if (result.storageRoot) {
         await this.installFromStore(copy, result, result.storageRoot, state.primaryTerm)
-        engine.rejoin.copiedTerm = state.primaryTerm
       } else {
         if (result.resumed || !copy.incoming) throw new ReplicationError('The snapshot is absent')
         const image = await copy.incoming.finish(copy.upgrade)
@@ -153,7 +154,10 @@ export class PageCopies {
         }
         const recheck = await verifySnapshot(this.group, image, this.group.epoch)
         await this.group.replace(copyFromFile(this.group, image, recheck), copy.id, { peer, term: state.primaryTerm })
-        engine.rejoin.copiedTerm = state.primaryTerm
+      }
+      if (!copy.resume) {
+        const rejoins = requiresCoordinatorRejoinSync(engine, engine.coordinatorState)
+        engine.rejoin.copiedTerm = rejoins ? state.primaryTerm : null
       }
       if (this.request !== copy) return
       this.group.check(peer, state.primaryTerm)

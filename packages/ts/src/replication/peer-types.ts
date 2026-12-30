@@ -56,8 +56,12 @@ export interface ReplicationAck {
   copyRequestId?: string
   /** Holds, on a position report that a replica sends before it reconciles its history, the term whose history the replica holds. */
   historyTerm?: bigint
-  /** Identifies the durable page commit at the reported sequence. */
+  /** Identifies the durable page commit at the reported sequence. The field is empty on a position report from a voter whose file holds no completed copy. */
   commitId?: string
+  /** Holds, on a page position report, the version of the group's state that the sender's database records. */
+  commitVersion?: bigint
+  /** Identifies the coordinator's store that assigns `commitVersion`. A sender sets both fields or neither of them. */
+  commitStoreId?: string
   /** The index of the piece whose root the sender reads absent pages from, when the primary uploads the database of the sender. */
   storagePiece?: number
 }

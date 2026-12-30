@@ -9,6 +9,7 @@ import {
   FAST_POLL_MS,
   metaValue,
   NOTES_DDL,
+  readRaw,
   tableExists,
   type Workspace,
   waitFor,
@@ -148,6 +149,34 @@ describe('stamping local writes', () => {
     }
   })
 
+  it('stamps the first write after a restart on every write path, before the application watches a table again', async () => {
+    const name = 'restarted'
+    const first = await workspace.openNotes(name)
+    await first.execute("INSERT INTO notes (body) VALUES ('before the restart')")
+    const file = workspace.path(name)
+    const nodeId = metaValue(file, 'node_id') ?? ''
+    await first.close()
+
+    let checked = 1
+    for (const writerWorker of [false, true]) {
+      for (const path of WRITE_PATHS) {
+        const label = `${path.label} with writerWorker ${writerWorker}`
+        const db = await workspace.open(name, { writerWorker })
+        const before = Date.now()
+        await path.write(db)
+        const after = Date.now()
+        await db.close()
+        const rows = changeLog(file).slice(checked)
+        checked += rows.length
+        expect(rows, label).toHaveLength(path.rows)
+        expectStampedBy(rows, nodeId, before, after)
+        expect(new Set(rows.map(row => row.tx_id)).size, label).toBe(path.transactions)
+      }
+    }
+    const clocks = changeLog(file).map(row => row.hlc)
+    expect(clocks).toEqual([...clocks].sort())
+  })
+
   it('leaves no change and no clock movement behind a transaction that rolls back', async () => {
     const db = await workspace.openNotes('rolled-back')
     await db.execute("INSERT INTO notes (body) VALUES ('kept')")
@@ -274,6 +303,33 @@ describe('stamping local writes', () => {
       new Set([rows[0].tx_id, rows[1].tx_id, '', rows[3].tx_id, rows[4].tx_id]),
     )
     expect(new Set(rows.filter(row => row.node_id !== '').map(row => row.tx_id)).size).toBe(4)
+  })
+
+  it('accepts a first migration or write after the device identity on a new file, and stamps the changes that follow', async () => {
+    const byMigration = (db: Database) => db.migrate([{ version: 1, name: 'create_notes', up: NOTES_DDL }])
+    const byWrite = (db: Database) => db.execute(NOTES_DDL)
+    for (const writerWorker of [false, true]) {
+      for (const create of [byMigration, byWrite]) {
+        const schemas: unknown[] = []
+        for (const identityFirst of [true, false]) {
+          const name = `${create.name}-${identityFirst}-${writerWorker}`
+          const file = workspace.path(name)
+          const db = await workspace.open(name, { writerWorker })
+          const before = identityFirst ? await db.deviceSync().identity() : null
+          await create(db)
+          const { nodeId } = await db.deviceSync().identity()
+          if (before !== null) expect(nodeId, name).toBe(before.nodeId)
+          await db.watch('notes')
+          await db.execute("INSERT INTO notes (body) VALUES ('first')")
+
+          const rows = changeLog(file).filter(row => row.table_name === 'notes')
+          expect(rows, name).toHaveLength(1)
+          expectStampedBy(rows, nodeId, 0, Date.now())
+          schemas.push(readRaw(file, 'SELECT type, name, sql FROM sqlite_master WHERE sql IS NOT NULL ORDER BY name'))
+        }
+        expect(schemas[0], create.name).toEqual(schemas[1])
+      }
+    }
   })
 
   it('creates no stamping state for a database whose tables nobody watches', async () => {

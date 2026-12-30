@@ -113,7 +113,7 @@ export class EtcdClusterStore {
     groupIds: string[],
     nodeId: string,
     leaseId: string,
-  ): Promise<Map<string, ReplicationGroupState | null>> {
+  ): Promise<{ storeId: string; states: Map<string, ReplicationGroupState | null> }> {
     if (groupIds.length > GROUPS_PER_AUTHORITY_READ)
       throw new RangeError('Authority read exceeds the etcd transaction limit')
     const requests = [
@@ -130,12 +130,13 @@ export class EtcdClusterStore {
     }
     if (records.sessions.get(nodeId)?.lease.id !== leaseId)
       throw new AuthorityError('This process no longer holds the node session', 'AUTHORITY_LOST')
-    return new Map(
+    const states = new Map(
       groupIds.map(id => {
         const state = records.groups.get(id)
         return [id, state ? records.effective(state) : null]
       }),
     )
+    return { storeId: records.storeId, states }
   }
 
   async setStopping(nodeId: string, leaseId: string | null): Promise<bigint> {

@@ -30,6 +30,7 @@ import { removeLaggingReplicas } from './in-sync-lag.js'
 import { applyCoordinatorRestartRules } from './local-membership.js'
 import { keepAddressesCurrent } from './member-addresses.js'
 import { openReplicationGroup } from './open-group.js'
+import { holdsPrimaryAuthorityFor } from './primary-duty.js'
 import { registerPrivateSession } from './private-authority.js'
 import { applyRegistryMigrations } from './replicated-migrations.js'
 import { reportEngineError } from './report-error.js'
@@ -62,7 +63,7 @@ export async function startCoordinatorMode(engine: ReplicationEngine, installed:
   if (engine.host && opened.state.featureLevel < SHARED_NODE_FEATURE_LEVEL)
     throw new CoordinatorError(`A shared node requires a group at feature level ${SHARED_NODE_FEATURE_LEVEL} or higher`)
   engine.coordinatorState = opened.state
-  engine.coordinatorAuthority = hasCurrentPrimaryAuthorityFor(engine, opened.state)
+  engine.coordinatorAuthority = holdsPrimaryAuthorityFor(engine, opened.state)
   const restart = !opened.created && !(await IdleGroup.continueSession(engine, opened.state))
   const state = restart ? await applyCoordinatorRestartRules(engine, opened.state) : opened.state
   if (!engine.host) {

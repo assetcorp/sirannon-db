@@ -9,7 +9,7 @@ import { execute, withoutRowCounts } from '../../core/query-executor.js'
 import type { QueryOptions } from '../../core/query-types.js'
 import type { PageMaintenance, ReplicatedWrites } from '../../core/replication-engines.js'
 import { type ExpiryPragma, readExpiryPragma } from '../../core/row-expiry/expiry-pragma.js'
-import { applyExpiryPragma } from '../../core/row-expiry/expiry-rules.js'
+import { type ExpiryRuleChange, MigrationExpiryRules } from '../../core/row-expiry/expiry-rules.js'
 import { assertSqlAllowed } from '../../core/sql-guard.js'
 import { insertExpiryChange, insertMigrationChange } from '../../core/system-catalog/changes-table.js'
 import { selectUserTableNames } from '../../core/system-catalog/sqlite-catalog.js'
@@ -114,10 +114,16 @@ async function apply<T>(
               }
               await schema.begin(tx)
             }
+            const rules = await MigrationExpiryRules.read(tx)
+            schema.migrationRules = rules
+            const recordRule = (change: ExpiryRuleChange) =>
+              insertExpiryChange(tx, CHANGES_TABLE, change, { nodeId: engine.nodeId, txId, hlc: engine.hlc.now() })
             const handle = new ReplicationTransaction(tx, {
               runSchemaChange: (planned, exec) =>
-                schema.runCallbackStatement(tx, planned, (statement, trusted) =>
-                  trusted ? execute(tx, statement, undefined, true).then(withoutRowCounts) : exec(statement),
+                rules.follow(planned.statement, () =>
+                  schema.runCallbackStatement(tx, planned, (statement, trusted) =>
+                    trusted ? execute(tx, statement, undefined, true).then(withoutRowCounts) : exec(statement),
+                  ),
                 ),
             })
             try {
@@ -126,14 +132,12 @@ async function apply<T>(
               else
                 for (const statement of validatedStatements(engine, step)) {
                   if (statement.pragma === null) await handle.execute(statement.text)
-                  else if (rowExpiry) {
-                    const change = await applyExpiryPragma(tx, statement.pragma)
-                    const stamp = { nodeId: engine.nodeId, txId, hlc: engine.hlc.now() }
-                    await insertExpiryChange(tx, CHANGES_TABLE, change, stamp)
-                  }
+                  else if (rowExpiry) await rules.apply(statement.pragma, recordRule)
                 }
+              await rules.settle(recordRule)
             } finally {
               handle.end()
+              schema.migrationRules = null
             }
           }
           const record: NonNullable<MigrationSteps['recorded']> = async (_conn, row, direction) => {
@@ -149,9 +153,9 @@ async function apply<T>(
           steps.checksumFilled = (conn, row) => record(conn, row, 'up')
           const outcome = await fn(tx)
           if (begun || historyWritten) {
+            if (begun) await schema.flushRows(tx)
             await engine.log.stampChanges(tx, before, txId)
             seq = await engine.log.getLocalSeq()
-            await engine.log.updateColumnVersions(tx, before, seq)
             await schema.end(tx)
             if (replicatesPages(engine.coordinatorState)) last = schema
             if (

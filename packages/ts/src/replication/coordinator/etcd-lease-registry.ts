@@ -17,6 +17,7 @@ export interface LocalLeaseEntry {
   kind: 'controller' | 'node-session'
   clusterId: string
   holderId: string
+  storeId?: string
   metadata?: Record<string, unknown>
   nodeSession?: Omit<SerializedNodeSession, 'lease'>
 }

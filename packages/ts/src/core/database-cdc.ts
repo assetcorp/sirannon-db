@@ -1,11 +1,12 @@
 import { toError } from './caller-callbacks.js'
-import { CdcAwareTransaction, type CdcTransactionState } from './cdc/cdc-aware-transaction.js'
+import { CdcAwareTransaction } from './cdc/cdc-aware-transaction.js'
 import { type ChangeFeed, startChangeFeed } from './cdc/change-feed.js'
 import { type ChangeLogFollower, ChangeLogFollowers, rewindToInstalledLog } from './cdc/change-log-followers.js'
 import type { ChangeLogRetention } from './cdc/change-log-retention.js'
 import type { DatabaseChangeSignal } from './cdc/change-signal.js'
 import { ChangeTracker } from './cdc/change-tracker.js'
 import { ensureCdcEpoch, readCdcEpoch } from './cdc/epoch.js'
+import { LocalSchemaChanges } from './cdc/local-schema-changes.js'
 import { readAtPosition } from './cdc/read-position.js'
 import { type ChangeDispatchObserver, SubscriptionBuilderImpl, SubscriptionManager } from './cdc/subscription.js'
 import type { SQLiteConnection } from './driver/types.js'
@@ -13,11 +14,10 @@ import { CDCError, ForbiddenSqlError } from './errors.js'
 import type { ExecutionDeadline } from './execution-deadline.js'
 import { isReservedIdentifier } from './internal-tables.js'
 import type { RegisteredReplicationEngines } from './replication-engines.js'
-import type { StampStatement } from './sync/stamper.js'
-import { SyncStamper } from './sync/stamper.js'
 import { selectOrdinaryTableName } from './system-catalog/schema-objects.js'
 import { callWithTransaction, type StatementMeter, Transaction } from './transaction.js'
 import type { SubscriptionBuilder } from './types.js'
+import { WriteStamps } from './write-stamps.js'
 import { runInSavepoint, runWriterTransaction, type WriterTransactionRunner } from './writer-transaction.js'
 
 type RunExclusive = <T>(op: () => Promise<T>) => Promise<T>
@@ -48,13 +48,14 @@ export interface DatabaseCdcDeps {
 }
 
 export class DatabaseCdcController {
+  readonly stamps: WriteStamps
+  readonly schemaChanges = new LocalSchemaChanges(() => this.trackerForSchemaChange())
   private tracker: ChangeTracker | null = null
   private subscriptionManager: SubscriptionManager | null = null
   private liveConnRequest: Promise<SQLiteConnection> | null = null
   private feed: ChangeFeed | null = null
   private feedSettling: Promise<void> | null = null
   private startsWhenFeedSettles = false
-  private stamper: SyncStamper | null = null
   private epochRequest: Promise<string> | null = null
   private readonly followers = new ChangeLogFollowers()
   private installsUnderway = 0
@@ -68,6 +69,7 @@ export class DatabaseCdcController {
     this.runExclusive = deps.runExclusive
     this.acquireWriter = deps.acquireWriter
     this.openSnapshotConnection = deps.openSnapshotConnection
+    this.stamps = new WriteStamps(deps.acquireWriter, () => deps.retention.recordsChanges())
     deps.retention.hold(() => this.unreadPosition())
   }
 
@@ -232,41 +234,14 @@ export class DatabaseCdcController {
     }
     await this.runExclusive(async () => {
       await tracker.watch(this.acquireWriter(), table)
-      await this.ensureStamper()
+      await this.stamps.ensure()
     })
     this.ensurePolling()
   }
 
-  async ensureStamper(): Promise<SyncStamper> {
-    this.deps.retention.recordsChanges()
-    this.stamper ??= await SyncStamper.init(this.acquireWriter())
-    return this.stamper
-  }
-
-  stampStatements(options?: { persistClock?: boolean }): readonly StampStatement[] | null {
-    return this.stamper ? this.stamper.stampStatements(options) : null
-  }
-
-  stampOpening(): StampStatement | null {
-    return this.stamper ? this.stamper.openingStatement() : null
-  }
-
-  get stamps(): boolean {
-    return this.stamper !== null
-  }
-
-  get activeStamper(): SyncStamper | null {
-    return this.stamper
-  }
-
-  openStamps(txConn: SQLiteConnection, runInTransaction: WriterTransactionRunner): Promise<void> | null {
-    if (!this.stamper || runInTransaction === runInSavepoint) return null
-    return this.stamper.openStamps(txConn)
-  }
-
-  applyStamps(txConn: SQLiteConnection, runInTransaction: WriterTransactionRunner): Promise<void> | null {
-    if (!this.stamper || runInTransaction === runInSavepoint) return null
-    return this.stamper.applyStamps(txConn)
+  private trackerForSchemaChange(): ChangeTracker | null {
+    if (this.tracker === null && this.stamps.fileCaptures) this.tracker = new ChangeTracker()
+    return this.tracker
   }
 
   async unwatch(table: string): Promise<void> {
@@ -292,35 +267,22 @@ export class DatabaseCdcController {
     runInTransaction: WriterTransactionRunner = runWriterTransaction,
     deadline: ExecutionDeadline | null = null,
   ): Promise<T> {
-    const tracker = this.tracker
-    if (!tracker && !this.stamper) {
+    const { schemaChanges, stamps } = this
+    if (this.tracker === null && !stamps.active) {
       return Transaction.run(writer, fn, meter, runInTransaction, deadline)
     }
-    if (!tracker) {
-      return runInTransaction(writer, async txConn => {
-        await this.openStamps(txConn, runInTransaction)
-        const value = await callWithTransaction(new Transaction(txConn).withMeter(meter).withDeadline(deadline), fn)
-        await this.applyStamps(txConn, runInTransaction)
+    const joined = runInTransaction === runInSavepoint
+    if (!joined) await stamps.prepare('BEGIN')
+    return schemaChanges.within(joined, () =>
+      runInTransaction(writer, async txConn => {
+        await stamps.open(txConn, runInTransaction)
+        const tx = new CdcAwareTransaction(txConn, schemaChanges).withMeter(meter).withDeadline(deadline)
+        const value = await callWithTransaction<Transaction, T>(tx, fn)
+        await stamps.close(txConn, runInTransaction)
         deadline?.remainingMs()
         return value
-      })
-    }
-
-    const state: CdcTransactionState = { sawDdl: false, droppedTables: [] }
-    const result = await runInTransaction(writer, async txConn => {
-      await this.openStamps(txConn, runInTransaction)
-      const tx = new CdcAwareTransaction(txConn, tracker, state).withMeter(meter).withDeadline(deadline)
-      const value = await callWithTransaction<Transaction, T>(tx, fn)
-      await this.applyStamps(txConn, runInTransaction)
-      deadline?.remainingMs()
-      return value
-    })
-
-    if (state.sawDdl && state.droppedTables.length > 0) {
-      await tracker.pruneDroppedTables(writer, state.droppedTables)
-    }
-
-    return result
+      }),
+    )
   }
 
   stop(): void {

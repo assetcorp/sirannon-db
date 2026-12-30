@@ -38,7 +38,8 @@ export async function readGroupRecord(namespace: Namespace, key: string) {
   const kv = response.kvs[0]
   if (!kv) return null
   const raw = kv.value.toString('utf8')
-  return { raw, state: parseGroupState(raw, { version: BigInt(kv.mod_revision), storeId: response.header.cluster_id }) }
+  const state = parseGroupState(raw, { version: BigInt(kv.mod_revision), storeId: response.header.cluster_id })
+  return { raw, state, newestVersion: BigInt(response.header.revision) }
 }
 
 export async function overwriteGroupRecord(namespace: Namespace, input: SetReplicationGroupStateInput) {
@@ -46,7 +47,12 @@ export async function overwriteGroupRecord(namespace: Namespace, input: SetRepli
   for (let attempt = 0; attempt < GROUP_WRITE_ATTEMPTS; attempt++) {
     const current = await readGroupRecord(namespace, key)
     if (current) assertActiveGroup(current.state)
-    const { state, membersToCheck } = prepareGroupOverwrite(input, current?.state ?? null, Date.now())
+    const { state, membersToCheck } = prepareGroupOverwrite(
+      input,
+      current?.state ?? null,
+      Date.now(),
+      current?.newestVersion ?? 0n,
+    )
     const compare = namespace.if(key, 'Mod', '==', current?.state.version.toString() ?? '0')
     if (membersToCheck.length) {
       const sessions = await compareMemberSessions(namespace, input.clusterId, membersToCheck, compare)

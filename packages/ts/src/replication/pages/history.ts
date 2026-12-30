@@ -2,6 +2,7 @@ import { randomBytes } from 'node:crypto'
 import { type PageImage, type PagePosition, replicationPages } from '../../core/driver/pages.js'
 import type { SQLiteConnection } from '../../core/driver/types.js'
 import { DEFAULT_MAX_CHANGE_BYTES } from '../../core/sync/change-bytes.js'
+import { upsertMaxAssignedChangeSeq } from '../../core/system-catalog/changes-table.js'
 import { insertPageCommit, selectPageCommit } from '../../core/system-catalog/page-commits-table.js'
 import { framePageCommit, pagePrefixBytes } from '../../transport/grpc/group-message-size.js'
 import type { GroupTransport } from '../../transport/grpc/group-transport.js'
@@ -14,11 +15,11 @@ import { creditsAcknowledgement } from '../engine/copy-proof.js'
 import type { ReplicationEngine } from '../engine/engine.js'
 import type { PrimarySchemaWrite } from '../engine/primary-schema.js'
 import { reportEngineError } from '../engine/report-error.js'
-import { noteRestartReport } from '../engine/restart-proof.js'
 import { ReplicationError, WriteConcernError } from '../errors.js'
 import { commitHooks } from '../node/pooled-writer.js'
 import type { ReplicationAck } from '../types.js'
 import { type Commit, CopyLog, commitParts, type Follower, type Point } from './copy-log.js'
+import { receiveRestartReport, recordCommitVersion } from './position-reports.js'
 
 function positionOf({ commitId, sequence, order, time }: Point): Point {
   return { commitId, sequence, order, time }
@@ -37,6 +38,7 @@ export class PageHistory {
   private retained = 0
   private writer?: SQLiteConnection
   current?: Point
+  sequenceFloor = 0n
 
   constructor(
     readonly engine: ReplicationEngine,
@@ -78,6 +80,7 @@ export class PageHistory {
         throwNotCurrentPrimary(engine)
       return this.current
     }
+    let versionRecorded = false
     commitHooks.set(engine.writerConn, async (conn, transaction) => {
       const previous = check()
       if (this.writer !== conn) {
@@ -88,14 +91,18 @@ export class PageHistory {
       const writes: PrimarySchemaWrite[] = []
       const commitId = randomBytes(16).toString('hex')
       let sequence = previous.sequence
+      let holdsVersion = versionRecorded
       this.writes = writes
       try {
         const value = await transaction(async tx => {
           check()
+          if (this.sequenceFloor > previous.sequence) await upsertMaxAssignedChangeSeq(tx, this.sequenceFloor)
+          if (!versionRecorded) holdsVersion = await recordCommitVersion(tx, engine.coordinatorState)
           sequence = await insertPageCommit(tx, commitId)
           if (sequence < previous.sequence) throw new ReplicationError('The page commit would lower the sequence')
           check()
         })
+        versionRecorded = holdsVersion
         const point = { commitId, sequence, order: previous.order + 1, time: Date.now() }
         try {
           const image = await replicationPages(conn, {
@@ -226,8 +233,8 @@ export class PageHistory {
   receiveAck(peer: string, ack: ReplicationAck) {
     const state = this.engine.coordinatorState
     if (
-      !ack.commitId ||
-      !/^[0-9a-f]{32}$/.test(ack.commitId) ||
+      ack.commitId === undefined ||
+      !/^([0-9a-f]{32})?$/.test(ack.commitId) ||
       ack.ackedSeq < 0n ||
       !state ||
       ack.primaryTerm !== state.primaryTerm ||
@@ -236,26 +243,8 @@ export class PageHistory {
       !this.transport.admitted(peer)
     )
       return
-    const proof = this.engine.inSync.restartProof
-    if (proof && !ack.batchId) {
-      const opening = this.transport.remoteIds.get(peer)
-      const lease = this.engine.host?.peerLease(this.engine, peer)
-      if (!opening || !lease) return
-      void this.contains(ack.commitId, ack.ackedSeq)
-        .then(holds => {
-          if (
-            this.engine.inSync.restartProof !== proof ||
-            state.primaryTerm !== this.engine.coordinatorState?.primaryTerm ||
-            this.transport.remoteIds.get(peer) !== opening ||
-            this.engine.host?.peerLease(this.engine, peer) !== lease
-          )
-            return
-          return noteRestartReport(this.engine, peer, holds ? ack.ackedSeq : null)
-        })
-        .catch(error => reportEngineError(this.engine, error, 'page-restart', true))
-      return
-    }
-    this.ack(peer, ack)
+    if (this.engine.inSync.restartProof && !ack.batchId) receiveRestartReport(this, state, peer, ack)
+    else this.ack(peer, ack)
   }
 
   private ack(id: string, ack: ReplicationAck) {

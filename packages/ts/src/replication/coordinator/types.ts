@@ -383,7 +383,7 @@ export interface ClusterCoordinator {
   addVoter(input: AddVoterInput): Promise<VoterChangeResult>
   /** Removes a voter or a pending voter from the group and from every set that the group records for it, but only while the group's voters match `expectedVoterNodeIds`. Throws a `RangeError` for the current primary, for a voter while another node is pending, for a node outside the group, and for a removal after which the in-sync voters are fewer than a majority of the voters. */
   removeVoter(input: RemoveVoterInput): Promise<VoterChangeResult>
-  /** Raises the group's feature level, but only while every member holds a live session that supports the new level. Throws a `RangeError` for a level lower than the group's and for a member without such a session. */
+  /** Raises the group's feature level, but only while every member holds a live session that supports the new level. A raise to level 6 or 7 also needs that support from every shared node in the cluster. Throws a `RangeError` for a level lower than the group's and for a node without that support. */
   raiseFeatureLevel(input: RaiseFeatureLevelInput): Promise<ReplicationGroupState | null>
   /** Promotes an eligible in-sync replica while the group has no primary or while its primary is one of `excludeNodeIds`. When another node already holds primary duty, the method returns the group unchanged. When no replica qualifies, it throws a `NoSafePrimaryError`. */
   promoteEligibleReplica(input: PromoteEligibleReplicaInput): Promise<ReplicationGroupState>

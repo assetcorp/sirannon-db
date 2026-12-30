@@ -115,6 +115,8 @@ interface FormerPrimaryOptions {
   startsSecondTerm: boolean
   unconfirmed?: readonly string[]
   featureLevel?: FeatureLevel
+  keyPrefix?: string
+  confirmsAfterLoss?: boolean
   beforeLoss?: (cluster: Cluster, groupId: string) => Promise<string[]>
 }
 
@@ -125,11 +127,13 @@ export async function stopFormerPrimaryWithUnconfirmedWrites(
     startsSecondTerm,
     unconfirmed = UNCONFIRMED.slice(0, 1),
     featureLevel = 6,
+    keyPrefix = randomUUID(),
+    confirmsAfterLoss = true,
     beforeLoss = async () => [],
   }: FormerPrimaryOptions,
 ) {
   const groupId = groupPreferring(ids[0])
-  const cluster = pageCluster(hosts, randomUUID(), groupId, directory)
+  const cluster = pageCluster(hosts, keyPrefix, groupId, directory)
   const { coordinators, engines, openNode, stop, until } = cluster
   const link = await proxiedNode(cluster, 0)
   try {
@@ -148,7 +152,7 @@ export async function stopFormerPrimaryWithUnconfirmedWrites(
       await engines[promoted].execute(INSERT_ITEM, [label], majority)
       confirmed.push(label)
     }
-    for (const label of ['confirmed-1', 'confirmed-2', 'confirmed-3']) await confirm(label)
+    if (confirmsAfterLoss) for (const label of ['confirmed-1', 'confirmed-2', 'confirmed-3']) await confirm(label)
     if (startsSecondTerm) {
       const firstTerm = engines[promoted].status().coordinator?.primaryTerm
       await stop(promoted)

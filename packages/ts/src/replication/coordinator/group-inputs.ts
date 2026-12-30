@@ -222,7 +222,7 @@ export interface RaiseFeatureLevelInput {
   clusterId: string
   /** Identifies the group. */
   groupId: string
-  /** Sets the level to raise the group to, which every member's live session must support. */
+  /** Sets the level to raise the group to, which every member's live session must support. For level 6 or 7, the live session of every shared node in the cluster must support it. */
   featureLevel: number
 }
 

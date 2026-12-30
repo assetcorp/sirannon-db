@@ -186,6 +186,7 @@ export function nextInSyncSetState(
   state: ReplicationGroupState,
   input: UpdateInSyncSetInput,
   nowMs: number,
+  newestVersion: bigint,
 ): ReplicationGroupState {
   if (input.expectedPrimaryTerm !== undefined && state.primaryTerm !== input.expectedPrimaryTerm) return state
   if (input.expectedPrimaryNodeId !== undefined && state.currentPrimary?.nodeId !== input.expectedPrimaryNodeId) {
@@ -195,7 +196,7 @@ export function nextInSyncSetState(
   assertSubset(inSyncNodeIds, state.votingDataBearingNodeIds, 'inSyncNodeIds')
   assertNoInSyncAdditions(state.inSyncNodeIds, inSyncNodeIds)
   if (state.featureLevel >= PAGE_FEATURE_LEVEL && input.durabilityCommitId !== undefined)
-    return nextPageDurabilityState(state, input, nowMs)
+    return nextPageDurabilityState(state, input, nowMs, newestVersion)
   if (input.pageSnapshotId !== undefined) throw new RangeError('A page snapshot ID requires a page durability point')
   if (
     state.featureLevel >= PAGE_FEATURE_LEVEL &&

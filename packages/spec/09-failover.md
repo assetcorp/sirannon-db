@@ -151,6 +151,7 @@ Each group records a `featureLevel`, which is 1 in a group state written without
 - The coordinator must admit only the first primary to the in-sync set at creation.
 - An existing group must follow the [upgrade rules](#recovery-and-rolling-upgrades) to reach level 6.
 - The coordinator must raise a group to level 6 before it raises the group to level 7.
+- The coordinator must raise a group to level 7 only while every shared node with a live session in the cluster registers level 7 or higher, and it must check those sessions in the transaction that stores the level.
 - The primary must keep accepting writes while the group rises from level 6 to level 7.
 
 **Upgrade to level 6**
@@ -182,12 +183,14 @@ Each group records a `featureLevel`, which is 1 in a group state written without
 - Before a node creates a group, it must remove a version that the database records for another group.
 - The write that raises a group to level 7 must record `commitVersionFloor`, which is the newest version in the coordinator's store when the coordinator reads the replaced state.
 - The write that creates a group at level 7 must record a `commitVersionFloor` of 0, and every later write of the group's state must keep the recorded value.
+- When the record of a group at level 7 holds no `commitVersionFloor`, the write that records the start of a term must record the newest version in the coordinator's store as `commitVersionFloor`.
+- A primary that restores `commitVersionFloor` must make its first commit of the term before it waits for a client's write.
 - The write that raises a group's feature level must clear every recorded takeover report.
 - Each voter whose database records a version must send that version and its store ID as `commitVersion` and `commitStoreId` in its restart and takeover reports at every level, and the coordinator must record them from level 7.
 - A recorded version ranks only when it comes from the group's current store and is higher than `commitVersionFloor`.
 - When both versions rank, a lower version is a lower report, and a higher version is a higher report.
 - When both versions rank and are equal, a report is no higher only when the node's history includes the reported commit.
-- When one version ranks and the other copy records none, the copy without a version is lower.
+- When one version ranks, the other copy is lower when it records no version, or when its version comes from the group's current store and is at or below `commitVersionFloor`.
 - When neither copy records a version, the node must follow the rules for level 6.
 - In every other case, a report is no higher only when the node's history includes the reported commit.
 - From level 7, a restarted primary or a takeover candidate whose database records no version from the coordinator's current store must count `n - m + 1` reports from the other voters that are not faulted, or a report from each of them when fewer remain.

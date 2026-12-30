@@ -108,7 +108,7 @@ export class EtcdGroupStore {
         if (state.featureLevel === input.featureLevel) return state
         const sessions = await compareMemberSessions(this.namespace, input.clusterId, groupMemberIds(state), compare)
         const cluster =
-          input.featureLevel === PAGE_FEATURE_LEVEL
+          input.featureLevel >= PAGE_FEATURE_LEVEL
             ? await readFencedClusterSessions(this.namespace, input.clusterId, fences)
             : []
         return nextFeatureLevelState(state, input, id => sessions.get(id) ?? null, cluster, Date.now(), newest)
@@ -256,9 +256,11 @@ export class EtcdGroupStore {
     }
     normaliseNodeIds(input.inSyncNodeIds, 'inSyncNodeIds')
 
-    return this.updateGroupStateWithRetry(input.clusterId, input.groupId, state =>
-      nextInSyncSetState(state, input, Date.now()),
-    )
+    return (
+      await this.transitionGroupState(input.clusterId, input.groupId, (state, _compare, _fences, newest) =>
+        nextInSyncSetState(state, input, Date.now(), newest),
+      )
+    ).state
   }
 
   async admitNodeToInSyncSet(input: AdmitNodeToInSyncSetInput): Promise<ReplicationGroupState | null> {

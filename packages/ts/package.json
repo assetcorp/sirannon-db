@@ -238,6 +238,7 @@
     "react-dom": "19.2.6",
     "react-native": "0.86.3",
     "selfsigned": "5.5.0",
+    "sirannon-db-before-commit-versions": "npm:@delali/sirannon-db@0.5.8",
     "sirannon-db-before-hosting": "npm:@delali/sirannon-db@0.4.7",
     "sirannon-db-released": "npm:@delali/sirannon-db@0.4.0",
     "ts-proto": "2.11.6",

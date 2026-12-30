@@ -134,16 +134,14 @@ export class SenderLoop {
     if (engine.coordinatorAuthority) await ensurePrimaryTermStart(engine)
     const state = engine.coordinatorState
     const origins = engine.isCoordinatorMode() ? historyOrigins(engine) : undefined
+    const splitsTransactions = engine.isCoordinatorMode()
+      ? (state?.featureLevel ?? 0) >= 4
+      : !engine.config.topology.requiresConflictResolution()
     let latest: ReplicationBatch | undefined
     const read = async (afterSeq: bigint) => {
       if (latest?.afterSeq === afterSeq && latest.toSeq === engine.lastLocalSeq && state === engine.coordinatorState)
         return latest
-      const batch = await engine.log.readBatch(
-        afterSeq,
-        engine.batchSize,
-        origins,
-        (engine.coordinatorState?.featureLevel ?? 0) >= 4,
-      )
+      const batch = await engine.log.readBatch(afterSeq, engine.batchSize, origins, splitsTransactions)
       if (engine.host && batch?.toSeq === engine.lastLocalSeq && state === engine.coordinatorState)
         latest = { ...batch, afterSeq }
       return batch

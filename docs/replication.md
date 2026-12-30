@@ -521,6 +521,12 @@ Yes. Sirannon replicates `CREATE TABLE`, `DROP TABLE`, `ALTER TABLE` with `ADD C
 
 In a coordinator group, the primary accepts triggers, views, renames, and column drops only once an operator raises the group's feature level to 3, and the coordinator raises it only when every member is on a release that replays them. A static-mode group has no feature level, so upgrade the replicas before the primary: a replica on an older release refuses the batch that contains such a change and applies nothing more from that primary until you upgrade it.
 
+### In which order do I upgrade a static-mode group?
+
+Upgrade every replica before the primary. When a transaction makes more changes than `batchSize`, the primary divides it between consecutive batches, and each replica commits all of those batches together. A replica on 0.5.8 or an earlier release refuses such a batch with `BATCH_VALIDATION_ERROR` and applies nothing from it. That replica therefore stays at an earlier transaction until you upgrade it, after which it catches up.
+
+On 0.5.8 and earlier releases, a static-mode replica can keep an old value when one transaction changes the same row in two different batches. The upgrade leaves that value in place. Once the primary has the new release, start each replica with an empty file under the same `nodeId`, so that it takes a full copy of the correct rows.
+
 ### Does a trigger run twice when its rows replicate?
 
 No. A trigger fires on the node that takes the write. When every table that a trigger writes to is watched, the rows that it writes reach each replica as changes, so a replica silences the trigger while it applies changes and while it loads a first copy. Sirannon stores such a trigger with an extra `WHEN` condition that reads `_sirannon_trigger_silence`, and every node stores the same statement. When every table that a trigger writes to is unwatched, such as a search index that the trigger keeps in step, the primary never sends its rows, so the trigger fires on every node for each change that the node applies. The primary refuses a trigger that writes to both kinds with `REPLICATION_ERROR`, and the change tracker refuses, with `CDC_ERROR`, a watch or an unwatch that would leave a trigger writing to both kinds. After a failover, the triggers on the new primary fire for every write that it takes.

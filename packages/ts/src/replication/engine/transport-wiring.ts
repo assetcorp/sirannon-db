@@ -212,7 +212,7 @@ export function wireTransportHandlers(engine: ReplicationEngine): void {
     if (!engine.isCoordinatorMode()) {
       const pending = engine.peerTracker.getPeerState(fromPeerId)?.pendingBatches ?? 0
       if (isPositionReport(ack)) engine.peerTracker.resumeFrom(ack.nodeId, ack.ackedSeq)
-      engine.peerTracker.onAckReceived(ack.nodeId, ack.ackedSeq)
+      engine.peerTracker.onAckReceived(ack.nodeId, ack.ackedSeq, true, ack.batchId)
       engine.senderLoop.noteAck(fromPeerId, isPositionReport(ack) ? 0 : pending)
       persistAckProgress(engine, ack.nodeId, ack.ackedSeq)
       return

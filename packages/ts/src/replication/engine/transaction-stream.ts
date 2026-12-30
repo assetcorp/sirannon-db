@@ -93,7 +93,7 @@ function start(engine: ReplicationEngine, batch: ReplicationBatch, txId: string,
       resolver: table => resolverFor(engine, table),
       withinTx: async () => {
         source.assertOpen()
-        if (!engine.running || engine.coordinatorState?.primaryTerm !== source.term)
+        if (!engine.running || (engine.isCoordinatorMode() && engine.coordinatorState?.primaryTerm !== source.term))
           throw new BatchValidationError('The primary term changed before the replica committed')
       },
     }),
@@ -117,7 +117,7 @@ export async function applyReceivedBatch(engine: ReplicationEngine, batch: Repli
   if (
     pending &&
     (pending.source.peer !== peer ||
-      pending.source.term !== batch.primaryTerm ||
+      (engine.isCoordinatorMode() && pending.source.term !== batch.primaryTerm) ||
       batch.afterSeq !== cursor ||
       batch.changes[0]?.txId !== pending.source.txId)
   ) {
@@ -149,7 +149,7 @@ export async function applyReceivedBatch(engine: ReplicationEngine, batch: Repli
     )
   }
   if (
-    (engine.coordinatorState?.featureLevel ?? 0) < 4 ||
+    (engine.isCoordinatorMode() && (engine.coordinatorState?.featureLevel ?? 0) < 4) ||
     batch.changes.length === 0 ||
     computeChecksum(batch.changes) !== batch.checksum
   )

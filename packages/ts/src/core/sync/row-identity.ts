@@ -150,9 +150,13 @@ export async function previousRowId(
     const existing = await storedRowId(tx, key, table, before)
     if (existing !== null) return existing
   }
+  return (await imageRowId(tx, key, before, raw)) ?? rowId
+}
+
+async function imageRowId(tx: SQLiteConnection, key: RowKey, image: Row, raw?: string | null): Promise<string | null> {
   const values: unknown[] = raw ? [raw] : []
-  const terms = columns.map(col => {
-    const value = before[col]
+  const terms = key.columns.map(col => {
+    const value = image[col]
     if (raw && typeof value === 'number') {
       values.push(`$."${col}"`)
       return 'CAST(json_extract(image, ?) AS TEXT)'
@@ -165,7 +169,47 @@ export async function previousRowId(
     `SELECT ${terms.join(" || '-' || ")} AS id` +
     (raw ? ' FROM original' : '')
   const record = await (await tx.prepare(sql)).get<{ id: string | null }>(...values)
-  return record?.id ?? rowId
+  return record?.id ?? null
+}
+
+/**
+ * Returns the identities of the row that a delete removes, both computed from the row's key, because a device can send
+ * a `rowId` that belongs to another row.
+ *
+ * @param tx - The writer applying the change.
+ * @param key - The key in the current schema.
+ * @param change - The delete.
+ * @param existing - The stored row, or `undefined` when the row is absent.
+ * @returns The identity of the key in the change, and the identity under which SQLite stores the row, which differs
+ * where the key's collation ignores letter case.
+ * @internal
+ */
+export async function deletedRowIds(
+  tx: SQLiteConnection,
+  key: RowKey,
+  change: ReplicationChange,
+  existing: Row | undefined,
+): Promise<{ sent: string; stored: string }> {
+  if (key.aliases.length) return { sent: change.rowId, stored: change.rowId }
+  const image = lookupData(change, key)
+  const sent = spellsRowId(key, image, change.rowId)
+    ? change.rowId
+    : ((await imageRowId(tx, key, image)) ?? change.rowId)
+  if (!existing || spellsRowId(key, existing, sent)) return { sent, stored: sent }
+  return { sent, stored: (await storedRowId(tx, key, change.table, existing)) ?? sent }
+}
+
+function spellsRowId(key: RowKey, image: Row, rowId: string): boolean {
+  const parts = key.columns.map(col => image[col])
+  return parts.every(part => typeof part === 'string' || isWhole(part)) && !key.real.size && parts.join('-') === rowId
+}
+
+function isWhole(value: unknown): boolean {
+  return typeof value === 'bigint' || Number.isSafeInteger(value)
+}
+
+function isKeyValue(value: unknown): boolean {
+  return ['string', 'number', 'bigint'].includes(typeof value) || value instanceof Uint8Array
 }
 
 /**
@@ -175,17 +219,30 @@ export async function previousRowId(
  * @param change - The incoming row change.
  * @param key - The table's key.
  * @returns The lookup image, including a signed 64-bit rowid for a keyless table.
- * @throws {@link BatchValidationError} when a delete has no `oldData` and its `primaryKey` lacks a key column, or when
- * the `rowId` of a keyless table's row is no signed 64-bit integer.
+ * @throws {@link BatchValidationError} when a delete has no `oldData` and its `primaryKey` lacks a value for a key
+ * column, or when the `rowId` of a keyless table's row is no signed 64-bit integer.
  * @internal
  */
 export function lookupData(change: ReplicationChange, key: RowKey): Row {
   if (!key.aliases.length) {
-    if (change.operation !== 'delete' || change.oldData) return change.oldData ?? change.newData ?? {}
+    if (change.operation !== 'delete') return change.oldData ?? change.newData ?? {}
+    if (change.oldData) {
+      const { oldData } = change
+      const invalid = key.columns.find(column => oldData[column] != null && !isKeyValue(oldData[column]))
+      if (invalid === undefined) return oldData
+      throw new BatchValidationError(
+        `A delete from table '${change.table}' has an old row whose key column '${invalid}' holds neither text, a number, nor bytes`,
+      )
+    }
     const missing = key.columns.find(column => !Object.hasOwn(change.primaryKey, column))
     if (missing !== undefined)
       throw new BatchValidationError(
         `A delete from table '${change.table}' has no old row, and its primaryKey lacks the key column '${missing}'`,
+      )
+    const invalid = key.columns.find(column => !isKeyValue(change.primaryKey[column]))
+    if (invalid !== undefined)
+      throw new BatchValidationError(
+        `A delete from table '${change.table}' has no old row, and its primaryKey holds neither text, a number, nor bytes in the key column '${invalid}'`,
       )
     return change.primaryKey
   }

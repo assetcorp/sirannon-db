@@ -426,7 +426,15 @@ describe('pushing a device batch', () => {
     })
     const heldIn = () => readSqlite(server.path, 'SELECT shop FROM stock ORDER BY shop').map(row => row.shop)
 
-    for (const primaryKey of [{}, { shop: 'accra' }, { SHOP: 'accra', sku: 'tea' }]) {
+    for (const primaryKey of [
+      {},
+      { shop: 'accra' },
+      { SHOP: 'accra', sku: 'tea' },
+      { shop: 'accra', sku: null },
+      { shop: 'accra', sku: { tea: 1 } },
+      { shop: ['accra'], sku: 'tea' },
+      { shop: 'accra', sku: true },
+    ]) {
       const refused = await push(server.base, wireBatch([deletion('stock', 'accra-tea', primaryKey)]))
       expect([refused.status, errorCodeOf(refused.body)]).toEqual([400, 'BATCH_VALIDATION_ERROR'])
     }
@@ -439,6 +447,48 @@ describe('pushing a device batch', () => {
     expect([deleted.status, deleted.body]).toEqual([200, { applied: 2, skipped: 0, conflicts: 2 }])
     expect(heldIn()).toEqual(['kumasi'])
     expect(storedNotes(server.path)).toEqual([])
+  })
+
+  it('keeps a newer row when an older delete carries the row ID of another row or spells the key in another letter case', async () => {
+    const server = await startDeviceServer()
+    await server.db.execute('CREATE TABLE codes (code TEXT COLLATE NOCASE PRIMARY KEY, held INTEGER)')
+    await server.db.watch('codes')
+    await server.db.execute("INSERT INTO notes (id, body) VALUES (1, 'newer than the delete')")
+    await server.db.execute("INSERT INTO codes VALUES ('Tea', 5)")
+    const weekOld = encodeHlc(Date.now() - WEEK_MS, 0, DEVICE)
+    const fresh = encodeHlc(Date.now() + 1_000, 0, DEVICE)
+    const deletion = (table: string, rowId: string, primaryKey: Record<string, unknown>, hlc: string) => ({
+      ...deviceChange({ operation: 'delete', id: 1, table, hlc }),
+      rowId,
+      primaryKey,
+    })
+    const insertion = (code: string) => ({
+      ...deviceChange({ id: 1, table: 'codes', hlc: weekOld, newData: { code, held: 1 } }),
+      rowId: code,
+      primaryKey: { code },
+    })
+    const codes = () => readSqlite(server.path, 'SELECT code FROM codes').map(row => row.code)
+
+    const stale = await push(
+      server.base,
+      wireBatch([
+        deletion('notes', '777', { id: 1 }, weekOld),
+        deletion('codes', 'TEA', { code: 'TEA' }, weekOld),
+        deletion('codes', 'coffee', { code: 'TEA' }, weekOld),
+      ]),
+    )
+    expect([stale.status, stale.body]).toEqual([200, { applied: 0, skipped: 3, conflicts: 3 }])
+    expect(storedNotes(server.path)).toEqual([{ id: 1, body: 'newer than the delete' }])
+    expect(codes()).toEqual(['Tea'])
+
+    const deleted = await push(
+      server.base,
+      wireBatch([deletion('codes', 'TEA', { code: 'TEA' }, fresh)], { fromSeq: '4' }),
+    )
+    expect([deleted.status, deleted.body]).toEqual([200, { applied: 1, skipped: 0, conflicts: 1 }])
+    const revived = await push(server.base, wireBatch([insertion('Tea'), insertion('TEA')], { fromSeq: '5' }))
+    expect([revived.status, revived.body]).toEqual([200, { applied: 0, skipped: 2, conflicts: 0 }])
+    expect(codes()).toEqual([])
   })
 
   it('refuses a device whose schema version differs from the server with the version the server holds', async () => {

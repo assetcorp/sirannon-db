@@ -78,13 +78,14 @@ export class BatchApplier {
     await assertTablesExist(this.conn, batch.changes)
 
     const lastApplied = await this.getLastAppliedSeq(batch.sourceNodeId)
-    if (this.options.triggerGuards === 'received' && (batch.afterSeq ?? 0n) > lastApplied)
+    const fromDevice = this.options.triggerGuards !== 'received'
+    if (!fromDevice && (batch.afterSeq ?? 0n) > lastApplied)
       throw new BatchValidationError('The replica does not hold the preceding batch')
     if (batch.toSeq <= lastApplied) {
       return { applied: 0, skipped: batch.changes.length, conflicts: 0, droppedTables: [] }
     }
 
-    const plan = await planBatch(this.conn, batch, seqs, lastApplied)
+    const plan = await planBatch(this.conn, batch, seqs, lastApplied, fromDevice)
     if (recordProgress && !plan.skipped && plan.groups.length === 1 && plan.groups[0].kind === 'apply') {
       const finish = async (tx: SQLiteConnection) => {
         await this.mergeHlc(batch.hlcRange.max, tx)

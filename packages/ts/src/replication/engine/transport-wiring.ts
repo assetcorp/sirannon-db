@@ -229,9 +229,7 @@ export function wireTransportHandlers(engine: ReplicationEngine): void {
         )
           return
         if ((engine.coordinatorState?.featureLevel ?? 0) >= 4) {
-          const sent = engine.peerTracker
-            .getPeerState(fromPeerId)
-            ?.inFlightBatches.find(frame => frame.batchId === ack.batchId)
+          const sent = engine.peerTracker.sentBatch(fromPeerId, ack.batchId)
           if (
             isPositionReport(ack)
               ? ack.ackedSeq > engine.lastLocalSeq && ack.ackedSeq > engine.history.assignedBeforeTerm

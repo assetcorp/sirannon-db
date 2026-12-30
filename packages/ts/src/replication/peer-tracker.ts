@@ -1,6 +1,6 @@
 import { HLC } from '../core/sync/hlc.js'
 import { WriteConcernError } from './errors.js'
-import { acknowledgeBatch } from './peer-progress.js'
+import { acknowledgeBatch, expireBatches, restartFrom, sentBatch } from './peer-progress.js'
 import type { InFlightBatch, PeerState } from './types.js'
 
 interface Waiter {
@@ -101,25 +101,13 @@ export class PeerTracker {
   resumeFrom(nodeId: string, appliedSeq: bigint): void {
     const peer = this.peers.get(nodeId)
     if (!peer) return
-    peer.stagedSeq = undefined
-    peer.stagedAtMs = undefined
-    peer.lastAckedSeq = appliedSeq
     this.connectionAcks.delete(nodeId)
-    peer.lastSentSeq = appliedSeq
-    peer.inFlightBatches = []
-    peer.pendingBatches = 0
+    restartFrom(peer, appliedSeq, appliedSeq)
   }
 
   restartProgress(sentSeq: bigint): void {
     this.connectionAcks.clear()
-    for (const peer of this.peers.values()) {
-      peer.lastAckedSeq = 0n
-      peer.stagedSeq = undefined
-      peer.stagedAtMs = undefined
-      peer.lastSentSeq = sentSeq
-      peer.inFlightBatches = []
-      peer.pendingBatches = 0
-    }
+    for (const peer of this.peers.values()) restartFrom(peer, 0n, sentSeq)
   }
 
   onBatchApplied(nodeId: string, highestHlc: string): void {
@@ -138,27 +126,20 @@ export class PeerTracker {
 
   expireTimedOutBatches(nodeId: string, nowMs: number, timeoutMs: number): boolean {
     const peer = this.peers.get(nodeId)
-    if (!peer || peer.inFlightBatches.length === 0) return false
+    return peer !== undefined && expireBatches(peer, nowMs, timeoutMs)
+  }
 
-    const timedOut = peer.inFlightBatches.filter(b => nowMs - b.sentAt >= timeoutMs)
-    if (timedOut.length === 0) return false
-
-    let earliestFromSeq = timedOut[0].fromSeq
-    for (let i = 1; i < timedOut.length; i++) {
-      if (timedOut[i].fromSeq < earliestFromSeq) {
-        earliestFromSeq = timedOut[i].fromSeq
-      }
-    }
-
-    peer.inFlightBatches = peer.inFlightBatches.filter(b => nowMs - b.sentAt < timeoutMs)
-    peer.pendingBatches = Math.max(0, peer.pendingBatches - timedOut.length)
-
-    const resetTarget = earliestFromSeq > 0n ? earliestFromSeq - 1n : 0n
-    if (peer.lastSentSeq > resetTarget) {
-      peer.lastSentSeq = resetTarget
-    }
-
-    return true
+  /**
+   * Returns a batch that this node sent to a peer over the current connection and that the peer has yet to
+   * acknowledge, whether or not the batch is past its timeout, so that a late acknowledgement counts.
+   *
+   * @param nodeId - The peer's node ID.
+   * @param batchId - The batch's ID.
+   * @returns The batch, or undefined when no such batch exists.
+   */
+  sentBatch(nodeId: string, batchId: string): InFlightBatch | undefined {
+    const peer = this.peers.get(nodeId)
+    return peer && sentBatch(peer, batchId)
   }
 
   getPeerState(nodeId: string): PeerState | undefined {

@@ -118,8 +118,7 @@ export async function applyReceivedBatch(engine: ReplicationEngine, batch: Repli
     pending &&
     (pending.source.peer !== peer ||
       (engine.isCoordinatorMode() && pending.source.term !== batch.primaryTerm) ||
-      batch.afterSeq !== cursor ||
-      batch.changes[0]?.txId !== pending.source.txId)
+      (batch.afterSeq ?? 0n) > cursor)
   ) {
     await abortTransactionStream(engine)
     throw new BatchValidationError('The batch does not continue the open transaction')
@@ -160,7 +159,12 @@ export async function applyReceivedBatch(engine: ReplicationEngine, batch: Repli
   let committed = applied
   let ddl = false
   const droppedTables: string[] = []
-  for (let offset = 0; offset < batch.changes.length; ) {
+  const firstMissing = pending ? seqs.findIndex(([seq]) => seq > cursor) : 0
+  if (firstMissing === -1) return { committed, staged: true, droppedTables, ddl }
+  const unconnected = firstMissing === 0 && batch.afterSeq !== cursor
+  if (pending && (unconnected || batch.changes[firstMissing].txId !== pending.source.txId))
+    throw new BatchValidationError('The batch does not continue the open transaction')
+  for (let offset = firstMissing; offset < batch.changes.length; ) {
     const first = offset
     const txId = batch.changes[first].txId
     while (offset < batch.changes.length && batch.changes[offset].txId === txId) offset++

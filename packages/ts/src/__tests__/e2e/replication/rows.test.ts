@@ -195,6 +195,39 @@ describe('rows that a primary writes', () => {
     expect(errorsOf(primary)).toEqual([])
   })
 
+  it('commit on a replica when one batch holds a small transaction and the start of one that is larger than a batch', async () => {
+    const { scene } = handle
+    const primary = await scene.primary(PRIMARY, {
+      schema: [ORDERS_SCHEMA],
+      watch: ['orders'],
+      config: { batchSize: 200, maxPendingBatches: 1 },
+    })
+    const proxy = await scene.proxy(primary.port)
+    const replica = await scene.replica(REPLICA, { port: proxy.port })
+    await ready(replica)
+
+    proxy.stall()
+    await primary.engine.execute(INSERT_ORDER, [1, 'fills the only slot', 1])
+    await eventually(
+      () => primary.engine.status().peers.some(peer => peer.nodeId === REPLICA && peer.pendingBatches === 1),
+      'the first write to be in flight',
+    )
+    await primary.engine.execute(INSERT_ORDER, [2, 'small', 2])
+    const values = Array.from({ length: 250 }, (_, at) => `(${at + 3}, 'large', ${at + 3})`)
+    await primary.engine.execute(`INSERT INTO orders (id, customer, total) VALUES ${values.join(', ')}`)
+    await primary.engine.execute(INSERT_ORDER, [253, 'after', 253])
+    proxy.resume()
+
+    await converged(primary, [replica], 'orders', [
+      order(1, 'fills the only slot', 1),
+      order(2, 'small', 2),
+      ...Array.from({ length: 250 }, (_, at) => order(at + 3, 'large', at + 3)),
+      order(253, 'after', 253),
+    ])
+    expect(errorsOf(replica)).toEqual([])
+    expect(errorsOf(primary)).toEqual([])
+  })
+
   it('reach a replica that enforces foreign keys, parents first on insert and children first on delete', async () => {
     const { scene } = handle
     const schema = [

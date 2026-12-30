@@ -286,7 +286,9 @@ In static mode, and in coordinator mode from feature level 4, a sender may split
 - A sender must set `changeSeqs` only on a batch that sets `txContinues` or whose sequences are not contiguous.
 - In coordinator mode, a receiver must refuse `txContinues` below feature level 4 with `BATCH_VALIDATION_ERROR`.
 - A receiver must apply the batches of a split transaction in one database transaction and commit it with the batch that holds its last change.
-- Each continuation must come from the same sender, start with the open `txId`, and carry an `afterSeq` equal to the receiver's last staged sequence, and in coordinator mode it must also have the same term.
+- Each continuation must come from the same sender and carry an `afterSeq` no higher than the receiver's last staged sequence, and in coordinator mode it must also have the same term.
+- A receiver must skip each change of a continuation at or below its last staged sequence, and the first change above it must have the open `txId`.
+- When a continuation holds only changes at or below that sequence, the receiver must acknowledge the batch and keep the transaction open.
 - A receiver must roll the open transaction back on a continuation outside these rules, or when the receiver loses the sender's stream, the group, or the term.
 - For a continuation outside these rules, the receiver must also fail the batch with `BATCH_VALIDATION_ERROR` and send its last committed sequence as a `ReplicationAck` with an empty `batchId`.
 - A receiver must acknowledge each staged batch with its last committed sequence, and the sender must free that pending batch without advancing `lastAckedSeq`.

@@ -1,5 +1,4 @@
 import type { SQLiteConnection } from '../driver/types.js'
-import { isKeyword, tokenizeSql } from '../live/sql-tokens.js'
 import { trustedStatement } from '../prepared-statements.js'
 
 /**
@@ -119,6 +118,18 @@ export function primaryKeyColumns(columns: readonly TableInfoRow[]): string[] {
 }
 
 /**
+ * Returns the columns in which SQLite stores a number as the text of its digits, which are those with TEXT affinity.
+ *
+ * @param columns - The columns that `PRAGMA table_info` or `PRAGMA table_xinfo` reports.
+ * @returns The names of the columns.
+ * @internal
+ */
+export function textAffinityColumns(columns: readonly TableInfoRow[]): Set<string> {
+  const isText = ({ type }: TableInfoRow) => /CHAR|CLOB|TEXT/i.test(type) && !/INT/i.test(type)
+  return new Set(columns.filter(isText).map(column => column.name))
+}
+
+/**
  * Returns the primary-key columns of a table, in the order that the key lists them.
  *
  * @param conn - The connection whose schema holds the table.
@@ -155,43 +166,6 @@ export async function selectTriggerSql(conn: SQLiteConnection, trigger: string):
   const stmt = await trustedStatement(conn, "SELECT sql AS sql FROM sqlite_master WHERE type = 'trigger' AND name = ?")
   const row = (await stmt.get(trigger)) as { sql?: string | null } | undefined
   return row?.sql ?? null
-}
-
-/**
- * Returns the name of every table that carries an insert trigger named for it under `triggerPrefix`, whose stored
- * statement writes into `changesTable`.
- *
- * @param conn - The connection to read the schema through.
- * @param triggerPrefix - The name prefix of the change-capture triggers.
- * @param changesTable - The change log that the triggers write to.
- * @returns The stored table names, in schema order.
- * @internal
- */
-export async function selectCapturedTableNames(
-  conn: SQLiteConnection,
-  triggerPrefix: string,
-  changesTable: string,
-): Promise<string[]> {
-  const stmt = await trustedStatement(
-    conn,
-    "SELECT tbl_name AS tbl_name, sql AS sql FROM sqlite_master WHERE type = 'trigger' AND name = ? || tbl_name || '_insert'",
-  )
-  const rows = (await stmt.all(triggerPrefix)) as Array<{ tbl_name: string; sql: string | null }>
-  return rows.filter(row => row.sql !== null && insertsInto(row.sql, changesTable)).map(row => row.tbl_name)
-}
-
-function insertsInto(sql: string, table: string): boolean {
-  const tokens = tokenizeSql(sql)
-  return tokens.some((token, at) => {
-    if (!isKeyword(token, 'insert') && !isKeyword(token, 'replace')) return false
-    const into = isKeyword(tokens[at + 1], 'or') ? at + 3 : at + 1
-    if (!isKeyword(tokens[into], 'into')) return false
-    const target = tokens[into + 1]
-    if (target?.kind === 'word') return target.lower === table.toLowerCase()
-    return (
-      target?.kind === 'string' && target.value.slice(1, -1).replaceAll("''", "'").toLowerCase() === table.toLowerCase()
-    )
-  })
 }
 
 /**

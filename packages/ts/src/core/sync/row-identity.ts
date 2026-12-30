@@ -3,7 +3,12 @@ import type { SQLiteConnection } from '../driver/types.js'
 import { trustedStatement } from '../prepared-statements.js'
 import { availableRowidAliases, escId } from '../sql-identifiers.js'
 import { selectTableIsStrict } from '../system-catalog/schema-objects.js'
-import { primaryKeyColumns, TABLE_XINFO_HIDDEN, tableColumnsWithGenerated } from '../system-catalog/sqlite-catalog.js'
+import {
+  primaryKeyColumns,
+  TABLE_XINFO_HIDDEN,
+  tableColumnsWithGenerated,
+  textAffinityColumns,
+} from '../system-catalog/sqlite-catalog.js'
 import { canonicaliseForChecksum } from './canonicalise.js'
 import { BatchValidationError } from './errors.js'
 import type { ReplicationChange } from './types.js'
@@ -26,6 +31,8 @@ export interface RowKey {
   numeric: Set<string>
   /** The columns in which SQLite stores 7 and 7.0 as different types. */
   untyped: Set<string>
+  /** The columns in which SQLite stores a number as the text of its digits. */
+  text: Set<string>
 }
 
 /**
@@ -65,7 +72,7 @@ export async function declaredKey(tx: SQLiteConnection, table: string, keys?: Ma
       .filter(col => /^$|BLOB/i.test(col.type) || (anyKeepsText && isAny(col.type)))
       .map(col => col.name),
   )
-  const key = { columns, aliases, captured, real, numeric, untyped }
+  const key = { columns, aliases, captured, real, numeric, untyped, text: textAffinityColumns(info) }
   keys?.set(table, key)
   return key
 }

@@ -1,4 +1,4 @@
-import { decodeTaggedValues } from '../core/cdc/encoding.js'
+import { decodeTaggedValues, isTaggedValue } from '../core/cdc/encoding.js'
 import { SQLITE_USER_VERSION_MAX } from '../core/migrations/baseline.js'
 import { MAX_CHANGE_SEQ } from '../core/sync/change-seqs.js'
 import { BatchValidationError } from '../core/sync/errors.js'
@@ -168,10 +168,19 @@ function changeValidationError(change: unknown, index: number): string | null {
   if (change.oldData !== null && !isPlainObject(change.oldData)) {
     return `changes[${index}].oldData must be an object or null`
   }
+  for (const field of ['primaryKey', 'newData', 'oldData'] as const) {
+    const column = Object.entries(change[field] ?? {}).find(([, value]) => isUntaggedJson(value))?.[0]
+    if (column === undefined) continue
+    return `changes[${index}].${field} holds a JSON array, boolean, or object for column '${column}' of table '${change.table}'; send the JSON as a string`
+  }
   if (change.seq !== undefined && !isStorableSeq(change.seq)) {
     return `changes[${index}].seq must be an integer string from 0 to ${MAX_CHANGE_SEQ}`
   }
   return null
+}
+
+function isUntaggedJson(value: unknown): boolean {
+  return typeof value === 'boolean' || (typeof value === 'object' && value !== null && !isTaggedValue(value))
 }
 
 function isStorableSeq(candidate: unknown): candidate is string {

@@ -1,6 +1,7 @@
 import { join } from 'node:path'
 import { afterEach, describe, expect, it } from 'vitest'
 import { HookDeniedError } from '../../../core/index.js'
+import { storeEarlierTriggers } from '../lib/earlier-triggers.js'
 import { readSqlite, scratchDirectory } from '../lib/served-registry.js'
 import {
   countOf,
@@ -122,6 +123,77 @@ describe('a device pushing its own writes', () => {
     expect(readSqlite(reader.path, types)).toEqual(readSqlite(writer.path, types))
     expect(rowsOf(server.path, 'ledger')[0]?.amount).toBe(9_223_372_036_854_775_807n)
     expect(Buffer.compare(rowsOf(reader.path, 'ledger')[2]?.payload as Buffer, bigBlob)).toBe(0)
+  })
+
+  it('delivers the text of JSON functions, including the changes that an earlier version holds in its outbox', async () => {
+    const schema = ['CREATE TABLE docs (id INTEGER PRIMARY KEY, body TEXT)']
+    const server = await startSyncServer({ schema, watch: ['docs'] })
+    const writer = await openDevice(server.url, { schema, watch: ['docs'] })
+    const reader = await openDevice(server.url, { schema, watch: ['docs'] })
+    const write = (id: number) =>
+      writer.db.transaction(async tx => {
+        await tx.execute(`INSERT INTO docs VALUES (?, json_patch('{"b": 1.50}', '{"a": [1e3]}'))`, [id])
+        await tx.execute("INSERT INTO docs VALUES (?, json_object('__sirannon_int', 'abc'))", [id + 1])
+        await tx.execute("INSERT INTO docs VALUES (?, json('5'))", [id + 2])
+      })
+    storeEarlierTriggers(writer.path)
+    await write(1)
+    await writer.reopen()
+    await write(4)
+
+    await writer.sync({ tables: ['docs'] }).start()
+    await reader.sync({ tables: ['docs'] }).start()
+    await eventually(() => countOf(reader.path, 'docs') === 6, 'the second device holding the six documents')
+
+    const texts = ['{"b":1.50,"a":[1e3]}', '{"__sirannon_int":"abc"}', '5']
+    for (const path of [writer.path, server.path, reader.path]) {
+      expect(readSqlite(path, 'SELECT body, typeof(body) AS kind FROM docs ORDER BY id')).toEqual(
+        [...texts, ...texts].map(body => ({ body, kind: 'text' })),
+      )
+    }
+  })
+
+  it('reports each change that no parser can read once, and pushes the changes around it', async () => {
+    const server = await startSyncServer()
+    const device = await openDevice(server.url)
+    const plant = (rowId: string) =>
+      writeSqlite(device.path, [
+        [
+          `INSERT INTO _sirannon_changes (table_name, operation, row_id, new_data, node_id, tx_id, hlc)
+           SELECT 'notes', 'INSERT', ?, '{"id":', value, ?, ? || value FROM _sirannon_meta WHERE key = 'node_id'`,
+          [rowId, rowId, `${'0'.repeat(12)}-0000-`],
+        ],
+      ])
+    await device.db.execute("INSERT INTO notes (id, body) VALUES (1, 'before')")
+    plant('8')
+    await device.db.execute("INSERT INTO notes (id, body) VALUES (2, 'after')")
+    plant('9')
+    const planted = readSqlite<{ seq: bigint }>(
+      device.path,
+      "SELECT seq FROM _sirannon_changes WHERE row_id IN ('8', '9') ORDER BY seq",
+    )
+
+    const reports: string[] = []
+    const controller = device.sync({
+      batchSize: 1,
+      onStatusChange: ({ lastError }) => {
+        if (lastError !== null && reports.at(-1) !== lastError.message) reports.push(lastError.message)
+      },
+    })
+    await controller.start()
+    await eventually(async () => (await controller.status()).pushCaughtUp, 'the outbox draining')
+    await eventually(() => reports.length === planted.length, 'a report of each unreadable change')
+    for (const [index, { seq }] of planted.entries()) {
+      expect(reports[index]).toContain(`Change ${seq} in the change log holds a row of table 'notes'`)
+    }
+    const drained = await controller.status()
+    expect([drained.lastError?.message, drained.lastPushedSeq]).toEqual([reports[1], planted[1].seq])
+
+    await device.db.execute("INSERT INTO notes (id, body) VALUES (3, 'later')")
+    await eventually(() => countOf(server.path, 'notes') === 3, 'the later change reaching the server')
+    await eventually(async () => (await controller.status()).lastError === null, 'the report clearing')
+    expect(reports).toHaveLength(planted.length)
+    expect(sameRows(device.path, server.path, 'notes')).toBe(true)
   })
 
   it('drains a backlog larger than one batch at the smallest and the largest batch size that the server accepts', async () => {

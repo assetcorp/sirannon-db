@@ -45,8 +45,12 @@ export interface DeviceSyncPort {
     resolver?: ConflictResolver | ((table: string) => ConflictResolver),
     onChange?: (event: ChangeEvent) => void,
   ): Promise<StagedRecovery>
-  /** Returns the next batch of local changes that the device has yet to push, or null when none remain. */
-  readOutboxBatch(afterSeq: bigint, limit: number): Promise<ReplicationBatch | null>
+  /** Returns the next batch of local changes that the device has yet to push, or null when none remain. The batch leaves out a change whose row in the change log is not a JSON object, and `onUnreadable` receives the position of that change with an error that states its table. */
+  readOutboxBatch(
+    afterSeq: bigint,
+    limit: number,
+    onUnreadable?: (seq: bigint, error: Error) => void,
+  ): Promise<ReplicationBatch | null>
   /** Counts the local changes that the device has yet to push. */
   countOutboxPending(afterSeq: bigint): Promise<number>
   /** Returns the position up to which the device has pushed. The first call stores position 0, and from then on the database keeps every local change that the device has yet to push. */

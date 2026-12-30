@@ -1,4 +1,4 @@
-import { decodeTaggedValues } from '../../core/cdc/encoding.js'
+import { decodeLoggedRow } from '../../core/cdc/logged-row.js'
 import type { SQLiteConnection } from '../../core/driver/types.js'
 import { CHANGES_TABLE, isReservedIdentifier } from '../../core/internal-tables.js'
 import { openColumnVersions } from '../../core/sync/column-versions/open.js'
@@ -29,11 +29,6 @@ const INTEGER_ROW_ID = /^-?\d+$/
 interface RowLocator {
   clause: string
   values: unknown[]
-}
-
-function decodeImage(raw: string | null): Record<string, unknown> | null {
-  if (raw === null || raw === '') return null
-  return decodeTaggedValues(JSON.parse(raw)) as Record<string, unknown>
 }
 
 function rowIdValue(rowId: string): unknown {
@@ -119,8 +114,8 @@ async function undoChange(
     throw new SyncError(`Cannot roll back a change to the table name '${table}'`)
   }
   const key = await declaredKey(tx, table, pkColumnsByTable)
-  const oldImage = decodeImage(row.old_data)
-  const newImage = decodeImage(row.new_data)
+  const oldImage = row.old_data ? decodeLoggedRow(row.old_data, row, key.text) : null
+  const newImage = row.new_data ? decodeLoggedRow(row.new_data, row, key.text) : null
   if (operation === 'INSERT') {
     await deleteRow(tx, table, locateRow(table, key, newImage, row.row_id))
   } else if (operation === 'UPDATE') {

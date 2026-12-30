@@ -1,6 +1,7 @@
 import { afterEach, beforeEach, describe, expect, it } from 'vitest'
 import type { Database } from '../../../core/database.js'
 import { specChecksum } from '../../e2e/lib/device-sync-oracle.js'
+import { storeEarlierTriggers } from '../../e2e/lib/earlier-triggers.js'
 import {
   changeLog,
   createWorkspace,
@@ -115,6 +116,60 @@ describe('the device outbox', () => {
     }
     expect(await port.readOutboxBatch(ownSeqs[ownSeqs.length - 1], 100)).toBeNull()
     expect(await port.readOutboxBatch(0n, 0)).toBeNull()
+  })
+
+  it('returns the text of the changes that the triggers of an earlier version hold as JSON', async () => {
+    const db = await openFiles('earlier-triggers')
+    storeEarlierTriggers(workspace.path('earlier-triggers'))
+    await db.execute(`INSERT INTO files (id, label) VALUES (1, json('{"b": 1.50, "2": [1e3]}'))`)
+    await db.execute("UPDATE files SET label = json('5') WHERE id = 1")
+    await db.execute("UPDATE files SET label = json_object('__sirannon_int', 'abc') WHERE id = 1")
+
+    const batch = await db.deviceSync().readOutboxBatch(0n, 100)
+    expect(batch?.changes.map(change => [change.oldData?.label, change.newData?.label])).toEqual([
+      [undefined, '{"b":1.50,"2":[1e3]}'],
+      ['{"b":1.50,"2":[1e3]}', '5'],
+      ['5', '{"__sirannon_int":"abc"}'],
+    ])
+    expect(batch?.checksum).toBe(specChecksum(batch?.changes))
+  })
+
+  it('returns the changes after one that no JSON parser can read, at every batch size', async () => {
+    const db = await openFiles('unreadable')
+    const file = workspace.path('unreadable')
+    const port = db.deviceSync()
+    const { nodeId } = await port.identity()
+    const plant = (txId: string) =>
+      writeRaw(
+        file,
+        `INSERT INTO _sirannon_changes (table_name, operation, row_id, new_data, node_id, tx_id, hlc)
+         VALUES ('files', 'INSERT', '9', '{"id":', ?, ?, ?)`,
+        [nodeId, txId, `${'0'.repeat(12)}-0000-${nodeId}`],
+      )
+    plant('first')
+    await db.execute('INSERT INTO files (id) VALUES (1)')
+    plant(changeLog(file)[1].tx_id)
+    await db.execute('INSERT INTO files (id) VALUES (2)')
+    plant('last')
+    const readable = changeLog(file).filter(row => row.row_id !== '9')
+
+    const whole = await port.readOutboxBatch(0n, 100)
+    expect(whole?.changes.map(change => change.rowId)).toEqual(['1', '2'])
+    expect(whole?.changeSeqs).toEqual(readable.map(row => row.seq))
+    expect([whole?.fromSeq, whole?.toSeq]).toEqual([readable[0].seq, readable[1].seq])
+    expect(whole?.hlcRange).toEqual({ min: readable[0].hlc, max: readable[1].hlc })
+
+    const single: unknown[] = []
+    let cursor = 0n
+    for (let batch = await port.readOutboxBatch(cursor, 1); batch !== null; ) {
+      single.push([batch.changes.map(change => change.rowId), batch.txContinues ?? false])
+      cursor = batch.toSeq
+      batch = await port.readOutboxBatch(cursor, 1)
+    }
+    expect(single).toEqual([
+      [['1'], false],
+      [['2'], false],
+    ])
   })
 
   it('keeps the push cursor, the pull cursor and its epoch, and the resync flag across reopens', async () => {

@@ -39,6 +39,8 @@ export class PushLoop {
   private pushing = false
   private consecutiveFailures = 0
   private nextAttemptAt = 0
+  private readonly unreadable = new Map<bigint, Error>()
+  private reportedThrough = 0n
   cursor = 0n
 
   constructor(
@@ -71,7 +73,9 @@ export class PushLoop {
     let retriedAfterMigration = false
     for (;;) {
       try {
-        if (!(await this.pushNextBatch(port))) return
+        if (await this.pushNextBatch(port)) continue
+        this.reportUnreadable()
+        return
       } catch (err) {
         if (!(err instanceof RemoteError) || err.code !== 'MIGRATION_REQUIRED') throw err
         if (retriedAfterMigration) return
@@ -102,6 +106,7 @@ export class PushLoop {
         this.nextAttemptAt = 0
         this.hooks.onDrained()
       }
+      this.reportUnreadable()
     } catch (err) {
       await this.handleFailure(err)
     } finally {
@@ -127,8 +132,16 @@ export class PushLoop {
   }
 
   private async pushNextBatch(port: DeviceSyncPort): Promise<boolean> {
-    const batch = await port.readOutboxBatch(this.cursor, this.config.batchSize)
-    if (batch === null) return false
+    const skipped: bigint[] = []
+    const batch = await port.readOutboxBatch(this.cursor, this.config.batchSize, (seq, error) => {
+      skipped.push(seq)
+      if (seq > this.reportedThrough) this.unreadable.set(seq, error)
+    })
+    if (batch === null) {
+      const skippedThrough = skipped.at(-1)
+      if (skippedThrough !== undefined) await this.moveCursor(port, skippedThrough)
+      return false
+    }
     await pushSyncBatch(
       this.config.baseUrl,
       this.config.databaseId,
@@ -137,9 +150,21 @@ export class PushLoop {
       this.config.requestTimeout,
       this.hooks.schemaVersion(),
     )
-    this.cursor = batch.toSeq
-    await port.setPushCursor(batch.toSeq)
-    port.protectUnpushedChanges(batch.toSeq)
+    await this.moveCursor(port, batch.toSeq)
     return true
+  }
+
+  private async moveCursor(port: DeviceSyncPort, seq: bigint): Promise<void> {
+    this.cursor = seq
+    await port.setPushCursor(seq)
+    port.protectUnpushedChanges(seq)
+  }
+
+  private reportUnreadable(): void {
+    for (const [seq, error] of this.unreadable) {
+      this.reportedThrough = seq
+      this.hooks.recordError(error)
+    }
+    this.unreadable.clear()
   }
 }

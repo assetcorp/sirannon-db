@@ -82,6 +82,36 @@ describe('pushing a device batch', () => {
     ])
   })
 
+  it('refuses an array, a boolean, or an object that is not an envelope as a column value, and writes nothing', async () => {
+    const server = await startDeviceServer()
+    const malformed = [
+      true,
+      false,
+      [1, 2],
+      [],
+      {},
+      { a: 1 },
+      { __sirannon_int: 'abc' },
+      { __sirannon_blob: 'F' },
+      { __sirannon_int: 7 },
+    ]
+    for (const body of malformed) {
+      for (const change of [
+        deviceChange({ id: 2, newData: { id: 2, body } }),
+        deviceChange({ id: 2, operation: 'delete', oldData: { id: 2, body } }),
+        { ...deviceChange({ id: 2 }), primaryKey: { id: 2, body } },
+      ]) {
+        const answer = await push(server.base, wireBatch([deviceChange({ id: 1 }), change]))
+        expect([answer.status, errorCodeOf(answer.body)], JSON.stringify(body)).toEqual([400, 'INVALID_REQUEST'])
+        expect(JSON.stringify(answer.body)).toContain("column 'body' of table 'notes'")
+      }
+    }
+    expect(storedNotes(server.path)).toEqual([])
+    const text = await push(server.base, wireBatch([deviceChange({ id: 1, newData: { id: 1, body: '[1,2]' } })]))
+    expect(text.status).toBe(200)
+    expect(storedNotes(server.path)).toEqual([{ id: 1, body: '[1,2]' }])
+  })
+
   it('accepts only the checksum that the spec canonical form produces, whatever order the fields arrive in', async () => {
     expect(oracleDisagreementsWithSpecVectors()).toEqual([])
     const server = await startDeviceServer()
@@ -426,15 +456,7 @@ describe('pushing a device batch', () => {
     })
     const heldIn = () => readSqlite(server.path, 'SELECT shop FROM stock ORDER BY shop').map(row => row.shop)
 
-    for (const primaryKey of [
-      {},
-      { shop: 'accra' },
-      { SHOP: 'accra', sku: 'tea' },
-      { shop: 'accra', sku: null },
-      { shop: 'accra', sku: { tea: 1 } },
-      { shop: ['accra'], sku: 'tea' },
-      { shop: 'accra', sku: true },
-    ]) {
+    for (const primaryKey of [{}, { shop: 'accra' }, { SHOP: 'accra', sku: 'tea' }, { shop: 'accra', sku: null }]) {
       const refused = await push(server.base, wireBatch([deletion('stock', 'accra-tea', primaryKey)]))
       expect([refused.status, errorCodeOf(refused.body)]).toEqual([400, 'BATCH_VALIDATION_ERROR'])
     }

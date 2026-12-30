@@ -1,20 +1,18 @@
 import type { SQLiteConnection } from '../driver/types.js'
-import { declaredKey } from './row-identity.js'
+import { declaredKey, type RowKey } from './row-identity.js'
 
 export class PkResolver {
   constructor(private readonly conn: SQLiteConnection) {}
 
-  async forTable(table: string, cache?: Map<string, string[]>): Promise<string[]> {
-    const cached = cache?.get(table)
-    if (cached) return cached
-
-    const pkCols = await this.forTableOnConnection(this.conn, table)
-    cache?.set(table, pkCols)
-    return pkCols
+  keyOf(table: string, cache?: Map<string, RowKey>): Promise<RowKey> {
+    return declaredKey(this.conn, table, cache)
   }
 
   async forTableOnConnection(conn: SQLiteConnection, table: string): Promise<string[]> {
-    const key = await declaredKey(conn, table)
-    return key.columns.length ? key.columns : [key.aliases[0]]
+    return identifyingColumns(await declaredKey(conn, table))
   }
+}
+
+export function identifyingColumns(key: RowKey): string[] {
+  return key.columns.length ? key.columns : [key.aliases[0]]
 }

@@ -1,3 +1,4 @@
+import { UnreadableChangeError } from '../core/cdc/logged-row.js'
 import { liesOutsideLog, missesChanges, readLogExtent } from '../core/cdc/resume-check.js'
 import { filteredChange } from '../core/cdc/subscription.js'
 import type { ChangeEvent, Subscription } from '../core/types.js'
@@ -83,6 +84,11 @@ export async function subscribeDevice(
           if (state.database.closed) return
           if (err instanceof DroppedDeviceCursor) {
             conn.close(WS_CLOSE_DEVICE_CURSOR_DROPPED, err.message)
+            return
+          }
+          if (err instanceof UnreadableChangeError) {
+            stream.stop()
+            deps.sendSubscribed(conn, id, tracker.cursor.toString(), ctx.epoch, true, deps.maxUnacknowledgedChanges)
             return
           }
           deps.closeFaulted(conn)

@@ -304,7 +304,7 @@ IntegerEnvelope { "__sirannon_int":  string }   -- exact decimal, 1 to 19 digits
 BlobEnvelope    { "__sirannon_blob": string }   -- uppercase hexadecimal, two digits per byte
 ```
 
-An integer inside the safe range is a plain JSON number; an integer outside it takes an `IntegerEnvelope`. Every BLOB takes a `BlobEnvelope`; an empty string encodes an empty BLOB. All other value types keep their natural JSON form. A consumer treats a JSON object with exactly one key, `__sirannon_int` or `__sirannon_blob` and a string value, as an envelope and decodes it; envelopes appear only where a column value is expected, so a stored TEXT value that resembles one serialises as a JSON string and cannot collide. An implementation must reject a malformed envelope payload, and must neither bind nor decode it. [Query result rows and bind parameters](05-server.md#value-encoding), change events, and device-sync change batches all use this encoding.
+An integer inside the safe range is a plain JSON number; an integer outside it takes an `IntegerEnvelope`. Every BLOB takes a `BlobEnvelope`; an empty string encodes an empty BLOB. All other value types keep their natural JSON form. An implementation must encode a TEXT value as a JSON string, including a value that a SQLite JSON function returns. A consumer treats a JSON object with exactly one key, `__sirannon_int` or `__sirannon_blob` and a string value, as an envelope and decodes it; envelopes appear only where a column value is expected, so a stored TEXT value that resembles one serialises as a JSON string and cannot collide. An implementation must reject a malformed envelope payload, and must neither bind nor decode it. [Query result rows and bind parameters](05-server.md#value-encoding), change events, and device-sync change batches all use this encoding.
 
 ---
 
@@ -332,6 +332,8 @@ CREATE TABLE _sirannon_changes (
 ```
 
 `changed_at` is seconds since the Unix epoch. The `node_id`, `tx_id`, and `hlc` columns are always present and carry the sync metadata described in [08-device-sync.md](08-device-sync.md); an unstamped local change has all three empty. Implementations create indexes on `changed_at`, `node_id`, and `hlc`.
+
+When a column value in the change log is a JSON array, a JSON boolean, or a JSON object that is not a valid envelope, an implementation must decode it as the TEXT of that JSON. It must decode a JSON number in a column with TEXT affinity as the TEXT of that number. When an implementation cannot parse a change, it must report the change to every affected subscriber or device, and it must deliver the changes after it.
 
 ### Triggers
 

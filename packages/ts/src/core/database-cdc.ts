@@ -12,6 +12,7 @@ import type { DatabaseChangeSignal } from './cdc/change-signal.js'
 import { ChangeTracker } from './cdc/change-tracker.js'
 import { ensureCdcEpoch, findCdcEpoch, readCdcEpoch } from './cdc/epoch.js'
 import { LocalSchemaChanges } from './cdc/local-schema-changes.js'
+import { UnreadableChangeError } from './cdc/logged-row.js'
 import { readAtPosition } from './cdc/read-position.js'
 import { ResyncNotice } from './cdc/resync-notice.js'
 import { type ChangeDispatchObserver, SubscriptionBuilderImpl, SubscriptionManager } from './cdc/subscription.js'
@@ -387,9 +388,11 @@ export class DatabaseCdcController {
         retention.noteProgress()
       },
       onFailure: (error, consecutiveFailures) => {
-        if (consecutiveFailures < MAX_CONSECUTIVE_POLL_FAILURES) return true
+        const skipped = error instanceof UnreadableChangeError
+        if (!skipped && consecutiveFailures < MAX_CONSECUTIVE_POLL_FAILURES) return true
         manager.reportError(toError(error))
-        return false
+        if (skipped) this.replanLiveQueries()
+        return skipped
       },
     })
   }

@@ -273,7 +273,7 @@ export class ChangeTracker {
 
     this.lastPollAtTxBoundary = result.atTxBoundary
     this.lastSeq = result.lastSeq
-
+    if (result.unreadable) throw result.unreadable
     return result.events
   }
 

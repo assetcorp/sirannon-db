@@ -1,5 +1,6 @@
 import type { ChangeLogRetention } from './cdc/change-log-retention.js'
 import { DEVICE_SYNC_PUSHED_SEQ_META_KEY, selectDurablePushCursor } from './cdc/device-retention.js'
+import type { UnreadableChangeError } from './cdc/logged-row.js'
 import type { DatabaseCdcController } from './database-cdc.js'
 import type { DeviceSyncPort, DeviceSyncPullState } from './device-sync-port.js'
 import type { SQLiteConnection } from './driver/types.js'
@@ -114,7 +115,7 @@ export class DatabaseSyncController {
       stagePulledChanges: events => this.stagePulled(events),
       applyStagedPull: (resolver, onChange) => this.applyStagedPull(resolver, onChange),
       recoverStagedPull: (resolver, onChange) => this.recoverStagedPullState(resolver, onChange),
-      readOutboxBatch: (afterSeq, limit) => this.readOutboxBatch(afterSeq, limit),
+      readOutboxBatch: (afterSeq, limit, onUnreadable) => this.readOutboxBatch(afterSeq, limit, onUnreadable),
       countOutboxPending: afterSeq => this.countOutboxPending(afterSeq),
       getPushCursor: () => this.getPushCursor(),
       setPushCursor: seq => this.setPushCursor(seq),
@@ -248,11 +249,18 @@ export class DatabaseSyncController {
     this.snapshotGate = false
   }
 
-  private readOutboxBatch(afterSeq: bigint, limit: number): Promise<ReplicationBatch | null> {
-    return this.runExclusive(async () => {
+  private async readOutboxBatch(
+    afterSeq: bigint,
+    limit: number,
+    onUnreadable?: (seq: bigint, error: Error) => void,
+  ): Promise<ReplicationBatch | null> {
+    const unreadable: UnreadableChangeError[] = []
+    const batch = await this.runExclusive(async () => {
       const reader = await this.ensureOutboxReader()
-      return reader.readBatch(afterSeq, limit)
+      return reader.readBatch(afterSeq, limit, undefined, true, undefined, error => unreadable.push(error))
     })
+    for (const error of unreadable) onUnreadable?.(error.seq, error)
+    return batch
   }
 
   private countOutboxPending(afterSeq: bigint): Promise<number> {
@@ -350,7 +358,7 @@ export class DatabaseSyncController {
     await this.ensureSyncTables(writer)
     const stamper = await this.cdc.stamps.ensure()
     const pkResolver = this.resolverOn(writer)
-    this.outboxReader ??= new BatchReader(writer, stamper.nodeId, CHANGES_TABLE, pkResolver, true, true)
+    this.outboxReader ??= new BatchReader(writer, stamper.nodeId, CHANGES_TABLE, pkResolver, true)
     return this.outboxReader
   }
 

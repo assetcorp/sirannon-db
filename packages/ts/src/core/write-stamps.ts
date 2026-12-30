@@ -1,8 +1,9 @@
+import { replaceEarlierTriggers, tablesWithEarlierTriggers } from './cdc/trigger-upgrade.js'
 import type { SQLiteConnection } from './driver/types.js'
 import { CDC_TRIGGER_PREFIX, CHANGES_TABLE } from './internal-tables.js'
 import { asQueryError } from './query-executor.js'
 import { type StampStatement, SyncStamper } from './sync/stamper.js'
-import { selectCapturedTableNames } from './system-catalog/sqlite-catalog.js'
+import { selectCaptureTriggers } from './system-catalog/capture-triggers.js'
 import { runInSavepoint, type WriterTransactionRunner } from './writer-transaction.js'
 
 /**
@@ -15,6 +16,7 @@ import { runInSavepoint, type WriterTransactionRunner } from './writer-transacti
 export class WriteStamps {
   private current: SyncStamper | null = null
   private capturedInFile = false
+  private holdsEarlierTriggers = false
 
   constructor(
     private readonly acquireWriter: () => SQLiteConnection,
@@ -22,13 +24,33 @@ export class WriteStamps {
   ) {}
 
   /**
-   * Reads whether the file holds change-capture triggers, without a write to the file.
+   * Reads whether the file holds change-capture triggers, and replaces the triggers of an earlier version of Sirannon.
    *
-   * @param conn - The connection to read the schema through.
-   * @returns A promise that settles once SQLite returns the schema.
+   * @param replicated - Whether a replication group owns the triggers, in which case the method leaves them as they are.
+   * @returns A promise that settles once the method has read the triggers.
    */
-  async noteCapturedTables(conn: SQLiteConnection): Promise<void> {
-    this.capturedInFile = (await selectCapturedTableNames(conn, CDC_TRIGGER_PREFIX, CHANGES_TABLE)).length > 0
+  async noteCapturedTables(replicated: boolean): Promise<void> {
+    const triggers = await selectCaptureTriggers(this.acquireWriter(), CDC_TRIGGER_PREFIX, CHANGES_TABLE)
+    this.capturedInFile = triggers.length > 0
+    this.holdsEarlierTriggers = !replicated && tablesWithEarlierTriggers(triggers).length > 0
+    await this.upgradeTriggers()
+  }
+
+  /**
+   * Replaces the change-capture triggers of an earlier version of Sirannon, outside any transaction. When SQLite refuses
+   * the replacement, the next write calls this again, and the triggers in the file record that write until then.
+   *
+   * @returns A promise that settles after the replacement or its refusal.
+   */
+  async upgradeTriggers(): Promise<void> {
+    if (!this.holdsEarlierTriggers) return
+    try {
+      await this.acquireWriter().transaction(async tx => {
+        const triggers = await selectCaptureTriggers(tx, CDC_TRIGGER_PREFIX, CHANGES_TABLE)
+        await replaceEarlierTriggers(tx, CHANGES_TABLE, tablesWithEarlierTriggers(triggers))
+      })
+      this.holdsEarlierTriggers = false
+    } catch {}
   }
 
   /** Returns whether the file holds change-capture triggers when the database opens it. */
@@ -53,6 +75,7 @@ export class WriteStamps {
    */
   async ensure(): Promise<SyncStamper> {
     this.beforeFirstStamp()
+    await this.upgradeTriggers()
     this.current ??= await SyncStamper.init(this.acquireWriter())
     return this.current
   }
@@ -65,7 +88,7 @@ export class WriteStamps {
    * @returns A promise to await before the write, or `null` when the write can start at once.
    */
   prepare(sql: string): Promise<SyncStamper> | null {
-    if (this.current !== null || !this.capturedInFile) return null
+    if (!this.holdsEarlierTriggers && (this.current !== null || !this.capturedInFile)) return null
     return this.ensure().catch((error: unknown) => {
       throw asQueryError(error, sql)
     })

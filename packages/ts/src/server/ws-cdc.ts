@@ -1,5 +1,6 @@
 import { startChangeFeed } from '../core/cdc/change-feed.js'
 import { ChangeTracker } from '../core/cdc/change-tracker.js'
+import { UnreadableChangeError } from '../core/cdc/logged-row.js'
 import type { ServerRetentionOptions } from '../core/cdc/server-retention.js'
 import { SubscriptionManager } from '../core/cdc/subscription.js'
 import type { Database } from '../core/database.js'
@@ -144,7 +145,11 @@ export class CdcContextRegistry {
       intervalMs: database.cdcPollInterval,
       readChanges: () => database.pollChangeLog(tracker, resyncSubscribers),
       onChangesRead: () => database.noteChangeLogProgress(),
-      onFailure: (_error, consecutiveFailures) => consecutiveFailures < MAX_CONSECUTIVE_POLL_FAILURES,
+      onFailure: (error, consecutiveFailures) => {
+        if (!(error instanceof UnreadableChangeError)) return consecutiveFailures < MAX_CONSECUTIVE_POLL_FAILURES
+        resyncSubscribers()
+        return false
+      },
     })
     readUpTo = () => feed.position
     const releaseHold = database.holdFileConnection({

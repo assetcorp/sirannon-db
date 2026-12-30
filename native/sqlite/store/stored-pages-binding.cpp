@@ -41,6 +41,7 @@ private:
 };
 
 Napi::Function StoredPages::Init(Napi::Env env) {
+  AcceptThreadInterrupts(env);
   return DefineClass(env, "StoredPages", {
     StaticMethod<&StoredPages::IsStored>("isStored"),
     InstanceMethod<&StoredPages::TakeRequests>("takeRequests"),

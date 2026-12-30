@@ -22,6 +22,8 @@
 #include "stored-file.hpp"
 #include "fetched-pages.hpp"
 #include "read-only-file.hpp"
+#include "thread-interrupts.hpp"
+#include "thread-interrupts.cpp"
 #include "page-map.cpp"
 #include "stored-file.cpp"
 #include "stored-pages.cpp"

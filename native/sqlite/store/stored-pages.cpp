@@ -16,6 +16,14 @@ static int ReadLocalPage(void* context, unsigned int page, unsigned char* buffer
   return local->store->ReadIfPresent(local->file, page, buffer, size) ? 1 : 0;
 }
 
+static bool WaitUnlessStopped(std::condition_variable& changed, std::unique_lock<std::mutex>& lock) {
+  if (changed.wait_for(lock, kInterruptCheckInterval) == std::cv_status::no_timeout) return true;
+  lock.unlock();
+  bool runs = RunThreadInterrupts();
+  lock.lock();
+  return runs;
+}
+
 bool StoredFile::Rescue(uint32_t page) {
   uint8_t value = map.Get(page);
   while ((value & kStateMask) == kRemoving) {
@@ -76,7 +84,10 @@ int StoredFile::Await(StoredConnection* connection, const std::vector<uint32_t>&
       requests.insert(requests.end(), group.begin(), group.end());
       if (idle && wake) wake();
     }
-    arrived.wait_for(lock, kInterruptCheckInterval);
+    if (!WaitUnlessStopped(arrived, lock)) {
+      error = SQLITE_INTERRUPT;
+      break;
+    }
   }
   for (uint32_t page : wanted) {
     auto entry = misses.find(page);
@@ -100,7 +111,7 @@ int StoredFile::AwaitRoom(StoredConnection* connection) {
     if (closed) return kStoreUnavailable;
     if (std::this_thread::get_id() == owner) return SQLITE_IOERR_BLOCKED;
     if (connection->db && sirannon_store_interrupted(connection->db)) return SQLITE_INTERRUPT;
-    room.wait_for(lock, kInterruptCheckInterval);
+    if (!WaitUnlessStopped(room, lock)) return SQLITE_INTERRUPT;
   }
 }
 

@@ -1,8 +1,7 @@
-import { randomBytes } from 'node:crypto'
 import { type PagePosition, replicationPages } from '../../core/driver/pages.js'
 import { selectMaxAssignedChangeSeq } from '../../core/system-catalog/changes-table.js'
 import { selectMetaValue } from '../../core/system-catalog/meta-table.js'
-import { insertPageCommit, selectPageCommit } from '../../core/system-catalog/page-commits-table.js'
+import { selectPageCommit } from '../../core/system-catalog/page-commits-table.js'
 import type { PagePart } from '../../transport/grpc/generated/replication.js'
 import type { GroupTransport } from '../../transport/grpc/group-transport.js'
 import { PageDecoder } from '../../transport/grpc/page-transfer.js'
@@ -12,11 +11,10 @@ import type { ReplicationGroupState } from '../coordinator/types.js'
 import { reconcileInSyncSet } from '../engine/coordinator-membership.js'
 import type { ReplicationEngine } from '../engine/engine.js'
 import { removeLaggingReplicas } from '../engine/in-sync-lag.js'
-import { updateInSyncSetFromCurrent } from '../engine/in-sync-updates.js'
 import { applyRegistryMigrations } from '../engine/replicated-migrations.js'
 import { reportEngineError } from '../engine/report-error.js'
 import { checkRestartProof } from '../engine/restart-proof.js'
-import { recoverHlcFromDurableState, restartUnfinishedFirstCopy } from '../engine/startup.js'
+import { restartUnfinishedFirstCopy } from '../engine/startup.js'
 import { reportFromOutsideInSyncSet } from '../engine/takeover.js'
 import { ReplicationError } from '../errors.js'
 import { commitHooks, withReplicationLease } from '../node/pooled-writer.js'
@@ -33,6 +31,7 @@ import { groupPageSnapshot } from './lost-snapshot.js'
 import { PageInstalls } from './page-installs.js'
 import { pageGroups } from './registry.js'
 import { IncomingPages, Installation, PageFile, type StagedImage } from './staging.js'
+import { startPageTerm } from './term-start.js'
 import { PageUpgrade } from './upgrade.js'
 
 export class PageGroup {
@@ -232,7 +231,7 @@ export class PageGroup {
     if (!peer) return
     if (peer === engine.nodeId) {
       if (state.repairingNodeIds.includes(peer) || state.faultedNodeIds.includes(peer)) return
-      if (engine.history.termStartTerm !== state.primaryTerm) await this.promote(state)
+      if (engine.history.termStartTerm !== state.primaryTerm) await startPageTerm(this, state)
       this.history.checkProgress()
       this.retention.schedule()
       await applyRegistryMigrations(engine)
@@ -241,69 +240,6 @@ export class PageGroup {
     } else if (transport.admitted(peer) && !this.joined) {
       await this.copies.join(peer)
     }
-  }
-
-  private async promote(state: ReplicationGroupState) {
-    const { engine, history } = this
-    const epoch = this.epoch
-    let current = history.current
-    const snapshot = await groupPageSnapshot(engine, state)
-    if (
-      !current ||
-      !(state.durabilityCommitId
-        ? await history.contains(state.durabilityCommitId, state.durabilityPointSeq)
-        : !state.pageSnapshotId && current.sequence >= state.durabilityPointSeq) ||
-      !engine.coordinatorAuthority ||
-      state.inSyncSessionLeases?.[engine.nodeId] !== engine.host?.liveLease
-    )
-      throw new ReplicationError('The primary lacks a verified page position')
-    if (this.replaced) {
-      const commitId = randomBytes(16).toString('hex')
-      const sequence = await withReplicationLease(engine.writerConn, async conn => {
-        await replicationPages(conn, { kind: 'enable' })
-        return conn.transaction(tx => insertPageCommit(tx, commitId))
-      })
-      await this.installation.record(commitId, commitId)
-      this.retention.noteInstall(engine.nodeId, commitId)
-      this.installed({ commitId, sequence })
-      current = this.history.current
-      if (!current) throw new ReplicationError('The replacement lacks a commit')
-      this.replaced = false
-    }
-    const start = current
-    await recoverHlcFromDurableState(engine)
-    if (engine.tracker) {
-      const tables = await engine.log.getTablesInFkOrder(engine.writerConn)
-      for (const table of tables) await engine.tracker.adoptTable(engine.writerConn, table)
-    }
-    await updateInSyncSetFromCurrent(engine, {
-      purpose: 'the first page commit of the term',
-      known: state,
-      primaryTerm: state.primaryTerm,
-      change: base =>
-        base.pageSnapshotId === snapshot &&
-        base.durabilityCommitId === start.commitId &&
-        base.durabilityPointSeq === start.sequence
-          ? null
-          : {
-              inSyncNodeIds: base.inSyncNodeIds,
-              durabilityPointSeq: start.sequence,
-              durabilityCommitId: start.commitId,
-              pageSnapshotId: snapshot,
-            },
-    })
-    if (
-      epoch !== this.epoch ||
-      !engine.running ||
-      !engine.coordinatorAuthority ||
-      state.primaryTerm !== engine.coordinatorState?.primaryTerm
-    )
-      return
-    engine.history.termStartTerm = engine.history.anchoredTerm = state.primaryTerm
-    engine.history.termStartSeq = engine.history.assignedBeforeTerm = current.sequence
-    engine.inSync.acknowledgedSeq = current.sequence
-    history.bind(state.primaryTerm)
-    engine.syncState.phase = 'ready'
   }
 
   private async activate(state: ReplicationGroupState) {
@@ -335,7 +271,7 @@ export class PageGroup {
     if (saved) await file.remove()
   }
 
-  private installed(position: PagePosition, serial?: number) {
+  installed(position: PagePosition, serial?: number) {
     const { engine } = this
     this.history.reset(position, serial)
     engine.lastSentSeq = engine.lastLocalSeq = position.sequence

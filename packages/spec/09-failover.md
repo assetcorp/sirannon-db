@@ -169,7 +169,14 @@ Each group records a `featureLevel`, which is 1 in a group state written without
 
 - Each node must recover the last complete commit ID and sequence together.
 - Each voter must include both values in [restart and takeover reports](#replication-group-and-node-identity), even for an empty change log.
-- A candidate must count a report only if its history includes the reported commit at the reported sequence.
+- A restarted primary or a takeover candidate must hold the group's durability commit before it counts a report.
+- It must count a report as no higher than its history when that history includes the reported commit at the reported sequence, or when the reported sequence is lower than the group's durability point.
+- It must treat every other report as higher.
+- A voter that lacks the durability commit must record its takeover report, and it must not ask the coordinator to admit it.
+- A promoted voter that holds its recorded in-sync lease must start its term even when it lacks the durability commit, and it must record its latest commit as the new durability point.
+- The coordinator must accept a durability point with a lower sequence only in the write that records the start of a term.
+- Before it confirms a write, a primary that lowered the durability point must raise its highest assigned change-log sequence to at least that of the previous durability point.
+- When every voter that is neither repairing nor faulted holds a live session and a takeover report, and none of them can count enough reports, each of those voters must report `NO_SAFE_PRIMARY` as a replication error once for each version of the group's state.
 - The primary must record the commit ID with the durability point at the start of each term.
 - The primary must count only acknowledgements from the current group opening that prove the required commit or a verified successor.
 - For admission, the primary must verify both the durability point and the latest commit that it confirmed.

@@ -67,6 +67,8 @@ export function nodeBackupEngine(streaming?: BackupStreamingSupport): BackupEngi
   return {
     backup: (conn, destPath, onFirstStep) => manager.backup(conn, destPath, onFirstStep),
     copyToDestination: (conn, request) => manager.copyToDestination(conn, request),
+    backupSnapshot: (snapshot, destPath) => manager.backupSnapshot(snapshot, destPath),
+    copySnapshotToDestination: (snapshot, request) => manager.copySnapshotToDestination(snapshot, request),
     streamsToDestination: () => manager.streamsToDestination(),
     createCycle: request => createBackupCycle(request),
     schedule: (conn, request) => scheduler.schedule(conn, request),

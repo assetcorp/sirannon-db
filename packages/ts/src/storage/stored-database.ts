@@ -1,3 +1,5 @@
+import type { DatabaseSnapshot } from '../core/backup/database-snapshot.js'
+import type { KeptLog } from '../core/backup/kept-log.js'
 import type { SQLiteDriver } from '../core/driver/types.js'
 import type { StorageHost, StoredDatabase } from '../core/storage/engine.js'
 import { StorageError } from '../core/storage/errors.js'
@@ -13,9 +15,11 @@ import type { NativePages, NativePagesConstructor } from './native-pages.js'
 import type { StoredFiles } from './open-stored.js'
 import { PageFetcher } from './page-fetcher.js'
 import { fetchAbsentPages } from './page-return.js'
+import { RootSnapshots } from './root-snapshots.js'
 import type { RootState } from './root-state.js'
 import type { SharedStorage } from './shared-storage.js'
 import type { StoreClient } from './store-client.js'
+import { StoredCache } from './stored-cache.js'
 import { holdsBytes } from './stored-paths.js'
 
 const MOST_PREFETCHED_BYTES = 8 * 1024 * 1024
@@ -62,7 +66,9 @@ export class StoredFile implements StoredDatabase {
   private readonly state: RootState
   private readonly fetcher: PageFetcher
   private readonly trimmer: CacheTrimmer
+  private readonly cache: StoredCache
   private readonly uploads: DatabaseUploads
+  private readonly snapshots: RootSnapshots
   private options: ResolvedStorage
   private hosted: SQLiteDriver | null = null
   private use: StoredFileUse | null = null
@@ -88,6 +94,14 @@ export class StoredFile implements StoredDatabase {
       () => state.index,
       page => this.fetcher.isFetching(page),
     )
+    this.cache = new StoredCache({
+      owner: this,
+      native,
+      trimmer: this.trimmer,
+      shared,
+      maxBytes: this.mostCachedBytes,
+      keepsEveryPage: this.keepsEveryPage,
+    })
     this.uploads = new DatabaseUploads({
       client,
       native,
@@ -97,6 +111,7 @@ export class StoredFile implements StoredDatabase {
       options: () => this.options,
       onSettled: failure => this.noteUpload(failure),
     })
+    this.snapshots = new RootSnapshots(client, shared.blocks, atCommit => this.uploads.pin(atCommit))
   }
 
   /** Starts a fetch for every page that a statement waits for. */
@@ -160,7 +175,7 @@ export class StoredFile implements StoredDatabase {
 
   attach(host: StorageHost): void {
     this.uploads.attach(host)
-    this.noteCache()
+    this.cache.note()
   }
 
   private fetchPathsToRows(): void {
@@ -183,8 +198,12 @@ export class StoredFile implements StoredDatabase {
     }
   }
 
-  checkpointsFree(): Promise<void> {
-    return this.uploads.checkpointsFree()
+  get keptLog(): KeptLog {
+    return this.uploads.keptLog
+  }
+
+  openSnapshot(): Promise<DatabaseSnapshot> {
+    return this.snapshots.open()
   }
 
   upload(): Promise<void> {
@@ -215,11 +234,11 @@ export class StoredFile implements StoredDatabase {
         replaceClosedFiles: replace => parts.inTurn(() => this.replaceFiles(replace)),
         onEnded: () => {
           this.replacement = null
-          this.noteCache()
+          this.cache.note()
         },
       })
       this.replacement = replacement
-      this.noteCache()
+      this.cache.note()
       return replacement
     } catch (err) {
       pinned.release()
@@ -257,11 +276,11 @@ export class StoredFile implements StoredDatabase {
     }
     this.apply(next)
     this.uploads.reschedule()
-    this.noteCache()
+    this.cache.note()
   }
 
   clearCache(): Promise<number> {
-    return this.trimTo(0)
+    return this.cache.trimTo(0)
   }
 
   /**
@@ -270,65 +289,37 @@ export class StoredFile implements StoredDatabase {
    * @param bytes - The number of bytes to free.
    * @returns The number of bytes that the removal frees.
    */
-  async shrinkBy(bytes: number): Promise<number> {
-    return this.releasing === null ? this.trimTo(Math.max(0, this.countCache() - bytes)) : 0
+  shrinkBy(bytes: number): Promise<number> {
+    return this.cache.shrinkBy(bytes)
   }
 
-  private get keepsEveryPage(): boolean {
-    return this.state.phase === 'leaving'
-  }
+  private readonly keepsEveryPage = (): boolean => this.state.phase === 'leaving'
 
-  private async trimTo(bytes: number): Promise<number> {
-    if (this.releasing !== null || this.keepsEveryPage) return 0
-    const freed = await this.trimmer.trim(bytes)
-    if (this.releasing === null) this.countCache()
-    return freed
-  }
+  private readonly mostCachedBytes = (): number =>
+    this.options.cacheBytes * (this.replacement === null ? 1 : CACHE_SHARE_DURING_REPLACEMENT)
 
   private noteFetch(failure: unknown): void {
     this.failures.noteFetch(failure)
-    if (failure === null) this.noteCache()
+    if (failure === null) this.cache.note()
   }
 
   private noteUpload(failure: unknown): void {
     this.failures.noteUpload(failure)
-    if (failure === null) this.noteCache()
+    if (failure === null) this.cache.note()
     if (!this.isOpen && !this.uploads.hasWork) void this.release()
-  }
-
-  private countCache(): number {
-    const { stored, pageSize } = this.native.status()
-    const bytes = this.keepsEveryPage ? 0 : stored * pageSize
-    this.parts.shared.cachedBytes.set(this, bytes)
-    return bytes
-  }
-
-  private noteCache(): void {
-    if (this.releasing !== null) return
-    const share = this.replacement === null ? 1 : CACHE_SHARE_DURING_REPLACEMENT
-    const cacheBytes = this.options.cacheBytes * share
-    if (this.countCache() > cacheBytes) {
-      this.trimmer.trim(cacheBytes).then(
-        () => {
-          if (this.releasing === null) this.countCache()
-        },
-        () => undefined,
-      )
-    }
-    this.parts.shared.onCacheGrowth()
   }
 
   async fetchEveryPage(cancelled: () => boolean): Promise<void> {
     await this.state.record({ phase: 'leaving' })
     await this.trimmer.settled()
-    this.countCache()
+    this.cache.count()
     await fetchAbsentPages(this.native, this.fetcher, cancelled)
   }
 
   async cancelLeaving(): Promise<void> {
-    if (this.releasing !== null || !this.keepsEveryPage) return
+    if (this.releasing !== null || !this.keepsEveryPage()) return
     await this.state.record({ phase: this.state.root.complete ? 'active' : 'entering' })
-    this.noteCache()
+    this.cache.note()
   }
 
   async restoreFile(): Promise<void> {
@@ -343,6 +334,7 @@ export class StoredFile implements StoredDatabase {
   }
 
   finish(skipsLastUpload?: boolean): Promise<void> {
+    this.snapshots.end()
     return this.uploads.finish(skipsLastUpload)
   }
 
@@ -378,6 +370,7 @@ export class StoredFile implements StoredDatabase {
   private async closeFiles(convert?: () => Promise<void>): Promise<void> {
     const { shared, onReleased } = this.parts
     let bytesOnDisk = 0
+    this.cache.end()
     try {
       await this.uploads.stop()
       await this.fetcher.settled()

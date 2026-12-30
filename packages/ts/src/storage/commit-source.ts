@@ -6,6 +6,7 @@ import type { StorageHost } from '../core/storage/engine.js'
 import { StorageError } from '../core/storage/errors.js'
 import { selectMaxAssignedChangeSeq, selectTableExists } from '../core/system-catalog/index.js'
 import { selectPageCommit } from '../core/system-catalog/page-commits-table.js'
+import type { LogGuard } from './log-guard.js'
 import type { NativePages } from './native-pages.js'
 import type { CommitListener } from './root-pins.js'
 import type { FixedCommit } from './uploader.js'
@@ -94,6 +95,11 @@ export class CheckpointHold {
     held.release()
   }
 
+  /** Whether SQLite can change the file. */
+  get isFree(): boolean {
+    return this.held === null
+  }
+
   /** Resolves once SQLite can change the file. */
   async free(): Promise<void> {
     while (this.held !== null) await this.held.free
@@ -141,12 +147,8 @@ export class CommitSource {
     private readonly native: NativePages,
     private readonly hold: CheckpointHold,
     private readonly host: StorageHost,
+    private readonly guard: LogGuard | null,
   ) {}
-
-  /** Whether a call to {@link CommitSource.fix} captures the write-ahead log for a continuous backup. */
-  get capturesLog(): boolean {
-    return this.host.captureLog !== undefined
-  }
 
   /**
    * Copies the write-ahead log into the file and keeps the file at the newest commit in it.
@@ -156,31 +158,48 @@ export class CommitSource {
    * @returns The commit, which the caller releases.
    */
   async fix(signal: AbortSignal, atCommit: CommitListener = async () => {}): Promise<FixedCommit> {
-    const take = (writer: SQLiteConnection) =>
-      this.hold.take(async () => {
+    while (this.guard !== null) {
+      await this.guard.prepare()
+      const fixed = await this.fixAtGuard(this.guard, signal, atCommit)
+      if (fixed) return fixed
+      await pauseBeforeRetry(FIRST_WAIT_MS, signal)
+    }
+    const newest = await this.host.withWriter(async writer => {
+      if (!(await copyLog(writer))) return null
+      return this.hold.take(async () => {
         await atCommit(writer)
         return readCommitPosition(writer)
       })
-    if (this.host.captureLog) return this.fixAfterCapture(this.host.captureLog, take, signal)
-    const newest = await this.host.withWriter(async writer => ((await copyLog(writer)) ? take(writer) : null))
+    })
     return newest ?? this.fixBehindOlderReads(signal, atCommit)
   }
 
-  private async fixAfterCapture(
-    captureLog: NonNullable<StorageHost['captureLog']>,
-    take: (writer: SQLiteConnection) => Promise<FixedCommit | null>,
+  private async fixAtGuard(
+    guard: LogGuard,
     signal: AbortSignal,
-  ): Promise<FixedCommit> {
-    for (let wait = FIRST_WAIT_MS; ; wait = Math.min(wait * 2, LONGEST_WAIT_MS)) {
-      const fixed = await captureLog(take).catch(err => {
-        throw new CommitUnavailable(
-          `The continuous backup of the database fails, so its upload waits: ${err instanceof Error ? err.message : String(err)}`,
-          err,
-        )
-      })
-      if (fixed) return fixed
+    atCommit: CommitListener,
+  ): Promise<FixedCommit | null> {
+    const started = await this.host.withWriter(async writer => {
+      await atCommit(writer)
+      const position = await readCommitPosition(writer)
+      const { logFrames, logFramesCopied } = this.native.status()
+      const turn = logFrames > logFramesCopied ? await guard.advance() : null
+      const isCopied = turn === null || (await copyLog(writer))
+      return { position, frames: logFrames, turn, fixed: isCopied ? await this.hold.take(async () => position) : null }
+    })
+    if (started.fixed || started.turn === null) return started.fixed
+    const deadline = performance.now() + LONGEST_PIN_MS
+    for (let wait = FIRST_WAIT_MS; performance.now() < deadline; wait = Math.min(wait * 2, LONGEST_WAIT_MS)) {
       await pauseBeforeRetry(wait, signal)
+      const next = await this.host.withWriter(async writer => {
+        if (guard.turn !== started.turn) return { hasMoved: true, fixed: null }
+        await copyLog(writer)
+        const isCopied = this.native.status().logFramesCopied >= started.frames
+        return { hasMoved: false, fixed: isCopied ? await this.hold.take(async () => started.position) : null }
+      })
+      if (next.fixed || next.hasMoved) return next.fixed
     }
+    return null
   }
 
   private async fixBehindOlderReads(signal: AbortSignal, atCommit: CommitListener): Promise<FixedCommit> {

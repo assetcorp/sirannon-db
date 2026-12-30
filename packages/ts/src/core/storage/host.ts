@@ -1,5 +1,4 @@
 import type { ConnectionPool } from '../connection-pool.js'
-import type { DatabaseBackupController } from '../database-backup.js'
 import type { DatabaseFileConnections } from '../file-connections.js'
 import type { WriterLock } from '../writer-lock.js'
 import type { DatabaseStorageController } from './controller.js'
@@ -15,8 +14,8 @@ export interface StorageHostParts {
   pool: ConnectionPool
   writerLock: WriterLock
   fileConnections: DatabaseFileConnections
-  /** The backups of a database that captures its write-ahead log, and `null` for any other database. */
-  logCapture: Pick<DatabaseBackupController, 'captureLog'> | null
+  /** Whether a continuous backup captures the write-ahead log of the database. */
+  capturesLog: boolean
 }
 
 /**
@@ -27,14 +26,12 @@ export interface StorageHostParts {
  * @internal
  */
 export function storageHostFor(parts: StorageHostParts): StorageHost {
-  const { storage, pool, writerLock, fileConnections, logCapture } = parts
+  const { storage, pool, writerLock, fileConnections, capturesLog } = parts
   return {
     withWriter: operation =>
       writerLock.detached(() => writerLock.runWithoutChangeSignal(() => operation(pool.acquireWriter()))),
     openReader: () => fileConnections.open({ readonly: true, walMode: false }),
     onWrite: storage.onWrite,
-    ...(logCapture && {
-      captureLog: whenEmptied => writerLock.detached(() => logCapture.captureLog(whenEmptied)),
-    }),
+    keepsLog: capturesLog,
   }
 }

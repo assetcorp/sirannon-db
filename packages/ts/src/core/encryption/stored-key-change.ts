@@ -95,14 +95,8 @@ export class StoredKeyChangeRun {
     try {
       await this.copyDatabase()
       await this.openTarget()
-      this.rounds = await catchUpWithWrites({
-        ...this.deps,
-        progress: this.progress,
-        schemaVersion: this.schemaVersion,
-        capture: this.requireCapture(),
-        target: this.requireTarget(),
-      })
-      await this.replaceFile()
+      await this.catchUp()
+      await this.replaceWithBackupsPaused()
       return null
     } catch (err) {
       const cause = this.stored?.failure ?? err
@@ -212,36 +206,54 @@ export class StoredKeyChangeRun {
     }
   }
 
+  private async catchUp(): Promise<void> {
+    this.rounds += await catchUpWithWrites({
+      ...this.deps,
+      progress: this.progress,
+      schemaVersion: this.schemaVersion,
+      capture: this.requireCapture(),
+      target: this.requireTarget(),
+    })
+  }
+
+  private async replaceWithBackupsPaused(): Promise<void> {
+    const { backups } = this.deps
+    const pausesCycle = await backups.pauseCycle()
+    try {
+      await backups.pauseCopies()
+      await this.catchUp()
+      this.progress.update({ state: 'swapping', rounds: this.rounds })
+      await this.requireStored().stopUploads()
+      if (pausesCycle) await backups.forgetPausedChain()
+      await this.replaceFile()
+    } finally {
+      backups.resumeCopies()
+      if (pausesCycle) await backups.resumeCycle({ newChain: false })
+    }
+  }
+
   private async replaceFile(): Promise<void> {
-    const { storage, backups, fileConnections, writerLock, pool, attachStorage } = this.deps
-    assertDatabaseOpen(this.progress)
-    this.progress.update({ state: 'swapping' })
-    await this.requireStored().stopUploads()
-    let pausesCycle = false
-    let forgetsChain = false
+    const { storage, fileConnections, writerLock, pool, attachStorage } = this.deps
     await storage.whileReplacing(async () => {
       try {
         await storage.finish(true)
-        pausesCycle = await backups.pauseCycle()
-        await backups.pauseCopies()
         await fileConnections.closeForReplacement(READ_CONNECTION_DRAIN_TIMEOUT_MS)
         assertDatabaseOpen(this.progress)
         await writerLock.run(async () => {
           try {
             await this.finishTarget()
             await this.closePool()
-            if (pausesCycle) await backups.forgetPausedChain()
-            forgetsChain = pausesCycle
             await this.requireStored().install()
           } finally {
             await this.reopenDatabase()
           }
         })
       } finally {
-        await fileConnections.reopenAfterReplacement()
-        if (!pool.suspended) attachStorage()
-        backups.resumeCopies()
-        if (pausesCycle) await backups.resumeCycle({ newChain: forgetsChain })
+        try {
+          await fileConnections.reopenAfterReplacement()
+        } finally {
+          if (!pool.suspended) attachStorage()
+        }
       }
     })
   }

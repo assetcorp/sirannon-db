@@ -159,6 +159,7 @@ export async function createDatabaseRuntime(
     driver.createBackupEngine?.(driver),
     () => keyring.keyId,
     closesIdleWriter && pooledBackup ? (needed, op) => writerLock.runMaintenance(needed, op) : undefined,
+    storage,
   )
   try {
     await storage.open(options?.storage, readOnly && !internals?.opensOversized)
@@ -287,8 +288,8 @@ export async function createDatabaseRuntime(
 
     fileConnections.hold({ release: () => cdc.releaseLiveConnection(), reopen: async () => {} })
     fileConnections.hold({ release: storage.releaseLocalReaders, reopen: async () => {} })
-    const logCapture = options?.backups === undefined ? null : backups
-    const storageHost = storageHostFor({ storage, pool, writerLock, fileConnections, logCapture })
+    const capturesLog = options?.backups !== undefined && !readOnly
+    const storageHost = storageHostFor({ storage, pool, writerLock, fileConnections, capturesLog })
     const attachStorage = () => storage.attach(storageHost)
     const encryption: DatabaseEncryptionController = new DatabaseEncryptionController({
       databaseId: id,
@@ -323,10 +324,6 @@ export async function createDatabaseRuntime(
     })
 
     if (!readOnly) await retention.open(pool.acquireWriter())
-    if (options?.backups && !readOnly) {
-      if (options.replicated) backups.defer(options.backups)
-      else backups.startCycle(options.backups)
-    }
     const expirySweep = startExpirySweep({
       databaseId: id,
       rowExpiry: internals?.rowExpiry,
@@ -339,6 +336,10 @@ export async function createDatabaseRuntime(
     opening = false
     if (!readOnly) {
       attachStorage()
+      if (options?.backups) {
+        if (options.replicated) backups.defer(options.backups)
+        else backups.startCycle(options.backups)
+      }
       storageMover.resume()
     }
     const localReaders = {
@@ -382,8 +383,8 @@ export async function createDatabaseRuntime(
     }
   } catch (error) {
     retention?.stop()
-    await storage.finish().catch(() => undefined)
     await backups.stopCycle().catch(() => undefined)
+    await storage.finish().catch(() => undefined)
     await pool.close().catch(() => undefined)
     await storage.close().catch(() => undefined)
     throw error

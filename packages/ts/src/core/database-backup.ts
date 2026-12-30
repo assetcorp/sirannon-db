@@ -12,7 +12,8 @@ import { BackupCopyAdmission } from './backup/copy-admission.js'
 import type { BackupCycle } from './backup/cycle.js'
 import { type BackupCycleOptions, defaultStagingDir } from './backup/cycle-options.js'
 import type { BackupCycleStatus } from './backup/cycle-status.js'
-import type { BackupFileReport, BackupRunReport, BackupToDestinationOptions } from './backup/report.js'
+import type { DatabaseSnapshot, StoredCopySource } from './backup/database-snapshot.js'
+import type { BackupFileCopy, BackupFileReport, BackupRunReport, BackupToDestinationOptions } from './backup/report.js'
 import { startCopyWithoutHoldingWriter } from './backup/start-guard.js'
 import type { BackupVerifyResult } from './backup/verify.js'
 import { invokeCallerCallback } from './caller-callbacks.js'
@@ -23,11 +24,6 @@ import type { BackupScheduleOptions } from './types.js'
 type RunExclusive = (op: () => Promise<void>) => Promise<void>
 
 const CYCLE_TURNS_PER_CHECKPOINT = 2
-
-interface EmptiedLogTurn {
-  settled: boolean
-  read: (writer: SQLiteConnection) => Promise<void>
-}
 
 export class DatabaseBackupController {
   private readonly cancellers: (() => void)[] = []
@@ -40,7 +36,6 @@ export class DatabaseBackupController {
   private checkpointRequests = 0
   private lastCycleCheckpoint: CheckpointResult | undefined
   private copiesInFlight = 0
-  private readonly emptiedLogTurns = new Set<EmptiedLogTurn>()
   private admit: <T>(work: () => Promise<T>) => Promise<T> = work => work()
   private phase = 0
 
@@ -63,6 +58,7 @@ export class DatabaseBackupController {
     private readonly engine?: BackupEngine,
     private readonly keyId: () => string | undefined = () => undefined,
     private readonly maintenance?: (needed: () => Promise<boolean>, op: () => Promise<void>) => Promise<void>,
+    private readonly stored?: StoredCopySource,
   ) {
     this.copies = new BackupCopyAdmission(runExclusive)
     this.copyWriter = this.copies.writer(acquireWriter)
@@ -92,7 +88,9 @@ export class DatabaseBackupController {
     return describeBackupCapabilities(
       this.driverCapabilities,
       this.engine !== undefined,
-      this.engine?.streamsToDestination() ?? false,
+      this.stored?.isStored && this.engine?.copySnapshotToDestination
+        ? true
+        : (this.engine?.streamsToDestination() ?? false),
     )
   }
 
@@ -110,31 +108,54 @@ export class DatabaseBackupController {
   }
 
   async backup(destPath: string): Promise<BackupFileReport> {
+    this.require()
+    const copy = await this.admit(() => this.copyToFile(destPath))
+    return { ...copy, databaseId: this.databaseId, sourcePath: this.sourcePath }
+  }
+
+  private async copyToFile(destPath: string): Promise<BackupFileCopy> {
     const engine = this.require()
-    const copy = await this.admit(() =>
-      this.countCopy(
-        startCopyWithoutHoldingWriter(this.copies.runAdmitted, onFirstStep =>
-          engine.backup(this.copyWriter, destPath, onFirstStep),
-        ),
+    const { backupSnapshot } = engine
+    if (backupSnapshot) {
+      const copy = await this.copyFromStore(snapshot => backupSnapshot.call(engine, snapshot, destPath))
+      if (copy) return copy
+    }
+    return this.countCopy(
+      startCopyWithoutHoldingWriter(this.copies.runAdmitted, onFirstStep =>
+        engine.backup(this.copyWriter, destPath, onFirstStep),
       ),
     )
-    return { ...copy, databaseId: this.databaseId, sourcePath: this.sourcePath }
+  }
+
+  private async copyFromStore<T>(copy: (snapshot: DatabaseSnapshot) => Promise<T>): Promise<T | null> {
+    const { stored } = this
+    if (stored === undefined) return null
+    return this.copies.start(async () => {
+      if (!stored.isStored) return null
+      const snapshot = await stored.openSnapshot()
+      try {
+        return await copy(snapshot)
+      } finally {
+        snapshot.release()
+      }
+    })
   }
 
   backupTo(options: BackupToDestinationOptions): Promise<BackupRunReport> {
     return this.admit(() => this.copyToDestination(options))
   }
 
-  private copyToDestination(options: BackupToDestinationOptions): Promise<BackupRunReport> {
+  private async copyToDestination(options: BackupToDestinationOptions): Promise<BackupRunReport> {
     const engine = this.require()
+    const { copySnapshotToDestination } = engine
+    const request = { ...options, databaseId: this.databaseId, sourcePath: this.sourcePath }
+    if (copySnapshotToDestination) {
+      const report = await this.copyFromStore(snapshot => copySnapshotToDestination.call(engine, snapshot, request))
+      if (report) return report
+    }
     return this.countCopy(
       startCopyWithoutHoldingWriter(this.copies.runAdmitted, onFirstStep =>
-        engine.copyToDestination(this.copyWriter, {
-          ...options,
-          databaseId: this.databaseId,
-          sourcePath: this.sourcePath,
-          onFirstStep,
-        }),
+        engine.copyToDestination(this.copyWriter, { ...request, onFirstStep }),
       ),
     )
   }
@@ -157,6 +178,7 @@ export class DatabaseBackupController {
         sourcePath: this.sourcePath,
         runExclusive: this.copies.runAdmitted,
         admitCopy: work => this.admit(work),
+        copyToFile: destPath => this.copyToFile(destPath),
       }),
     )
   }
@@ -189,7 +211,7 @@ export class DatabaseBackupController {
       intervalPhase: () => this.phase,
       keyId: this.keyId,
       onCheckpoint: result => this.recordCycleCheckpoint(result),
-      onEmptied: writer => this.readEmptiedLog(writer),
+      keptLog: this.stored?.keptLog,
     })
     this.cycleStarted = this.cycle.start().catch(err => {
       const onError = options.onError
@@ -201,44 +223,6 @@ export class DatabaseBackupController {
   captureChanges(): Promise<BackupRunReport | undefined> {
     const cycle = this.requireCycle()
     return this.cycleStarted.then(() => cycle.runOnce())
-  }
-
-  private async readEmptiedLog(writer: SQLiteConnection): Promise<void> {
-    for (const turn of [...this.emptiedLogTurns]) {
-      if (!turn.settled) await turn.read(writer)
-    }
-  }
-
-  /**
-   * Takes one turn of the backup cycle, and calls an operation with the writer once that turn captures the write-ahead
-   * log and empties it.
-   *
-   * @param whenEmptied - Receives the writer while no other operation holds it.
-   * @returns What `whenEmptied` returns as soon as it settles, or `null` when the turn leaves frames in the log and
-   * when the database has no cycle yet.
-   */
-  captureLog<T>(whenEmptied: (writer: SQLiteConnection) => Promise<T | null>): Promise<T | null> {
-    const cycle = this.cycle
-    if (cycle === null) return Promise.resolve(null)
-    return new Promise((resolve, reject) => {
-      const turn: EmptiedLogTurn = {
-        settled: false,
-        read: async writer => {
-          turn.settled = true
-          await whenEmptied(writer).then(resolve, reject)
-        },
-      }
-      this.emptiedLogTurns.add(turn)
-      this.checkpointRequests++
-      this.cycleStarted
-        .then(() => cycle.runOnce())
-        .then(() => resolve(null), reject)
-        .finally(() => {
-          turn.settled = true
-          this.emptiedLogTurns.delete(turn)
-          this.checkpointRequests--
-        })
-    })
   }
 
   async checkpoint(): Promise<CheckpointResult> {
@@ -254,6 +238,7 @@ export class DatabaseBackupController {
 
   private async checkpointWriter(): Promise<CheckpointResult> {
     const outcome: { result?: CheckpointResult } = {}
+    await this.stored?.keptLog.untilFree()
     await this.runExclusive(async () => {
       outcome.result = await checkpointLogWithoutWaiting(this.acquireWriter())
     })

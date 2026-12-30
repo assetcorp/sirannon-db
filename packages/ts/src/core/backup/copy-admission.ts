@@ -89,7 +89,18 @@ export class BackupCopyAdmission {
     this.openAgain()
   }
 
-  private track(copy: Promise<DatabaseCopyStep>): Promise<DatabaseCopyStep> {
+  /**
+   * Starts a copy that needs no writer, after any key change that stops copies ends, and counts the copy until it ends.
+   *
+   * @param copy - Starts the copy.
+   * @returns What `copy` returns.
+   */
+  async start<T>(copy: () => Promise<T>): Promise<T> {
+    while (this.paused) await this.reopened
+    return this.track(copy())
+  }
+
+  private track<T>(copy: Promise<T>): Promise<T> {
     this.running++
     const stopped = () => {
       this.running--

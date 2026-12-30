@@ -1,4 +1,5 @@
 import type { BackupScheduleOptions } from '../types.js'
+import type { BackupFileCopy } from './report.js'
 
 /** Runs an operation while no other operation holds the writer, so that the copy has the writer connection to itself.
  * @public
@@ -24,4 +25,11 @@ export interface BackupScheduleRequest extends BackupScheduleOptions {
    * @public
    */
   admitCopy?: <T>(work: () => Promise<T>) => Promise<T>
+  /**
+   * Copies the database to a new file. By default, SQLite copies the pages through the connection of the schedule.
+   *
+   * @param destPath - The path of the file.
+   * @returns The details of the copy.
+   */
+  copyToFile?: (destPath: string) => Promise<BackupFileCopy>
 }

@@ -1,5 +1,6 @@
 import type { BackupCycle } from '../backup/cycle.js'
 import type { BackupCycleRequest } from '../backup/cycle-options.js'
+import type { DatabaseSnapshot } from '../backup/database-snapshot.js'
 import type { BackupFileCopy, BackupRunReport, BackupRunRequest } from '../backup/report.js'
 import type { BackupScheduleRequest } from '../backup/schedule-request.js'
 import type { StorageEngineFactory } from '../storage/engine.js'
@@ -65,6 +66,10 @@ export interface BackupEngine {
   backup(conn: SQLiteConnection, destPath: string, onFirstStep?: () => void): Promise<BackupFileCopy>
   /** Copies the connection's database to a destination that the caller supplies. */
   copyToDestination(conn: SQLiteConnection, request: BackupRunRequest): Promise<BackupRunReport>
+  /** Copies the database of a snapshot to a new file, without a connection. */
+  backupSnapshot?(snapshot: DatabaseSnapshot, destPath: string): Promise<BackupFileCopy>
+  /** Copies the database of a snapshot to a destination that the caller supplies, without a connection or a local file. */
+  copySnapshotToDestination?(snapshot: DatabaseSnapshot, request: BackupRunRequest): Promise<BackupRunReport>
   /** Returns `true` when a full copy streams to the destination without a local file. */
   streamsToDestination(): boolean
   /** Returns a backup cycle that captures the write-ahead log and then checkpoints it. */

@@ -1,3 +1,5 @@
+import type { DatabaseSnapshot } from '../backup/database-snapshot.js'
+import type { KeptLog } from '../backup/kept-log.js'
 import type { SQLiteConnection, SQLiteDriver } from '../driver/types.js'
 import type { ReplacementRequest, StoredReplacement } from './replacement.js'
 import type { StorageHold, StorageLimits, StorageOptions, StorageStatus } from './types.js'
@@ -18,12 +20,10 @@ export interface StorageHost {
   /** Opens a separate reader, which the caller closes. */
   openReader(): Promise<SQLiteConnection>
   /**
-   * Captures the write-ahead log for a continuous backup and empties it, on a database with such a backup.
-   *
-   * @param whenEmptied - Receives the writer while the log is empty.
-   * @returns What `whenEmptied` returns, or `null` when the log holds frames that no capture includes.
+   * Whether a continuous backup captures the write-ahead log, so that the uploads have to keep every frame in it until
+   * the next capture.
    */
-  captureLog?<T>(whenEmptied: (writer: SQLiteConnection) => Promise<T | null>): Promise<T | null>
+  readonly keepsLog: boolean
   /**
    * Registers a function that the database calls after each hold of the writer.
    *
@@ -84,8 +84,14 @@ export interface StoredDatabase {
   admitWrite(): void
   /** Resolves once the store holds every committed write, when the options ask for it, and at once otherwise. */
   confirmWrite(): Promise<void>
-  /** Resolves once no upload keeps SQLite from emptying the write-ahead log. */
-  checkpointsFree(): Promise<void>
+  /** Keeps the frames of the write-ahead log until the continuous backup captures them. */
+  readonly keptLog: KeptLog
+  /**
+   * Uploads every committed write, and opens the state that the store holds for a backup.
+   *
+   * @returns The whole database at the commit of that upload, which the caller releases.
+   */
+  openSnapshot(): Promise<DatabaseSnapshot>
   /** Uploads every committed write. */
   upload(): Promise<void>
   /**

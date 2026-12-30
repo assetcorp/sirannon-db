@@ -1,3 +1,5 @@
+import { setTimeout as delay } from 'node:timers/promises'
+import type { KeptLog } from '../core/backup/kept-log.js'
 import type { StorageHost } from '../core/storage/engine.js'
 import { StorageError } from '../core/storage/errors.js'
 import type { ResolvedStorage } from '../core/storage/options.js'
@@ -11,6 +13,7 @@ import {
   readCommitPosition,
 } from './commit-source.js'
 import type { PieceHold } from './format.js'
+import { LogGuard } from './log-guard.js'
 import type { NativePages } from './native-pages.js'
 import type { PageFetcher } from './page-fetcher.js'
 import { PieceCollector } from './piece-collector.js'
@@ -23,6 +26,7 @@ import { UploadSchedule } from './upload-schedule.js'
 import { type FixedCommit, Uploader } from './uploader.js'
 
 const LONGEST_COMMIT_WAIT_MS = 30_000
+const LONGEST_CHECKPOINT_WAIT_MS = 30_000
 const LONGEST_RETRY_DELAY_MS = 60_000
 const CLOSED_COMMIT_RETRY_MS = 10
 
@@ -54,6 +58,7 @@ export class DatabaseUploads {
   private readonly checkpoints: CheckpointHold
   private commits: CommitSource | null = null
   private host: StorageHost | null = null
+  private guard: LogGuard | null = null
   private closedAt: CommitPosition | null = null
   private canUploadClosed = false
   private fixing: Promise<unknown> | null = null
@@ -100,7 +105,8 @@ export class DatabaseUploads {
   attach(host: StorageHost): void {
     const { native } = this.parts
     this.host = host
-    this.commits = new CommitSource(native, this.checkpoints, host)
+    this.guard = host.keepsLog ? new LogGuard(() => host.openReader()) : null
+    this.commits = new CommitSource(native, this.checkpoints, host, this.guard)
     this.closedAt = null
     this.canUploadClosed = false
     this.ending = new AbortController()
@@ -154,9 +160,18 @@ export class DatabaseUploads {
     return this.schedule.run()
   }
 
-  /** Resolves once no upload keeps SQLite from changing the database file. */
-  checkpointsFree(): Promise<void> {
-    return this.checkpoints.free()
+  /** Keeps the frames of the write-ahead log until the continuous backup of the open database captures them. */
+  get keptLog(): KeptLog {
+    const { checkpoints, guard } = this
+    return {
+      isFree: checkpoints.isFree,
+      untilFree: async () => {
+        if (checkpoints.isFree) return
+        await Promise.race([checkpoints.free(), delay(LONGEST_CHECKPOINT_WAIT_MS, undefined, { ref: false })])
+      },
+      confirm: async () => guard?.confirm(),
+      release: async () => guard?.release(),
+    }
   }
 
   /**
@@ -235,7 +250,7 @@ export class DatabaseUploads {
 
   private async uploadCommit(holds: readonly PieceHold[]): Promise<void> {
     const { native, shared } = this.parts
-    if (this.commits !== null && !this.commits.capturesLog && !this.ending.signal.aborted) await this.awaitOlderReads()
+    if (this.commits !== null && !this.ending.signal.aborted) await this.awaitOlderReads()
     const { pending, pageSize } = native.status()
     const source = {
       fixCommit: () => this.fixCommit(AbortSignal.timeout(LONGEST_COMMIT_WAIT_MS), this.pins.noteCommit),
@@ -279,7 +294,9 @@ export class DatabaseUploads {
   }
 
   /**
-   * Detaches the open database before its connections close, after a last upload when the options ask for one.
+   * Detaches the open database before its connections close, after a last upload when the options ask for one. A
+   * database with a continuous backup captures its write-ahead log or gives up its chain first, because SQLite can write
+   * over the log after this call.
    *
    * @param skipsLastUpload - Whether to leave out that upload.
    */
@@ -292,7 +309,9 @@ export class DatabaseUploads {
     this.ending.abort()
     while (this.fixing !== null) await this.fixing.catch(() => undefined)
     await this.checkpoints.free()
-    const { host } = this
+    const { host, guard } = this
+    this.guard = null
+    await guard?.release()
     this.host = null
     this.commits = null
     if (host !== null && this.hasWork) this.closedAt = await host.withWriter(readCommitPosition).catch(() => null)

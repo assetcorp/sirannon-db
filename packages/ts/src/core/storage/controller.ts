@@ -1,3 +1,5 @@
+import type { DatabaseSnapshot, StoredCopySource } from '../backup/database-snapshot.js'
+import type { KeptLog } from '../backup/kept-log.js'
 import type { ConnectionPool } from '../connection-pool.js'
 import { isPlainFilePath } from '../database-path.js'
 import type { SQLiteDriver, SynchronousLevel } from '../driver/types.js'
@@ -36,7 +38,7 @@ export interface DatabaseStorageRequest {
  *
  * @internal
  */
-export class DatabaseStorageController {
+export class DatabaseStorageController implements StoredCopySource {
   /** The driver that opens the connections of the database in either mode. */
   readonly driver: SQLiteDriver
   private current: StoredDatabase | null = null
@@ -49,9 +51,24 @@ export class DatabaseStorageController {
     admitWrite: () => this.current?.admitWrite(),
     confirmWrite: () => this.confirmWrite(),
   }
+  /** Keeps the frames of the write-ahead log for the backup cycle, and does nothing for an ordinary database. */
+  readonly keptLog: KeptLog
+
+  private delegatedLog(): KeptLog {
+    const kept = () => this.current?.keptLog
+    return {
+      get isFree() {
+        return kept()?.isFree ?? true
+      },
+      untilFree: async () => kept()?.untilFree(),
+      confirm: async () => kept()?.confirm(),
+      release: async () => kept()?.release(),
+    }
+  }
 
   constructor(private readonly request: DatabaseStorageRequest) {
     const { driver } = request
+    this.keptLog = this.delegatedLog()
     this.driver = driver.createStorageEngine === undefined ? driver : this.switchable(driver)
   }
 
@@ -316,9 +333,13 @@ export class DatabaseStorageController {
     return this.current?.status() ?? null
   }
 
-  /** Resolves once no upload keeps SQLite from emptying the write-ahead log. */
-  async checkpointsFree(): Promise<void> {
-    await this.current?.checkpointsFree()
+  /**
+   * Uploads every committed write, and opens the state that the store holds for a backup.
+   *
+   * @returns The whole database at the commit of that upload, which the caller releases.
+   */
+  openSnapshot(): Promise<DatabaseSnapshot> {
+    return this.requireStored().openSnapshot()
   }
 
   /**

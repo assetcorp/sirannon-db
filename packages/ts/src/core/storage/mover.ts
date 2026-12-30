@@ -144,23 +144,31 @@ export class StorageMover {
     const { storage, attach, onChanged } = this.deps
     await storage.prepareMove(options)
     if (this.closing) throw this.closedDuringMove()
-    await this.withFileClosed(() => storage.install(options))
-    attach()
+    await this.withBackupsPaused(async pausesCycle => {
+      try {
+        await this.withFileClosed(() => storage.install(options), pausesCycle)
+      } finally {
+        if (storage.isStored) attach()
+      }
+    })
     onChanged?.(options)
   }
 
   private async leave(resumed: boolean): Promise<void> {
-    const { storage, attach, onChanged } = this.deps
+    const { storage, backups, attach, onChanged } = this.deps
     try {
       await storage.requireStored().fetchEveryPage(() => this.closing)
       if (this.closing) throw this.closedDuringMove()
-      await storage.whileReplacing(async () => {
-        await storage.finish()
-        try {
-          await this.withFileClosed(() => storage.restoreFile())
-        } finally {
-          if (storage.isStored) attach()
-        }
+      await this.withBackupsPaused(async pausesCycle => {
+        if (pausesCycle) await backups.forgetPausedChain()
+        await storage.whileReplacing(async () => {
+          try {
+            await storage.finish()
+            await this.withFileClosed(() => storage.restoreFile(), pausesCycle)
+          } finally {
+            if (storage.isStored) attach()
+          }
+        })
       })
     } catch (err) {
       if (storage.isStored) {
@@ -173,19 +181,24 @@ export class StorageMover {
     onChanged?.(null)
   }
 
-  private async withFileClosed(convert: () => Promise<void>): Promise<void> {
-    const { backups, fileConnections } = this.deps
+  private async withFileClosed(convert: () => Promise<void>, breaksChain: boolean): Promise<void> {
+    const { fileConnections } = this.deps
+    try {
+      await fileConnections.closeForReplacement(READ_DRAIN_TIMEOUT_MS).catch(err => {
+        throw err instanceof EncryptionError ? this.readTooLong(err) : err
+      })
+      await this.convertWithWritesHeld(convert, breaksChain)
+    } finally {
+      await fileConnections.reopenAfterReplacement()
+    }
+  }
+
+  private async withBackupsPaused(replace: (pausesCycle: boolean) => Promise<void>): Promise<void> {
+    const { backups } = this.deps
     const pausesCycle = await backups.pauseCycle()
     try {
       await backups.pauseCopies()
-      try {
-        await fileConnections.closeForReplacement(READ_DRAIN_TIMEOUT_MS).catch(err => {
-          throw err instanceof EncryptionError ? this.readTooLong(err) : err
-        })
-        await this.convertWithWritesHeld(convert, pausesCycle)
-      } finally {
-        await fileConnections.reopenAfterReplacement()
-      }
+      await replace(pausesCycle)
     } finally {
       backups.resumeCopies()
       if (pausesCycle) await backups.resumeCycle({ newChain: false })

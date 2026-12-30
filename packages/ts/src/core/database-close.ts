@@ -29,8 +29,8 @@ export async function closeDatabaseRuntime(
     () => runtime.writes.drain(),
     () => runtime.writerLock.settle(),
     () => runtime.retention.close(),
-    () => runtime.storage.finish(),
     () => runtime.backups.stopCycle(),
+    () => runtime.storage.finish(),
     () => runtime.pool.close(),
     () => runtime.storage.close(),
   ]

@@ -38,7 +38,10 @@ export interface BackupChainBase {
   name: string
   /** The identifier that Sirannon reports the progress of this copy under. */
   runId: string
-  /** The moment, in epoch milliseconds, that the copy finished. A restore to any earlier moment needs an older chain. */
+  /**
+   * The moment, in epoch milliseconds, that the copy finished, or the moment of its newest commit when the copy comes
+   * from an object store. A restore to any earlier moment needs an older chain.
+   */
   finishedAt: number
   /** The number of pieces that Sirannon stores the copy in. */
   pieceCount: number

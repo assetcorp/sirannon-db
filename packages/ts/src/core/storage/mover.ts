@@ -53,14 +53,11 @@ function moveInProgress(): StorageError {
  */
 export class StorageMover {
   private step: Promise<void> | null = null
+  private moving = false
   private closing = false
   private retryTimer: ReturnType<typeof setTimeout> | null = null
 
   constructor(private readonly deps: StorageMoverDeps) {}
-
-  private get moving(): boolean {
-    return this.step !== null
-  }
 
   /**
    * Returns the error for an operation that replaces the whole file while the database moves in or out of the mode.
@@ -154,21 +151,22 @@ export class StorageMover {
   }
 
   private async move(operation: () => Promise<void>): Promise<void> {
-    const { encryption, replicationEngines } = this.deps
-    while (encryption.replacing) await encryption.waitForReplacement()
+    await this.earlierReplacement(() => this.moving)
     if (this.moving) throw moveInProgress()
     if (this.closing) throw this.closedDuringMove()
-    const { end } = replicationEngines.beginReplacement('storage move', moveInProgress)
+    const { end } = this.deps.replicationEngines.beginReplacement('storage move', moveInProgress)
+    this.moving = true
     try {
       await this.asStep(operation)
     } finally {
+      this.moving = false
       end()
     }
   }
 
-  private async earlierReplacement(): Promise<void> {
+  private async earlierReplacement(ends: () => boolean = () => false): Promise<void> {
     const { encryption } = this.deps
-    while (encryption.replacing || this.step !== null) {
+    while (!ends() && (encryption.replacing || this.step !== null)) {
       if (encryption.replacing) await encryption.waitForReplacement()
       else await this.step
     }
@@ -191,7 +189,11 @@ export class StorageMover {
    * @param install - Installs the copy.
    */
   async installCopy(replacesFile: boolean, install: () => Promise<void>): Promise<void> {
-    const { storage, attach } = this.deps
+    const { storage, encryption, attach } = this.deps
+    if (storage.storeName === null && !this.moving) {
+      await encryption.waitForReplacement()
+      return install()
+    }
     await this.earlierReplacement()
     if (this.closing) throw this.closedDuringMove()
     if (!replacesFile) return this.asStep(install)

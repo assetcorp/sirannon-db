@@ -69,12 +69,12 @@ async function writeUntilKilled(db: Database, acknowledged: string): Promise<nev
 
 async function serveUntilKilled(directory: string, binding: string, point: KillPoint): Promise<void> {
   const { disk, store: storeDirectory, backups, acknowledged } = pathsIn(directory)
-  let isArmed = false
-  const store = killedAt(await folderPageStore(storeDirectory), point, () => isArmed)
+  let isArmed = () => false
+  const store = killedAt(await folderPageStore(storeDirectory), point, () => isArmed())
   const driver = betterSqlite3({ objectStorage: true, encryption: true, sqliteBindingPath: binding })
   const { storage, ...ordinary } = serverOptions(store, FIRST_KEY)
   if (point.work === 'restore') {
-    isArmed = true
+    isArmed = () => true
     await restoreBackup({
       destination: await folderPageStore(backups),
       driver,
@@ -91,14 +91,16 @@ async function serveUntilKilled(directory: string, binding: string, point: KillP
     point.work === 'move in' ? ordinary : { ...ordinary, storage },
   )
   const writes = writeUntilKilled(db, acknowledged)
-  isArmed = true
-  if (point.work === 'move in') await Promise.race([db.changeStorage(storage ?? null), writes])
-  if (point.work === 'move out') await Promise.race([db.changeStorage(null), writes])
+  isArmed = () => point.work !== 'move out' || db.storageStatus()?.state === 'leaving'
+  if (point.work === 'move in' || point.work === 'move out') {
+    await Promise.race([db.changeStorage(point.work === 'move in' ? (storage ?? null) : null), writes])
+    return
+  }
   if (point.work === 'compaction') await Promise.race([db.compact(), writes])
   if (point.work === 'key change') {
     await Promise.race([db.changeEncryption({ key: () => Uint8Array.from(SECOND_KEY) }), writes])
   }
-  if (point.work !== 'move in' && point.work !== 'move out') await writes
+  await writes
 }
 
 const [directory, binding, point] = process.argv.slice(2)

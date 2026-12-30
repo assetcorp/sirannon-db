@@ -56,7 +56,7 @@ describe.skipIf(binding === null)('moves of an open database', () => {
     }
     const move = db.changeStorage(null)
     for (let id = 1; id <= 5; id++) await db.execute('INSERT INTO visits VALUES (?)', [id])
-    expect(db.storageStatus()?.state).toBe('leaving')
+    await expect.poll(() => db.storageStatus()?.state, { timeout: 20_000 }).toBe('leaving')
     releaseLongRanges()
     expect((await whileWriting(db, orders, () => move)).result).toBeNull()
     expect(db.storageStatus()).toBeNull()

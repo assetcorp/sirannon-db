@@ -13,6 +13,7 @@ import {
   selectVersionLayout,
 } from '../../core/system-catalog/index.js'
 import { deleteMetaValue, upsertMetaValue } from '../../core/system-catalog/meta-table.js'
+import { deletePageCommitTerm } from '../../core/system-catalog/page-commit-term-meta.js'
 import { dropPageCommits, ensurePageCommits, insertPageCommit } from '../../core/system-catalog/page-commits-table.js'
 import { deleteLocalHistory } from '../../core/system-catalog/replication-history-meta.js'
 import { deleteAllStagedChanges } from '../../core/system-catalog/staged-changes-table.js'
@@ -65,6 +66,7 @@ export async function commitBase(tx: SQLiteConnection, id: string, level: number
   await deleteRolledBackChanges(tx)
   if (await selectTableExists(tx, STAGED_CHANGES_TABLE)) await deleteAllStagedChanges(tx)
   await ensureCdcEpoch(tx)
+  await deletePageCommitTerm(tx)
   await upsertMetaValue(tx, PAGE_BASE, id)
   await ensurePageCommits(tx)
   return insertPageCommit(tx, id)
@@ -109,6 +111,7 @@ export async function removeBase(engine: ReplicationEngine, installation: Instal
   await withReplicationLease(engine.writerConn, conn =>
     conn.transaction(async tx => {
       await deleteMetaValue(tx, PAGE_BASE)
+      await deletePageCommitTerm(tx)
       await dropPageCommits(tx)
     }),
   )

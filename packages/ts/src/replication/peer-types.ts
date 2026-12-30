@@ -58,6 +58,10 @@ export interface ReplicationAck {
   historyTerm?: bigint
   /** Identifies the durable page commit at the reported sequence. */
   commitId?: string
+  /** Holds, on a page position report, the primary term that the sender's database records for its commits. */
+  commitTerm?: bigint
+  /** Identifies the coordinator's store that assigns `commitTerm`. A sender sets both fields or neither of them. */
+  commitStoreId?: string
 }
 
 /**

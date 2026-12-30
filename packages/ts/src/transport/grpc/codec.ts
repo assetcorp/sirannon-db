@@ -170,6 +170,8 @@ export function toAckPayload(ack: ReplicationAck): AckPayload {
     copyRequestId: ack.copyRequestId ?? '',
     historyTerm: ack.historyTerm,
     commitId: ack.commitId,
+    commitTerm: ack.commitTerm,
+    commitStoreId: ack.commitStoreId,
   }
 }
 
@@ -183,6 +185,8 @@ export function fromAckPayload(payload: AckPayload): ReplicationAck {
     copyRequestId: payload.copyRequestId || undefined,
     ...(payload.historyTerm === undefined ? {} : { historyTerm: payload.historyTerm }),
     ...(payload.commitId === undefined ? {} : { commitId: payload.commitId }),
+    ...(payload.commitTerm === undefined ? {} : { commitTerm: payload.commitTerm }),
+    ...(payload.commitStoreId === undefined ? {} : { commitStoreId: payload.commitStoreId }),
   }
 }
 

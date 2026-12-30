@@ -8,6 +8,7 @@ import { ReplicationError } from '../errors.js'
 import { withReplicationLease } from '../node/pooled-writer.js'
 import type { PageGroup } from './group.js'
 import { groupPageSnapshot } from './lost-snapshot.js'
+import { recordCommitTerm } from './position-reports.js'
 
 /**
  * Starts this primary's term once the coordinator records the node's latest page commit as the durability point.
@@ -33,7 +34,7 @@ export async function startPageTerm(group: PageGroup, state: ReplicationGroupSta
     state.inSyncSessionLeases?.[engine.nodeId] !== engine.host?.liveLease
   )
     throw new ReplicationError('The primary lacks a verified page position')
-  if (group.replaced) await commitReplacement(group)
+  if (group.replaced) await commitReplacement(group, state)
   const start = history.current
   await recoverHlcFromDurableState(engine)
   if (engine.tracker) {
@@ -73,12 +74,15 @@ export async function startPageTerm(group: PageGroup, state: ReplicationGroupSta
   if (history.sequenceFloor > start.sequence) await engine.writerConn.transaction(async () => {})
 }
 
-async function commitReplacement(group: PageGroup): Promise<void> {
+async function commitReplacement(group: PageGroup, state: ReplicationGroupState): Promise<void> {
   const { engine } = group
   const commitId = randomBytes(16).toString('hex')
   const sequence = await withReplicationLease(engine.writerConn, async conn => {
     await replicationPages(conn, { kind: 'enable' })
-    return conn.transaction(tx => insertPageCommit(tx, commitId))
+    return conn.transaction(async tx => {
+      await recordCommitTerm(tx, state)
+      return insertPageCommit(tx, commitId)
+    })
   })
   await group.installation.record(commitId, commitId)
   group.retention.noteInstall(engine.nodeId, commitId)

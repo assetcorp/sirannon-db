@@ -171,10 +171,18 @@ Each group records a `featureLevel`, which is 1 in a group state written without
 
 - Each node must recover the last complete commit ID and sequence together.
 - Each voter must include both values in [restart and takeover reports](#replication-group-and-node-identity), even for an empty change log.
-- A restarted primary or a takeover candidate must hold the group's durability commit before it counts a report.
+- A restarted primary, and below level 7 a takeover candidate, must hold the group's durability commit before it counts a report.
 - It must count a report as no higher than its history when that history includes the reported commit at the reported sequence, or when the reported sequence is lower than the group's durability point.
 - It must treat every other report as higher.
-- A voter that lacks the durability commit must record its takeover report, and it must not ask the coordinator to admit it.
+- A voter that lacks the durability commit must record its takeover report, and below level 7 it must not ask the coordinator to admit it.
+- From level 7, the first commit that a primary makes in each term must record the term and the ID of the coordinator's store in the database, and the primary must make that commit before it confirms a write.
+- Before a node creates a group, it must remove a term that the database records for another group.
+- From level 7, each voter must send the recorded term and store ID as `commitTerm` and `commitStoreId` in its restart and takeover reports.
+- From level 7, a restarted primary or a takeover candidate must compare the recorded terms first, where a copy without a recorded term has the lowest term.
+- A lower term is a lower report, and a higher term is a higher report.
+- For equal terms, or for terms from different stores, a report is no higher only when the node's history includes the reported commit.
+- When neither copy records a term, the node must follow the rules for level 6.
+- From level 7, a takeover candidate that lacks the durability commit must also count the reports of at least `n - m` other voters, and the coordinator must refuse to admit it with fewer.
 - A promoted voter that holds its recorded in-sync lease must start its term even when it lacks the durability commit, and it must record its latest commit as the new durability point.
 - The coordinator must accept a durability point with a lower sequence only in the write that records the start of a term.
 - Before it confirms a write, a primary that lowered the durability point must raise its highest assigned change-log sequence to at least that of the previous durability point.

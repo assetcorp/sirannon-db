@@ -1,14 +1,17 @@
 import { CHANGES_TABLE } from '../../core/internal-tables.js'
 import { selectHistoryBase, selectHistoryTransaction } from '../../core/system-catalog/index.js'
-import type { RecordedHistoryTail } from '../coordinator/takeover-inputs.js'
+import { COMMIT_TERM_FEATURE_LEVEL } from '../coordinator/group-rules.js'
+import type { AdmitTakeoverCandidateInput, RecordedHistoryTail } from '../coordinator/takeover-inputs.js'
 import {
   awaitsTakeover,
+  comparedPosition,
   currentHistoryTail,
   reportsHistoryTail,
+  samePosition,
   takeoverWitnesses,
 } from '../coordinator/takeover-rules.js'
 import type { ReplicationGroupState } from '../coordinator/types.js'
-import { includesReport } from '../pages/position-reports.js'
+import { commitTermFields, holdsDurabilityCommit, includesReport } from '../pages/position-reports.js'
 import { pageGroups } from '../pages/registry.js'
 import { reportPositionForAdmission } from './admission-report.js'
 import { applyCoordinatorState } from './coordinator-authority.js'
@@ -30,22 +33,43 @@ async function holdsHistoryTail(
 ): Promise<boolean> {
   const pages = pageGroups.get(engine)
   if (pages?.active()) {
-    const position = tail.pagePosition
-    return !!position && includesReport(pages.history, state, position.commitId, BigInt(position.sequence))
+    if (!tail.pagePosition) return false
+    const { commitId, sequence, commitTerm, commitStoreId: storeId } = tail.pagePosition
+    const term = commitTerm !== undefined && storeId ? { term: BigInt(commitTerm), storeId } : null
+    return includesReport(pages.history, state, { commitId, sequence: BigInt(sequence), term })
   }
   if (tail.txId === undefined) return true
   if ((await selectHistoryTransaction(engine.writerConn, CHANGES_TABLE, tail.txId)) !== null) return true
   return (await selectHistoryBase(engine.writerConn))?.txId === tail.txId
 }
 
-async function confirmedWitnesses(engine: ReplicationEngine, state: ReplicationGroupState): Promise<string[] | null> {
-  const { witnesses, required } = takeoverWitnesses(state, engine.nodeId)
-  const confirmed: string[] = []
+async function takeoverProof(
+  engine: ReplicationEngine,
+  state: ReplicationGroupState,
+): Promise<Pick<AdmitTakeoverCandidateInput, 'confirmedNodeIds' | 'holdsDurabilityCommit'> | null> {
+  const pages = pageGroups.get(engine)
+  const holdsCommit = !pages?.active() || (await holdsDurabilityCommit(pages.history, state))
+  if (!holdsCommit && state.featureLevel < COMMIT_TERM_FEATURE_LEVEL) return null
+  const { witnesses, required } = takeoverWitnesses(state, engine.nodeId, holdsCommit)
+  const confirmedNodeIds: string[] = []
   for (const nodeId of witnesses) {
     const tail = currentHistoryTail(state, nodeId)
-    if (tail && (await holdsHistoryTail(engine, state, tail))) confirmed.push(nodeId)
+    if (tail && (await holdsHistoryTail(engine, state, tail))) confirmedNodeIds.push(nodeId)
   }
-  return confirmed.length >= required ? confirmed : null
+  if (confirmedNodeIds.length < required) return null
+  return { confirmedNodeIds, ...(pages?.active() ? { holdsDurabilityCommit: holdsCommit } : {}) }
+}
+
+async function reportedPosition(
+  engine: ReplicationEngine,
+  point: { commitId: string; sequence: bigint },
+): Promise<NonNullable<RecordedHistoryTail['pagePosition']>> {
+  const { commitTerm, commitStoreId } = await commitTermFields(engine.writerConn)
+  return {
+    commitId: point.commitId,
+    sequence: String(point.sequence),
+    ...(commitTerm === undefined ? {} : { commitTerm: String(commitTerm), commitStoreId }),
+  }
 }
 
 async function pursueTakeover(engine: ReplicationEngine, state: ReplicationGroupState): Promise<void> {
@@ -62,15 +86,14 @@ async function pursueTakeover(engine: ReplicationEngine, state: ReplicationGroup
   } else if (!servesItsData(engine.syncState.phase) || !(await engine.log.isSyncCompleted())) return
   attemptedVersions.set(engine, versionKey(state))
   const tail = point ? undefined : await selectHistoryTail(engine)
-  const position = point && { commitId: point.commitId, sequence: String(point.sequence) }
+  const position = point && (await reportedPosition(engine, point))
   const recorded = currentHistoryTail(state, engine.nodeId)
   const target = { clusterId: config.clusterId, groupId: config.groupId, nodeId: engine.nodeId, sessionLeaseId: lease }
   if (
     recorded?.sessionLeaseId !== lease ||
     recorded.hlc !== tail?.hlc ||
     recorded.txId !== tail?.txId ||
-    recorded.pagePosition?.commitId !== position?.commitId ||
-    recorded.pagePosition?.sequence !== position?.sequence
+    !samePosition(recorded.pagePosition, comparedPosition(position, state.featureLevel))
   ) {
     const updated = await coordinator.recordHistoryTail({
       ...target,
@@ -80,15 +103,11 @@ async function pursueTakeover(engine: ReplicationEngine, state: ReplicationGroup
     if (updated && engine.running) applyCoordinatorState(engine, updated)
     return
   }
-  const confirmed = await confirmedWitnesses(engine, state)
-  if (!confirmed && pages?.active()) noteUnsettledTakeover(engine, state)
+  const proof = await takeoverProof(engine, state)
+  if (!proof && pages?.active()) noteUnsettledTakeover(engine, state)
   if (state.drainingNodeIds.includes(engine.nodeId)) return
-  if (!confirmed || !engine.running || engine.coordinatorState !== state) return
-  const admitted = await coordinator.admitTakeoverCandidate({
-    ...target,
-    confirmedNodeIds: confirmed,
-    expectedVersion: state.version,
-  })
+  if (!proof || !engine.running || engine.coordinatorState !== state) return
+  const admitted = await coordinator.admitTakeoverCandidate({ ...target, ...proof, expectedVersion: state.version })
   if (admitted && engine.running) applyCoordinatorState(engine, admitted)
 }
 

@@ -178,7 +178,14 @@ const SERIALIZED_GROUP_STATE_SCHEMA = v.object({
         primaryTerm: SEQUENCE_SCHEMA,
         hlc: v.optional(v.string()),
         txId: v.optional(v.string()),
-        pagePosition: v.optional(v.object({ commitId: PAGE_ID, sequence: SEQUENCE_SCHEMA })),
+        pagePosition: v.optional(
+          v.object({
+            commitId: PAGE_ID,
+            sequence: SEQUENCE_SCHEMA,
+            commitTerm: v.optional(SEQUENCE_SCHEMA),
+            commitStoreId: v.optional(v.pipe(v.string(), v.minLength(1))),
+          }),
+        ),
       }),
     ),
   ),

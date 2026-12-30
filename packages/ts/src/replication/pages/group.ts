@@ -29,6 +29,7 @@ import { installSnapshot } from './install.js'
 import { removePageLeftovers } from './leftovers.js'
 import { groupPageSnapshot } from './lost-snapshot.js'
 import { PageInstalls } from './page-installs.js'
+import { commitTermFields } from './position-reports.js'
 import { pageGroups } from './registry.js'
 import { IncomingPages, Installation, PageFile, type StagedImage } from './staging.js'
 import { startPageTerm } from './term-start.js'
@@ -312,8 +313,14 @@ export class PageGroup {
   }
 
   async report(peer: string, commit = false) {
+    let current = this.history.current
+    let recorded = {}
+    while (current && !commit) {
+      recorded = await commitTermFields(this.engine.writerConn)
+      if (this.history.current === current) break
+      current = this.history.current
+    }
     const state = this.check(peer)
-    const current = this.history.current
     if (!current) return
     await this.transport.sendAck(peer, {
       groupId: state.groupId,
@@ -323,6 +330,7 @@ export class PageGroup {
       commitId: current.commitId,
       ackedSeq: current.sequence,
       copyRequestId: this.engine.history.copyRequestId ?? undefined,
+      ...recorded,
     })
   }
 

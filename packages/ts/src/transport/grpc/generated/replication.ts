@@ -83,6 +83,8 @@ export interface AckPayload {
   copyRequestId: string;
   historyTerm?: bigint | undefined;
   commitId?: string | undefined;
+  commitTerm?: bigint | undefined;
+  commitStoreId?: string | undefined;
 }
 
 export interface PagePart {
@@ -1235,6 +1237,8 @@ function createBaseAckPayload(): AckPayload {
     copyRequestId: "",
     historyTerm: undefined,
     commitId: undefined,
+    commitTerm: undefined,
+    commitStoreId: undefined,
   };
 }
 
@@ -1272,6 +1276,15 @@ export const AckPayload: MessageFns<AckPayload> = {
     }
     if (message.commitId !== undefined) {
       writer.uint32(66).string(message.commitId);
+    }
+    if (message.commitTerm !== undefined) {
+      if (BigInt.asIntN(64, message.commitTerm) !== message.commitTerm) {
+        throw new globalThis.Error("value provided for field message.commitTerm of type int64 too large");
+      }
+      writer.uint32(72).int64(message.commitTerm);
+    }
+    if (message.commitStoreId !== undefined) {
+      writer.uint32(82).string(message.commitStoreId);
     }
     return writer;
   },
@@ -1347,6 +1360,22 @@ export const AckPayload: MessageFns<AckPayload> = {
           message.commitId = reader.string();
           continue;
         }
+        case 9: {
+          if (tag !== 72) {
+            break;
+          }
+
+          message.commitTerm = reader.int64() as bigint;
+          continue;
+        }
+        case 10: {
+          if (tag !== 82) {
+            break;
+          }
+
+          message.commitStoreId = reader.string();
+          continue;
+        }
       }
       if ((tag & 7) === 4 || tag === 0) {
         break;
@@ -1398,6 +1427,16 @@ export const AckPayload: MessageFns<AckPayload> = {
         : isSet(object.commit_id)
         ? globalThis.String(object.commit_id)
         : undefined,
+      commitTerm: isSet(object.commitTerm)
+        ? BigInt(object.commitTerm)
+        : isSet(object.commit_term)
+        ? BigInt(object.commit_term)
+        : undefined,
+      commitStoreId: isSet(object.commitStoreId)
+        ? globalThis.String(object.commitStoreId)
+        : isSet(object.commit_store_id)
+        ? globalThis.String(object.commit_store_id)
+        : undefined,
     };
   },
 
@@ -1427,6 +1466,12 @@ export const AckPayload: MessageFns<AckPayload> = {
     if (message.commitId !== undefined) {
       obj.commitId = message.commitId;
     }
+    if (message.commitTerm !== undefined) {
+      obj.commitTerm = message.commitTerm.toString();
+    }
+    if (message.commitStoreId !== undefined) {
+      obj.commitStoreId = message.commitStoreId;
+    }
     return obj;
   },
 
@@ -1443,6 +1488,8 @@ export const AckPayload: MessageFns<AckPayload> = {
     message.copyRequestId = object.copyRequestId ?? "";
     message.historyTerm = object.historyTerm ?? undefined;
     message.commitId = object.commitId ?? undefined;
+    message.commitTerm = object.commitTerm ?? undefined;
+    message.commitStoreId = object.commitStoreId ?? undefined;
     return message;
   },
 };

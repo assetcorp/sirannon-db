@@ -498,6 +498,9 @@ describe('pushing a device batch', () => {
       counters: 'CREATE TABLE counters (id INTEGER PRIMARY KEY, held INTEGER)',
       codes: 'CREATE TABLE codes (code TEXT COLLATE NOCASE PRIMARY KEY, held INTEGER)',
       stock: 'CREATE TABLE stock (shop TEXT, sku TEXT, held INTEGER, PRIMARY KEY (shop, sku))',
+      parts: 'CREATE TABLE parts (code ANY PRIMARY KEY, held INTEGER)',
+      tokens: 'CREATE TABLE tokens (code ANY PRIMARY KEY, held INTEGER) STRICT',
+      readings: 'CREATE TABLE readings (at REAL PRIMARY KEY, held INTEGER)',
     }
     for (const [table, sql] of Object.entries(schemas)) {
       await server.db.execute(sql)
@@ -506,6 +509,9 @@ describe('pushing a device batch', () => {
     await server.db.execute("INSERT INTO labels VALUES ('7', 5), ('07', 5)")
     await server.db.execute('INSERT INTO counters VALUES (1, 5), (2, 5)')
     await server.db.execute("INSERT INTO stock VALUES ('accra', 'tea', 5), ('kumasi', 'tea', 5)")
+    await server.db.execute("INSERT INTO parts VALUES (5, 5), ('box', 5)")
+    await server.db.execute("INSERT INTO tokens VALUES (5, 5), ('5.0', 5)")
+    await server.db.execute('INSERT INTO readings VALUES (0.5, 5), (9007199254740992, 5)')
     const weekOld = encodeHlc(Date.now() - WEEK_MS, 0, DEVICE)
     const fresh = encodeHlc(Date.now() + 1_000, 0, DEVICE)
     const changeOf = (
@@ -533,10 +539,16 @@ describe('pushing a device batch', () => {
         changeOf('insert', 'codes', { code: 'Milk' }, { hlc: fresh }),
         changeOf('delete', 'codes', { code: 'MILK' }),
         changeOf('delete', 'stock', { shop: 'accra', sku: 'tea' }, { oldData: { shop: 'accra', held: 5 } }),
+        changeOf('delete', 'parts', { code: '5.0' }),
+        changeOf('delete', 'tokens', { code: '5.0' }),
+        changeOf('delete', 'readings', { at: '5e-1' }),
+        changeOf('delete', 'readings', { at: '9007199254740993' }),
+        changeOf('insert', 'labels', { code: 8 }, { hlc: fresh }),
       ]),
     )
     expect(deleted.status, JSON.stringify(deleted.body)).toBe(200)
-    expect(rows()).toEqual([['07 5'], ['2 5'], [], ['kumasi tea 5']])
+    const remaining = [['07 5', '8 1'], ['2 5'], [], ['kumasi tea 5'], ['box 5'], ['5 5'], ['9007199254740992 5']]
+    expect(rows()).toEqual(remaining)
 
     const revived = await push(
       server.base,
@@ -547,12 +559,15 @@ describe('pushing a device batch', () => {
           changeOf('insert', 'codes', { code: 'Milk' }),
           changeOf('insert', 'codes', { code: 'MILK' }),
           changeOf('insert', 'stock', { shop: 'accra', sku: 'tea' }),
+          changeOf('insert', 'parts', { code: 5 }),
+          changeOf('insert', 'tokens', { code: '5.0' }),
+          changeOf('insert', 'readings', { at: 0.5 }),
         ],
-        { fromSeq: '6' },
+        { fromSeq: '11' },
       ),
     )
-    expect([revived.status, revived.body]).toEqual([200, { applied: 0, skipped: 5, conflicts: 0 }])
-    expect(rows()).toEqual([['07 5'], ['2 5'], [], ['kumasi tea 5']])
+    expect([revived.status, revived.body]).toEqual([200, { applied: 0, skipped: 8, conflicts: 0 }])
+    expect(rows()).toEqual(remaining)
   })
 
   it('refuses a delete from a table without a primary key when its row ID is no integer that SQLite can store', async () => {

@@ -27,11 +27,10 @@ export class LocalSchemaChanges {
    * @returns What `write` returns.
    */
   async within<T>(joined: boolean, write: () => Promise<T>): Promise<T> {
-    if (!joined) this.undo.length = 0
     const mark = this.undo.length
     try {
       const value = await write()
-      if (!joined) this.undo.length = 0
+      if (!joined) this.undo.length = mark
       return value
     } catch (error) {
       for (const restore of this.undo.splice(mark).reverse()) restore()

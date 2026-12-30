@@ -23,6 +23,23 @@ export async function selectOrdinaryTableName(conn: SQLiteConnection, table: str
 }
 
 /**
+ * Returns whether a table of the `main` schema is a `STRICT` table.
+ *
+ * @param conn - The connection whose `main` schema holds the table.
+ * @param table - The table name, in any letter case.
+ * @returns `true` for a `STRICT` table, and `false` for every other table and for a missing one.
+ * @internal
+ */
+export async function selectTableIsStrict(conn: SQLiteConnection, table: string): Promise<boolean> {
+  const stmt = await trustedStatement(
+    conn,
+    `SELECT strict AS strict FROM pragma_table_list WHERE schema = 'main' AND name = ? COLLATE NOCASE`,
+  )
+  const row = await stmt.get<{ strict: number | bigint }>(table)
+  return Number(row?.strict ?? 0) === 1
+}
+
+/**
  * Holds one view or trigger of the `main` schema with the statement that SQLite stores for it.
  *
  * @internal

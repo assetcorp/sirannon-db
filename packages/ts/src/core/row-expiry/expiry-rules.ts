@@ -3,7 +3,7 @@ import { RenamedTables, tableStepOf } from '../cdc/renamed-tables.js'
 import { identifierOf, tableChangeOf } from '../cdc/schema-statement.js'
 import type { SQLiteConnection } from '../driver/types.js'
 import { SirannonError } from '../errors.js'
-import { EXPIRY_RULES_TABLE, MIGRATIONS_TABLE } from '../internal-tables.js'
+import { EXPIRY_RULES_TABLE, INTERNAL_TABLE_PREFIX, MIGRATIONS_TABLE } from '../internal-tables.js'
 import { isKeyword, tokenizeSql } from '../live/sql-tokens.js'
 import type { Migration } from '../migrations/types.js'
 import { withoutLeadingComments } from '../sql-statement-start.js'
@@ -17,6 +17,7 @@ import {
   selectExpiryRules,
   selectOrdinaryTableName,
   selectTableExists,
+  selectUserTableNames,
   tableIndexList,
   tableInfoRows,
   updateExpiryRuleColumnName,
@@ -230,29 +231,51 @@ interface TableRule {
  */
 export class MigrationExpiryRules {
   private readonly tables: RenamedTables<TableRule>
-  private readonly indexDropsToCheck = new Map<TableRule, string>()
+  private stored: readonly ExpiryRuleRow[] = []
+  private indexDropsToCheck = new Map<TableRule, string>()
 
   private constructor(
     private readonly conn: SQLiteConnection,
-    rules: readonly ExpiryRuleRow[],
+    existing: ReadonlySet<string>,
   ) {
-    const stored = new Map(rules.map(({ table, column, unit }) => [table.toLowerCase(), { column, unit }]))
-    this.tables = new RenamedTables({
-      find: async table => stored.get(table.toLowerCase()) ?? null,
-      renameColumn: (rule, from, to) => {
-        if (rule.column.toLowerCase() === from.toLowerCase()) rule.column = to
-      },
-    })
+    const find = async (table: string): Promise<TableRule | null> => {
+      const rule = this.stored.find(candidate => candidate.table.toLowerCase() === table.toLowerCase())
+      return rule === undefined ? null : { column: rule.column, unit: rule.unit }
+    }
+    const renameColumn = (rule: TableRule, from: string, to: string): void => {
+      if (rule.column.toLowerCase() === from.toLowerCase()) rule.column = to
+    }
+    this.tables = new RenamedTables({ find, renameColumn }, existing)
   }
 
   /**
-   * Reads the rules that the database holds before the step.
+   * Reads the tables that the database holds before the step.
    *
    * @param conn - The writer connection, inside the step's transaction.
    * @returns The rules of the step.
    */
   static async read(conn: SQLiteConnection): Promise<MigrationExpiryRules> {
-    return new MigrationExpiryRules(conn, await selectExpiryRules(conn))
+    const existing = await selectUserTableNames(conn, INTERNAL_TABLE_PREFIX)
+    return new MigrationExpiryRules(conn, new Set(existing.map(table => table.toLowerCase())))
+  }
+
+  /**
+   * Returns a function that forgets every statement from this call on, for a step that rolls back to a savepoint.
+   *
+   * @returns The function that restores the rules.
+   */
+  restorePoint(): () => void {
+    const restoreTables = this.tables.restorePoint(rule => {
+      const { column } = rule
+      return () => {
+        rule.column = column
+      }
+    })
+    const indexDrops = new Map(this.indexDropsToCheck)
+    return () => {
+      restoreTables()
+      this.indexDropsToCheck = indexDrops
+    }
   }
 
   /**
@@ -268,22 +291,21 @@ export class MigrationExpiryRules {
     const statement = withoutLeadingComments(sql)
     const change = SCHEMA_START_RE.test(statement) ? tableChangeOf(statement) : null
     if (change === null) return execute()
-    if (change.kind === 'drop-index') {
-      const index = droppedIndexName(statement)
-      const replaced = new Set(tables.replacements().map(table => table.records))
-      await assertIndexDropAllowed(conn, index, await this.presentRules(replaced))
-      if (index !== null) for (const rule of replaced) this.indexDropsToCheck.set(rule, index)
-    }
+    this.stored = await selectExpiryRules(conn)
+    const replaced = new Set(tables.replacements().map(table => table.records))
+    const droppedIndex = change.kind === 'drop-index' ? droppedIndexName(statement) : null
+    await assertIndexDropAllowed(conn, droppedIndex, this.presentRules(replaced))
     const result = await execute()
+    if (droppedIndex !== null) for (const rule of replaced) this.indexDropsToCheck.set(rule, droppedIndex)
     const step = await tableStepOf(conn, change)
     if (step !== null) await tables.record(step)
     if (change.kind === 'rename-column') await tables.renameColumn(change.table, change.column, change.to)
     return result
   }
 
-  private async presentRules(replaced: ReadonlySet<TableRule>): Promise<ExpiryRuleRow[]> {
-    const { conn, tables } = this
-    const stored = (await selectExpiryRules(conn)).filter(rule => !tables.covers(rule.table))
+  private presentRules(replaced: ReadonlySet<TableRule>): ExpiryRuleRow[] {
+    const { tables } = this
+    const stored = this.stored.filter(rule => !tables.covers(rule.table))
     const moved = tables.tablesWithRecords().filter(({ records }) => !replaced.has(records))
     return [...stored, ...moved.map(({ name, records }) => ({ ...records, table: name }))]
   }

@@ -74,6 +74,42 @@ it('keeps an expiry rule on the primary and its replica when a migration rebuild
   expect(errorsOf(replica)).toEqual([])
 })
 
+it.each([
+  'ALTER TABLE sessions RENAME TO past',
+  'DROP TABLE sessions',
+])('keeps an expiry rule on the primary and its replica when a migration catches the failure of a transaction with %s', async undone => {
+  const { scene } = handle
+  const withExpiry = { registryOptions: { rowExpiry: rowExpiry() } }
+  const primary = await scene.primary(PRIMARY, withExpiry)
+  const replica = await scene.replica(REPLICA, { port: primary.port, ...withExpiry })
+  await ready(replica)
+  await primary.db.migrate([SESSIONS])
+  const failures: unknown[] = []
+  await primary.db.migrate([
+    SESSIONS,
+    {
+      version: 2,
+      name: 'recovers',
+      up: async tx => {
+        const failing = primary.db.transaction(async inner => {
+          await inner.execute(undone)
+          throw new Error('the caller cancels the change')
+        })
+        await failing.catch(error => failures.push(error))
+        await tx.execute('ALTER TABLE sessions ADD COLUMN note TEXT')
+      },
+    },
+  ])
+  await primary.db.execute("INSERT INTO sessions VALUES (1, 'ada', NULL, 'kept')")
+  await caughtUp(replica, primary)
+
+  expect(failures).toEqual([new Error('the caller cancels the change')])
+  const rule = [{ table_name: 'sessions', column_name: 'expires_at', unit: 'milliseconds' }]
+  expect([rulesOf(primary.dbPath), rulesOf(replica.dbPath)]).toEqual([rule, rule])
+  expect(tableRows(replica.dbPath, 'sessions')).toEqual([{ id: 1, owner: 'ada', expires_at: null, note: 'kept' }])
+  expect(errorsOf(replica)).toEqual([])
+})
+
 it('moves an expiry rule with a renamed table on the primary and its replica when a new table takes the old name', async () => {
   const { scene } = handle
   const withExpiry = { registryOptions: { rowExpiry: rowExpiry() } }

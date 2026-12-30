@@ -198,6 +198,35 @@ export class RenamedTables<R extends NonNullable<unknown>> {
     return this.mentioned.has(name.toLowerCase())
   }
 
+  /**
+   * Returns a function that forgets every step from this call on, for a migration that rolls back to a savepoint.
+   *
+   * @param saveRecords - Returns the function that restores the records of one table.
+   * @returns The function that restores the tables and the records of each one.
+   */
+  restorePoint(saveRecords: (records: R) => () => void): () => void {
+    const present = [...this.present.values()].map(table => ({
+      table,
+      name: table.name,
+      columnRenames: [...table.columnRenames],
+    }))
+    const mentioned = [...this.mentioned]
+    const held = this.held.map(entry => ({ entry, lastName: entry.lastName, table: entry.table }))
+    const restoreRecords = this.held.map(entry => saveRecords(entry.records))
+    return () => {
+      for (const restore of restoreRecords) restore()
+      this.present.clear()
+      for (const { table, name, columnRenames } of present) {
+        table.name = name
+        table.columnRenames.splice(0, table.columnRenames.length, ...columnRenames)
+        this.present.set(name.toLowerCase(), table)
+      }
+      this.mentioned.clear()
+      for (const name of mentioned) this.mentioned.add(name)
+      this.held = held.map(({ entry, lastName, table }) => Object.assign(entry, { lastName, table }))
+    }
+  }
+
   private hasRecords(table: TrackedTable): boolean {
     return this.held.some(entry => entry.table === table)
   }

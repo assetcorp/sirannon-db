@@ -412,7 +412,7 @@ export interface RecordedHistoryTail {
     pagePosition?: {
         commitId: string;
         sequence: string;
-        commitTerm?: string;
+        commitVersion?: string;
         commitStoreId?: string;
     };
     primaryTerm: bigint;
@@ -454,7 +454,7 @@ export interface ReplicationAck {
     batchId: string;
     commitId?: string;
     commitStoreId?: string;
-    commitTerm?: bigint;
+    commitVersion?: bigint;
     copyRequestId?: string;
     groupId?: string;
     historyTerm?: bigint;
@@ -703,6 +703,7 @@ export interface ReplicationGroupConfig extends Omit<ReplicationConfig, 'nodeId'
 // @public
 export interface ReplicationGroupState {
     clusterId: string;
+    commitVersionFloor?: bigint;
     compatibility?: CoordinatorCompatibilityMetadata;
     currentPrimary: CoordinatorPrimary | null;
     drainingNodeIds: string[];

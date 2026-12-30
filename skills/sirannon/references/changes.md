@@ -8,6 +8,7 @@ const subscription = db.on('orders').subscribe(event => handle(event), { onError
 ```
 
 - Execute `db.watch(table)` before the subscription and before the writes that it has to see.
+- After the app renames a watched table, subscribe with `db.on` to the new name, because Sirannon records the later changes under that name.
 - Sirannon never awaits the callback, so chain the work onto one promise when each change has to finish before the next starts.
 - Sirannon delivers a delete with `row` set to `{}` and the old row in `oldRow`. With `.filter(...)`, Sirannon reports a row that enters the filtered set as an insert and a row that leaves it as a delete.
 - `onError` and `subscribe<T>` exist from 0.3.1 onwards.

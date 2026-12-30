@@ -38,7 +38,18 @@ export function executeAllowingColumnDrop<T>(
   return followExpiryRules(conn, sql, () => executeLiftingColumnDropTriggers(tracker, conn, sql, execute))
 }
 
-function executeLiftingColumnDropTriggers<T>(
+/**
+ * Returns what one statement returns, and lets SQLite drop a column of a watched table as
+ * {@link executeAllowingColumnDrop} does, for a caller that moves the expiry rules itself.
+ *
+ * @param tracker - The change tracker of the database, or `null` when it watches nothing.
+ * @param conn - The writer connection for the statement, inside or outside a transaction.
+ * @param sql - The statement.
+ * @param execute - Executes the statement on `conn`.
+ * @returns What `execute` returns.
+ * @internal
+ */
+export function executeLiftingColumnDropTriggers<T>(
   tracker: ChangeTracker | null,
   conn: SQLiteConnection,
   sql: string,

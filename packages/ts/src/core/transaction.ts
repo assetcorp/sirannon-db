@@ -149,6 +149,19 @@ export class Transaction {
     return apply()
   }
 
+  /**
+   * Executes one batch of this transaction on `apply`, for a subclass that checks the effects of a whole batch. The
+   * transaction calls it once every earlier statement of the transaction settles.
+   *
+   * @param _sql - The statement that `apply` executes for each parameter set.
+   * @param apply - The call that executes the batch.
+   * @returns What `apply` returns.
+   * @internal
+   */
+  protected aroundBatch<T>(_sql: string, apply: () => Promise<T>): Promise<T> {
+    return apply()
+  }
+
   private inTurn<T>(sql: string, apply: () => Promise<T>): Promise<T> {
     return this.inOrder(() => this.aroundStatement(sql, apply))
   }
@@ -221,7 +234,7 @@ export class Transaction {
       deadline === null || deadline.remainingMs() === undefined
         ? () => executeBatch(this.conn, sql, paramsBatch, undefined, check)
         : () => deadline.run(timeLimitMs => executeBatch(this.conn, sql, paramsBatch, timeLimitMs, check))
-    const write = () => this.inOrder(() => followExpiryRules(this.conn, sql, statements))
+    const write = () => this.inOrder(() => this.aroundBatch(sql, () => followExpiryRules(this.conn, sql, statements)))
     const results = this.meter
       ? await this.meter.track(sql, write, batchWriteOutcome, failedStatementOutcome)
       : await write()

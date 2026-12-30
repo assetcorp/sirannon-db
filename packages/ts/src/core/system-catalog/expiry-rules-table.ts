@@ -117,7 +117,7 @@ export async function deleteExpiryRules(conn: SQLiteConnection): Promise<void> {
 }
 
 /**
- * Moves a table's rule to the table's new name.
+ * Moves a table's rule to the table's new name, in place of any rule under that name.
  *
  * @param conn - The writer connection.
  * @param from - The table's old name.
@@ -127,7 +127,10 @@ export async function deleteExpiryRules(conn: SQLiteConnection): Promise<void> {
  */
 export async function updateExpiryRuleTableName(conn: SQLiteConnection, from: string, to: string): Promise<void> {
   if (!(await selectTableExists(conn, EXPIRY_RULES_TABLE))) return
-  const stmt = await trustedStatement(conn, `UPDATE "${EXPIRY_RULES_TABLE}" SET table_name = ? WHERE table_name = ?`)
+  const stmt = await trustedStatement(
+    conn,
+    `UPDATE OR REPLACE "${EXPIRY_RULES_TABLE}" SET table_name = ? WHERE table_name = ?`,
+  )
   await stmt.run(to, from)
 }
 

@@ -44,6 +44,8 @@ Sirannon records every change to a watched table in the `_sirannon_changes` tabl
 const db = await sirannon.open('orders', './orders.db', { cdcRetention: 15 * 60_000 })
 ```
 
+When you rename a watched table or one of its columns, Sirannon records the later changes under the new name. Subscribe with `db.on` to the table's new name to receive those changes.
+
 Sirannon deletes the oldest changes first, in short transactions that let other writes commit between them. A log that already contains millions of changes therefore empties in the background after you open the database. With the default window, Sirannon looks for expired changes at most once a minute, and it sets no timer while the log is empty.
 
 A server's `cdcRetentionMs`, `deviceCursorRetentionMs`, and `maxChangesHeldForDevice` apply to each database that you open without the matching option. When any of them differs from its default, or when the server accepts device sync, Sirannon also stores them in the database file. They therefore apply after the server closes, after a restart, and in a second process that opens the same file without a server, until a server with other settings serves the file. For the first minute after a process starts its first server, the longer of the stored window and the new window applies, so that a second server with a longer window can start too.

@@ -1,3 +1,4 @@
+import type { LocalSchemaChanges } from './cdc/local-schema-changes.js'
 import { type RowCounts, rowCountsOf, withRowCounts } from './driver/row-counts.js'
 import type { GroupRunError, GroupRunOutcome, SQLiteConnection } from './driver/types.js'
 import { QueryError, SirannonError, TransactionError } from './errors.js'
@@ -12,6 +13,7 @@ import {
 import { bindParams, execute } from './query-executor.js'
 import { runsInsideTransaction } from './sql-statement-start.js'
 import type { ExecuteResult, Params } from './types.js'
+import type { WriteStamps } from './write-stamps.js'
 import type { WriterLock } from './writer-lock.js'
 import { commitFailure, runTransactionStatement } from './writer-transaction.js'
 
@@ -45,11 +47,8 @@ interface Job {
 
 interface GroupCommitterHooks {
   acquireWriter: () => SQLiteConnection
-  afterCommit: (writer: SQLiteConnection, sql: string) => Promise<void>
-  runUngroupable: (writer: SQLiteConnection, sql: string, run: () => Promise<ExecuteResult>) => Promise<ExecuteResult>
-  stampStatements: (options?: { persistClock?: boolean }) => readonly GroupStatement[] | null
-  stampOpening: () => GroupStatement | null
-  stamps: () => boolean
+  schemaChanges: LocalSchemaChanges
+  stamps: WriteStamps
 }
 
 function rejectWithRowCounts(job: Job, error: unknown, statements: RowCounts[] | undefined): void {
@@ -175,7 +174,7 @@ export class GroupCommitter {
   }
 
   private groupsToStamp(sql: string): boolean {
-    return isGroupable(sql) && this.hooks.stamps()
+    return isGroupable(sql) && this.hooks.stamps.active
   }
 
   private async runSingle(
@@ -183,23 +182,25 @@ export class GroupCommitter {
     joinsOpenTransaction: boolean,
     deadline?: ExecutionDeadline,
   ): Promise<ExecuteResult> {
+    const { schemaChanges, stamps } = this.hooks
     const writer = this.hooks.acquireWriter()
     const run =
       deadline === undefined
         ? () => execute(writer, statement.sql, statement.params)
         : () => deadline.run(timeLimitMs => execute(writer, statement.sql, statement.params, false, timeLimitMs))
-    const write = isGroupable(statement.sql) ? run : () => this.hooks.runUngroupable(writer, statement.sql, run)
-    const stamped = !joinsOpenTransaction && this.hooks.stamps() && runsInsideTransaction(statement.sql)
-    const opening = stamped ? this.hooks.stampOpening() : null
+    const groupable = isGroupable(statement.sql)
+    const write = groupable ? run : () => schemaChanges.run(writer, statement.sql, run)
+    const stamped = !joinsOpenTransaction && stamps.active && runsInsideTransaction(statement.sql)
+    if (stamped) await stamps.prepare(statement.sql)
+    const opening = stamped ? stamps.opening() : null
     const timedTransaction = deadline !== undefined && !joinsOpenTransaction && runsInsideTransaction(statement.sql)
-    const result =
+    const commit = () =>
       opening !== null || timedTransaction
-        ? await this.runStampedAlone(writer, opening, write, deadline)
+        ? this.runStampedAlone(writer, opening, write, deadline)
         : joinsOpenTransaction
-          ? await runTransactionStatement(writer, write)
-          : await write()
-    await this.hooks.afterCommit(writer, statement.sql)
-    return result
+          ? runTransactionStatement(writer, write)
+          : write()
+    return groupable ? commit() : schemaChanges.within(joinsOpenTransaction, commit)
   }
 
   private async runStampedAlone(
@@ -216,7 +217,7 @@ export class GroupCommitter {
       writing = true
       result = await write()
       writing = false
-      for (const stamp of this.hooks.stampStatements() ?? []) {
+      for (const stamp of this.hooks.stamps.closing() ?? []) {
         await execute(writer, stamp.sql, stamp.params, stamp.trusted === true)
       }
       deadline?.remainingMs()
@@ -237,11 +238,13 @@ export class GroupCommitter {
   }
 
   private async runGroup(batch: Job[]): Promise<GroupOutcome[]> {
+    const { stamps: writeStamps } = this.hooks
     const writer = this.hooks.acquireWriter()
-    const stampOpening = this.hooks.stampOpening()
+    await writeStamps.prepare(batch[0].statements[0].sql)
+    const stampOpening = writeStamps.opening()
     const opening = stampOpening === null ? undefined : boundStatement(stampOpening)
     const units = batch.map((job, index) => {
-      const stamps = this.hooks.stampStatements({ persistClock: index === batch.length - 1 }) ?? []
+      const stamps = writeStamps.closing({ persistClock: index === batch.length - 1 }) ?? []
       return { statements: [...job.statements, ...stamps].map(boundStatement) }
     })
     return writer.runGroup

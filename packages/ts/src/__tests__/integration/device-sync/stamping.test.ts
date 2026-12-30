@@ -148,6 +148,34 @@ describe('stamping local writes', () => {
     }
   })
 
+  it('stamps the first write after a restart on every write path, before the application watches a table again', async () => {
+    const name = 'restarted'
+    const first = await workspace.openNotes(name)
+    await first.execute("INSERT INTO notes (body) VALUES ('before the restart')")
+    const file = workspace.path(name)
+    const nodeId = metaValue(file, 'node_id') ?? ''
+    await first.close()
+
+    let checked = 1
+    for (const writerWorker of [false, true]) {
+      for (const path of WRITE_PATHS) {
+        const label = `${path.label} with writerWorker ${writerWorker}`
+        const db = await workspace.open(name, { writerWorker })
+        const before = Date.now()
+        await path.write(db)
+        const after = Date.now()
+        await db.close()
+        const rows = changeLog(file).slice(checked)
+        checked += rows.length
+        expect(rows, label).toHaveLength(path.rows)
+        expectStampedBy(rows, nodeId, before, after)
+        expect(new Set(rows.map(row => row.tx_id)).size, label).toBe(path.transactions)
+      }
+    }
+    const clocks = changeLog(file).map(row => row.hlc)
+    expect(clocks).toEqual([...clocks].sort())
+  })
+
   it('leaves no change and no clock movement behind a transaction that rolls back', async () => {
     const db = await workspace.openNotes('rolled-back')
     await db.execute("INSERT INTO notes (body) VALUES ('kept')")

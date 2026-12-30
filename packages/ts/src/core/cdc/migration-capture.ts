@@ -3,7 +3,8 @@ import { CDC_TRIGGER_PREFIX, CHANGES_TABLE } from '../internal-tables.js'
 import { isKeyword, type SqlToken, tokenizeSql } from '../live/sql-tokens.js'
 import { ensureReplacedRowsTable, selectCapturedTableNames } from '../system-catalog/index.js'
 import { ChangeTracker } from './change-tracker.js'
-import { executeAllowingColumnDrop } from './column-drop.js'
+import { executeLiftingColumnDropTriggers } from './column-drop.js'
+import { followMigrationStatement } from './migration-renames.js'
 import { splitMigrationScript, statementCallsAround } from './migration-statements.js'
 import { cdcTriggersMatch, dropCdcTriggers, installCdcTriggers } from './trigger-sql.js'
 
@@ -42,7 +43,7 @@ const tablesAwaitingCapture = new WeakMap<ChangeTracker, Set<string>>()
 /**
  * Puts back the change-capture triggers of every table that `capture` covers wherever a schema change removed them
  * or left them out of date, and drops the triggers of a covered table that no longer exists under its name, so that
- * a renamed table stops recording its writes under the old name.
+ * a renamed table records its writes under the new name alone.
  *
  * Call it at the end of each migration and each rollback step. It also installs the triggers of every table that the
  * migration created, which waited until then so that the change log leaves out the rows that the migration copied
@@ -61,8 +62,10 @@ export async function restoreMigrationCapture(capture: ChangeTracker, conn: SQLi
 async function restoreAfterSchemaStatement(
   capture: ChangeTracker,
   conn: SQLiteConnection,
+  sql: string,
   tokens: readonly SqlToken[],
 ): Promise<void> {
+  await followMigrationStatement(capture, migrationSchemaConnection(conn), sql)
   let awaiting = tablesAwaitingCapture.get(capture)
   if (awaiting === undefined) {
     awaiting = new Set()
@@ -143,8 +146,9 @@ async function execKeepingCapture(
 ): Promise<void> {
   if (!SCHEMA_WORD_RE.test(sql)) return conn.exec(sql)
   for (const statement of splitMigrationScript(sql)) {
-    await executeAllowingColumnDrop(capture, schema, columnDropSql(statement.text), () => conn.exec(statement.text))
-    if (changesSchema(statement.tokens)) await restoreAfterSchemaStatement(capture, conn, statement.tokens)
+    const { text, tokens } = statement
+    await executeLiftingColumnDropTriggers(capture, schema, columnDropSql(text), () => conn.exec(text))
+    if (changesSchema(tokens)) await restoreAfterSchemaStatement(capture, conn, text, tokens)
   }
 }
 
@@ -156,8 +160,8 @@ function statementKeepingCapture(
 ): SQLiteStatement {
   const tokens = tokenizeSql(sql)
   return statementCallsAround(stmt, async call => {
-    const result = await executeAllowingColumnDrop(capture, conn, columnDropSql(sql), call)
-    await restoreAfterSchemaStatement(capture, conn, tokens)
+    const result = await executeLiftingColumnDropTriggers(capture, conn, columnDropSql(sql), call)
+    await restoreAfterSchemaStatement(capture, conn, sql, tokens)
     return result
   })
 }

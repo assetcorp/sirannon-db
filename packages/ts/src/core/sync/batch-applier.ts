@@ -252,14 +252,9 @@ export class BatchApplier {
   ): Promise<void> {
     if (!ddl.ddlStatement) throw new BatchValidationError('Unsafe or missing DDL statement: none')
     const planned = receivedSchemaChange(ddl.ddlStatement)
-    await runSchemaChange(
-      tx,
-      planned,
-      this.options.tracker ?? null,
-      effects,
-      statement => tx.exec(statement),
-      this.options.watchCreated?.(),
-    )
+    await runSchemaChange(tx, planned, this.options.tracker ?? null, effects, statement => tx.exec(statement), {
+      watchCreated: this.options.watchCreated?.(),
+    })
     if (this.options.appliedSchemaChanges === 'logged') {
       await insertDdlChange(tx, this.changesTable, {
         ddlStatement: ddl.ddlStatement,

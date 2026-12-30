@@ -7,6 +7,7 @@ import { followExpiryRules } from '../row-expiry/expiry-rules.js'
 import {
   deleteColumnVersionsOfColumn,
   deleteColumnVersionsOfTable,
+  ensureReplacedRowsTable,
   selectCapturedTableNames,
   selectOrdinaryTableName,
   selectTableExists,
@@ -23,6 +24,8 @@ const CAPTURE_SHAPE_KINDS: ReadonlySet<SchemaChange['kind']> = new Set([
   'rename-table',
   'rename-column',
   'drop-column',
+  'create-index',
+  'drop-index',
 ])
 
 /**
@@ -45,6 +48,21 @@ export interface PlannedSchemaChange {
 export interface SchemaChangeEffects {
   readonly undo: (() => void)[]
   readonly droppedTables: string[]
+}
+
+/**
+ * Says how one node treats the tables that a schema change creates or drops.
+ *
+ * @internal
+ */
+export interface SchemaChangeOptions {
+  /** Whether the node watches a table in the transaction that creates it. */
+  readonly watchCreated?: boolean
+  /**
+   * Whether the column versions of a dropped table stay for the next table of the same name, so that a rebuild of the
+   * table in several statements keeps them.
+   */
+  readonly keepsDroppedVersions?: boolean
 }
 
 /**
@@ -96,6 +114,7 @@ export function checkReceivedSchemaChange(sql: string): PlannedSchemaChange | st
  * @param tracker - The change tracker of the database, or `null` when it watches nothing.
  * @param effects - Receives the undo calls and the dropped tables.
  * @param execute - Executes the statement on `conn`.
+ * @param options - How this node treats a created and a dropped table.
  * @returns What `execute` returns.
  * @internal
  */
@@ -105,9 +124,10 @@ export async function runSchemaChange<T>(
   tracker: ChangeTracker | null,
   effects: SchemaChangeEffects,
   execute: (statement: string) => Promise<T>,
-  watchCreated = false,
+  { watchCreated = false, keepsDroppedVersions = false }: SchemaChangeOptions = {},
 ): Promise<T> {
   const { statement, change } = planned
+  if (tracker !== null) effects.undo.push(tracker.restorePoint())
   if (tracker !== null && CAPTURE_SHAPE_KINDS.has(change.kind)) await adoptCapturedTables(conn, tracker)
   const renamedFrom = change.kind === 'rename-table' ? await selectOrdinaryTableName(conn, change.table) : null
   const droppedTable = change.kind === 'drop-table' ? await selectOrdinaryTableName(conn, change.table) : null
@@ -120,11 +140,10 @@ export async function runSchemaChange<T>(
   if (change.kind === 'create-table' && watchCreated && tracker) {
     effects.undo.push(await tracker.watchCreatedTable(conn, change.table))
   } else if (change.kind === 'rename-table') {
-    const undo = await tracker?.followRename(conn, change.table, change.to)
-    if (undo) effects.undo.push(undo)
     const renamedTo = await selectOrdinaryTableName(conn, change.to)
-    if (versioned && renamedFrom !== null && renamedTo !== null) {
-      await updateColumnVersionsTableName(conn, renamedFrom, renamedTo)
+    if (renamedFrom !== null && renamedTo !== null) {
+      await tracker?.followRename(conn, renamedFrom, renamedTo)
+      if (versioned) await updateColumnVersionsTableName(conn, renamedFrom, renamedTo)
     }
   } else if (change.kind === 'rename-column' && versioned) {
     const table = await selectOrdinaryTableName(conn, change.table)
@@ -133,19 +152,21 @@ export async function runSchemaChange<T>(
     const table = await selectOrdinaryTableName(conn, change.table)
     if (table !== null) await deleteColumnVersionsOfColumn(conn, table, change.column)
   } else if (change.kind === 'drop-table') {
-    const undo = tracker === null ? null : await tracker.forgetDroppedTable(conn, change.table)
-    if (undo) effects.undo.push(undo)
     if (tracker === null) effects.droppedTables.push(change.table)
-    if (versioned && droppedTable !== null) await deleteColumnVersionsOfTable(conn, droppedTable)
+    else await tracker.forgetDroppedTable(conn, change.table)
+    if (versioned && droppedTable !== null && !keepsDroppedVersions) {
+      await deleteColumnVersionsOfTable(conn, droppedTable)
+    }
   }
   await tracker?.refreshAllTriggersUsingConnection(conn)
   return result
 }
 
 async function adoptCapturedTables(conn: SQLiteConnection, tracker: ChangeTracker): Promise<void> {
-  for (const table of await selectCapturedTableNames(conn, CDC_TRIGGER_PREFIX, tracker.changeLogTable)) {
-    if (tracker.watchedTableNamed(table) === undefined) await tracker.adoptTable(conn, table)
-  }
+  const captured = await selectCapturedTableNames(conn, CDC_TRIGGER_PREFIX, tracker.changeLogTable)
+  const unwatched = captured.filter(table => tracker.watchedTableNamed(table) === undefined)
+  if (unwatched.length > 0) await ensureReplacedRowsTable(conn)
+  for (const table of unwatched) await tracker.adoptTable(conn, table)
 }
 
 /**

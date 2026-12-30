@@ -256,7 +256,8 @@ export class Database extends DatabaseColumnQueries {
   }
 
   /**
-   * Starts recording changes to a table, so that subscribers and replication receive them.
+   * Starts recording changes to a table, so that subscribers and replication receive them. When a statement or a
+   * migration renames the table, Sirannon records its later changes under the new name.
    *
    * @param table - The name of the table to watch.
    */

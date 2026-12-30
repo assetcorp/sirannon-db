@@ -125,8 +125,8 @@ export class IdlePromotions {
       }
     } finally {
       if (!attached) {
-        this.uploads.noteClose(id, db)
         await db.close()
+        this.uploads.noteClose(id, db)
         if (!(await idle.remember())) this.idle.delete(id)
       }
     }

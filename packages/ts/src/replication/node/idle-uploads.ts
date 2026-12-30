@@ -72,18 +72,18 @@ export class IdleUploads {
    * @param database - The database of the group.
    */
   async finish(database: Database): Promise<void> {
-    if (!database.groupStorage.member?.uploadPlan?.beforeClose) return
+    if (!database.groupStorage.uploadPlan?.beforeClose) return
     await database.uploadToStorage().catch(this.report)
   }
 
   /**
-   * Plans an upload for the writes that wait on disk when a group closes. Call it before the close.
+   * Plans an upload for the writes that wait on disk after a group closes, whether the pool or the application closes it.
    *
    * @param id - The group.
-   * @param database - The database of the group.
+   * @param database - The closed database of the group.
    */
   noteClose(id: string, database: Database): void {
-    const plan = database.closed ? null : (database.groupStorage.member?.uploadPlan ?? null)
+    const plan = database.groupStorage.uploadPlan
     if (plan === null) this.forget(id)
     else this.wait(id, plan)
   }

@@ -287,9 +287,9 @@ export class ReplicationPool {
       const engine = await this.node.attach(db, { ...group.replication, groupId: id })
       this.uploads?.noteOpen(id)
       db.addCloseListener(() => {
-        if (!entry.closing && this.entries.get(id) === entry) {
-          this.remove(id, entry)
-        }
+        if (this.entries.get(id) !== entry) return
+        this.uploads?.noteClose(id, db)
+        if (!entry.closing) this.remove(id, entry)
       })
       return engine
     } catch (error) {
@@ -318,7 +318,6 @@ export class ReplicationPool {
   }
 
   private async close(id: string, engine: ReplicationEngine, idle?: IdleGroup, claim?: () => boolean): Promise<void> {
-    this.uploads?.noteClose(id, engine.database)
     await engine.database.close()
     if (idle && (await idle.remember())) this.idle.set(id, idle)
     const entry = this.entries.get(id)

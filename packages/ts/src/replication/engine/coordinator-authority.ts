@@ -1,6 +1,6 @@
 import { compatibilityAllowsPromotion } from '../coordinator/compatibility.js'
 import { isGroupMember } from '../coordinator/group-rules.js'
-import { replicatesPages } from '../coordinator/page-record.js'
+import { keepsCompactVersions, replicatesPages } from '../coordinator/page-record.js'
 import type { ReplicationGroupState } from '../coordinator/types.js'
 import {
   AuthorityError,
@@ -17,14 +17,12 @@ import type { ConflictResolver, ReplicationStatus, TopologyRole } from '../types
 import { DEFAULT_COORDINATOR_SESSION_TTL_MS } from './constants.js'
 import type { ReplicationEngine } from './engine.js'
 import { acceptsGroupState, errorDetails } from './group-state-version.js'
+import { hasCurrentPrimaryAuthorityFor, holdsPrimaryAuthorityFor } from './primary-duty.js'
 import { readPrivateGroup } from './private-authority.js'
 import { abortTransactionStream } from './transaction-stream.js'
 
 export { errorDetails } from './group-state-version.js'
-
-export function hasCurrentPrimaryAuthorityFor(engine: ReplicationEngine, state: ReplicationGroupState): boolean {
-  return state.currentPrimary?.nodeId === engine.nodeId
-}
+export { hasCurrentPrimaryAuthorityFor } from './primary-duty.js'
 
 export function noteCoordinatorContact(engine: ReplicationEngine): void {
   engine.coordinatorLastContactMs = Date.now()
@@ -45,6 +43,19 @@ export function effectiveTopologyRole(engine: ReplicationEngine): TopologyRole {
 }
 
 /**
+ * Returns true while this node holds primary duty for a group that keeps one version for each row, so that it can
+ * convert the versions that an earlier release records for each column.
+ *
+ * @param engine - The node's engine.
+ * @returns False on a replica, on a primary that is out of contact with the coordinator, and below feature level 7.
+ *
+ * @internal
+ */
+export function canWriteRowVersions(engine: ReplicationEngine): boolean {
+  return keepsCompactVersions(engine.coordinatorState) && engine.coordinatorAuthority
+}
+
+/**
  * Returns true when a group state that this node read from the coordinator names another node as primary in a later
  * term than the one in which this node held primary duty. The function records the state on the engine unless the
  * engine holds a state with a higher version, and it passes only a state that names such a primary to the engine's
@@ -62,12 +73,13 @@ export function applyCoordinatorState(engine: ReplicationEngine, next: Replicati
   if (engine.host && next) next = engine.host.project(next)
   const previous = engine.coordinatorState
   const wasPrimary = previous ? hasCurrentPrimaryAuthorityFor(engine, previous) : engine.coordinatorAuthority
+  const wroteVersions = canWriteRowVersions(engine)
   noteCoordinatorContact(engine)
   if (!acceptsGroupState(engine, next)) return false
   if (next?.primaryTerm !== previous?.primaryTerm || next?.storeId !== previous?.storeId)
     void abortTransactionStream(engine)
   engine.coordinatorState = next
-  engine.coordinatorAuthority = next ? hasCurrentPrimaryAuthorityFor(engine, next) : false
+  engine.coordinatorAuthority = next ? holdsPrimaryAuthorityFor(engine, next) : false
   if (
     next?.primaryTerm !== previous?.primaryTerm ||
     next?.storeId !== previous?.storeId ||
@@ -75,8 +87,9 @@ export function applyCoordinatorState(engine: ReplicationEngine, next: Replicati
     next?.pageSnapshotId !== previous?.pageSnapshotId
   )
     pageGroups.get(engine)?.changed()
+  if (!wroteVersions && canWriteRowVersions(engine)) engine.database.noteRowVersionsAllowed()
   engine.peerTracker.recheckWaiters()
-  if (!next || !wasPrimary || engine.coordinatorAuthority) return false
+  if (!next || !wasPrimary || hasCurrentPrimaryAuthorityFor(engine, next)) return false
   if (next.primaryTerm <= (previous?.primaryTerm ?? 0n)) return false
   engine.coordinatorDemotionHandler?.(next)
   return true

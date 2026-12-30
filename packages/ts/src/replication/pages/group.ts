@@ -5,7 +5,7 @@ import { selectPageCommit } from '../../core/system-catalog/page-commits-table.j
 import type { PagePart } from '../../transport/grpc/generated/replication.js'
 import type { GroupTransport } from '../../transport/grpc/group-transport.js'
 import { PageDecoder } from '../../transport/grpc/page-transfer.js'
-import { PAGE_FEATURE_LEVEL } from '../coordinator/group-rules.js'
+import { COMMIT_VERSION_FEATURE_LEVEL, PAGE_FEATURE_LEVEL } from '../coordinator/group-rules.js'
 import { awaitsTakeover } from '../coordinator/takeover-rules.js'
 import type { ReplicationGroupState } from '../coordinator/types.js'
 import {
@@ -33,6 +33,7 @@ import { installSnapshot } from './install.js'
 import { removePageLeftovers } from './leftovers.js'
 import { groupPageSnapshot } from './lost-snapshot.js'
 import { PageInstalls } from './page-installs.js'
+import { commitVersionFields } from './position-reports.js'
 import { pageGroups } from './registry.js'
 import { IncomingPages, Installation, PageFile, type StagedImage } from './staging.js'
 import { startPageTerm } from './term-start.js'
@@ -64,7 +65,7 @@ export class PageGroup {
   constructor(
     readonly engine: ReplicationEngine,
     readonly transport: GroupTransport,
-    readonly creationLevel?: 5 | 6,
+    readonly creationLevel?: 5 | 6 | 7,
     readonly openSnapshot?: ReplicationEngine['snapshotConnectionFactory'],
   ) {
     assertCreationLevel(creationLevel)
@@ -74,8 +75,8 @@ export class PageGroup {
     pageGroups.set(engine, this)
   }
 
-  createBase(clusterId: string) {
-    return createBase(this.engine, this.installation, clusterId)
+  createBase(clusterId: string, level: number) {
+    return createBase(this.engine, this.installation, clusterId, level)
   }
 
   active() {
@@ -325,18 +326,29 @@ export class PageGroup {
     return this.installs.enqueue(peer, part, epoch, compact, file, saved)
   }
 
+  get lacksCopy() {
+    return this.ready && !this.history.current
+  }
+
   async report(peer: string, commit = false) {
+    let current = this.history.current
+    let recorded = {}
+    while (current && !commit) {
+      recorded = await commitVersionFields(this.engine.writerConn)
+      if (this.history.current === current) break
+      current = this.history.current
+    }
     const state = this.check(peer)
-    const current = this.history.current
-    if (!current) return
+    if (!current && (commit || !this.lacksCopy || state.featureLevel < COMMIT_VERSION_FEATURE_LEVEL)) return
     await this.transport.sendAck(peer, {
       groupId: state.groupId,
       primaryTerm: state.primaryTerm,
       nodeId: this.engine.nodeId,
-      batchId: commit ? current.commitId : '',
-      commitId: current.commitId,
-      ackedSeq: current.sequence,
+      batchId: (commit && current?.commitId) || '',
+      commitId: current?.commitId ?? '',
+      ackedSeq: current?.sequence ?? 0n,
       copyRequestId: this.engine.history.copyRequestId ?? undefined,
+      ...recorded,
     })
   }
 

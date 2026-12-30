@@ -1,13 +1,9 @@
 import { randomUUID } from 'node:crypto'
-import { mkdtemp, rm } from 'node:fs/promises'
-import { tmpdir } from 'node:os'
-import { join } from 'node:path'
 import { setTimeout as delay } from 'node:timers/promises'
 import { expect, it, vi } from 'vitest'
 import type { ChangeEvent } from '../../core/types.js'
 import { builtSirannonSqliteBindingPath } from '../helpers/sirannon-sqlite.js'
-import { cleanupRunResources, failoverRunPrefix, startEtcdCluster } from './docker.js'
-import { saveEtcdBackup, startEtcdFromBackup } from './etcd-restore.js'
+import { saveEtcdBackup, startEtcdFromBackup, withRestorableEtcd } from './etcd-restore.js'
 import { clusterId, ids, onEtcd, pageCluster } from './page-cluster.js'
 import {
   all,
@@ -32,11 +28,15 @@ const binding = builtSirannonSqliteBindingPath()
 const externalEtcd = process.env.SIRANNON_ETCD_ENDPOINT
 const SECOND_REPORT_WINDOW_MS = 7000
 
-it.skipIf(!binding)(
-  'returns to service with every confirmed write after a former primary with an unconfirmed write rejoins a later term',
-  () =>
+it.skipIf(!binding).each([
+  { featureLevel: 6, startsSecondTerm: true, unconfirmed: UNCONFIRMED.slice(0, 1) },
+  { featureLevel: 7, startsSecondTerm: true, unconfirmed: UNCONFIRMED },
+  { featureLevel: 7, startsSecondTerm: false, unconfirmed: UNCONFIRMED },
+] as const)(
+  'returns to service with every confirmed write after a former primary with an unconfirmed write rejoins a later term: %o',
+  options =>
     onEtcd(async (directory, hosts) => {
-      const { cluster, link, confirmed } = await returnFormerPrimary(directory, hosts, { startsSecondTerm: true })
+      const { cluster, link, confirmed } = await returnFormerPrimary(directory, hosts, options)
       try {
         await saveAtMajority(cluster, 'after')
         await everyCopyInSync(cluster)
@@ -49,7 +49,7 @@ it.skipIf(!binding)(
 )
 
 it.skipIf(!binding)(
-  'accepts no write and reports NO_SAFE_PRIMARY once from each voter that cannot prove that it holds every confirmed write',
+  'accepts no write at level 6 and reports NO_SAFE_PRIMARY once from each voter that cannot prove that it holds every confirmed write',
   () =>
     onEtcd(async (directory, hosts) => {
       const { cluster, groupId, link, other, confirmed } = await returnFormerPrimary(directory, hosts, {
@@ -71,14 +71,14 @@ it.skipIf(!binding)(
     }),
 )
 
-it.skipIf(!binding)(
-  'keeps a former primary that lacks the durability commit out of duty while an operator marks every other voter as faulted',
-  () =>
+it.skipIf(!binding).each([6, 7] as const)(
+  'keeps a former primary that lacks the durability commit out of duty at level %i while an operator marks every other voter as faulted',
+  featureLevel =>
     onEtcd(async (directory, hosts) => {
       const { cluster, groupId, link, promoted, other, confirmed } = await stopFormerPrimaryWithUnconfirmedWrites(
         directory,
         hosts,
-        { startsSecondTerm: true, unconfirmed: UNCONFIRMED },
+        { featureLevel, startsSecondTerm: true, unconfirmed: UNCONFIRMED },
       )
       try {
         await cluster.openNode(0)
@@ -143,14 +143,11 @@ it.skipIf(!binding)(
 
 it.skipIf(!binding || externalEtcd)(
   'keeps a former primary out of duty when an operator restores an etcd backup from before a later term confirmed writes',
-  async () => {
-    const directory = await mkdtemp(join(tmpdir(), 'page-takeover-'))
-    const prefix = failoverRunPrefix()
-    const keyPrefix = randomUUID()
-    const groupId = groupPreferring(ids[1])
-    const confirmed = ['shared', 'confirmed-1', 'confirmed-2']
-    try {
-      const etcd = await startEtcdCluster(prefix)
+  () =>
+    withRestorableEtcd(async run => {
+      const { directory, etcd, keyPrefix } = run
+      const groupId = groupPreferring(ids[1])
+      const confirmed = ['shared', 'confirmed-1', 'confirmed-2']
       let backup = ''
       const { cluster, link } = await promoteVoterBehindDurabilityPoint(
         directory,
@@ -158,7 +155,7 @@ it.skipIf(!binding || externalEtcd)(
         keyPrefix,
         groupId,
         async () => {
-          backup = await saveEtcdBackup(etcd, directory)
+          backup = await saveEtcdBackup(run)
         },
       )
       try {
@@ -170,7 +167,7 @@ it.skipIf(!binding || externalEtcd)(
         await link.close()
       }
 
-      const restored = pageCluster([await startEtcdFromBackup(prefix, backup)], keyPrefix, groupId, directory)
+      const restored = pageCluster([await startEtcdFromBackup(run, backup)], keyPrefix, groupId, directory)
       await delay(LAPSED_SESSION_MS)
       try {
         for (const i of [1, 0, 2]) await restored.openNode(i)
@@ -184,9 +181,5 @@ it.skipIf(!binding || externalEtcd)(
         await stopAll(restored)
       }
       for (const i of [0, 2]) expect(labelsIn(directory, ids[i])).toEqual(confirmed)
-    } finally {
-      await cleanupRunResources(prefix)
-      await rm(directory, { force: true, recursive: true })
-    }
-  },
+    }),
 )

@@ -2,7 +2,12 @@ import type { Database } from '../../core/database.js'
 import { readsPages } from '../../core/driver/pages.js'
 import type { SQLiteDriver } from '../../core/driver/types.js'
 import type { ClusterRecords } from '../coordinator/cluster-records.js'
-import { isGroupMember, PAGE_FEATURE_LEVEL, ROW_EXPIRY_FEATURE_LEVEL } from '../coordinator/group-rules.js'
+import {
+  COMPACT_VERSIONS_FEATURE_LEVEL,
+  isGroupMember,
+  PAGE_FEATURE_LEVEL,
+  ROW_EXPIRY_FEATURE_LEVEL,
+} from '../coordinator/group-rules.js'
 import { UNCHECKED_DRIVER } from '../coordinator/page-upgrade.js'
 import type { RegisterNodeSessionInput } from '../coordinator/types.js'
 import { DEFAULT_COORDINATOR_SESSION_TTL_MS } from '../engine/constants.js'
@@ -38,8 +43,8 @@ function supportsPages(driver: SQLiteDriver): Promise<boolean> {
   return checking
 }
 
-async function hostedFeatureLevel(driver: SQLiteDriver): Promise<5 | 6> {
-  return (await supportsPages(driver)) ? PAGE_FEATURE_LEVEL : ROW_EXPIRY_FEATURE_LEVEL
+async function hostedFeatureLevel(driver: SQLiteDriver): Promise<5 | 7> {
+  return (await supportsPages(driver)) ? COMPACT_VERSIONS_FEATURE_LEVEL : ROW_EXPIRY_FEATURE_LEVEL
 }
 
 /**
@@ -130,7 +135,7 @@ async function acceptsDriver(session: NodeSession, node: HostedNode, driver: SQL
  * settles the level.
  * @returns A promise that settles once the node can host the database.
  * @throws ReplicationError with `REPLICATION_ERROR` when the database's driver lacks Sirannon SQLite, and either the
- * driver from the node's settings has it or the node registers level 6 and hosts a group with page replication.
+ * driver from the node's settings has it or the node registers page replication and hosts a group with it.
  * @internal
  */
 export async function assertHostsPages(db: Database, session: NodeSession, node: HostedNode): Promise<void> {

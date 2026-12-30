@@ -1,24 +1,22 @@
 import type { SQLiteConnection } from '../driver/types.js'
-import {
-  prepareDeleteRowColumnVersions,
-  prepareUpsertColumnVersions,
-  prepareUpsertNewerColumnVersion,
-  selectMaxColumnVersionHlcForRow,
-  selectMaxRowChangeHlc,
-} from '../system-catalog/index.js'
+import { selectMaxRowChangeHlc } from '../system-catalog/index.js'
 import { canonicaliseForChecksum } from './canonicalise.js'
+import type { ColumnVersions } from './column-versions/types.js'
 import { HLC } from './hlc.js'
-import { keyBinding, lookupData, type RowKey, rowKeyMatch } from './row-identity.js'
+import { keyBinding, lookupData, type RowKey, rowKeyMatch, spelledRealColumns } from './row-identity.js'
 import { findRowByPk } from './row-lookup.js'
 import type { ReplicationChange } from './types.js'
 import { IDENTIFIER_RE, validateIdentifier } from './validators.js'
 
-export const ROW_TOMBSTONE_COLUMN = ''
+function valueSql(column: string, reals: Set<string> | null): string {
+  return reals?.has(column) ? 'CAST(? AS REAL)' : '?'
+}
 
 export class RowWriter {
   constructor(
     private readonly key: RowKey,
     private readonly changesTable: string,
+    private readonly versions: ColumnVersions,
   ) {}
 
   async findExistingRow(tx: SQLiteConnection, change: ReplicationChange): Promise<Record<string, unknown> | undefined> {
@@ -28,7 +26,7 @@ export class RowWriter {
   }
 
   async getLocalHlcForRow(tx: SQLiteConnection, table: string, rowId: string): Promise<string | null> {
-    const versioned = await selectMaxColumnVersionHlcForRow(tx, table, rowId)
+    const versioned = await this.versions.latestRowHlc({ tableName: table, rowId })
     const logged = await selectMaxRowChangeHlc(tx, this.changesTable, table, rowId)
 
     if (versioned === null) return logged
@@ -36,19 +34,16 @@ export class RowWriter {
     return HLC.compare(logged, versioned) > 0 ? logged : versioned
   }
 
-  getAbsentRowHlc(tx: SQLiteConnection, table: string, rowId: string): Promise<string | null> {
-    return selectMaxColumnVersionHlcForRow(tx, table, rowId)
+  getAbsentRowHlc(table: string, rowId: string): Promise<string | null> {
+    return this.versions.latestRowHlc({ tableName: table, rowId })
   }
 
-  async recordTombstone(tx: SQLiteConnection, change: ReplicationChange): Promise<void> {
-    const stmt = await prepareUpsertNewerColumnVersion(tx)
-    await stmt.run(change.table, change.rowId, ROW_TOMBSTONE_COLUMN, change.hlc, change.nodeId)
+  recordTombstone({ table, rowId, hlc, nodeId }: ReplicationChange): Promise<void> {
+    return this.versions.recordAbsentDelete({ tableName: table, rowId }, { hlc, nodeId })
   }
 
-  async retireKey(tx: SQLiteConnection, change: ReplicationChange, oldId: string): Promise<void> {
-    const remove = await prepareDeleteRowColumnVersions(tx)
-    await remove.run(change.table, oldId)
-    await this.recordTombstone(tx, { ...change, rowId: oldId })
+  retireKey({ table, hlc, nodeId }: ReplicationChange, oldId: string): Promise<void> {
+    return this.versions.replaceWithDelete({ tableName: table, rowId: oldId }, { hlc, nodeId })
   }
 
   async insertRow(tx: SQLiteConnection, change: ReplicationChange): Promise<void> {
@@ -60,7 +55,8 @@ export class RowWriter {
     const columns = Object.keys(data).filter(validateIdentifier)
     if (columns.length === 0) return
 
-    const placeholders = columns.map(() => '?').join(', ')
+    const reals = spelledRealColumns(this.key, data, change.rowId)
+    const placeholders = columns.map(c => valueSql(c, reals)).join(', ')
     const colNames = columns.map(c => `"${c}"`).join(', ')
     const values = columns.map(c => (this.key.columns.includes(c) ? keyBinding(data[c]) : data[c]))
 
@@ -90,11 +86,12 @@ export class RowWriter {
     const setValues: unknown[] = []
 
     const pkSet = new Set(pkColumns)
+    const reals = spelledRealColumns(this.key, sourceData, change.rowId)
 
     for (const [col, val] of Object.entries(sourceData)) {
       if (!validateIdentifier(col)) continue
       if (pkSet.has(col) && canonicaliseForChecksum(val) === canonicaliseForChecksum(wherePkSource[col])) continue
-      setClauses.push(`"${col}" = ?`)
+      setClauses.push(`"${col}" = ${valueSql(col, reals)}`)
       setValues.push(pkSet.has(col) ? keyBinding(val) : val)
     }
 
@@ -110,7 +107,7 @@ export class RowWriter {
   ): Promise<void> {
     if (change.operation === 'delete' || !change.newData) {
       await this.applyRemoteChange(tx, change)
-      await this.recordColumnVersions(tx, change, null)
+      await this.recordColumnVersions(change, null)
       return
     }
     const before = change.oldData
@@ -121,7 +118,7 @@ export class RowWriter {
       }
     }
     await this.applyRemoteChange(tx, { ...change, newData: { ...existingRow, ...changed } })
-    await this.recordColumnVersions(tx, change, changed)
+    await this.recordColumnVersions(change, changed)
   }
 
   async deleteRow(tx: SQLiteConnection, change: ReplicationChange): Promise<void> {
@@ -134,21 +131,12 @@ export class RowWriter {
     await stmt.run(...pkColumns.map(col => keyBinding(sourceData[col])))
   }
 
-  async recordColumnVersions(
-    tx: SQLiteConnection,
-    change: ReplicationChange,
-    data: Record<string, unknown> | null,
-  ): Promise<void> {
-    if (change.operation === 'delete') {
-      const delStmt = await prepareDeleteRowColumnVersions(tx)
-      await delStmt.run(change.table, change.rowId)
-      await this.recordTombstone(tx, change)
-      return
-    }
-
+  async recordColumnVersions(change: ReplicationChange, data: Record<string, unknown> | null): Promise<void> {
+    if (change.operation === 'delete') return this.retireKey(change, change.rowId)
     if (!data) return
-
-    const upsert = prepareUpsertColumnVersions(tx, 'replace')
-    await upsert(change.table, change.rowId, Object.keys(data).filter(validateIdentifier), change.hlc, change.nodeId)
+    const { table: tableName, rowId, hlc, nodeId } = change
+    const written = Object.keys(data).filter(validateIdentifier)
+    const tableColumns = this.key.captured
+    await this.versions.recordWrite({ tableName, rowId, written, tableColumns, version: { hlc, nodeId } }, 'replace')
   }
 }

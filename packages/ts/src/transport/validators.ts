@@ -36,7 +36,9 @@ export function isValidAck(ack: unknown): ack is ReplicationAck {
     optionalString(a.groupId) &&
     optionalBigint(a.primaryTerm) &&
     optionalString(a.copyRequestId) &&
-    optionalBigint(a.historyTerm)
+    optionalBigint(a.historyTerm) &&
+    optionalBigint(a.commitVersion) &&
+    optionalString(a.commitStoreId)
   )
 }
 

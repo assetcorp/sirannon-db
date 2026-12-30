@@ -1,6 +1,8 @@
 import type { SQLiteConnection } from '../driver/types.js'
 import { isReservedIdentifier } from '../internal-tables.js'
 import type { ApplyTally } from './batch-applier-options.js'
+import { ensureColumnVersions } from './column-versions/open.js'
+import type { ColumnVersions } from './column-versions/types.js'
 import { resolveConflict } from './conflict/resolve-conflict.js'
 import { BatchValidationError } from './errors.js'
 import { HLC } from './hlc.js'
@@ -21,9 +23,21 @@ export class RowChangeApplier {
   async apply(tx: SQLiteConnection, change: ReplicationChange, resolver: Resolver, tally: ApplyTally): Promise<void> {
     if (!IDENTIFIER_RE.test(change.table) || isReservedIdentifier(change.table))
       throw new BatchValidationError(`Invalid table name: ${change.table}`)
+    tally.versions ??= await ensureColumnVersions(tx)
+    await this.applyRow(tx, change, resolver, tally, tally.versions)
+    await tally.versions.flush()
+  }
+
+  private async applyRow(
+    tx: SQLiteConnection,
+    change: ReplicationChange,
+    resolver: Resolver,
+    tally: ApplyTally,
+    versions: ColumnVersions,
+  ): Promise<void> {
     tally.keys ??= new Map()
     const key = await declaredKey(tx, change.table, tally.keys)
-    const rows = new RowWriter(key, this.changesTable)
+    const rows = new RowWriter(key, this.changesTable, versions)
     const existing = await rows.findExistingRow(tx, change)
     const { oldData, newData } = change
     if (change.operation === 'update' && oldData && newData && !sameKey(key.columns, oldData, newData)) {
@@ -37,9 +51,9 @@ export class RowChangeApplier {
 
     let accepted: ReplicationChange | null = change
     if (!existing) {
-      if (newData && (await acceptsAbsent(tx, rows, change, change.rowId, change.operation === 'insert'))) {
+      if (newData && (await acceptsAbsent(rows, change, change.rowId, change.operation === 'insert'))) {
         await rows.insertRow(tx, change)
-        await rows.recordColumnVersions(tx, change, newData)
+        await rows.recordColumnVersions(change, newData)
       } else accepted = null
     } else if (await written(tally, change.table, change.rowId)) {
       await rows.applyAfterSameTransaction(tx, change, existing)
@@ -47,7 +61,7 @@ export class RowChangeApplier {
       accepted = await this.resolveRow(tx, rows, change, existing, change.rowId, resolver, tally)
       if (accepted) {
         await rows.applyRemoteChange(tx, accepted)
-        await rows.recordColumnVersions(tx, accepted, accepted.newData)
+        await rows.recordColumnVersions(accepted, accepted.newData)
       }
     }
     if (!accepted) tally.skipped++
@@ -69,7 +83,7 @@ export class RowChangeApplier {
     const { sent, stored } = await deletedRowIds(tx, key, received, existing)
     const change = { ...received, rowId: stored }
     let deleted = true
-    if (!existing) await rows.recordTombstone(tx, change)
+    if (!existing) await rows.recordTombstone(change)
     else if (await written(tally, change.table, stored)) await rows.applyAfterSameTransaction(tx, change, existing)
     else {
       const accepted = await this.resolveRow(tx, rows, change, existing, stored, resolver, tally)
@@ -78,10 +92,10 @@ export class RowChangeApplier {
         return
       }
       await rows.applyRemoteChange(tx, accepted)
-      await rows.recordColumnVersions(tx, accepted, accepted.newData)
+      await rows.recordColumnVersions(accepted, accepted.newData)
       deleted = accepted.operation === 'delete'
     }
-    if (deleted && sent !== stored) await rows.recordTombstone(tx, { ...change, rowId: sent })
+    if (deleted && sent !== stored) await rows.recordTombstone({ ...change, rowId: sent })
     for (const rowId of [stored, sent]) tally.writtenRows.add(`${change.table}\u0000${rowId}`)
     tally.applied++
   }
@@ -102,7 +116,7 @@ export class RowChangeApplier {
     if (!before || !after) return false
     let accepted = change
     if (!source) {
-      if (!(await acceptsAbsent(tx, rows, change, oldId, false))) return false
+      if (!(await acceptsAbsent(rows, change, oldId, false))) return false
     } else if (!(await written(tally, change.table, oldId))) {
       const decision = await this.resolveRow(tx, rows, change, source, oldId, resolver, tally)
       if (!decision) return false
@@ -124,7 +138,7 @@ export class RowChangeApplier {
     const found = await rows.findExistingRow(tx, target)
     const occupied = found && source && sameKey(columns, found, source) ? undefined : found
     const occupiedId = occupied ? ((await storedRowId(tx, key, change.table, occupied)) ?? change.rowId) : change.rowId
-    if ((!occupied || occupiedId !== change.rowId) && !(await acceptsAbsent(tx, rows, change, change.rowId, true)))
+    if ((!occupied || occupiedId !== change.rowId) && !(await acceptsAbsent(rows, change, change.rowId, true)))
       return false
     if (occupied && !(await written(tally, change.table, occupiedId))) {
       const decision = await this.resolveRow(tx, rows, accepted, occupied, occupiedId, resolver, tally)
@@ -139,7 +153,7 @@ export class RowChangeApplier {
     if (identity === 'new' && occupied) {
       await rows.deleteRow(tx, target)
       if (occupiedId !== change.rowId) {
-        await rows.retireKey(tx, change, occupiedId)
+        await rows.retireKey(change, occupiedId)
         tally.writtenRows.add(`${change.table}\u0000${occupiedId}`)
       }
     }
@@ -147,8 +161,8 @@ export class RowChangeApplier {
     const effective = { ...change, rowId: identity === 'old' ? oldId : change.rowId, newData: data }
     if (source) await rows.applyRemoteChange(tx, effective)
     else await rows.insertRow(tx, effective)
-    if (effective.rowId !== oldId) await rows.retireKey(tx, change, oldId)
-    await rows.recordColumnVersions(tx, effective, data)
+    if (effective.rowId !== oldId) await rows.retireKey(change, oldId)
+    await rows.recordColumnVersions(effective, data)
     tally.writtenRows.add(`${change.table}\u0000${oldId}`)
     tally.writtenRows.add(`${change.table}\u0000${effective.rowId}`)
     tally.applied++
@@ -200,13 +214,12 @@ export class RowChangeApplier {
 }
 
 async function acceptsAbsent(
-  tx: SQLiteConnection,
   rows: RowWriter,
   change: ReplicationChange,
   id: string,
   insert: boolean,
 ): Promise<boolean> {
-  const deletedAt = await rows.getAbsentRowHlc(tx, change.table, id)
+  const deletedAt = await rows.getAbsentRowHlc(change.table, id)
   return deletedAt === null ? insert : HLC.compare(change.hlc, deletedAt) >= 0
 }
 

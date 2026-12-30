@@ -92,43 +92,42 @@ async function selectUserRoutines(
 }
 
 /**
- * Holds the type and name of one table or trigger in the `main` schema whose name starts with `_sirannon`.
+ * Holds the type and name of one table, view, or trigger in the `main` schema whose name starts with `_sirannon`.
  *
  * @internal
  */
 export interface SirannonSchemaObject {
-  type: 'table' | 'trigger'
+  type: 'table' | 'view' | 'trigger'
   name: string
 }
 
 /**
- * Returns every table and trigger of the `main` schema whose name starts with `_sirannon`, with the triggers first,
- * so that a caller can drop each trigger before its table.
+ * Returns every table, view, and trigger of the `main` schema whose name starts with `_sirannon`, with the tables last,
+ * so that a caller can drop each trigger and each view before the tables that they read.
  *
  * @param conn - The connection whose schema to read.
- * @returns The tables and triggers.
+ * @returns The triggers, the views, and the tables.
  * @internal
  */
-export async function selectSirannonTablesAndTriggers(conn: SQLiteConnection): Promise<SirannonSchemaObject[]> {
+export async function selectSirannonSchemaObjects(conn: SQLiteConnection): Promise<SirannonSchemaObject[]> {
   const stmt = await conn.prepare(
     `SELECT type AS type, name AS name FROM main.sqlite_schema
-     WHERE type IN ('table', 'trigger') AND name LIKE ? ESCAPE '\\'
-     ORDER BY type = 'table', rowid`,
+     WHERE type IN ('table', 'view', 'trigger') AND name LIKE ? ESCAPE '\\'
+     ORDER BY type = 'table', type = 'view', rowid`,
   )
   return (await stmt.all(RESERVED_NAME_PATTERNS[0])) as SirannonSchemaObject[]
 }
 
 /**
- * Drops one table or trigger of the `main` schema.
+ * Drops one table, view, or trigger of the `main` schema.
  *
  * @param conn - The writer connection.
- * @param object - The table or trigger.
+ * @param object - The table, view, or trigger.
  * @returns A promise that settles once SQLite has dropped it.
  * @internal
  */
 export async function dropSchemaObject(conn: SQLiteConnection, object: SirannonSchemaObject): Promise<void> {
-  const kind = object.type === 'table' ? 'TABLE' : 'TRIGGER'
-  await conn.exec(`DROP ${kind} IF EXISTS main."${escId(object.name)}"`)
+  await conn.exec(`DROP ${object.type.toUpperCase()} IF EXISTS main."${escId(object.name)}"`)
 }
 
 /**

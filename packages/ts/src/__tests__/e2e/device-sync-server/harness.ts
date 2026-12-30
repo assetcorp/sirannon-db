@@ -227,6 +227,28 @@ export function writeAroundSirannon(path: string, sql: string, params: unknown[]
   }
 }
 
+export function storeEarlierVersionLayout(path: string): void {
+  const raw = new BetterSqlite3(path, { fileMustExist: true })
+  try {
+    raw.pragma('busy_timeout = 5000')
+    raw.exec(`BEGIN IMMEDIATE;
+      CREATE TABLE listed_versions AS SELECT * FROM _sirannon_column_versions;
+      DROP VIEW _sirannon_column_versions;
+      DROP TABLE _sirannon_versions;
+      DROP TABLE _sirannon_version_names;
+      CREATE TABLE _sirannon_column_versions (
+        table_name TEXT NOT NULL, row_id TEXT NOT NULL, column_name TEXT NOT NULL, hlc TEXT NOT NULL,
+        node_id TEXT NOT NULL, PRIMARY KEY (table_name, row_id, column_name)
+      );
+      INSERT INTO _sirannon_column_versions (table_name, row_id, column_name, hlc, node_id)
+        SELECT table_name, row_id, column_name, hlc, node_id FROM listed_versions;
+      DROP TABLE listed_versions;
+      COMMIT`)
+  } finally {
+    raw.close()
+  }
+}
+
 export function strictlyRising(seqs: readonly bigint[]): boolean {
   return seqs.every((seq, at) => at === 0 || seq > seqs[at - 1])
 }

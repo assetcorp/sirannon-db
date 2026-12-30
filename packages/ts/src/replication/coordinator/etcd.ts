@@ -149,6 +149,18 @@ export class EtcdClusterCoordinator implements ClusterCoordinator {
     return updateEtcdSessionFeatureLevel(namespace, this.leases, leaseId, featureLevel)
   }
 
+  /**
+   * Returns the ID of the etcd cluster that stores a node's session, so that the node can compare it with the cluster
+   * that answers its later reads.
+   *
+   * @param leaseId - The lease of a session that this coordinator registers.
+   * @returns The cluster's ID, or null when this coordinator holds no such session.
+   * @internal
+   */
+  leaseStoreId(leaseId: string): string | null {
+    return this.leases.get(leaseId)?.storeId ?? null
+  }
+
   /** Returns one node's session, or null once its lease expires. */
   async getLiveNodeSession(clusterId: string, nodeId: string): Promise<CoordinatorNodeSession | null> {
     assertNonEmpty(clusterId, 'clusterId')

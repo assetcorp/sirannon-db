@@ -4,7 +4,7 @@ import { META_TABLE, MIGRATIONS_TABLE } from '../internal-tables.js'
 import {
   deleteMetaValuesExcept,
   dropSchemaObject,
-  selectSirannonTablesAndTriggers,
+  selectSirannonSchemaObjects,
   selectTableExists,
 } from '../system-catalog/index.js'
 import { checkpointLog } from './checkpoint.js'
@@ -14,7 +14,7 @@ const TABLES_KEPT_IN_A_NEW_DATABASE = new Set([META_TABLE, MIGRATIONS_TABLE])
 const META_KEYS_KEPT_IN_A_NEW_DATABASE = [ENCRYPTION_KEY_ID_META_KEY, ENCRYPTION_CHANGED_AT_META_KEY] as const
 
 /**
- * Drops every table and trigger whose name starts with `_sirannon` from a rebuilt database, apart from the settings
+ * Drops every table, view, and trigger whose name starts with `_sirannon` from a rebuilt database, apart from the settings
  * and migrations tables. In the same transaction, it deletes every setting apart from the key identifier and the time
  * of the last key change. It then checkpoints the write-ahead log into the file.
  *
@@ -28,7 +28,7 @@ export async function detachFromSourceHistory(openRebuilt: RebuiltDatabaseOpener
   const conn = await openRebuilt(buildPath)
   try {
     await conn.transaction(async tx => {
-      for (const object of await selectSirannonTablesAndTriggers(tx)) {
+      for (const object of await selectSirannonSchemaObjects(tx)) {
         if (object.type === 'table' && TABLES_KEPT_IN_A_NEW_DATABASE.has(object.name)) continue
         await dropSchemaObject(tx, object)
       }

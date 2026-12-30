@@ -1,6 +1,6 @@
 import type { SQLiteConnection } from '../driver/types.js'
 import { SirannonError } from '../errors.js'
-import { tableColumnNames } from './sqlite-catalog.js'
+import { TABLE_XINFO_HIDDEN, tableColumnNames, tableColumnsWithGenerated } from './sqlite-catalog.js'
 
 const SAFE_IDENTIFIER = /^[A-Za-z_][A-Za-z0-9_]*$/
 const SAFE_COLUMN_TYPE = /^[A-Za-z]+$/
@@ -15,6 +15,19 @@ export function assertSafeIdentifier(value: string): void {
 export async function tableColumns(conn: SQLiteConnection, table: string): Promise<Set<string>> {
   assertSafeIdentifier(table)
   return new Set(await tableColumnNames(conn, table))
+}
+
+/**
+ * Returns the columns of a table that change capture records, which leaves out each generated column.
+ *
+ * @param conn - The connection whose schema holds the table.
+ * @param table - The stored name of the table.
+ * @returns The column names in declaration order, or none when the schema holds no such table.
+ * @internal
+ */
+export async function selectCapturedColumnNames(conn: SQLiteConnection, table: string): Promise<string[]> {
+  const columns = await tableColumnsWithGenerated(conn, table)
+  return columns.filter(({ hidden }) => hidden === TABLE_XINFO_HIDDEN.ordinary).map(({ name }) => name)
 }
 
 export async function ensureColumn(

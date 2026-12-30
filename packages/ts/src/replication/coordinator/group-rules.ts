@@ -28,6 +28,8 @@ export const IN_SYNC_ACKNOWLEDGEMENT_FEATURE_LEVEL = 2
 export const REPLICATED_SCHEMA_OBJECTS_FEATURE_LEVEL = 3
 export const ROW_EXPIRY_FEATURE_LEVEL = 5
 export const PAGE_FEATURE_LEVEL = 6
+export const COMPACT_VERSIONS_FEATURE_LEVEL = 7
+export const COMMIT_VERSION_FEATURE_LEVEL = 7
 const UNSTORED_GROUP_STATE_STAMP = { version: 0n, storeId: '' }
 
 /**
@@ -184,6 +186,7 @@ export function nextInSyncSetState(
   state: ReplicationGroupState,
   input: UpdateInSyncSetInput,
   nowMs: number,
+  newestVersion: bigint,
 ): ReplicationGroupState {
   if (input.expectedPrimaryTerm !== undefined && state.primaryTerm !== input.expectedPrimaryTerm) return state
   if (input.expectedPrimaryNodeId !== undefined && state.currentPrimary?.nodeId !== input.expectedPrimaryNodeId) {
@@ -193,7 +196,7 @@ export function nextInSyncSetState(
   assertSubset(inSyncNodeIds, state.votingDataBearingNodeIds, 'inSyncNodeIds')
   assertNoInSyncAdditions(state.inSyncNodeIds, inSyncNodeIds)
   if (state.featureLevel >= PAGE_FEATURE_LEVEL && input.durabilityCommitId !== undefined)
-    return nextPageDurabilityState(state, input, nowMs)
+    return nextPageDurabilityState(state, input, nowMs, newestVersion)
   if (input.pageSnapshotId !== undefined) throw new RangeError('A page snapshot ID requires a page durability point')
   if (
     state.featureLevel >= PAGE_FEATURE_LEVEL &&
@@ -330,7 +333,7 @@ export function buildReplicationGroupState(
   assertNonNegativeSeq(input.durabilityPointSeq ?? 0n, 'durabilityPointSeq')
   const featureLevel = input.featureLevel ?? FIRST_FEATURE_LEVEL
   assertFeatureLevel(featureLevel)
-  if (featureLevel >= PAGE_FEATURE_LEVEL && (featureLevel !== PAGE_FEATURE_LEVEL || base === undefined))
+  if (featureLevel >= PAGE_FEATURE_LEVEL && (featureLevel > COMPACT_VERSIONS_FEATURE_LEVEL || base === undefined))
     throw new RangeError('Page replication requires a verified snapshot')
   assertVoterCap(votingDataBearingNodeIds.length + pendingVoterNodeIds.length, input.groupId)
   assertPrimaryInGroup(input.currentPrimary ?? null, votingDataBearingNodeIds)
@@ -353,6 +356,7 @@ export function buildReplicationGroupState(
     primaryTerm: input.primaryTerm ?? 0n,
     durabilityPointSeq: base?.sequence ?? input.durabilityPointSeq ?? 0n,
     ...(base ? { pageSnapshotId: base.commitId, durabilityCommitId: base.commitId } : {}),
+    ...(base && featureLevel >= COMMIT_VERSION_FEATURE_LEVEL ? { commitVersionFloor: 0n } : {}),
     inSyncNodeIds,
     drainingNodeIds,
     repairingNodeIds,

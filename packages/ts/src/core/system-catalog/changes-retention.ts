@@ -1,6 +1,9 @@
 import type { SQLiteConnection } from '../driver/types.js'
+import { COLUMN_VERSIONS_TABLE } from '../internal-tables.js'
 import { selectMaxAssignedChangeSeq, selectMinChangeSeqSql, seqFromColumn } from './changes-table.js'
+import { type ConvertedRowDelete, ROW_TOMBSTONE_COLUMN, type RowDelete } from './column-versions-table.js'
 import { assertSafeIdentifier } from './columns.js'
+import { ROW_HOLDS_OLDER_VERSION } from './versions-compaction.js'
 
 /**
  * Locates one change in the change log by its sequence and the time at which SQLite recorded it.
@@ -131,6 +134,137 @@ export async function selectOtherNodeChangeExists(
   )
   const row = await stmt.get<{ present: number | bigint }>(databaseNodeId, databaseNodeId)
   return Number(row?.present ?? 0) === 1
+}
+
+/**
+ * Returns the earliest timestamp among the stamped changes in the change log.
+ *
+ * @param conn - The connection to read the change log through.
+ * @param tableName - The change log table, which has to be a safe identifier.
+ * @returns That timestamp, or `null` when the log holds no stamped change.
+ * @internal
+ */
+export async function selectMinChangeHlc(conn: SQLiteConnection, tableName: string): Promise<string | null> {
+  assertSafeIdentifier(tableName)
+  const stmt = await conn.prepare(`SELECT MIN(hlc) AS hlc FROM "${tableName}" WHERE hlc > ''`)
+  const row = (await stmt.get()) as { hlc?: string | null } | undefined
+  return row?.hlc ?? null
+}
+
+/**
+ * Returns the timestamp of the last change before a sequence.
+ *
+ * @param conn - The connection to read the change log through.
+ * @param tableName - The change log table, which has to be a safe identifier.
+ * @param seq - The sequence to look before.
+ * @returns That timestamp, which is empty for an unstamped change, or `null` when the log holds no earlier change.
+ * @internal
+ */
+export async function selectChangeHlcBeforeSeq(
+  conn: SQLiteConnection,
+  tableName: string,
+  seq: bigint,
+): Promise<string | null> {
+  assertSafeIdentifier(tableName)
+  const stmt = await conn.prepare(`SELECT hlc AS hlc FROM "${tableName}" WHERE seq < ? ORDER BY seq DESC LIMIT 1`)
+  return (await stmt.get<{ hlc: string }>(seq.toString()))?.hlc ?? null
+}
+
+/**
+ * Returns the timestamp of the first change after a sequence.
+ *
+ * @param conn - The connection to read the change log through.
+ * @param tableName - The change log table, which has to be a safe identifier.
+ * @param seq - The sequence to look after.
+ * @returns That timestamp, which is empty for an unstamped change, or `null` when the log holds no later change.
+ * @internal
+ */
+export async function selectChangeHlcAfterSeq(
+  conn: SQLiteConnection,
+  tableName: string,
+  seq: bigint,
+): Promise<string | null> {
+  assertSafeIdentifier(tableName)
+  const stmt = await conn.prepare(`SELECT hlc AS hlc FROM "${tableName}" WHERE seq > ? ORDER BY seq LIMIT 1`)
+  return (await stmt.get<{ hlc: string }>(seq.toString()))?.hlc ?? null
+}
+
+/**
+ * Returns the stamped deletes among the oldest changes in the log whose row ID the column versions hold in another
+ * form. The log keeps the bytes of a binary key, while the versions hold the text into which JavaScript turned them.
+ *
+ * @param conn - The connection to read the change log through.
+ * @param tableName - The change log table, which has to be a safe identifier.
+ * @param throughSeq - The highest sequence to consider.
+ * @returns The deletes, with each row ID as the text that the versions can hold.
+ * @internal
+ */
+export async function selectConvertedRowDeletesUpToSeq(
+  conn: SQLiteConnection,
+  tableName: string,
+  throughSeq: bigint,
+): Promise<ConvertedRowDelete[]> {
+  return selectRowDeletes(
+    conn,
+    tableName,
+    throughSeq,
+    ` AND NOT EXISTS (
+       SELECT 1 FROM ${COLUMN_VERSIONS_TABLE} AS deleted
+       WHERE deleted.table_name = change.table_name AND deleted.row_id = change.row_id
+         AND deleted.column_name = '${ROW_TOMBSTONE_COLUMN}' AND deleted.hlc >= change.hlc
+     )`,
+  )
+}
+
+/**
+ * Returns the stamped deletes among the oldest changes in the log.
+ *
+ * @param conn - The connection to read the change log through.
+ * @param tableName - The change log table, which has to be a safe identifier.
+ * @param throughSeq - The highest sequence to consider.
+ * @returns The deletes in the order of the log, with each row ID as the text that the versions can hold.
+ * @internal
+ */
+export function selectRowDeletesUpToSeq(
+  conn: SQLiteConnection,
+  tableName: string,
+  throughSeq: bigint,
+): Promise<ConvertedRowDelete[]> {
+  return selectRowDeletes(conn, tableName, throughSeq, ' ORDER BY change.seq')
+}
+
+/**
+ * Returns the stamped deletes among the oldest changes in the log whose row can hold a version from before the delete.
+ *
+ * @param conn - The connection to read the change log through, in a database with row versions.
+ * @param tableName - The change log table, which has to be a safe identifier.
+ * @param throughSeq - The highest sequence to consider.
+ * @returns The deletes in the order of the log, with each row ID as the text that the versions can hold.
+ * @internal
+ */
+export function selectRowDeletesWithOlderVersions(
+  conn: SQLiteConnection,
+  tableName: string,
+  throughSeq: bigint,
+): Promise<ConvertedRowDelete[]> {
+  return selectRowDeletes(conn, tableName, throughSeq, ` AND ${ROW_HOLDS_OLDER_VERSION} ORDER BY change.seq`)
+}
+
+async function selectRowDeletes(
+  conn: SQLiteConnection,
+  tableName: string,
+  throughSeq: bigint,
+  condition: string,
+): Promise<ConvertedRowDelete[]> {
+  assertSafeIdentifier(tableName)
+  const stmt = await conn.prepare(
+    `SELECT change.table_name AS tableName, CAST(change.row_id AS TEXT) AS rowId, change.hlc AS hlc,
+       CASE WHEN typeof(change.row_id) = 'blob' THEN change.row_id END AS bytes
+     FROM "${tableName}" AS change
+     WHERE change.seq <= ? AND change.operation = 'DELETE' AND change.hlc > ''${condition}`,
+  )
+  const rows = await stmt.all<RowDelete & { bytes: Uint8Array | null }>(throughSeq.toString())
+  return rows.map(({ bytes, ...row }) => ({ ...row, listedRowId: bytes === null ? null : Array.from(bytes).join() }))
 }
 
 /**

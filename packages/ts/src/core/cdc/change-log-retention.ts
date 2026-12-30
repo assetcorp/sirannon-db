@@ -1,5 +1,6 @@
 import type { SQLiteConnection } from '../driver/types.js'
 import { CHANGES_TABLE, DEVICE_CURSORS_TABLE } from '../internal-tables.js'
+import { ColumnVersionConversion } from '../sync/column-versions/conversion.js'
 import { selectTableExists } from '../system-catalog/index.js'
 import { type ChangeLogExpiry, expiryFromNow, readChangeLogExpiry, readOldestChangeExpiry } from './change-log-batch.js'
 import type { ChangeLogBound } from './change-log-holds.js'
@@ -53,6 +54,7 @@ export interface ChangeLogRetentionDeps extends ChangeLogPrunerDeps {
 export class ChangeLogRetention {
   private readonly pruner: ChangeLogPruner
   private readonly record: ServerSettingsRecord
+  private readonly conversion: ColumnVersionConversion
   private readonly removeListeners: (() => void)[]
   private readonly openedAt = performance.now()
   private policy: ChangeRetentionPolicy
@@ -78,6 +80,7 @@ export class ChangeLogRetention {
       pruner: this.pruner,
       refresh: () => this.applyServerSettings(),
     })
+    this.conversion = new ColumnVersionConversion({ ...deps, pruner: this.pruner })
     this.policy = this.record.policy()
     this.notBefore = this.firstPassAt()
     this.removeListeners = [
@@ -93,6 +96,7 @@ export class ChangeLogRetention {
    * @param conn - The writer connection.
    */
   async open(conn: SQLiteConnection): Promise<void> {
+    await this.conversion.open(conn)
     try {
       if (!(await selectTableExists(conn, CHANGES_TABLE))) return
       this.recording = true
@@ -142,6 +146,11 @@ export class ChangeLogRetention {
     this.schedule()
   }
 
+  /** Converts the column versions of an earlier release, because this node has become able to write them for its group. */
+  recheckColumnVersions(): void {
+    this.conversion.recheck()
+  }
+
   /**
    * Keeps the changes above a bound out of reach of every later pass.
    *
@@ -167,6 +176,7 @@ export class ChangeLogRetention {
     this.cancelTimer()
     this.pruner.stop()
     this.record.stop()
+    this.conversion.stop()
     for (const remove of this.removeListeners) remove()
   }
 
@@ -180,6 +190,7 @@ export class ChangeLogRetention {
     this.stop()
     await this.passing
     await this.record.settle()
+    await this.conversion.settle()
     if (!this.recording || this.deps.engines.registered || this.pruner.access !== 'ready') return
     try {
       await this.record.close()
@@ -216,6 +227,7 @@ export class ChangeLogRetention {
     this.keepServerSettings()
     this.noteProgress()
     this.schedule()
+    this.conversion.check()
   }
 
   private keepServerSettings(): void {

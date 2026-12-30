@@ -501,7 +501,9 @@ describe('pushing a device batch', () => {
       parts: 'CREATE TABLE parts (code ANY PRIMARY KEY, held INTEGER)',
       tokens: 'CREATE TABLE tokens (code ANY PRIMARY KEY, held INTEGER) STRICT',
       readings: 'CREATE TABLE readings (at REAL PRIMARY KEY, held INTEGER)',
+      quirks: 'CREATE TABLE quirks ("__proto__" TEXT PRIMARY KEY, held INTEGER)',
     }
+    const inheritedName = JSON.parse('{"__proto__":"ada"}') as Record<string, unknown>
     for (const [table, sql] of Object.entries(schemas)) {
       await server.db.execute(sql)
       await server.db.watch(table)
@@ -512,6 +514,7 @@ describe('pushing a device batch', () => {
     await server.db.execute("INSERT INTO parts VALUES (5, 5), ('box', 5)")
     await server.db.execute("INSERT INTO tokens VALUES (5, 5), ('5.0', 5)")
     await server.db.execute('INSERT INTO readings VALUES (0.5, 5), (9007199254740992, 5)')
+    await server.db.execute("INSERT INTO quirks VALUES ('ada', 5), ('grace', 5)")
     const weekOld = encodeHlc(Date.now() - WEEK_MS, 0, DEVICE)
     const fresh = encodeHlc(Date.now() + 1_000, 0, DEVICE)
     const changeOf = (
@@ -527,9 +530,11 @@ describe('pushing a device batch', () => {
       ...rest,
     })
     const rows = () =>
-      Object.keys(schemas).map(table =>
-        readSqlite(server.path, `SELECT * FROM ${table} ORDER BY 1`).map(row => Object.values(row).join(' ')),
-      )
+      Object.keys(schemas).map(table => {
+        const columns = table === 'quirks' ? '"__proto__" AS owner, held' : '*'
+        const stored = readSqlite(server.path, `SELECT ${columns} FROM ${table} ORDER BY 1`)
+        return stored.map(row => Object.values(row).join(' '))
+      })
 
     const deleted = await push(
       server.base,
@@ -543,11 +548,21 @@ describe('pushing a device batch', () => {
         changeOf('delete', 'tokens', { code: '5.0' }),
         changeOf('delete', 'readings', { at: '5e-1' }),
         changeOf('delete', 'readings', { at: '9007199254740993' }),
+        changeOf('delete', 'quirks', inheritedName, { oldData: { ...inheritedName, held: 5 } }),
         changeOf('insert', 'labels', { code: 8 }, { hlc: fresh }),
       ]),
     )
     expect(deleted.status, JSON.stringify(deleted.body)).toBe(200)
-    const remaining = [['07 5', '8 1'], ['2 5'], [], ['kumasi tea 5'], ['box 5'], ['5 5'], ['9007199254740992 5']]
+    const remaining = [
+      ['07 5', '8 1'],
+      ['2 5'],
+      [],
+      ['kumasi tea 5'],
+      ['box 5'],
+      ['5 5'],
+      ['9007199254740992 5'],
+      ['grace 5'],
+    ]
     expect(rows()).toEqual(remaining)
 
     const revived = await push(
@@ -562,12 +577,51 @@ describe('pushing a device batch', () => {
           changeOf('insert', 'parts', { code: 5 }),
           changeOf('insert', 'tokens', { code: '5.0' }),
           changeOf('insert', 'readings', { at: 0.5 }),
+          changeOf('insert', 'quirks', inheritedName),
         ],
-        { fromSeq: '11' },
+        { fromSeq: '12' },
       ),
     )
-    expect([revived.status, revived.body]).toEqual([200, { applied: 0, skipped: 8, conflicts: 0 }])
+    expect([revived.status, revived.body]).toEqual([200, { applied: 0, skipped: 9, conflicts: 0 }])
     expect(rows()).toEqual(remaining)
+  })
+
+  it('keeps a newer server write to a row whose key is 7.0 in a column without a type when a device pushes an older one', async () => {
+    const server = await startDeviceServer()
+    const schemas = {
+      samples: 'CREATE TABLE samples (code PRIMARY KEY, held INTEGER)',
+      shelves: 'CREATE TABLE shelves (code BLOB, place TEXT, held INTEGER, PRIMARY KEY (code, place))',
+      tokens: 'CREATE TABLE tokens (code ANY PRIMARY KEY, held INTEGER) STRICT',
+    }
+    const keys: [string, string, Record<string, unknown>][] = [
+      ['samples', '7.0', { code: 7 }],
+      ['samples', '8', { code: 8 }],
+      ['shelves', '7.0-a-7.0', { code: 7, place: 'a-7.0' }],
+      ['tokens', '7.0', { code: 7 }],
+    ]
+    for (const [table, sql] of Object.entries(schemas)) {
+      await server.db.execute(sql)
+      await server.db.watch(table)
+    }
+    const pushHeld = (held: number, age: number, fromSeq: string) => {
+      const hlc = encodeHlc(Date.now() - age, 0, DEVICE)
+      const changes = keys.map(([table, rowId, primaryKey]) => {
+        const change = deviceChange({ id: 1, table, hlc, txId: `tx-${held}`, newData: { ...primaryKey, held } })
+        return { ...change, rowId, primaryKey }
+      })
+      return push(server.base, wireBatch(changes, { fromSeq }))
+    }
+    const rows = () =>
+      Object.keys(schemas).flatMap(table =>
+        readSqlite(server.path, `SELECT typeof(code) || ' ' || code || ' ' || held AS row FROM ${table} ORDER BY code`),
+      )
+
+    expect((await pushHeld(1, WEEK_MS, '1')).body).toEqual({ applied: 4, skipped: 0, conflicts: 0 })
+    expect(rows().map(({ row }) => row)).toEqual(['real 7.0 1', 'integer 8 1', 'real 7.0 1', 'real 7.0 1'])
+    for (const table of Object.keys(schemas)) await server.db.execute(`UPDATE ${table} SET held = 5`)
+    const older = await pushHeld(2, WEEK_MS / 2, '5')
+    expect([older.status, older.body]).toEqual([200, { applied: 0, skipped: 4, conflicts: 4 }])
+    expect(rows().map(({ row }) => row)).toEqual(['real 7.0 5', 'integer 8 5', 'real 7.0 5', 'real 7.0 5'])
   })
 
   it('refuses a delete from a table without a primary key when its row ID is no integer that SQLite can store', async () => {

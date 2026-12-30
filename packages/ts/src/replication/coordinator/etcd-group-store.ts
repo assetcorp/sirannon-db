@@ -104,14 +104,14 @@ export class EtcdGroupStore {
   async raiseFeatureLevel(input: RaiseFeatureLevelInput): Promise<ReplicationGroupState | null> {
     assertRaiseFeatureLevelInput(input)
     return (
-      await this.transitionGroupState(input.clusterId, input.groupId, async (state, compare, fences) => {
+      await this.transitionGroupState(input.clusterId, input.groupId, async (state, compare, fences, newest) => {
         if (state.featureLevel === input.featureLevel) return state
         const sessions = await compareMemberSessions(this.namespace, input.clusterId, groupMemberIds(state), compare)
         const cluster =
-          input.featureLevel === PAGE_FEATURE_LEVEL
+          input.featureLevel >= PAGE_FEATURE_LEVEL
             ? await readFencedClusterSessions(this.namespace, input.clusterId, fences)
             : []
-        return nextFeatureLevelState(state, input, id => sessions.get(id) ?? null, cluster, Date.now())
+        return nextFeatureLevelState(state, input, id => sessions.get(id) ?? null, cluster, Date.now(), newest)
       })
     ).state
   }
@@ -183,7 +183,11 @@ export class EtcdGroupStore {
     if (current.primaryTerm !== input.expectedPrimaryTerm) {
       return { advanced: false, state: current }
     }
+    const primaryId = input.nextPrimary.nodeId
     assertPrimaryInGroup(input.nextPrimary, current.votingDataBearingNodeIds)
+    const keepsPrimary = !!input.sessionLeaseId && current.currentPrimary?.nodeId === primaryId
+    if (keepsPrimary && [...current.repairingNodeIds, ...current.faultedNodeIds].includes(primaryId))
+      return { advanced: false, state: current }
 
     const next: ReplicationGroupState = {
       ...current,
@@ -194,9 +198,9 @@ export class EtcdGroupStore {
     }
     delete next.pageUpgrade
     removeDisplacedPrimaryFromInSyncSet(next, current.currentPrimary?.nodeId, input.nextPrimary.nodeId)
-    if (input.sessionLeaseId && current.currentPrimary?.nodeId === input.nextPrimary.nodeId) {
-      next.inSyncSessionLeases = { ...current.inSyncSessionLeases, [input.nextPrimary.nodeId]: input.sessionLeaseId }
-      next.inSyncNodeIds = [...new Set([...next.inSyncNodeIds, input.nextPrimary.nodeId])]
+    if (keepsPrimary && input.sessionLeaseId) {
+      next.inSyncSessionLeases = { ...current.inSyncSessionLeases, [primaryId]: input.sessionLeaseId }
+      next.inSyncNodeIds = [...new Set([...next.inSyncNodeIds, primaryId])]
     }
     const compare = this.namespace.if(key, 'Value', '==', currentRaw)
     if (input.sessionLeaseId)
@@ -252,9 +256,11 @@ export class EtcdGroupStore {
     }
     normaliseNodeIds(input.inSyncNodeIds, 'inSyncNodeIds')
 
-    return this.updateGroupStateWithRetry(input.clusterId, input.groupId, state =>
-      nextInSyncSetState(state, input, Date.now()),
-    )
+    return (
+      await this.transitionGroupState(input.clusterId, input.groupId, (state, _compare, _fences, newest) =>
+        nextInSyncSetState(state, input, Date.now(), newest),
+      )
+    ).state
   }
 
   async admitNodeToInSyncSet(input: AdmitNodeToInSyncSetInput): Promise<ReplicationGroupState | null> {
@@ -346,6 +352,7 @@ export class EtcdGroupStore {
       state: ReplicationGroupState,
       compare: ReturnType<Namespace['if']>,
       fences: ICompare[],
+      newestVersion: bigint,
     ) => ReplicationGroupState | Promise<ReplicationGroupState>,
     admission?: AdmitNodeToInSyncSetInput,
   ): Promise<GroupTransitionResult> {
@@ -359,7 +366,7 @@ export class EtcdGroupStore {
       assertActiveGroup(state)
       const compare = this.namespace.if(key, 'Mod', '==', state.version.toString())
       const fences: ICompare[] = []
-      const changed = await mutate(state, compare, fences)
+      const changed = await mutate(state, compare, fences, stored.newestVersion)
       const next =
         changed.featureLevel > state.featureLevel
           ? changed

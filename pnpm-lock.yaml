@@ -74,7 +74,7 @@ importers:
         version: https://codeload.github.com/uNetworking/uWebSockets.js/tar.gz/dddd8ffd1b2c28a66022160923ca92f064cdacb4
       vitest:
         specifier: 4.1.12
-        version: 4.1.12(@types/node@26.1.2)(@vitest/coverage-v8@4.1.12)(jsdom@29.1.1(@noble/hashes@1.8.0))(msw@2.14.6(@types/node@26.1.2)(typescript@5.9.3))(vite@8.1.7(@types/node@26.1.2)(esbuild@0.27.2)(jiti@2.7.0)(terser@5.51.3)(tsx@4.22.3)(yaml@2.9.1))
+        version: 4.1.12(@types/node@26.1.2)(@vitest/coverage-v8@4.1.12)(jsdom@29.1.1(@noble/hashes@1.8.0))(msw@2.14.6(@types/node@26.1.2)(typescript@5.9.3))(vite@8.1.7(@types/node@26.1.2)(esbuild@0.28.2)(jiti@2.7.0)(terser@5.51.3)(tsx@4.22.3)(yaml@2.9.1))
 
   packages/mastra:
     dependencies:
@@ -199,6 +199,9 @@ importers:
       selfsigned:
         specifier: 5.5.0
         version: 5.5.0
+      sirannon-db-before-commit-versions:
+        specifier: npm:@delali/sirannon-db@0.5.8
+        version: '@delali/sirannon-db@0.5.8(@bufbuild/protobuf@2.11.0)(@delali/sirannon-sqlite@native+sqlite+npm+sirannon-sqlite)(@grpc/grpc-js@1.14.5)(better-sqlite3@13.0.2)(etcd3@1.1.2)(expo-file-system@57.0.7(expo@57.0.32)(react-native@0.86.3(@babel/core@7.29.13)(@types/react@19.2.15)(react@19.2.6)))(expo-sqlite@57.0.4(expo@57.0.32)(react-native@0.86.3(@babel/core@7.29.13)(@types/react@19.2.15)(react@19.2.6))(react@19.2.6))(grpc-health-check@2.1.0)(react@19.2.6)(uWebSockets.js@https://codeload.github.com/uNetworking/uWebSockets.js/tar.gz/dddd8ffd1b2c28a66022160923ca92f064cdacb4)(wa-sqlite@1.0.0)'
       sirannon-db-before-hosting:
         specifier: npm:@delali/sirannon-db@0.4.7
         version: '@delali/sirannon-db@0.4.7(@bufbuild/protobuf@2.11.0)(@delali/sirannon-sqlite@native+sqlite+npm+sirannon-sqlite)(@grpc/grpc-js@1.14.5)(better-sqlite3@13.0.2)(etcd3@1.1.2)(expo-file-system@57.0.7(expo@57.0.32)(react-native@0.86.3(@babel/core@7.29.13)(@types/react@19.2.15)(react@19.2.6)))(expo-sqlite@57.0.4(expo@57.0.32)(react-native@0.86.3(@babel/core@7.29.13)(@types/react@19.2.15)(react@19.2.6))(react@19.2.6))(grpc-health-check@2.1.0)(react@19.2.6)(uWebSockets.js@https://codeload.github.com/uNetworking/uWebSockets.js/tar.gz/dddd8ffd1b2c28a66022160923ca92f064cdacb4)(wa-sqlite@1.0.0)'
@@ -225,7 +228,7 @@ importers:
         version: 1.5.0(typescript@5.9.3)
       vitest:
         specifier: 4.1.12
-        version: 4.1.12(@types/node@26.1.2)(@vitest/coverage-v8@4.1.12)(jsdom@29.1.1(@noble/hashes@1.8.0))(msw@2.14.6(@types/node@26.1.2)(typescript@5.9.3))(vite@8.1.7(@types/node@26.1.2)(esbuild@0.28.2)(jiti@2.7.0)(terser@5.51.3)(tsx@4.22.3)(yaml@2.9.1))
+        version: 4.1.12(@types/node@26.1.2)(@vitest/coverage-v8@4.1.12)(jsdom@29.1.1(@noble/hashes@1.8.0))(msw@2.14.6(@types/node@26.1.2)(typescript@5.9.3))(vite@8.1.7(@types/node@26.1.2)(esbuild@0.27.2)(jiti@2.7.0)(terser@5.51.3)(tsx@4.22.3)(yaml@2.9.1))
 
   packages/ts/examples/distributed-entitlements:
     dependencies:
@@ -1469,6 +1472,47 @@ packages:
       wa-sqlite:
         optional: true
 
+  '@delali/sirannon-db@0.5.8':
+    resolution: {integrity: sha512-dxJK4NthPjMic3b5i6Rq1LJxruyHwGbbcPU007xL+AV0eHkIQzgeh/StxOevmWmsp4QNWk+bihY69KvXivYUCg==}
+    version: 0.5.8
+    engines: {node: '>=22.20.0'}
+    hasBin: true
+    peerDependencies:
+      '@bufbuild/protobuf': '>=2.0.0'
+      '@delali/sirannon-sqlite': 0.5.8
+      '@grpc/grpc-js': '>=1.10.0'
+      better-sqlite3: '>=12.0.0'
+      etcd3: '>=1.1.2'
+      expo-file-system: '>=19.0.0'
+      expo-sqlite: '>=14.0.0'
+      grpc-health-check: '>=2.0.0'
+      react: '>=19.0.0'
+      uWebSockets.js: '>=20.0.0'
+      wa-sqlite: '>=1.0.0'
+    peerDependenciesMeta:
+      '@bufbuild/protobuf':
+        optional: true
+      '@delali/sirannon-sqlite':
+        optional: true
+      '@grpc/grpc-js':
+        optional: true
+      better-sqlite3:
+        optional: true
+      etcd3:
+        optional: true
+      expo-file-system:
+        optional: true
+      expo-sqlite:
+        optional: true
+      grpc-health-check:
+        optional: true
+      react:
+        optional: true
+      uWebSockets.js:
+        optional: true
+      wa-sqlite:
+        optional: true
+
   '@delali/sirannon-vfs-darwin-arm64@0.4.0':
     resolution: {integrity: sha512-EtG40xZ7VAIXyWkTSbSaLJW3GYG5CcMRhXyDb60wWUsFcQ+Ps73/iN9R4gOMSBAyl/AUMavMgNQQUQesMAKnQA==}
     engines: {node: '>=22'}
@@ -1477,6 +1521,12 @@ packages:
 
   '@delali/sirannon-vfs-darwin-arm64@0.4.7':
     resolution: {integrity: sha512-s5oSEewEyNQSXWftiZggjIvbn+Tr38HTHpscopLpzTOhh6eTJ2ESQcyqcTZLEO4BmK0EAOLodG2Lg5JrJ8U3YA==}
+    engines: {node: '>=22'}
+    cpu: [arm64]
+    os: [darwin]
+
+  '@delali/sirannon-vfs-darwin-arm64@0.5.8':
+    resolution: {integrity: sha512-kgWZdxlq4Ib08dWk6C3Fjy1WVoEeNUtl5931eGuJVubnwQsxXIYOiPNT1kgdGYopHyC9qzsQkuUV8XhmGYrCpQ==}
     engines: {node: '>=22'}
     cpu: [arm64]
     os: [darwin]
@@ -1493,6 +1543,12 @@ packages:
     cpu: [x64]
     os: [darwin]
 
+  '@delali/sirannon-vfs-darwin-x64@0.5.8':
+    resolution: {integrity: sha512-sggBJH968GdMulKChXjNMt1lXHHOjSTS2Wcsyg5fHkOf3X48WW/1N7lZ0wUgx2qGhCvjBOTdTgEis9BTFcud5w==}
+    engines: {node: '>=22'}
+    cpu: [x64]
+    os: [darwin]
+
   '@delali/sirannon-vfs-linux-arm64@0.4.0':
     resolution: {integrity: sha512-Q8BOi/uekxwcjMyXOFkuv4pTdvmp/yCxTrpjJfakbqGkRKCbKnzEsHS/CFC44uTxW3q/vinLMV/38JyHggj0rw==}
     engines: {node: '>=22'}
@@ -1501,6 +1557,12 @@ packages:
 
   '@delali/sirannon-vfs-linux-arm64@0.4.7':
     resolution: {integrity: sha512-J88PQjgh7dM8ybhzbbZVas4MyBVxuiGf41YFMo3BE2kdU7+RkdB2yneMgJkXX3Dz6kdzOm1AG93KGnYW/eJ90w==}
+    engines: {node: '>=22'}
+    cpu: [arm64]
+    os: [linux]
+
+  '@delali/sirannon-vfs-linux-arm64@0.5.8':
+    resolution: {integrity: sha512-0HX5s1CPNh18W0GymSHszzEL7m0Py0FdWgmdW7D5v1uZsoVaonBqmBAlgkhoub0bkrknttdFu4yT1m50yuMr9Q==}
     engines: {node: '>=22'}
     cpu: [arm64]
     os: [linux]
@@ -1517,6 +1579,12 @@ packages:
     cpu: [x64]
     os: [linux]
 
+  '@delali/sirannon-vfs-linux-x64@0.5.8':
+    resolution: {integrity: sha512-U/1ss8K2r57HOEWFVoEWP44J1egId439MgH5Er3JT5DQINfwfcsPF5WL+wMic8s3HNTezHnKJxUoB8795g3NvQ==}
+    engines: {node: '>=22'}
+    cpu: [x64]
+    os: [linux]
+
   '@delali/sirannon-vfs-win32-arm64@0.4.0':
     resolution: {integrity: sha512-ZAS7CF/eL7J58AItzr8ypFkJ7zlTTW9l5M1fjuRv+1//VZorVxKUJ0xey/x4YtAvM7rubJktRMdrse4ZOuA1Tg==}
     engines: {node: '>=22'}
@@ -1529,6 +1597,12 @@ packages:
     cpu: [arm64]
     os: [win32]
 
+  '@delali/sirannon-vfs-win32-arm64@0.5.8':
+    resolution: {integrity: sha512-6L45T0mnJJPcgNJ1LWErJ5HXy4slvzt9CUD94PDpPt9BcZNjwRIZnxaHRfoKbWKdo2GyHZDteVxzWp+NOsrdzw==}
+    engines: {node: '>=22'}
+    cpu: [arm64]
+    os: [win32]
+
   '@delali/sirannon-vfs-win32-x64@0.4.0':
     resolution: {integrity: sha512-mNdVeGF8deTST62Jy1abs1i6+vvvFTKEaE1m1hq2Upljig+L2369tZeDXoLHvqfkTm6QJ851jDE8dydcLqzXMQ==}
     engines: {node: '>=22'}
@@ -1537,6 +1611,12 @@ packages:
 
   '@delali/sirannon-vfs-win32-x64@0.4.7':
     resolution: {integrity: sha512-zTsZyaGvJFcailbfbsvMYSvN3v9N5fgXIkK2MnAm3E1FN5culutPhlyBqHFdtSjlVopSOq5cnMuNKGRKJjp0UQ==}
+    engines: {node: '>=22'}
+    cpu: [x64]
+    os: [win32]
+
+  '@delali/sirannon-vfs-win32-x64@0.5.8':
+    resolution: {integrity: sha512-4A9fSeKeMtROGRrxsaJITHEpR7e7zD1Pp2O0Tq7eCvnNSRon3WnzYoWDouxayBiiyYcz0JKhEwHRbttw/iryQA==}
     engines: {node: '>=22'}
     cpu: [x64]
     os: [win32]
@@ -5046,6 +5126,7 @@ packages:
 
   fontfaceobserver@2.3.0:
     resolution: {integrity: sha512-6FPvD/IVyT4ZlNe7Wcn5Fb/4ChigpucKYSvD6a+0iMoLn2inpo711eyIcKjmDtE5XNcgAkSH9uN/nfAeZzHEfg==}
+    deprecated: No longer maintained. All modern browsers support the CSS Font Loading API (document.fonts and FontFace); use that instead.
 
   fresh@0.5.2:
     resolution: {integrity: sha512-zJ2mQYM18rEFOudeV4GShTGIQ7RbzA7ozbU9I/XBpm7kqgMywgmylMwXHxZJmkVoYkna9d2pVXVXPdYTP9ej8Q==}
@@ -7208,6 +7289,7 @@ packages:
 
   tw-animate-css@1.4.0:
     resolution: {integrity: sha512-7bziOlRqH0hJx80h/3mbicLW7o8qLsH5+RaLR2t+OHM3D0JlWGODQKQ4cxbK7WlvmUxpcj6Kgu6EKqjrGFe3QQ==}
+    deprecated: Versions prior to 1.5.0 are no longer maintained. Please update to version 1.5.0+
 
   type-fest@0.21.3:
     resolution: {integrity: sha512-t0rzBq87m3fVcduHDUFhKmyyX+9eo6WQjZvf51Ea/M0Q7+T374Jp1aUiyUl0GKxp8M/OETVHSDvmkyPgvX+X2w==}
@@ -8682,10 +8764,33 @@ snapshots:
       uWebSockets.js: https://codeload.github.com/uNetworking/uWebSockets.js/tar.gz/dddd8ffd1b2c28a66022160923ca92f064cdacb4
       wa-sqlite: 1.0.0
 
+  '@delali/sirannon-db@0.5.8(@bufbuild/protobuf@2.11.0)(@delali/sirannon-sqlite@native+sqlite+npm+sirannon-sqlite)(@grpc/grpc-js@1.14.5)(better-sqlite3@13.0.2)(etcd3@1.1.2)(expo-file-system@57.0.7(expo@57.0.32)(react-native@0.86.3(@babel/core@7.29.13)(@types/react@19.2.15)(react@19.2.6)))(expo-sqlite@57.0.4(expo@57.0.32)(react-native@0.86.3(@babel/core@7.29.13)(@types/react@19.2.15)(react@19.2.6))(react@19.2.6))(grpc-health-check@2.1.0)(react@19.2.6)(uWebSockets.js@https://codeload.github.com/uNetworking/uWebSockets.js/tar.gz/dddd8ffd1b2c28a66022160923ca92f064cdacb4)(wa-sqlite@1.0.0)':
+    optionalDependencies:
+      '@bufbuild/protobuf': 2.11.0
+      '@delali/sirannon-sqlite': link:native/sqlite/npm/sirannon-sqlite
+      '@delali/sirannon-vfs-darwin-arm64': 0.5.8
+      '@delali/sirannon-vfs-darwin-x64': 0.5.8
+      '@delali/sirannon-vfs-linux-arm64': 0.5.8
+      '@delali/sirannon-vfs-linux-x64': 0.5.8
+      '@delali/sirannon-vfs-win32-arm64': 0.5.8
+      '@delali/sirannon-vfs-win32-x64': 0.5.8
+      '@grpc/grpc-js': 1.14.5
+      better-sqlite3: 13.0.2
+      etcd3: 1.1.2
+      expo-file-system: 57.0.7(expo@57.0.32)(react-native@0.86.3(@babel/core@7.29.13)(@types/react@19.2.15)(react@19.2.6))
+      expo-sqlite: 57.0.4(expo@57.0.32)(react-native@0.86.3(@babel/core@7.29.13)(@types/react@19.2.15)(react@19.2.6))(react@19.2.6)
+      grpc-health-check: 2.1.0
+      react: 19.2.6
+      uWebSockets.js: https://codeload.github.com/uNetworking/uWebSockets.js/tar.gz/dddd8ffd1b2c28a66022160923ca92f064cdacb4
+      wa-sqlite: 1.0.0
+
   '@delali/sirannon-vfs-darwin-arm64@0.4.0':
     optional: true
 
   '@delali/sirannon-vfs-darwin-arm64@0.4.7':
+    optional: true
+
+  '@delali/sirannon-vfs-darwin-arm64@0.5.8':
     optional: true
 
   '@delali/sirannon-vfs-darwin-x64@0.4.0':
@@ -8694,10 +8799,16 @@ snapshots:
   '@delali/sirannon-vfs-darwin-x64@0.4.7':
     optional: true
 
+  '@delali/sirannon-vfs-darwin-x64@0.5.8':
+    optional: true
+
   '@delali/sirannon-vfs-linux-arm64@0.4.0':
     optional: true
 
   '@delali/sirannon-vfs-linux-arm64@0.4.7':
+    optional: true
+
+  '@delali/sirannon-vfs-linux-arm64@0.5.8':
     optional: true
 
   '@delali/sirannon-vfs-linux-x64@0.4.0':
@@ -8706,16 +8817,25 @@ snapshots:
   '@delali/sirannon-vfs-linux-x64@0.4.7':
     optional: true
 
+  '@delali/sirannon-vfs-linux-x64@0.5.8':
+    optional: true
+
   '@delali/sirannon-vfs-win32-arm64@0.4.0':
     optional: true
 
   '@delali/sirannon-vfs-win32-arm64@0.4.7':
     optional: true
 
+  '@delali/sirannon-vfs-win32-arm64@0.5.8':
+    optional: true
+
   '@delali/sirannon-vfs-win32-x64@0.4.0':
     optional: true
 
   '@delali/sirannon-vfs-win32-x64@0.4.7':
+    optional: true
+
+  '@delali/sirannon-vfs-win32-x64@0.5.8':
     optional: true
 
   '@dotenvx/dotenvx@1.75.1':

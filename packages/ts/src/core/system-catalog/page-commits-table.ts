@@ -72,9 +72,9 @@ export async function selectPageCommitRowids(
   const statement = await trustedStatement(
     conn,
     `SELECT lower(hex(id)) AS commitId, rowid AS position FROM "${PAGE_COMMITS_TABLE}"
-    WHERE id IN (SELECT unhex(value) FROM json_each(?))`,
+    WHERE id IN (${ids.map(() => 'unhex(?)').join(', ')})`,
   )
-  const rows = await statement.all<{ commitId: string; position: number | bigint }>(JSON.stringify(ids))
+  const rows = await statement.all<{ commitId: string; position: number | bigint }>(...ids)
   return new Map(rows.map(row => [row.commitId, BigInt(row.position)]))
 }
 

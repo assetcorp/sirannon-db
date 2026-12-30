@@ -1,6 +1,7 @@
 import type { Lease, Namespace } from 'etcd3'
 import { CoordinatorError } from '../errors.js'
-import { parseLease, type SerializedNodeSession } from './etcd-codec.js'
+import { parseLease, type SerializedLease, type SerializedNodeSession, serializeLease } from './etcd-codec.js'
+import { cloneMetadata } from './group-rules.js'
 import type { CoordinatorLease } from './types.js'
 
 export async function readLeaseAt(namespace: Namespace, key: string): Promise<CoordinatorLease | null> {
@@ -17,8 +18,57 @@ export interface LocalLeaseEntry {
   kind: 'controller' | 'node-session'
   clusterId: string
   holderId: string
+  storeId?: string
   metadata?: Record<string, unknown>
   nodeSession?: Omit<SerializedNodeSession, 'lease'>
+  renewedAtMs: number
+  revision: string
+}
+
+function storedValue({ leaseId, kind, clusterId, holderId, ttlMs, renewedAtMs, ...entry }: LocalLeaseEntry): string {
+  const lease: SerializedLease = {
+    id: leaseId,
+    kind,
+    clusterId,
+    holderId,
+    ttlMs,
+    grantedAtMs: renewedAtMs,
+    expiresAtMs: renewedAtMs + ttlMs,
+    metadata: cloneMetadata(entry.metadata),
+  }
+  return kind === 'node-session' && entry.nodeSession
+    ? JSON.stringify({ ...entry.nodeSession, lease })
+    : serializeLease(lease)
+}
+
+/**
+ * Writes the current content of a lease's entry to its key. The write succeeds only while etcd holds the revision that
+ * the entry records, and the function writes the entry again after another write of this coordinator changes the key.
+ * When two calls overlap, etcd therefore keeps the entry as it is at the later write.
+ *
+ * @param namespace - The etcd namespace that holds the coordinator's keys.
+ * @param entry - The lease's entry, whose revision the function updates.
+ * @returns True once etcd stores the content, and false when the key does not refer to the lease.
+ * @throws An error from the etcd client when etcd gives no answer.
+ * @internal
+ */
+export async function storeLeaseEntry(namespace: Namespace, entry: LocalLeaseEntry): Promise<boolean> {
+  const { key, leaseId } = entry
+  for (;;) {
+    const result = await namespace
+      .if(key, 'Mod', '==', entry.revision)
+      .and(key, 'Lease', '==', leaseId)
+      .then(namespace.put(key).value(storedValue(entry)).ignoreLease())
+      .else(namespace.get(key))
+      .commit()
+    if (result.succeeded) {
+      entry.revision = result.header.revision
+      return true
+    }
+    const stored = result.responses[0]?.response_range?.kvs[0]
+    if (stored?.lease !== leaseId) return false
+    entry.revision = stored.mod_revision
+  }
 }
 
 export async function revokeLeaseQuietly(lease: Lease): Promise<void> {

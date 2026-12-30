@@ -3,84 +3,150 @@ import type { SQLiteConnection } from '../driver/types.js'
 import { trustedStatement } from '../prepared-statements.js'
 import { selectChangePageSql } from '../system-catalog/changes-table.js'
 import {
-  prepareDeleteRowColumnVersions,
-  prepareUpsertColumnVersions,
+  type RecordedRowDelete,
+  selectChangeHlcAfterSeq,
+  selectChangeHlcBeforeSeq,
   selectNodeChangesAfterSeqSql,
+  selectTableExists,
   updateChangeStampsAfterSeqSql,
   upsertMetaValue,
+  type VersionedRow,
 } from '../system-catalog/index.js'
 import { canonicaliseForChecksum } from './canonicalise.js'
+import { ensureColumnVersions } from './column-versions/open.js'
 import type { HLC } from './hlc.js'
 import { HLC_CLOCK_META_KEY } from './hlc-store.js'
 import type { ChangeRow } from './internal-types.js'
 import { declaredKey, previousRowId, type RowKey } from './row-identity.js'
-import { ROW_TOMBSTONE_COLUMN } from './row-writer.js'
+
+const ROWS_PER_READ = 256
+
+interface LocalChanges {
+  afterSeq: bigint
+  through?: bigint
+  check?: (row: ChangeRow) => Promise<void> | void
+  skipsMissingTables?: boolean
+}
 
 export async function recordLocalColumnVersions(
   tx: SQLiteConnection,
   changesTable: string,
   localNodeId: string,
-  afterSeq: bigint,
-  check?: (row: ChangeRow) => Promise<void> | void,
-  through?: bigint,
+  { afterSeq, through, check, skipsMissingTables }: LocalChanges,
 ): Promise<void> {
   const select = selectNodeChangesAfterSeqSql(changesTable)
   const bounded = !!check && (through === undefined || through - afterSeq > 1n)
-  const chunkSize = 256
   const stmt = await trustedStatement(tx, bounded ? selectChangePageSql(changesTable, select + ' LIMIT ?') : select)
-  const upsert = prepareUpsertColumnVersions(tx, 'newer')
+  const versions = await ensureColumnVersions(tx)
   const keys = new Map<string, RowKey>()
+  const missingTables = new Map<string, boolean>()
   let cursor = afterSeq
-  for (;;) {
+  let transactionHlc: string | undefined
+  let followsWrites: boolean | undefined
+  let hlcAfterEnd: string | null | undefined
+  while (through === undefined || cursor < through) {
+    const limit = through === undefined || through - cursor > ROWS_PER_READ ? ROWS_PER_READ : Number(through - cursor)
     const rows = await stmt.all<ChangeRow & { lookahead?: number | bigint }>(
       cursor.toString(),
       localNodeId,
-      ...(bounded ? [chunkSize, 4 * 1024 * 1024] : []),
+      ...(bounded ? [limit, 4 * 1024 * 1024] : []),
     )
-    for (const row of rows) {
+    let deletes: RecordedRowDelete[] = []
+    let passedEnd = false
+    for (const [index, row] of rows.entries()) {
       if (row.lookahead) break
-      cursor = BigInt(row.seq)
+      if (index % ROWS_PER_READ === 0) {
+        await versions.flush()
+        const next = rows.slice(index, index + ROWS_PER_READ)
+        const holdsInsert = next.some(({ operation }) => operation === 'INSERT')
+        const firstHlc = next.reduce((first, { hlc }) => (hlc < first ? hlc : first), row.hlc)
+        await versions.prepare(writtenRows(next), holdsInsert ? null : firstHlc)
+      }
+      const seq = BigInt(row.seq)
+      if (through !== undefined && seq > through) {
+        passedEnd = true
+        break
+      }
+      cursor = seq
       const checked = check?.(row)
       if (checked) await checked
       if (row.operation === 'DDL' || row.operation === 'MIGRATION' || row.operation === 'EXPIRY') continue
+      if (row.hlc !== transactionHlc) {
+        followsWrites = transactionHlc === undefined ? undefined : false
+        transactionHlc = row.hlc
+      }
+      if (skipsMissingTables) {
+        const missing = missingTables.get(row.table_name) ?? !(await selectTableExists(tx, row.table_name))
+        missingTables.set(row.table_name, missing)
+        if (missing) continue
+      }
       if (row.operation === 'DELETE') {
-        await upsert(row.table_name, String(row.row_id), [ROW_TOMBSTONE_COLUMN], row.hlc, row.node_id)
+        if (followsWrites === undefined) {
+          const previousHlc = await selectChangeHlcBeforeSeq(tx, changesTable, seq)
+          followsWrites = previousHlc === null || previousHlc === row.hlc
+        }
+        if (followsWrites && through !== undefined && hlcAfterEnd === undefined) {
+          hlcAfterEnd = await selectChangeHlcAfterSeq(tx, changesTable, through)
+        }
+        const { table_name: tableName, hlc, node_id: nodeId } = row
+        const seesWholeTransaction = hlc !== hlcAfterEnd
+        deletes.push({
+          tableName,
+          rowId: String(row.row_id),
+          hlc,
+          nodeId,
+          followsWrites: followsWrites && seesWholeTransaction,
+        })
         continue
+      }
+      followsWrites = true
+      if (deletes.length > 0) {
+        await versions.recordDeletes(deletes)
+        deletes = []
       }
 
       const oldData = row.old_data ? (decodeTaggedValues(JSON.parse(row.old_data)) as Record<string, unknown>) : {}
       const newData = row.new_data ? (decodeTaggedValues(JSON.parse(row.new_data)) as Record<string, unknown>) : {}
-      const changedCols: string[] = []
+      const { table_name: tableName, hlc, node_id: nodeId } = row
+      const rowId = String(row.row_id)
+      const version = { hlc, nodeId }
+      const tableColumns = Object.keys(newData)
+      let written = tableColumns
 
-      if (row.operation === 'INSERT') {
-        for (const key of Object.keys(newData)) {
-          changedCols.push(key)
-        }
-      } else {
-        const key = await declaredKey(tx, row.table_name, keys)
-        const oldId = await previousRowId(tx, key, row.table_name, oldData, newData, String(row.row_id), row.old_data)
-        if (oldId !== String(row.row_id)) {
-          await (await prepareDeleteRowColumnVersions(tx)).run(row.table_name, oldId)
-          await upsert(row.table_name, oldId, [ROW_TOMBSTONE_COLUMN], row.hlc, row.node_id)
-        }
-        for (const key of Object.keys(newData)) {
-          if (
-            oldId !== String(row.row_id) ||
-            canonicaliseForChecksum(newData[key]) !== canonicaliseForChecksum(oldData[key])
-          ) {
-            changedCols.push(key)
-          }
+      if (row.operation !== 'INSERT') {
+        const key = await declaredKey(tx, tableName, keys)
+        const oldId = await previousRowId(tx, key, tableName, oldData, newData, rowId, row.old_data)
+        if (oldId !== rowId) await versions.replaceOlderWithDelete({ tableName, rowId: oldId }, version)
+        else {
+          written = tableColumns.filter(column => !sameValue(newData[column], oldData[column]))
         }
       }
 
-      await upsert(row.table_name, String(row.row_id), changedCols, row.hlc, row.node_id)
+      await versions.recordWrite({ tableName, rowId, written, tableColumns, version }, 'newer')
     }
+    await versions.recordDeletes(deletes)
+    await versions.flush()
+    if (!bounded || passedEnd || (!rows.at(-1)?.lookahead && rows.length < limit)) break
+  }
+}
+
+function sameValue(a: unknown, b: unknown): boolean {
+  if (a === b) return true
+  if (typeof a === 'string' && typeof b === 'string') return false
+  return canonicaliseForChecksum(a) === canonicaliseForChecksum(b)
+}
+
+function* writtenRows(rows: readonly (ChangeRow & { lookahead?: number | bigint })[]): Iterable<VersionedRow> {
+  for (const { operation, table_name: tableName, row_id: rowId, lookahead } of rows) {
     if (
-      !bounded ||
-      (through !== undefined && cursor >= through) ||
-      (!rows.at(-1)?.lookahead && rows.length < chunkSize)
+      lookahead ||
+      operation === 'DELETE' ||
+      operation === 'DDL' ||
+      operation === 'MIGRATION' ||
+      operation === 'EXPIRY'
     )
-      break
+      continue
+    yield { tableName, rowId: String(rowId) }
   }
 }
 
@@ -99,6 +165,11 @@ export class StampOps {
   }
 
   updateColumnVersions(tx: SQLiteConnection, afterSeq: bigint, through?: bigint): Promise<void> {
-    return recordLocalColumnVersions(tx, this.changesTable, this.localNodeId, afterSeq, this.check, through)
+    return recordLocalColumnVersions(tx, this.changesTable, this.localNodeId, {
+      afterSeq,
+      through,
+      check: this.check,
+      skipsMissingTables: true,
+    })
   }
 }

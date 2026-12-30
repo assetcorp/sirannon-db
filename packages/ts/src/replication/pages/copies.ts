@@ -2,6 +2,7 @@ import { randomUUID } from 'node:crypto'
 import type { PageLayout, PagePosition } from '../../core/driver/pages.js'
 import type { PagePart } from '../../transport/grpc/generated/replication.js'
 import { PageEncoder } from '../../transport/grpc/page-transfer.js'
+import { COMMIT_VERSION_FEATURE_LEVEL } from '../coordinator/group-rules.js'
 import { markCoordinatorSyncReady, requiresCoordinatorRejoinSync } from '../engine/coordinator-membership.js'
 import { resetJoinerForCopy } from '../engine/copy-proof.js'
 import { markRepairingBeforeCopy } from '../engine/local-membership.js'
@@ -57,6 +58,7 @@ export class PageCopies {
     try {
       if (resume) await this.group.report(peer)
       else if (!upgrade) {
+        if (state.featureLevel >= COMMIT_VERSION_FEATURE_LEVEL) await this.group.report(peer)
         await markRepairingBeforeCopy(engine)
         if (state.repairingNodeIds.includes(engine.nodeId))
           await PageFile.discardInterruptedCopies(engine.database.path, () => this.request === copy)

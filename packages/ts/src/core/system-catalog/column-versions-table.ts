@@ -1,14 +1,93 @@
 import type { SQLiteConnection } from '../driver/types.js'
-import { COLUMN_VERSIONS_TABLE } from '../internal-tables.js'
-import { trustedStatement } from '../prepared-statements.js'
+import { COLUMN_VERSIONS_TABLE, type EARLIER_COLUMN_VERSIONS_TABLE } from '../internal-tables.js'
+import { runForEach } from './batched-statement.js'
+import { assertSafeIdentifier } from './columns.js'
 
 type PreparedStatement = Awaited<ReturnType<SQLiteConnection['prepare']>>
 
+/**
+ * The table that holds one entry for each column of each row, under the name that it has while Sirannon writes to it,
+ * or under the name that it has while Sirannon converts it into row versions.
+ *
+ * @internal
+ */
+export type EarlierVersionsTable = typeof COLUMN_VERSIONS_TABLE | typeof EARLIER_COLUMN_VERSIONS_TABLE
+
+/**
+ * Identifies one row in the table of column versions.
+ *
+ * @internal
+ */
+export interface VersionedRow {
+  tableName: string
+  /** The row's ID, as the change log records it. */
+  rowId: string
+}
+
+/**
+ * Identifies one deleted row with the timestamp of its delete.
+ *
+ * @internal
+ */
+export interface RowDelete extends VersionedRow {
+  hlc: string
+}
+
+/**
+ * Identifies one deleted row by each text into which JavaScript can turn its ID.
+ *
+ * @internal
+ */
+export interface ConvertedRowDelete extends RowDelete {
+  /** The bytes of a binary key as decimal numbers with commas between them, or `null` for a key of another type. */
+  listedRowId: string | null
+}
+
+/**
+ * Describes one row delete to record.
+ *
+ * @internal
+ */
+export interface RecordedRowDelete extends RowDelete {
+  /** The node that deleted the row. */
+  nodeId: string
+  /** Whether the transaction can have written to the row before it deleted the row. */
+  followsWrites: boolean
+}
+
+/**
+ * The column name of the entry that records a row's latest delete.
+ *
+ * @internal
+ */
+export const ROW_TOMBSTONE_COLUMN = ''
+
+const DELETE_ROW_VERSIONS_AT_HLC = `DELETE FROM ${COLUMN_VERSIONS_TABLE}
+       WHERE table_name = ? AND row_id = ? AND column_name > '${ROW_TOMBSTONE_COLUMN}' AND hlc = ?`
+const DELETE_ROW_VERSIONS_BEFORE_DELETE = `DELETE FROM ${COLUMN_VERSIONS_TABLE} AS version
+       WHERE version.table_name = ? AND version.row_id = ? AND version.column_name > '${ROW_TOMBSTONE_COLUMN}'
+         AND version.hlc < ? AND EXISTS (
+           SELECT 1 FROM ${COLUMN_VERSIONS_TABLE} AS deleted
+           WHERE deleted.table_name = version.table_name AND deleted.row_id = version.row_id
+             AND deleted.column_name = '${ROW_TOMBSTONE_COLUMN}' AND deleted.hlc >= ?
+         )`
 const UPSERT_COLUMN_VERSION = `INSERT INTO ${COLUMN_VERSIONS_TABLE} (table_name, row_id, column_name, hlc, node_id)
        VALUES (?, ?, ?, ?, ?)
        ON CONFLICT(table_name, row_id, column_name)
        DO UPDATE SET hlc = excluded.hlc, node_id = excluded.node_id`
 const UPSERT_NEWER_COLUMN_VERSION = `${UPSERT_COLUMN_VERSION}
+       WHERE excluded.hlc > ${COLUMN_VERSIONS_TABLE}.hlc`
+const COPY_ROW_DELETE = `INSERT INTO ${COLUMN_VERSIONS_TABLE} (table_name, row_id, column_name, hlc, node_id)
+       SELECT deleted.table_name, ?, deleted.column_name, deleted.hlc, deleted.node_id
+       FROM ${COLUMN_VERSIONS_TABLE} AS deleted
+       WHERE deleted.table_name = ? AND deleted.row_id = ? AND deleted.column_name = '${ROW_TOMBSTONE_COLUMN}'
+         AND deleted.hlc >= ? AND EXISTS (
+           SELECT 1 FROM ${COLUMN_VERSIONS_TABLE} AS version
+           WHERE version.table_name = ? AND version.row_id = ? AND version.column_name > '${ROW_TOMBSTONE_COLUMN}'
+             AND version.hlc < ?
+         )
+       ON CONFLICT(table_name, row_id, column_name)
+       DO UPDATE SET hlc = excluded.hlc, node_id = excluded.node_id
        WHERE excluded.hlc > ${COLUMN_VERSIONS_TABLE}.hlc`
 const MAX_REPEATED_KEY_BYTES = 1024 * 1024
 
@@ -33,19 +112,6 @@ CREATE TABLE IF NOT EXISTS "${COLUMN_VERSIONS_TABLE}" (
 }
 
 /**
- * Returns the latest timestamp that the table holds across every column.
- *
- * @param conn - The connection to read the table through.
- * @returns That timestamp, or `null` when the table holds no stamped column.
- * @internal
- */
-export async function selectMaxColumnVersionHlc(conn: SQLiteConnection): Promise<string | null> {
-  const stmt = await conn.prepare(`SELECT MAX(hlc) AS max_hlc FROM ${COLUMN_VERSIONS_TABLE} WHERE hlc != ''`)
-  const row = (await stmt.get()) as { max_hlc?: string | null } | undefined
-  return row?.max_hlc ?? null
-}
-
-/**
  * Returns the latest timestamp that the table holds across the columns of one row.
  *
  * @param conn - The connection to read the table through.
@@ -67,30 +133,6 @@ export async function selectMaxColumnVersionHlcForRow(
 }
 
 /**
- * Deletes every column version stamped later than one timestamp.
- *
- * @param conn - The writer connection.
- * @param hlc - The timestamp.
- * @returns A promise that settles once SQLite has deleted the rows.
- * @internal
- */
-export async function deleteColumnVersionsAfterHlc(conn: SQLiteConnection, hlc: string): Promise<void> {
-  const stmt = await conn.prepare(`DELETE FROM ${COLUMN_VERSIONS_TABLE} WHERE hlc > ?`)
-  await stmt.run(hlc)
-}
-
-/**
- * Deletes every column version.
- *
- * @param conn - The writer connection.
- * @returns A promise that settles once SQLite has deleted the rows.
- * @internal
- */
-export async function deleteColumnVersions(conn: SQLiteConnection): Promise<void> {
-  await conn.exec(`DELETE FROM ${COLUMN_VERSIONS_TABLE}`)
-}
-
-/**
  * Records the versions of the columns that changed in one row, in the caller's transaction.
  *
  * @param conn - The writer that holds the transaction.
@@ -101,7 +143,7 @@ export async function deleteColumnVersions(conn: SQLiteConnection): Promise<void
 export function prepareUpsertColumnVersions(conn: SQLiteConnection, mode: 'replace' | 'newer') {
   const sql = mode === 'newer' ? UPSERT_NEWER_COLUMN_VERSION : UPSERT_COLUMN_VERSION
   let statement: PreparedStatement | undefined
-  return async (table: string, rowId: string, columns: string[], hlc: string, node: string): Promise<void> => {
+  return async (table: string, rowId: string, columns: readonly string[], hlc: string, node: string): Promise<void> => {
     if (!columns.length) return
     const keyBytes = 2 * (table.length + rowId.length + hlc.length + node.length)
     if (conn.runBatchSummary && columns.length > 1 && keyBytes * columns.length <= MAX_REPEATED_KEY_BYTES) {
@@ -151,94 +193,92 @@ export function prepareDeleteRowColumnVersionsUpToHlc(conn: SQLiteConnection): P
 }
 
 /**
- * Returns whether the table holds a version for any row of one table.
+ * Records the deletes of some rows, and deletes the versions that earlier writes of the same transactions recorded for
+ * the columns of those rows. The versions from before those transactions stay.
  *
- * @param conn - The connection to read the table through.
- * @param table - The stored name of the table.
- * @returns `true` when the table holds such a version.
+ * @param conn - The writer connection.
+ * @param deletes - The deleted rows.
+ * @returns A promise that settles once SQLite has recorded the deletes.
  * @internal
  */
-export async function selectColumnVersionExists(conn: SQLiteConnection, table: string): Promise<boolean> {
-  const stmt = await trustedStatement(
+export async function recordRowDeletes(conn: SQLiteConnection, deletes: readonly RecordedRowDelete[]): Promise<void> {
+  await runForEach(
     conn,
-    `SELECT 1 AS present FROM ${COLUMN_VERSIONS_TABLE} WHERE table_name = ? LIMIT 1`,
+    UPSERT_NEWER_COLUMN_VERSION,
+    deletes.map(row => [row.tableName, row.rowId, ROW_TOMBSTONE_COLUMN, row.hlc, row.nodeId]),
   )
-  return (await stmt.get(table)) !== undefined
+  await runForEach(
+    conn,
+    DELETE_ROW_VERSIONS_AT_HLC,
+    deletes.filter(row => row.followsWrites).map(row => [row.tableName, row.rowId, row.hlc]),
+  )
 }
 
 /**
- * Moves every column version of one table to the table's new name, after `ALTER TABLE ... RENAME TO`, in place of the
- * versions that a dropped table leaves under that name.
+ * Deletes the column versions from before the deletes of some rows, and keeps the entry that records the latest delete
+ * of each row. A row without such an entry keeps every version.
  *
- * @param conn - The writer connection, inside the transaction that renames the table.
- * @param from - The table's name before the rename.
- * @param to - The table's name after the rename.
- * @returns A promise that settles once SQLite has moved the rows.
+ * When the versions hold one row under both forms of its binary key, and only one form records the delete, the function
+ * first copies that record to the other form, so that an older change from a device loses under either form.
+ *
+ * @param conn - The writer connection.
+ * @param deletes - The deleted rows, any of which a later write can have inserted again.
+ * @returns A promise that settles once SQLite has deleted the versions.
  * @internal
  */
-export async function updateColumnVersionsTableName(conn: SQLiteConnection, from: string, to: string): Promise<void> {
-  if (from === to || !(await selectColumnVersionExists(conn, from))) return
-  await deleteColumnVersionsOfTable(conn, to)
-  const stmt = await trustedStatement(conn, `UPDATE ${COLUMN_VERSIONS_TABLE} SET table_name = ? WHERE table_name = ?`)
-  await stmt.run(to, from)
-}
-
-/**
- * Moves every version of one column to the column's new name, after `ALTER TABLE ... RENAME COLUMN`.
- *
- * @param conn - The writer connection, inside the transaction that renames the column.
- * @param table - The column's table.
- * @param from - The column's name before the rename.
- * @param to - The column's name after the rename.
- * @returns A promise that settles once SQLite has moved the rows.
- * @internal
- */
-export async function updateColumnVersionsColumnName(
+export async function deleteColumnVersionsBeforeRowDeletes(
   conn: SQLiteConnection,
-  table: string,
-  from: string,
-  to: string,
+  deletes: readonly ConvertedRowDelete[],
 ): Promise<void> {
-  if (from.toLowerCase() !== to.toLowerCase()) await deleteColumnVersionsOfColumn(conn, table, to)
-  const stmt = await trustedStatement(
-    conn,
-    `UPDATE ${COLUMN_VERSIONS_TABLE} SET column_name = ? WHERE table_name = ? AND column_name = ? COLLATE NOCASE`,
+  const forms = deletes.flatMap(({ listedRowId, ...row }) =>
+    listedRowId === null || listedRowId === row.rowId ? [row] : [row, { ...row, rowId: listedRowId }],
   )
-  await stmt.run(to, table, from)
+  await runForEach(
+    conn,
+    COPY_ROW_DELETE,
+    deletes.flatMap(({ tableName, rowId, listedRowId, hlc }) =>
+      listedRowId === null || listedRowId === rowId
+        ? []
+        : [
+            [listedRowId, tableName, rowId, hlc, tableName, listedRowId, hlc],
+            [rowId, tableName, listedRowId, hlc, tableName, rowId, hlc],
+          ],
+    ),
+  )
+  await runForEach(
+    conn,
+    DELETE_ROW_VERSIONS_BEFORE_DELETE,
+    forms.map(row => [row.tableName, row.rowId, row.hlc, row.hlc]),
+  )
 }
 
 /**
- * Deletes every version of one column, after `ALTER TABLE ... DROP COLUMN`, so that a later column of the same name
- * starts without versions.
+ * Deletes the column versions from before each delete among the oldest changes in the log, and keeps the entry that
+ * records the latest delete of each row. A row without such an entry keeps every version, and so does a row whose ID
+ * the versions hold in another form, which {@link deleteColumnVersionsBeforeRowDeletes} covers.
  *
- * @param conn - The writer connection, inside the transaction that drops the column.
- * @param table - The column's table.
- * @param column - The dropped column.
- * @returns A promise that settles once SQLite has deleted the rows.
+ * @param conn - The writer connection.
+ * @param changesTable - The change log table, which has to be a safe identifier.
+ * @param throughSeq - The highest sequence to consider.
+ * @returns A promise that settles once SQLite has deleted the versions.
  * @internal
  */
-export async function deleteColumnVersionsOfColumn(
+export async function deleteColumnVersionsBeforeLoggedDeletes(
   conn: SQLiteConnection,
-  table: string,
-  column: string,
+  changesTable: string,
+  throughSeq: bigint,
 ): Promise<void> {
-  const stmt = await trustedStatement(
-    conn,
-    `DELETE FROM ${COLUMN_VERSIONS_TABLE} WHERE table_name = ? AND column_name = ? COLLATE NOCASE`,
+  assertSafeIdentifier(changesTable)
+  const stmt = await conn.prepare(
+    `DELETE FROM ${COLUMN_VERSIONS_TABLE} WHERE rowid IN (
+       SELECT version.rowid FROM "${changesTable}" AS change
+         CROSS JOIN ${COLUMN_VERSIONS_TABLE} AS deleted CROSS JOIN ${COLUMN_VERSIONS_TABLE} AS version
+       WHERE change.seq <= ? AND change.operation = 'DELETE' AND change.hlc > ''
+         AND deleted.table_name = change.table_name AND deleted.row_id = change.row_id
+         AND deleted.column_name = '${ROW_TOMBSTONE_COLUMN}' AND deleted.hlc >= change.hlc
+         AND version.table_name = change.table_name AND version.row_id = change.row_id
+         AND version.column_name > '${ROW_TOMBSTONE_COLUMN}' AND version.hlc < change.hlc
+     )`,
   )
-  await stmt.run(table, column)
-}
-
-/**
- * Deletes every column version of one table, after `DROP TABLE`, so that a later table of the same name, whether
- * created or renamed into place, starts without versions.
- *
- * @param conn - The writer connection, inside the transaction that drops the table.
- * @param table - The stored name of the dropped table.
- * @returns A promise that settles once SQLite has deleted the rows.
- * @internal
- */
-export async function deleteColumnVersionsOfTable(conn: SQLiteConnection, table: string): Promise<void> {
-  const stmt = await trustedStatement(conn, `DELETE FROM ${COLUMN_VERSIONS_TABLE} WHERE table_name = ?`)
-  await stmt.run(table)
+  await stmt.run(throughSeq.toString())
 }

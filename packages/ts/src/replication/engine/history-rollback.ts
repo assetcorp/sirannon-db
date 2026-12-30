@@ -1,11 +1,11 @@
 import { decodeTaggedValues } from '../../core/cdc/encoding.js'
 import type { SQLiteConnection } from '../../core/driver/types.js'
 import { CHANGES_TABLE, isReservedIdentifier } from '../../core/internal-tables.js'
+import { openColumnVersions } from '../../core/sync/column-versions/open.js'
 import { declaredKey, type RowKey } from '../../core/sync/row-identity.js'
 import { IDENTIFIER_RE } from '../../core/sync/validators.js'
 import {
   deleteAppliedChangesAfterSeq,
-  deleteColumnVersionsAfterHlc,
   deleteHistoryChangesAfterHlc,
   deletePeerState,
   deleteTriggerSilence,
@@ -199,7 +199,7 @@ export function rollBackToHistoryPoint(
         if (silenced) await deleteTriggerSilence(tx)
         await deleteHistoryChangesAfterHlc(tx, CHANGES_TABLE, origins, cut)
       }
-      await deleteColumnVersionsAfterHlc(tx, cut)
+      await (await openColumnVersions(tx))?.deleteAfterHlc(cut)
       await deleteAppliedChangesAfterSeq(tx, sourceNodeId, sourceSeq)
       const recordStmt = await prepareInsertAppliedChange(tx)
       await recordStmt.run(sourceNodeId, sourceSeq.toString(), Date.now() / 1000)

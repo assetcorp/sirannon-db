@@ -48,7 +48,18 @@ export async function acquireEtcdControllerLease(
       .then(namespace.put(key).value(value).lease(leaseId))
       .commit()
     if (result.succeeded && !lease.revoked()) {
-      leases.track(lease, { leaseId, key, ttlMs, ttlSeconds, kind: 'controller', clusterId, holderId, metadata })
+      leases.track(lease, {
+        leaseId,
+        key,
+        ttlMs,
+        ttlSeconds,
+        kind: 'controller',
+        clusterId,
+        holderId,
+        metadata,
+        renewedAtMs: grantedAtMs,
+        revision: result.header.revision,
+      })
       tracked = true
       return { acquired: true, lease: parseLease(value) }
     }

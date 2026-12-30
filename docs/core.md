@@ -61,6 +61,10 @@ Sirannon keeps an expired change for as long as a reader needs it:
 
 When five tries in a row to delete expired changes fail, for example because another process holds the write lock, Sirannon calls the `onChangeLogFailure` [metrics callback](#hooks-and-metrics) with the error, so that you learn that the log grows. It goes on trying after that.
 
+On a database that replicates or syncs with devices, Sirannon also stores the time of the last write to each column of a row, so that an older change from a device loses to a newer write. A row takes one entry when most of its columns share a write time, and one more for each column with a different time. These entries take space for as long as the row exists. When Sirannon deletes the change that records the row's delete from the log, it keeps one entry for that row, with the time of the delete, and removes the others.
+
+Version 0.5.8 and earlier releases store one entry for each column of each row. When you open such a database on a later release, Sirannon converts those entries in short transactions, while your application goes on reading and writing. The space goes to the file's free pages, so call `compact()` afterwards to shrink the file. After the conversion starts, an earlier release refuses each change from a device and each write on a replication primary with an SQLite error, and it can keep expired changes in the log. If you may need to return to that release, back the database up before you upgrade. In a replication group with page replication, the conversion waits until you [raise the group to feature level 7](replication.md#host-many-databases-on-one-node).
+
 SQLite puts the pages of the deleted changes on the file's list of free pages and uses them for later writes, so the file keeps its size. Call `compact()` to shrink a file after a large log empties.
 
 ## Compaction
@@ -73,7 +77,9 @@ const { bytesBefore, bytesAfter } = await db.compact()
 
 Sirannon copies the database to a new file under its current key, with the same steps that [`changeEncryption`](encryption.md#encrypt-change-the-key-of-or-decrypt-a-database-that-is-open) takes, and then replaces the original file. Writes wait for the last changes and the file switch. Because Sirannon writes a second copy of the database before it removes the original, keep enough free disk space for that copy. Each row has the same rowid in the new file as in the original. When you back the database up with a backup cycle, Sirannon begins a new chain with a full copy at the next capture.
 
-At feature level 6, [compact the primary](replication.md#compact-a-node) once. The replicas keep confirming writes while they copy the smaller file. The call returns the sizes on the primary after the participating replicas confirm the switch. If the call fails after the switch, the primary keeps the new file.
+Version 0.5.8 and earlier releases can leave an entry in the file for each column of a deleted row. `compact()` removes those entries before it copies the database, together with every entry of a table that the database does not contain. It keeps the entries of a row whose delete is in the change log, and the entries that an earlier release recorded in the same transaction as the delete. Once every node of a replication group has a later version, compact the group again to get that space back.
+
+From feature level 6, [compact the primary](replication.md#compact-a-node) once. The replicas keep confirming writes while they copy the smaller file. The call returns the sizes on the primary after the participating replicas confirm the switch. If the call fails after the switch, the primary keeps the new file.
 
 When Sirannon watches a table without a primary key, the change log records each change to that table under the row's SQLite rowid. Because SQLite's `VACUUM` can give those rows new rowids, Sirannon refuses a `VACUUM` without `INTO` with `FORBIDDEN_SQL` while it watches such a table, so call `compact()` in its place.
 

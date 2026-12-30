@@ -25,11 +25,17 @@ export {
   deleteChangesUpToSeq,
   lockChangesForDelete,
   type RecordedChange,
+  selectChangeHlcAfterSeq,
+  selectChangeHlcBeforeSeq,
+  selectConvertedRowDeletesUpToSeq,
   selectMaxNodeChangeSeqThrough,
+  selectMinChangeHlc,
   selectMinNodeChangeSeqAfter,
   selectNewestChangeBefore,
   selectOldestChangesEnd,
   selectOtherNodeChangeExists,
+  selectRowDeletesUpToSeq,
+  selectRowDeletesWithOlderVersions,
   selectSeqBeforeOldestChange,
 } from './changes-retention.js'
 export {
@@ -51,22 +57,43 @@ export {
   updateChangeStampsAfterSeqSql,
 } from './changes-table.js'
 export {
+  deleteObsoleteColumnVersions,
+  selectColumnVersionRangeEnd,
+  selectObsoleteColumnVersionExists,
+} from './column-versions-compaction.js'
+export {
+  type ColumnVersionEntry,
+  deleteColumnVersionsOfRows,
+  selectColumnVersionsOfRows,
+  selectFirstVersionedRows,
+} from './column-versions-conversion.js'
+export {
   deleteColumnVersions,
   deleteColumnVersionsAfterHlc,
   deleteColumnVersionsOfColumn,
   deleteColumnVersionsOfTable,
+  selectColumnVersionExists,
+  selectMaxColumnVersionHlc,
+  updateColumnVersionsColumnName,
+  updateColumnVersionsTableName,
+} from './column-versions-schema.js'
+export {
+  type ConvertedRowDelete,
+  deleteColumnVersionsBeforeLoggedDeletes,
+  deleteColumnVersionsBeforeRowDeletes,
+  type EarlierVersionsTable,
   ensureColumnVersionsTable,
   prepareDeleteRowColumnVersions,
   prepareDeleteRowColumnVersionsUpToHlc,
   prepareUpsertColumnVersions,
   prepareUpsertNewerColumnVersion,
-  selectColumnVersionExists,
-  selectMaxColumnVersionHlc,
+  type RecordedRowDelete,
+  ROW_TOMBSTONE_COLUMN,
+  recordRowDeletes,
   selectMaxColumnVersionHlcForRow,
-  updateColumnVersionsColumnName,
-  updateColumnVersionsTableName,
+  type VersionedRow,
 } from './column-versions-table.js'
-export { assertSafeIdentifier, ensureColumn, tableColumns } from './columns.js'
+export { assertSafeIdentifier, ensureColumn, selectCapturedColumnNames, tableColumns } from './columns.js'
 export {
   type DeviceCursorRow,
   deleteDeviceCursorsUpdatedBefore,
@@ -161,7 +188,7 @@ export {
   type SirannonSchemaObject,
   selectOrdinaryTableName,
   selectSchemaVersion,
-  selectSirannonTablesAndTriggers,
+  selectSirannonSchemaObjects,
   selectUserTriggers,
   selectUserViewsAndTriggers,
 } from './schema-objects.js'
@@ -230,3 +257,57 @@ export {
   upsertSyncTableStatus,
 } from './sync-state-table.js'
 export { deleteTriggerSilence, ensureTriggerSilenceTable, insertTriggerSilence } from './trigger-silence-table.js'
+export {
+  dropEarlierVersions,
+  ensureCompactVersions,
+  ensureVersionTables,
+  renameEarlierVersions,
+  restoreEarlierVersions,
+  selectVersionLayout,
+  type VersionLayout,
+} from './version-layout.js'
+export {
+  deleteNamesOfMissingTables,
+  deleteRetiredVersionNodes,
+  deleteVersionedColumn,
+  deleteVersionedTable,
+  deleteVersionNames,
+  insertVersionedColumn,
+  insertVersionedTable,
+  insertVersionNode,
+  selectVersionedColumnId,
+  selectVersionedColumns,
+  selectVersionedTableId,
+  selectVersionNodeId,
+  selectVersionNodeName,
+  selectVersionNodes,
+  updateRetiredVersionNodes,
+  updateVersionName,
+  type VersionName,
+} from './version-names-table.js'
+export {
+  deleteVersionsBeforeLoggedDeletes,
+  deleteVersionsOfMissingTables,
+  selectDeletedRowIdsWithVersions,
+  selectDeletedRowsWithVersions,
+  selectVersionNodeIds,
+  selectVersionOfMissingTableExists,
+  selectVersionRangeEnd,
+  type VersionPosition,
+  type VersionRange,
+} from './versions-compaction.js'
+export {
+  DELETE_ENTRY,
+  deleteVersionEntries,
+  deleteVersions,
+  deleteVersionsAfterHlc,
+  deleteVersionsOfColumn,
+  deleteVersionsOfTable,
+  ROW_ENTRY,
+  selectMaxVersionHlc,
+  selectVersionEntries,
+  selectVersionOfTableExists,
+  upsertLaterVersionEntries,
+  upsertVersionEntries,
+  type VersionEntry,
+} from './versions-table.js'

@@ -60,14 +60,14 @@ async function replicatesToEveryFile({ engines, until }: Cluster, directory: str
     expect(readFile(directory, i, 'SELECT id, status FROM parcels')).toEqual([{ id: 1, status: 'sorted' }])
 }
 
-function registerEarlierRelease(coordinator: EtcdClusterCoordinator) {
+function registerEarlierRelease(coordinator: EtcdClusterCoordinator, featureLevel = 5) {
   return coordinator.registerNodeSession({
     clusterId,
     nodeId: earlierRelease,
     ttlMs: 60_000,
     dataBearing: true,
     voting: true,
-    featureLevel: 5,
+    featureLevel,
   })
 }
 
@@ -103,7 +103,7 @@ describe.skipIf(!builtSirannonSqliteBindingPath())('creating a replication group
       for (const i of ids.keys()) nodesWithoutDriverSetting.add(i)
       try {
         for (const i of ids.keys()) await openNode(i)
-        expect(await oracle.groupRecord(groupId)).toMatchObject({ featureLevel: 6 })
+        expect(await oracle.groupRecord(groupId)).toMatchObject({ featureLevel: 7 })
         await replicatesToEveryFile(cluster, directory)
         const failed = engines.findIndex(engine => engine.status().health.canWrite)
         await stop(failed)
@@ -162,6 +162,40 @@ describe.skipIf(!builtSirannonSqliteBindingPath())('creating a replication group
         await until(
           async () => (await oracle.groupRecord(groupId))?.featureLevel === 6 && writer(engines) !== undefined,
         )
+        await writer(engines)?.execute("INSERT INTO parcels VALUES (2, 'loaded')", undefined, all)
+        for (const i of ids.keys())
+          expect(readFile(directory, i, 'SELECT count(*) AS parcels FROM parcels')).toEqual([{ parcels: 2 }])
+      } finally {
+        await closeCluster(cluster)
+      }
+    }))
+
+  it('keeps the layout that a node of an earlier release reads when that node joins during the creation', () =>
+    onEtcd(async (directory, hosts) => {
+      const keyPrefix = randomUUID()
+      const oracle = new EtcdOracle(hosts, keyPrefix, clusterId, groupId)
+      const cluster = pageCluster(hosts, keyPrefix, groupId, directory)
+      const { coordinators, engines, interceptCoordinator, openNode, until } = cluster
+      const groupKey = `${keyPrefix}/clusters/${clusterId}/groups/${groupId}`
+      const layout = "SELECT type, name FROM sqlite_schema WHERE name LIKE '%column_versions' AND type != 'index'"
+      interceptCoordinator(
+        0,
+        beforeGroupCreation(groupKey, () => registerEarlierRelease(coordinators[0], 6)),
+      )
+      try {
+        for (const i of ids.keys()) await openNode(i)
+        expect(await oracle.groupRecord(groupId)).toMatchObject({ featureLevel: 6 })
+        expect(warnings).toEqual([])
+        await replicatesToEveryFile(cluster, directory)
+        for (const i of ids.keys())
+          expect(readFile(directory, i, layout)).toEqual([{ type: 'table', name: '_sirannon_column_versions' }])
+        const raise = () => coordinators[0].raiseFeatureLevel({ clusterId, groupId, featureLevel: 7 })
+        await expect(raise()).rejects.toThrow(`Node '${earlierRelease}' supports feature level 6`)
+        expect(await oracle.groupRecord(groupId)).toMatchObject({ featureLevel: 6 })
+        await coordinators[0].deregisterNodeSession(clusterId, earlierRelease)
+        await raise()
+        const converted = JSON.stringify([{ type: 'view', name: '_sirannon_column_versions' }])
+        await until(() => [...ids.keys()].every(i => JSON.stringify(readFile(directory, i, layout)) === converted))
         await writer(engines)?.execute("INSERT INTO parcels VALUES (2, 'loaded')", undefined, all)
         for (const i of ids.keys())
           expect(readFile(directory, i, 'SELECT count(*) AS parcels FROM parcels')).toEqual([{ parcels: 2 }])
@@ -384,17 +418,24 @@ describe.skipIf(!builtSirannonSqliteBindingPath())('creating a replication group
       try {
         for (const i of ids.keys()) await startNode(i)
         const returns = await Promise.all([0, 1, 2].map(i => attach(i, 'returns')))
-        await until(() => writer(returns)?.status().coordinator?.inSyncNodeIds.length === ids.length)
+        const everyCopyInSync = () => {
+          const primary = writer(returns)
+          return (
+            primary?.nodeId === preferredVoter('returns') &&
+            primary.status().coordinator?.inSyncNodeIds.length === ids.length
+          )
+        }
+        await until(everyCopyInSync)
         await writer(returns)?.execute('CREATE TABLE returns (id INTEGER PRIMARY KEY)', undefined, all)
         await stop(2)
         await Promise.all([0, 1].map(i => attach(i, groupId)))
         expect(await oracle.groupRecord('returns')).toMatchObject({ featureLevel: 5 })
-        expect(await oracle.groupRecord(groupId)).toMatchObject({ featureLevel: 6 })
+        expect(await oracle.groupRecord(groupId)).toMatchObject({ featureLevel: 7 })
 
         await startNode(2)
         returns[2] = await attach(2, 'returns')
         await expect(attach(2, groupId)).rejects.toMatchObject({ code: 'PROTOCOL_VERSION_MISMATCH' })
-        await until(() => writer(returns)?.status().coordinator?.inSyncNodeIds.length === ids.length)
+        await until(everyCopyInSync)
         await writer(returns)?.execute('INSERT INTO returns VALUES (1)', undefined, all)
         for (const i of ids.keys())
           expect(readRowsInSeparateProcess(path(i, 'returns'), 'SELECT id FROM returns')).toEqual([{ id: 1 }])

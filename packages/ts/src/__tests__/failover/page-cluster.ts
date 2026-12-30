@@ -15,10 +15,10 @@ import { cleanupRunResources, failoverRunPrefix, startEtcdCluster } from './dock
 export const ids = ['warehouse', 'store', 'depot']
 export const clusterId = 'stock'
 
-export function preferredVoter(groupId: string): string {
+export function preferredVoter(groupId: string, voters = ids): string {
   let hash = 0
   for (const character of groupId) hash = (Math.imul(hash, 31) + character.charCodeAt(0)) >>> 0
-  const voter = ids[hash % ids.length]
+  const voter = voters[hash % voters.length]
   if (voter === undefined) throw new Error('The cluster has no voters')
   return voter
 }
@@ -28,9 +28,10 @@ export function preferredVoter(groupId: string): string {
  * @param hosts - The coordinator endpoints.
  * @param keyPrefix - The key prefix for this group.
  * @param groupId - The database that the nodes share.
- * @param directory - The directory that holds the three files.
+ * @param directory - The directory that holds one file for each node.
  * @param key - The shared key. Omit it for plaintext.
- * @param lastKey - The key for the last voter in the failed upgrade test.
+ * @param lastKey - The key for the third voter in the failed upgrade test.
+ * @param voters - The IDs of the group's voters.
  * @returns The nodes and the connections that the test controls.
  * @internal
  */
@@ -41,11 +42,12 @@ export function pageCluster(
   directory: string,
   key?: Uint8Array,
   lastKey = key,
+  voters = ids,
 ) {
   const binding = builtSirannonSqliteBindingPath()
   if (!binding) throw new Error('Page replication needs Sirannon SQLite')
   const patched = betterSqlite3({ encryption: !!key, rowCounts: !key, sqliteBindingPath: binding })
-  const drivers = [patched, patched, patched]
+  const drivers = voters.map(() => patched)
   const nodesWithoutDriverSetting = new Set<number>()
   const registries: Sirannon[] = []
   const coordinators: ReturnType<typeof createEtcdCoordinator>[] = []
@@ -79,7 +81,7 @@ export function pageCluster(
     )
   }
   async function startNode(i: number) {
-    const nodeId = ids[i]
+    const nodeId = voters[i]
     const interceptor = interceptors.get(i)
     const coordinator = createEtcdCoordinator({
       hosts,
@@ -108,7 +110,7 @@ export function pageCluster(
   }
   async function openNode(
     i: number,
-    featureLevel?: 5 | 6,
+    featureLevel?: 5 | 6 | 7,
     limits: Pick<
       ReplicationGroupConfig,
       'maxPendingBatches' | 'maxCopyBytesPerSecond' | 'maxCompactionBytesPerSecond'
@@ -125,7 +127,7 @@ export function pageCluster(
     const engine = await node.attach(db, {
       groupId,
       role: i ? 'replica' : 'primary',
-      votingDataBearingNodeIds: ids,
+      votingDataBearingNodeIds: voters,
       featureLevel,
       ...limits,
       maxChangeBytes: 4096,

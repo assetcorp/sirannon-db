@@ -1,5 +1,10 @@
 import { selectMaxAssignedChangeSeq } from '../../core/system-catalog/index.js'
-import { IN_SYNC_ACKNOWLEDGEMENT_FEATURE_LEVEL, majorityOf } from '../coordinator/group-rules.js'
+import { selectPageCommitVersion } from '../../core/system-catalog/page-commit-version-meta.js'
+import {
+  COMMIT_VERSION_FEATURE_LEVEL,
+  IN_SYNC_ACKNOWLEDGEMENT_FEATURE_LEVEL,
+  majorityOf,
+} from '../coordinator/group-rules.js'
 import type { ReplicationGroupState } from '../coordinator/types.js'
 import { AuthorityError, CoordinatorError } from '../errors.js'
 import { DEFAULT_COORDINATOR_SESSION_TTL_MS } from './constants.js'
@@ -10,6 +15,7 @@ import { markLocalNodeRepairing } from './local-membership.js'
 import { readPrivateGroup } from './private-authority.js'
 import { reportEngineError } from './report-error.js'
 import { ensurePrimaryTermStart } from './term-history.js'
+import { reportUnsettledRestart } from './unsettled-takeover.js'
 
 function localPrimary(engine: ReplicationEngine): { nodeId: string; endpoint?: string } {
   const endpoint = engine.config.coordinator?.endpoint
@@ -125,7 +131,7 @@ function proofOutcome(engine: ReplicationEngine, state: ReplicationGroupState, p
   }
   const voterIds = otherVoterIds(engine, state)
   const inSyncVoterIds = voterIds.filter(nodeId => state.inSyncNodeIds.includes(nodeId))
-  if (inSyncVoterIds.length > 0) {
+  if (inSyncVoterIds.length > 0 && !proof.lacksStoreVersion) {
     if (inSyncVoterIds.some(reportsAtOrBelow)) return true
     if (inSyncVoterIds.every(reportsHigher)) return false
     return proof.deadlineMs !== null && Date.now() >= proof.deadlineMs ? false : null
@@ -134,9 +140,12 @@ function proofOutcome(engine: ReplicationEngine, state: ReplicationGroupState, p
     nodeId => !state.repairingNodeIds.includes(nodeId) && !state.faultedNodeIds.includes(nodeId),
   )
   if (eligibleIds.some(reportsHigher)) return false
+  const countedIds = proof.lacksStoreVersion
+    ? voterIds.filter(nodeId => !state.faultedNodeIds.includes(nodeId))
+    : eligibleIds
   const voterCount = state.votingDataBearingNodeIds.length
-  const required = Math.min(voterCount - majorityOf(voterCount) + 1, eligibleIds.length)
-  return eligibleIds.filter(reportsAtOrBelow).length >= required ? true : null
+  const required = Math.min(voterCount - majorityOf(voterCount) + 1, countedIds.length)
+  return countedIds.filter(reportsAtOrBelow).length >= required ? true : null
 }
 
 async function settleRestartProof(engine: ReplicationEngine): Promise<void> {
@@ -167,7 +176,9 @@ async function settleRestartProof(engine: ReplicationEngine): Promise<void> {
  * Starts the proof that a restarted primary owes from feature level 2 before it accepts a write: that it lost no write
  * that it acknowledged before the restart. The node keeps primary duty in a new term at once when its group recorded
  * no in-sync majority in the current term, or when the group has no other voter. Otherwise it accepts no write until
- * other voters' position reports settle the proof.
+ * other voters' position reports settle the proof. From feature level 7, a node whose database records no version from
+ * the coordinator's current store waits for the reports whatever the group records, because a restored store can hold
+ * an old record of the in-sync set.
  *
  * @param engine - The restarted node's engine.
  * @param state - The group state that the node holds after its restart rules.
@@ -180,10 +191,14 @@ export async function beginRestartProof(engine: ReplicationEngine, state: Replic
   if (!holdsPrimaryDuty(engine, state) || state.featureLevel < IN_SYNC_ACKNOWLEDGEMENT_FEATURE_LEVEL) return
   const sessionLease = engine.host?.liveLease ?? undefined
   const highestAssignedSeq = await selectMaxAssignedChangeSeq(engine.writerConn)
+  const lacksStoreVersion =
+    state.featureLevel >= COMMIT_VERSION_FEATURE_LEVEL &&
+    (await selectPageCommitVersion(engine.writerConn))?.storeId !== state.storeId
   if (engine.host && (!sessionLease || engine.host.liveLease !== sessionLease))
     throw new AuthorityError('The primary restart proof lost its node session', 'AUTHORITY_LOST')
   const proof: RestartProof = {
     sessionLease,
+    lacksStoreVersion,
     highestAssignedSeq,
     deadlineMs:
       engine.host || engine.config.coordinator?.coordinator.watchNodeSessions ? null : reportDeadlineMs(engine),
@@ -192,7 +207,8 @@ export async function beginRestartProof(engine: ReplicationEngine, state: Replic
     settling: false,
   }
   engine.inSync.restartProof = proof
-  if (state.inSyncMajorityTerm >= state.primaryTerm && otherVoterIds(engine, state).length > 0) {
+  const owesReports = lacksStoreVersion || state.inSyncMajorityTerm >= state.primaryTerm
+  if (owesReports && otherVoterIds(engine, state).length > 0) {
     observeRestartVoters(engine)
     return
   }
@@ -209,7 +225,9 @@ export async function beginRestartProof(engine: ReplicationEngine, state: Replic
  * While other in-sync voters remain, one of their reports at or below the highest sequence that this node holds keeps
  * primary duty, and higher reports from all of them mark this node repairing. Once no other voter is in sync, the node
  * keeps duty when enough voters that are neither repairing nor faulted report at or below that sequence to include one
- * that held every acknowledged write, and any higher report from them marks it repairing.
+ * that held every acknowledged write, and any higher report from them marks it repairing. A node whose database records
+ * no version from the coordinator's current store always follows the second rule, and it also counts the repairing
+ * voters that report at or below that sequence.
  *
  * @param engine - The restarted primary's engine.
  * @param nodeId - The voter that sent the report.
@@ -241,4 +259,5 @@ export async function noteRestartReport(
 export async function checkRestartProof(engine: ReplicationEngine): Promise<void> {
   observeRestartVoters(engine)
   await settleRestartProof(engine)
+  reportUnsettledRestart(engine)
 }

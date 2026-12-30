@@ -2,7 +2,11 @@ import { PAGE_COMMITS_TABLE } from '../../core/internal-tables.js'
 import { selectMetaValue } from '../../core/system-catalog/meta-table.js'
 import { selectPageCommit } from '../../core/system-catalog/page-commits-table.js'
 import { selectTableExists } from '../../core/system-catalog/sqlite-catalog.js'
-import { PAGE_FEATURE_LEVEL, ROW_EXPIRY_FEATURE_LEVEL } from '../coordinator/group-rules.js'
+import {
+  COMPACT_VERSIONS_FEATURE_LEVEL,
+  PAGE_FEATURE_LEVEL,
+  ROW_EXPIRY_FEATURE_LEVEL,
+} from '../coordinator/group-rules.js'
 import { createPageBase } from '../coordinator/page-creation.js'
 import { OlderSessionError } from '../coordinator/page-upgrade.js'
 import type { CreateReplicationGroupStateResult, ReplicationGroupState } from '../coordinator/types.js'
@@ -43,11 +47,11 @@ function assertKeepsPages(installed: boolean, level: number): void {
     throw new ReplicationError('The installed database requires a group with page replication')
 }
 
-function assertCreatesPages(engine: ReplicationEngine, groupId: string): void {
+function assertCreatesPages(engine: ReplicationEngine, groupId: string, level: number): void {
   const supported = supportedGroupLevel(engine)
-  if (supported >= PAGE_FEATURE_LEVEL) return
+  if (supported >= level) return
   throw new ReplicationError(
-    `This node supports levels up to ${supported}, so it cannot create replication group '${groupId}' at level ${PAGE_FEATURE_LEVEL}. ${missingForPages(engine)}`,
+    `This node supports levels up to ${supported}, so it cannot create replication group '${groupId}' at level ${level}. ${missingForPages(engine)}`,
   )
 }
 
@@ -70,7 +74,7 @@ async function createGroup(
     inSyncNodeIds: [engine.nodeId],
     compatibility: config.compatibility,
     featureLevel: engine.host ? level : SUPPORTED_FEATURE_LEVEL,
-    ...(pages ? { [createPageBase]: () => pages.createBase(config.clusterId) } : {}),
+    ...(pages ? { [createPageBase]: () => pages.createBase(config.clusterId, level) } : {}),
     ...(engine.host?.lease ? { inSyncSessionLeases: { [engine.nodeId]: engine.host.lease } } : {}),
   })
   if (pages && opened.state?.pageSnapshotId) await pages.installation.finishCreation(opened.state.pageSnapshotId)
@@ -109,15 +113,14 @@ export async function keepsPageHistory(engine: ReplicationEngine): Promise<boole
 
 /**
  * Opens the recorded group or asks the first primary to create it. When the operator selects no feature level, the
- * primary creates the group at level 6 while every live shared node supports page replication, and otherwise at level
- * 5 with a warning.
+ * primary creates the group at the level that {@link newGroupLevel} returns, and warns when the group replicates rows.
  * @param engine - The database that joins the group.
  * @param config - The group's coordinator and voters.
  * @param installed - Whether the database already holds a page history.
  * @returns The coordinator's decision, or null while a hosted replica waits for its primary.
  * @throws ReplicationError when the database holds a page history and the group replicates rows, when the database
  * holds the page history of an unrecorded group and the operator selects no feature level, and when the operator
- * selects level 6 for a node or a database that cannot replicate pages.
+ * selects a level with page replication for a node or a database that cannot replicate pages.
  * @throws CoordinatorError when the coordinator holds no group and this node cannot create one.
  * @internal
  */
@@ -145,10 +148,10 @@ export async function openReplicationGroup(
   const selected = pages?.creationLevel
   if (installed && selected === undefined)
     throw new ReplicationError(
-      `The database holds the page history of a replication group, but the coordinator has no record of group '${config.groupId}' in cluster '${config.clusterId}'. Check both IDs and the coordinator's key prefix. If you want to create this group from the database, set featureLevel: ${PAGE_FEATURE_LEVEL} in the group's settings`,
+      `The database holds the page history of a replication group, but the coordinator has no record of group '${config.groupId}' in cluster '${config.clusterId}'. Check both IDs and the coordinator's key prefix. If you want to create this group from the database, set featureLevel: ${COMPACT_VERSIONS_FEATURE_LEVEL} in the group's settings`,
     )
-  if (selected === PAGE_FEATURE_LEVEL) {
-    assertCreatesPages(engine, config.groupId)
+  if (selected !== undefined && selected >= PAGE_FEATURE_LEVEL) {
+    assertCreatesPages(engine, config.groupId, selected)
     await sessionsBelowPages(engine, host)
   }
   for (let attempt = 1; ; attempt++) {

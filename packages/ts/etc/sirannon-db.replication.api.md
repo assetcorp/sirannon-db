@@ -46,6 +46,7 @@ export interface AdmitTakeoverCandidateInput {
     confirmedNodeIds: string[];
     expectedVersion: bigint;
     groupId: string;
+    holdsDurabilityCommit?: boolean;
     nodeId: string;
     sessionLeaseId: string;
 }
@@ -411,6 +412,8 @@ export interface RecordedHistoryTail {
     pagePosition?: {
         commitId: string;
         sequence: string;
+        commitVersion?: string;
+        commitStoreId?: string;
     };
     primaryTerm: bigint;
     sessionLeaseId: string;
@@ -426,10 +429,7 @@ export interface RecordHistoryTailInput {
         txId: string;
     };
     nodeId: string;
-    pagePosition?: {
-        commitId: string;
-        sequence: string;
-    };
+    pagePosition?: RecordedHistoryTail['pagePosition'];
     sessionLeaseId: string;
 }
 
@@ -453,6 +453,8 @@ export interface ReplicationAck {
     ackedSeq: bigint;
     batchId: string;
     commitId?: string;
+    commitStoreId?: string;
+    commitVersion?: bigint;
     copyRequestId?: string;
     groupId?: string;
     historyTerm?: bigint;
@@ -691,7 +693,7 @@ export interface ReplicationErrorEvent {
 
 // @public
 export interface ReplicationGroupConfig extends Omit<ReplicationConfig, 'nodeId' | 'coordinator' | 'topology' | 'transport' | 'transportConfig' | 'maxConcurrentSyncs'> {
-    featureLevel?: 5 | 6;
+    featureLevel?: 5 | 6 | 7;
     groupId: string;
     maxReplicaLagMs?: number;
     role: TopologyRole;
@@ -701,6 +703,7 @@ export interface ReplicationGroupConfig extends Omit<ReplicationConfig, 'nodeId'
 // @public
 export interface ReplicationGroupState {
     clusterId: string;
+    commitVersionFloor?: bigint;
     compatibility?: CoordinatorCompatibilityMetadata;
     currentPrimary: CoordinatorPrimary | null;
     drainingNodeIds: string[];

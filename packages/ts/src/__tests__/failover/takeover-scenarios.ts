@@ -21,8 +21,8 @@ export const UNCONFIRMED = ['unconfirmed-1', 'unconfirmed-2', 'unconfirmed-3', '
 export type Cluster = ReturnType<typeof pageCluster>
 export type FeatureLevel = Parameters<Cluster['openNode']>[1]
 
-export function groupPreferring(voter: string): string {
-  for (let i = 0; i < 100; i++) if (preferredVoter(`orders-${i}`) === voter) return `orders-${i}`
+export function groupPreferring(voter: string, voters = ids): string {
+  for (let i = 0; i < 100; i++) if (preferredVoter(`orders-${i}`, voters) === voter) return `orders-${i}`
   throw new Error(`No group ID prefers ${voter}`)
 }
 
@@ -113,8 +113,11 @@ export function expectConfirmedThenAfter(directory: string, confirmed: string[],
 
 interface FormerPrimaryOptions {
   startsSecondTerm: boolean
-  unconfirmed?: string[]
+  unconfirmed?: readonly string[]
   featureLevel?: FeatureLevel
+  keyPrefix?: string
+  driver?: Cluster['drivers'][number]
+  confirmsAfterLoss?: boolean
   beforeLoss?: (cluster: Cluster, groupId: string) => Promise<string[]>
 }
 
@@ -125,12 +128,16 @@ export async function stopFormerPrimaryWithUnconfirmedWrites(
     startsSecondTerm,
     unconfirmed = UNCONFIRMED.slice(0, 1),
     featureLevel = 6,
+    keyPrefix = randomUUID(),
+    driver,
+    confirmsAfterLoss = true,
     beforeLoss = async () => [],
   }: FormerPrimaryOptions,
 ) {
   const groupId = groupPreferring(ids[0])
-  const cluster = pageCluster(hosts, randomUUID(), groupId, directory)
+  const cluster = pageCluster(hosts, keyPrefix, groupId, directory)
   const { coordinators, engines, openNode, stop, until } = cluster
+  if (driver) cluster.drivers.fill(driver)
   const link = await proxiedNode(cluster, 0)
   try {
     await seedGroup(cluster, directory, groupId, featureLevel)
@@ -148,7 +155,7 @@ export async function stopFormerPrimaryWithUnconfirmedWrites(
       await engines[promoted].execute(INSERT_ITEM, [label], majority)
       confirmed.push(label)
     }
-    for (const label of ['confirmed-1', 'confirmed-2', 'confirmed-3']) await confirm(label)
+    if (confirmsAfterLoss) for (const label of ['confirmed-1', 'confirmed-2', 'confirmed-3']) await confirm(label)
     if (startsSecondTerm) {
       const firstTerm = engines[promoted].status().coordinator?.primaryTerm
       await stop(promoted)

@@ -131,6 +131,16 @@ export class DatabaseChangeFeeds extends DatabaseBackups {
   }
 
   /**
+   * Records that this node can write one version for each row, so that Sirannon converts the column versions that an
+   * earlier release left in the file.
+   *
+   * @internal
+   */
+  noteRowVersionsAllowed(): void {
+    this.runtime.retention.recheckColumnVersions()
+  }
+
+  /**
    * Records that a device acknowledged changes, so that pruning can delete what the device held and the retention of
    * the device's cursor starts.
    *

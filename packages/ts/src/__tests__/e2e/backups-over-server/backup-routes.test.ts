@@ -11,6 +11,7 @@ import {
   serveRegistry,
   trackedRegistry,
   waitUntil,
+  within,
 } from '../lib/served-registry.js'
 import {
   addLabels,
@@ -52,11 +53,16 @@ describe('the backup routes that an operator reaches over the server', () => {
     const held = gate()
     const runsBefore = orders.runs.length
     const writesBefore = orders.destination.writes.length
-    orders.destination.faults.holdWrite = () => held.promise
+    const copied = gate()
+    orders.destination.faults.holdWrite = () => {
+      copied.open()
+      return held.promise
+    }
 
     const first = await sendRaw(served.base, 'POST', '/db/orders/backup')
     const duringTurn = await backupStatus(served.base, 'orders')
     const later = await Promise.all(Array.from({ length: 4 }, () => sendRaw(served.base, 'POST', '/db/orders/backup')))
+    await within(copied.promise, 'the first turn copying the log')
     await addLabels(orders.db, ['second'])
 
     expect([first.status, first.body]).toEqual([202, { started: true }])

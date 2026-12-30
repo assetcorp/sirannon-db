@@ -1,6 +1,7 @@
 import { randomBytes } from 'node:crypto'
 import { replicationPages } from '../../core/driver/pages.js'
 import { insertPageCommit } from '../../core/system-catalog/page-commits-table.js'
+import { lacksVersionFloor } from '../coordinator/page-record.js'
 import type { ReplicationGroupState } from '../coordinator/types.js'
 import { updateInSyncSetFromCurrent } from '../engine/in-sync-updates.js'
 import { recoverHlcFromDurableState } from '../engine/startup.js'
@@ -8,6 +9,7 @@ import { ReplicationError } from '../errors.js'
 import { withReplicationLease } from '../node/pooled-writer.js'
 import type { PageGroup } from './group.js'
 import { groupPageSnapshot } from './lost-snapshot.js'
+import { owesVersionCommit, recordCommitVersion } from './position-reports.js'
 
 /**
  * Starts this primary's term once the coordinator records the node's latest page commit as the durability point.
@@ -15,7 +17,10 @@ import { groupPageSnapshot } from './lost-snapshot.js'
  * The recorded in-sync lease proves that the node holds every write confirmed at `majority` or `all`, so the node
  * starts its term even when it lacks the previous durability commit, which only the primary that made it can hold.
  * When the new durability point has a lower sequence than the previous one, the node raises its highest assigned
- * sequence to the previous one before it confirms a write.
+ * sequence to the previous one before it confirms a write. The first primary of a group whose feature level includes
+ * recorded versions also commits the version at once, so that its database holds one before any other voter copies it.
+ * A primary that restores the version floor to the group's record commits a version above that floor at once, and so does
+ * a primary whose recorded version the voters cannot rank, so that its database holds one that they compare.
  *
  * @param group - The primary's page group.
  * @param state - The group state in which this node is the primary.
@@ -33,20 +38,23 @@ export async function startPageTerm(group: PageGroup, state: ReplicationGroupSta
     state.inSyncSessionLeases?.[engine.nodeId] !== engine.host?.liveLease
   )
     throw new ReplicationError('The primary lacks a verified page position')
-  if (group.replaced) await commitReplacement(group)
+  if (group.replaced) await commitReplacement(group, state)
   const start = history.current
   await recoverHlcFromDurableState(engine)
   if (engine.tracker) {
     const tables = await engine.log.getTablesInFkOrder(engine.writerConn)
     for (const table of tables) await engine.tracker.adoptTable(engine.writerConn, table)
   }
-  await updateInSyncSetFromCurrent(engine, {
+  let restoresVersionFloor = false
+  const recorded = await updateInSyncSetFromCurrent(engine, {
     purpose: 'the first page commit of the term',
     known: state,
     primaryTerm: state.primaryTerm,
     change: base => {
       if (base.durabilityPointSeq > history.sequenceFloor) history.sequenceFloor = base.durabilityPointSeq
-      return base.pageSnapshotId === snapshot &&
+      restoresVersionFloor = lacksVersionFloor(base)
+      return !restoresVersionFloor &&
+        base.pageSnapshotId === snapshot &&
         base.durabilityCommitId === start.commitId &&
         base.durabilityPointSeq === start.sequence
         ? null
@@ -58,6 +66,7 @@ export async function startPageTerm(group: PageGroup, state: ReplicationGroupSta
           }
     },
   })
+  const owesVersion = restoresVersionFloor || (await owesVersionCommit(engine.writerConn, recorded))
   if (
     epoch !== group.epoch ||
     !engine.running ||
@@ -69,11 +78,11 @@ export async function startPageTerm(group: PageGroup, state: ReplicationGroupSta
   engine.history.termStartSeq = engine.history.assignedBeforeTerm = start.sequence
   engine.inSync.acknowledgedSeq = start.sequence
   history.bind(state.primaryTerm)
-  if (history.sequenceFloor > start.sequence) await raiseSequence(group, state.primaryTerm)
+  if (owesVersion || history.sequenceFloor > start.sequence) await commitTermStart(group, state.primaryTerm)
   if (epoch === group.epoch && engine.history.termStartTerm === state.primaryTerm) engine.syncState.phase = 'ready'
 }
 
-async function raiseSequence({ engine }: PageGroup, term: bigint): Promise<void> {
+async function commitTermStart({ engine }: PageGroup, term: bigint): Promise<void> {
   try {
     await engine.writerConn.transaction(async () => {})
   } catch (error) {
@@ -82,12 +91,15 @@ async function raiseSequence({ engine }: PageGroup, term: bigint): Promise<void>
   }
 }
 
-async function commitReplacement(group: PageGroup): Promise<void> {
+async function commitReplacement(group: PageGroup, state: ReplicationGroupState): Promise<void> {
   const { engine } = group
   const commitId = randomBytes(16).toString('hex')
   const sequence = await withReplicationLease(engine.writerConn, async conn => {
     await replicationPages(conn, { kind: 'enable' })
-    return conn.transaction(tx => insertPageCommit(tx, commitId))
+    return conn.transaction(async tx => {
+      await recordCommitVersion(tx, state)
+      return insertPageCommit(tx, commitId)
+    })
   })
   await group.installation.record(commitId, commitId)
   group.retention.noteInstall(engine.nodeId, commitId)

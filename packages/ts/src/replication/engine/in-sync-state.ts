@@ -5,6 +5,8 @@
  */
 export interface RestartProof {
   readonly sessionLease?: string
+  /** Is true when the group records versions and this node's database holds none from the coordinator's current store. */
+  readonly lacksStoreVersion: boolean
   /** Holds the highest sequence that the restarted node has assigned in its change log. */
   highestAssignedSeq: bigint
   /** Holds the report deadline in milliseconds since the Unix epoch, or null until the session watch shows another in-sync voter. */

@@ -1,15 +1,8 @@
 import type { SQLiteConnection } from '../driver/types.js'
-import { COLUMN_VERSIONS_TABLE, INTERNAL_TABLE_PREFIX } from '../internal-tables.js'
+import { INTERNAL_TABLE_PREFIX } from '../internal-tables.js'
+import { openColumnVersions } from '../sync/column-versions/open.js'
 import { IDENTIFIER_RE } from '../sync/validators.js'
-import {
-  deleteColumnVersionsOfColumn,
-  selectColumnVersionExists,
-  selectOrdinaryTableName,
-  selectTableExists,
-  selectUserTableNames,
-  updateColumnVersionsColumnName,
-  updateColumnVersionsTableName,
-} from '../system-catalog/index.js'
+import { selectOrdinaryTableName, selectUserTableNames } from '../system-catalog/index.js'
 import type { ChangeTracker } from './change-tracker.js'
 import { movesOf, moveToNewNames, type RenamedTable, RenamedTables, tableStepOf } from './renamed-tables.js'
 import { tableChangeOf } from './schema-statement.js'
@@ -36,11 +29,11 @@ export async function beginMigrationRenames(capture: ChangeTracker, conn: SQLite
     captured: new RenamedTables({ find: async table => covered.get(table.toLowerCase()) ?? null }, existing),
     versioned: new RenamedTables({
       find: async table => {
-        if (!(await selectTableExists(conn, COLUMN_VERSIONS_TABLE))) return null
+        const versions = await openColumnVersions(conn)
         const stored = covered.get(table.toLowerCase()) ?? table
-        return (await selectColumnVersionExists(conn, stored)) ? stored : null
+        return versions !== null && (await versions.holdsTable(stored)) ? stored : null
       },
-      renameColumn: (stored, from, to) => updateColumnVersionsColumnName(conn, stored, from, to),
+      renameColumn: async (stored, from, to) => (await openColumnVersions(conn))?.renameColumn(stored, from, to),
     }),
   })
 }
@@ -76,7 +69,7 @@ export async function followMigrationStatement(
   if (table === null) return
   if (change.kind === 'rename-column') return tables.versioned.renameColumn(table, change.column, change.to)
   const stored = await tables.versioned.recordsAt(table)
-  if (stored !== null) await deleteColumnVersionsOfColumn(conn, stored, change.column)
+  if (stored !== null) await (await openColumnVersions(conn))?.dropColumn(stored, change.column)
 }
 
 function capturedNames(tables: RenamedTables<string>): RenamedTable[] {
@@ -126,7 +119,8 @@ export async function settleMigrationRenames(
   for (const { to } of captured) {
     if (capture.watchedTableNamed(to) === undefined) await capture.adoptTable(conn, to)
   }
-  await moveToNewNames(movesOf(tables.versioned), (from, to) => updateColumnVersionsTableName(conn, from, to))
+  const versions = await openColumnVersions(conn)
+  if (versions !== null) await moveToNewNames(movesOf(tables.versioned), (from, to) => versions.renameTable(from, to))
   await beginMigrationRenames(capture, conn)
   if (tracker === null) return null
   const watched = captured.filter(({ from }) => tracker.watchedTableNamed(from) !== undefined)

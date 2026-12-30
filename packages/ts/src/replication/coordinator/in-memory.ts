@@ -196,8 +196,8 @@ export class InMemoryClusterCoordinator implements ClusterCoordinator {
   }
 
   async setReplicationGroupState(input: SetReplicationGroupStateInput): Promise<ReplicationGroupState> {
-    const current = this.replicationGroups.get(replicationGroupKey(input.clusterId, input.groupId))
-    const { state, membersToCheck } = prepareGroupOverwrite(input, current ?? null, this.now())
+    const current = this.replicationGroups.get(replicationGroupKey(input.clusterId, input.groupId)) ?? null
+    const { state, membersToCheck } = prepareGroupOverwrite(input, current, this.now(), this.lastGroupStateVersion)
     assertMemberFeatureLevels(membersToCheck, state.featureLevel, id => this.liveNodeSession(input.clusterId, id))
     return this.storeGroup(state)
   }
@@ -272,8 +272,9 @@ export class InMemoryClusterCoordinator implements ClusterCoordinator {
     if (input.durabilityPointSeq !== undefined) {
       assertNonNegativeSeq(input.durabilityPointSeq, 'durabilityPointSeq')
     }
-    return this.transitionGroup(input.clusterId, input.groupId, state => nextInSyncSetState(state, input, this.now()))
-      .state
+    return this.transitionGroup(input.clusterId, input.groupId, state =>
+      nextInSyncSetState(state, input, this.now(), this.lastGroupStateVersion),
+    ).state
   }
 
   async admitNodeToInSyncSet(input: AdmitNodeToInSyncSetInput): Promise<ReplicationGroupState | null> {
@@ -283,9 +284,8 @@ export class InMemoryClusterCoordinator implements ClusterCoordinator {
     assertNonEmpty(input.sourceNodeId, 'sourceNodeId')
     assertNonNegativeSeq(input.appliedSeq, 'appliedSeq')
 
-    return this.transitionGroup(input.clusterId, input.groupId, state =>
-      nextAdmittedInSyncState(state, input, this.now()),
-    ).state
+    return this.transitionGroup(input.clusterId, input.groupId, s => nextAdmittedInSyncState(s, input, this.now()))
+      .state
   }
 
   async updateNodeMaintenance(input: UpdateNodeMaintenanceInput): Promise<ReplicationGroupState | null> {
@@ -302,7 +302,7 @@ export class InMemoryClusterCoordinator implements ClusterCoordinator {
     const session = (id: string) => this.liveNodeSession(input.clusterId, id)
     const cluster = this.liveNodeIds(input.clusterId).flatMap(id => session(id) ?? [])
     return this.transitionGroup(input.clusterId, input.groupId, state =>
-      nextFeatureLevelState(state, input, session, cluster, this.now()),
+      nextFeatureLevelState(state, input, session, cluster, this.now(), this.lastGroupStateVersion),
     ).state
   }
 

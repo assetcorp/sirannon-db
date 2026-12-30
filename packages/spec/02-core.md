@@ -1011,9 +1011,9 @@ BackupSafeToDeleteOptions {
 }
 ```
 
-`backupRestorePlan(moment)` must select the full copy with the highest `term` among those finished at or before `moment`, the newest where several share that `term`, then every change piece of that chain captured at or before `moment`, in `sequence` order. `backupRestorePlan` must rank a full copy without a `term` below every full copy with one. `restoresTo` is the last selected piece's `capturedAt`, or the full copy's `finishedAt` where the plan selects none. A moment no full copy reaches, and a gap in the selected sequence, both fail with `BACKUP_CHAIN_BROKEN` naming the missing piece.
+`backupRestorePlan(moment)` must select the full copy with the highest `term` among those finished at or before `moment`, then every change piece of that chain captured at or before `moment`, in `sequence` order. Where several of those full copies share that `term`, it must select the chain with the newest record at or before `moment`, by the full copy's `finishedAt` and each change piece's `capturedAt`, because two nodes of a group can each start a chain while the backups move from one node to the other. `backupRestorePlan` must rank a full copy without a `term` below every full copy with one. `restoresTo` is the last selected piece's `capturedAt`, or the full copy's `finishedAt` where the plan selects none. A moment no full copy reaches, and a gap in the selected sequence, both fail with `BACKUP_CHAIN_BROKEN` naming the missing piece.
 
-`backupPiecesSafeToDelete(options?)` reports every record of a chain whose full copy is absent, and every change piece after a gap. Given `restorableFrom`, it also reports every record of a chain whose full copy ranks below the one that `backupRestorePlan(restorableFrom)` selects. It deletes nothing.
+`backupPiecesSafeToDelete(options?)` reports every record of a chain whose full copy is absent, and every change piece after a gap. Given `restorableFrom`, it also reports every record of a chain whose `term` is below that of the chain that `backupRestorePlan(restorableFrom)` selects, and every record of another chain of the same `term` whose newest record is at or before `restoresTo` in that plan. It deletes nothing.
 
 ### Restore as a new database
 

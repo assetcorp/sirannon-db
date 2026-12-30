@@ -67,11 +67,15 @@ export class PoolSchedule {
     for (const [id, entry] of this.entries) {
       if (this.stopped || entry.lastUse > started) break
       const engine = entry.engine
-      if (!this.available(entry) || !engine || !IdleGroup.settled(engine)) continue
+      if (!this.available(entry) || !engine || !this.releasable(entry, engine)) continue
       await this.maintain(id, entry, engine, claim)
       if (claim()) return
     }
     throw this.overloaded()
+  }
+
+  private releasable(entry: PoolEntry, engine: ReplicationEngine): boolean {
+    return IdleGroup.settled(engine) || (performance.now() >= entry.idleAt && IdleGroup.awaitsPrimary(engine))
   }
 
   private available(entry: PoolEntry): boolean {
@@ -142,7 +146,7 @@ export class PoolSchedule {
   private check(id: string, entry: PoolEntry, engine: ReplicationEngine): void {
     const idle = this.available(entry) && !engine.database.rowExpiryEnabled
     const due = idle && performance.now() >= entry.idleAt
-    const settled = due && IdleGroup.settled(engine)
+    const settled = due && this.releasable(entry, engine)
     if (due && !settled && engine.running && engine.host?.liveLease) {
       const state = engine.coordinatorState
       const primary = state?.currentPrimary?.nodeId
@@ -188,7 +192,7 @@ export class PoolSchedule {
       state.storeId === engine.coordinatorState?.storeId &&
       state.primaryTerm === engine.coordinatorState.primaryTerm &&
       state.currentPrimary?.nodeId === engine.coordinatorState.currentPrimary?.nodeId &&
-      IdleGroup.settled(engine)
+      this.releasable(entry, engine)
     if (entry.backups) {
       try {
         if (!(await engine.database.backupSettled())) {

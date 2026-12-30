@@ -113,6 +113,37 @@ export class IdleGroup {
     )
   }
 
+  static awaitsPrimary(engine: ReplicationEngine): boolean {
+    const state = engine.coordinatorState
+    const primary = state?.currentPrimary?.nodeId
+    const lease = engine.host?.liveLease
+    const pages = pageGroups.get(engine)
+    const point = pages?.history.current
+    return (
+      !!state &&
+      replicatesPages(state) &&
+      !state.pageUpgrade &&
+      !!primary &&
+      primary !== engine.nodeId &&
+      !engine.config.transport.peers().has(primary) &&
+      engine.running &&
+      engine.syncState.phase === 'pending' &&
+      !!lease &&
+      state.inSyncSessionLeases?.[engine.nodeId] === lease &&
+      state.inSyncNodeIds.includes(engine.nodeId) &&
+      !state.repairingNodeIds.includes(engine.nodeId) &&
+      !state.faultedNodeIds.includes(engine.nodeId) &&
+      !engine.database.rowExpiryEnabled &&
+      !engine.backgroundWrites &&
+      !engine.history.reconciling &&
+      !engine.inSync.restartProof &&
+      !engine.host?.owesRestartProof(engine) &&
+      !!pages?.activated &&
+      !pages.replaced &&
+      point?.sequence === engine.lastLocalSeq
+    )
+  }
+
   async remember(): Promise<boolean> {
     this.identity = await fileIdentity(this.path, this.isStored)
     return this.identity !== undefined

@@ -83,6 +83,10 @@ export class PageGroup {
     return (this.engine.coordinatorState?.featureLevel ?? 0) >= PAGE_FEATURE_LEVEL
   }
 
+  get activated() {
+    return this.ready && !this.busy
+  }
+
   check(peer: string, term?: bigint, primary = false) {
     const { engine, transport } = this
     const state = engine.coordinatorState

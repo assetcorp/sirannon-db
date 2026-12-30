@@ -2,7 +2,7 @@ import { randomBytes } from 'node:crypto'
 import { open, rm, stat } from 'node:fs/promises'
 import type { SQLiteConnection } from '../core/driver/types.js'
 import { StorageError } from '../core/storage/errors.js'
-import type { RootProof } from './format.js'
+import { decodeRoot, type RootProof } from './format.js'
 import { type LocalState, localStatePath, readLocalState, removeLocalState, writeLocalState } from './local-state.js'
 import { NATIVE_OPEN, type NativePages, type NativePagesConstructor, withNativeFailures } from './native-pages.js'
 import type { BlockCache } from './page-index.js'
@@ -31,6 +31,13 @@ export interface StoredFilesRequest {
   /** Opens the ordinary SQLite file at the path for writes. */
   openLocalFile: () => Promise<SQLiteConnection>
 }
+
+/**
+ * The path and the store of a database that moves into the store.
+ *
+ * @internal
+ */
+export type EntryRequest = Pick<StoredFilesRequest, 'path' | 'client' | 'proof' | 'writerId'>
 
 /**
  * The files of a stored database, ready for connections.
@@ -84,24 +91,70 @@ function corrupt(message: string): StorageError {
 export async function openStoredFiles(request: StoredFilesRequest): Promise<StoredFiles> {
   const { path, client } = request
   const local = await readLocalState(path)
+  const isStored = request.Native.isStored(path)
   if (local !== null && local.name !== client.name) {
+    if (local.phase === 'entering' && !isStored) {
+      await discardStorageFiles(path)
+      return openWithoutState(request, false)
+    }
     throw new StorageError(
       `The database at ${path} is stored under '${local.name}', so it cannot open under '${client.name}'`,
       'STORAGE_CONFLICT',
     )
   }
   const hasMap = (await sizeOf(pageMapPath(path))) !== null
-  const isStored = request.Native.isStored(path)
   if (isStored && !hasMap) throw corrupt(`The database at ${path} needs the file ${pageMapPath(path)}`)
   if (local === null) return openWithoutState(request, hasMap)
   if (isStored) return openRecorded(request, local)
   if (local.phase === 'leaving') {
-    await rm(pageMapPath(path), { force: true })
-    await removeLocalState(path)
+    await discardStorageFiles(path)
     return openWithoutState(request, false)
   }
-  if (local.phase === 'entering') return enter(request, local.databaseId, local)
+  if (local.phase === 'entering') return enter(request, local)
   return openActive(request, local, hasMap)
+}
+
+async function discardStorageFiles(path: string): Promise<void> {
+  await rm(pageMapPath(path), { force: true })
+  await removeLocalState(path)
+}
+
+function bothHoldDatabase({ path, client }: EntryRequest): StorageError {
+  return new StorageError(
+    `Both ${path} and the object store hold a database under '${client.name}'. Remove the file to use the stored one, or choose another name`,
+    'STORAGE_CONFLICT',
+  )
+}
+
+function resumesEntry(local: LocalState | null, { client, proof }: EntryRequest): local is LocalState {
+  if (local?.phase !== 'entering' || local.name !== client.name) return false
+  if (local.root === null) return true
+  try {
+    return decodeRoot(local.root, proof).databaseId === local.databaseId
+  } catch {
+    return false
+  }
+}
+
+/**
+ * Records that an ordinary database file moves into the store, and stores its first root, so that
+ * {@link openStoredFiles} needs no request to the store. The file stays as it is, and other connections can use it.
+ *
+ * @param request - The path and the store.
+ * @throws A `StorageError` with `STORAGE_CONFLICT` when the store holds a database under the same name.
+ * @internal
+ */
+export async function prepareEntry(request: EntryRequest): Promise<void> {
+  const { path, client } = request
+  const local = await readLocalState(path).catch(() => null)
+  const pieces = await client.list()
+  if (resumesEntry(local, request) && (local.root === null || pieces.some(({ index }) => index === local.rootPiece))) {
+    await recordFirstRoot(request, local)
+    return
+  }
+  if (pieces.length > 0) throw bothHoldDatabase(request)
+  await discardStorageFiles(path)
+  await recordFirstRoot(request, null)
 }
 
 function openNative(request: StoredFilesRequest, mode: number, pageSize = 0, pages = 0): Promise<NativePages> {
@@ -156,13 +209,8 @@ async function openWithoutState(request: StoredFilesRequest, hasMap: boolean): P
   if ((await holdsBytes(path)) || (await holdsBytes(`${path}-wal`))) {
     const { pages } = await prepareLocalFile(request)
     if (pages > 0) {
-      if ((await client.list()).length > 0) {
-        throw new StorageError(
-          `Both ${path} and the object store hold a database under '${client.name}'. Remove the file to use the stored one, or choose another name`,
-          'STORAGE_CONFLICT',
-        )
-      }
-      return enter(request, randomBytes(16).toString('hex'), null)
+      if ((await client.list()).length > 0) throw bothHoldDatabase(request)
+      return enter(request, null)
     }
   }
   const found = await findOrCreate(request)
@@ -198,17 +246,13 @@ async function findOrCreate({ client, proof, writerId }: StoredFilesRequest): Pr
   }
 }
 
-async function enter(
-  request: StoredFilesRequest,
-  databaseId: string,
-  resumed: LocalState | null,
-): Promise<StoredFiles> {
+async function recordFirstRoot(request: EntryRequest, resumed: LocalState | null): Promise<LocalState> {
   const { path, client, proof, writerId } = request
   let local = resumed
   if (local === null) {
     local = {
       name: client.name,
-      databaseId,
+      databaseId: randomBytes(16).toString('hex'),
       phase: 'entering',
       term: FIRST_TERM,
       writers: [writerId],
@@ -219,12 +263,18 @@ async function enter(
     await writeLocalState(path, local)
   }
   if (local.root === null) {
-    const first = await createFirstRoot(client, proof, writerId, emptyRoot(databaseId, local.term, false))
+    const first = await createFirstRoot(client, proof, writerId, emptyRoot(local.databaseId, local.term, false))
     local = { ...activeState(client.name, first, writerId), writers: [...local.writers, writerId] }
     await writeLocalState(path, local)
   }
+  return local
+}
+
+async function enter(request: StoredFilesRequest, resumed: LocalState | null): Promise<StoredFiles> {
+  const local = await recordFirstRoot(request, resumed)
   const state = stateOf(request, local)
   const { pageSize, pages } = await prepareLocalFile(request)
+  if (pages === 0) return openFromRoot(request, local)
   return { state, native: await openNative(request, NATIVE_OPEN.localFile, pageSize, pages) }
 }
 

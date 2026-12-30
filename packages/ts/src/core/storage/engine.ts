@@ -60,6 +60,8 @@ export interface StoredDatabaseRequest {
  * @internal
  */
 export interface StoredDatabase {
+  /** The absolute path of the database file, which the connections open. */
+  readonly path: string
   /** The driver whose connections fetch absent pages from the store. */
   readonly driver: SQLiteDriver
   /**
@@ -107,6 +109,19 @@ export interface StoredDatabase {
    * @param options - The new options, with the same store and the same name.
    */
   change(options: StorageOptions): void
+  /**
+   * Fetches every absent page and keeps all pages on disk from then on, before the database leaves the store.
+   *
+   * @param cancelled - Returns `true` once the fetch has to stop.
+   */
+  fetchEveryPage(cancelled: () => boolean): Promise<void>
+  /** Lets the database remove pages from disk again, after a move out of the store that stops. */
+  cancelLeaving(): Promise<void>
+  /**
+   * Turns the files into one ordinary SQLite file and closes the database. The caller holds every page on disk, and
+   * closes every connection first.
+   */
+  restoreFile(): Promise<void>
   /** Ends the uploads, after a last one when the options ask for it. The connections stay open. */
   finish(): Promise<void>
   /** Releases the files once every connection is closed. */
@@ -126,6 +141,14 @@ export interface StorageEngine {
    * @returns The database.
    */
   open(request: StoredDatabaseRequest): Promise<StoredDatabase>
+  /**
+   * Sends every request that a move into the store needs before {@link StorageEngine.open}, so that the open of an
+   * ordinary file needs none. The file and its connections stay as they are.
+   *
+   * @param request - The settings of the database.
+   * @throws A `StorageError` with `STORAGE_CONFLICT` when the store holds a database under the same name.
+   */
+  prepareMove(request: StoredDatabaseRequest): Promise<void>
   /**
    * Removes the uploaded pages of a closed database from disk.
    *

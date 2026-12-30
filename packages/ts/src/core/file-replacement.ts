@@ -1,6 +1,6 @@
 /**
- * The operations that replace a database file with a new copy while the database stays open.
+ * The operations that close every connection of an open database to replace or convert its file.
  *
  * @internal
  */
-export type FileReplacement = 'key change' | 'compaction' | 'snapshot installation'
+export type FileReplacement = 'key change' | 'compaction' | 'snapshot installation' | 'storage move'

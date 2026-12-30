@@ -1,6 +1,7 @@
 export type { AssembleResult } from '../core/backup/assemble.js'
 export { assembleFromDestination } from '../core/backup/assemble.js'
 export type { BackupCapabilities } from '../core/backup/capabilities.js'
+export type { BackupChainLocation } from '../core/backup/capture-support.js'
 export type {
   BackupChain,
   BackupChainBase,
@@ -37,4 +38,3 @@ export type {
 } from '../core/backup/restore-options.js'
 export type { BackupVerifyResult } from '../core/backup/verify.js'
 export { verifyBackupRecord } from '../core/backup/verify.js'
-export type { BackupChainLocation } from '../core/database-backup.js'

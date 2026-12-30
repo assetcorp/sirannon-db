@@ -1,7 +1,7 @@
-import { DatabaseColumnQueries } from './database-column-queries.js'
 import { createDatabaseRuntime, type DatabaseInternals } from './database-create.js'
 import type { DatabaseObserver } from './database-observability.js'
 import { readOneRow, readRows, readWireRows } from './database-reads.js'
+import { DatabaseStorage } from './database-storage.js'
 import type { DeviceSyncPort } from './database-sync.js'
 import type { SQLiteDriver } from './driver/types.js'
 import { SirannonError } from './errors.js'
@@ -35,7 +35,7 @@ export type { DatabaseInternals } from './database-create.js'
  *
  * @public
  */
-export class Database extends DatabaseColumnQueries {
+export class Database extends DatabaseStorage {
   /** @internal */
   static async create(
     id: string,
@@ -55,7 +55,7 @@ export class Database extends DatabaseColumnQueries {
         error.code !== 'DATABASE_OVERSIZED'
       )
         throw error
-      return Database.create(id, path, driver, { ...options, readOnly: true }, internals)
+      return Database.create(id, path, driver, { ...options, readOnly: true }, { ...internals, opensOversized: true })
     }
   }
 

@@ -4,6 +4,7 @@ static const std::chrono::milliseconds kInterruptCheckInterval(25);
 static const uint8_t kInteriorIndexPage = 2;
 static const uint8_t kInteriorTablePage = 5;
 static const uint32_t kFirstPageHeaderOffset = 100;
+static const size_t kMostBytesPerWrite = 64 * 1024;
 
 struct LocalReadContext {
   StoredFile* store;
@@ -86,6 +87,25 @@ int StoredFile::Await(StoredConnection* connection, uint32_t first, uint32_t las
   return error;
 }
 
+void StoredFile::LimitPending(int64_t pages) {
+  std::lock_guard<std::mutex> lock(wait_mutex);
+  most_pending.store(pages, std::memory_order_relaxed);
+  room.notify_all();
+}
+
+int StoredFile::AwaitRoom(StoredConnection* connection) {
+  if (most_pending.load(std::memory_order_relaxed) == 0) return SQLITE_OK;
+  std::unique_lock<std::mutex> lock(wait_mutex);
+  for (;;) {
+    int64_t limit = most_pending.load(std::memory_order_relaxed);
+    if (limit == 0 || map.Counts().pending < limit) return SQLITE_OK;
+    if (closed) return kStoreUnavailable;
+    if (std::this_thread::get_id() == owner) return SQLITE_IOERR_BLOCKED;
+    if (connection->db && sirannon_store_interrupted(connection->db)) return SQLITE_INTERRUPT;
+    room.wait_for(lock, kInterruptCheckInterval);
+  }
+}
+
 std::vector<uint32_t> StoredFile::TakeRequests() {
   std::lock_guard<std::mutex> lock(wait_mutex);
   std::vector<uint32_t> taken;
@@ -137,8 +157,8 @@ int StoredFile::Install(const uint32_t* pages, size_t count, const uint8_t* data
     rc = MarkUnclean();
     for (size_t i = 0; i < count && rc == SQLITE_OK;) {
       size_t run = 0;
-      while (i + run < count && !failed[i + run] && pages[i + run] == pages[i] + run &&
-             (map.Get(pages[i + run]) & kStateMask) == kAbsent) {
+      while (i + run < count && (run + 1) * page_size <= kMostBytesPerWrite && !failed[i + run] &&
+             pages[i + run] == pages[i] + run && (map.Get(pages[i + run]) & kStateMask) == kAbsent) {
         run++;
       }
       if (run == 0) {
@@ -213,6 +233,7 @@ void StoredFile::Settle(const uint32_t* pages, size_t count, bool stored) {
       value = map.Get(pages[i]);
     }
   }
+  if (stored) room.notify_all();
 }
 
 std::vector<uint32_t> StoredFile::Candidates(uint32_t limit, bool interior) {

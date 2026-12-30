@@ -166,7 +166,12 @@ export class CommitSource {
     signal: AbortSignal,
   ): Promise<FixedCommit> {
     for (let wait = FIRST_WAIT_MS; ; wait = Math.min(wait * 2, LONGEST_WAIT_MS)) {
-      const fixed = await captureLog(writer => this.hold.take(() => readCommitPosition(writer)))
+      const fixed = await captureLog(writer => this.hold.take(() => readCommitPosition(writer))).catch(err => {
+        throw new CommitUnavailable(
+          `The continuous backup of the database fails, so its upload waits: ${err instanceof Error ? err.message : String(err)}`,
+          err,
+        )
+      })
       if (fixed) return fixed
       await pauseBeforeRetry(wait, signal)
     }

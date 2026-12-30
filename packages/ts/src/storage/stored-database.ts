@@ -6,9 +6,11 @@ import { type ResolvedStorage, resolveStorageOptions } from '../core/storage/opt
 import type { StorageHold, StorageOptions, StorageStatus } from '../core/storage/types.js'
 import { CacheTrimmer } from './cache-limits.js'
 import { DatabaseUploads } from './database-uploads.js'
+import { removeLocalState } from './local-state.js'
 import type { NativePages } from './native-pages.js'
 import type { StoredFiles } from './open-stored.js'
 import { PageFetcher } from './page-fetcher.js'
+import { fetchAbsentPages } from './page-return.js'
 import type { RootState } from './root-state.js'
 import type { SharedStorage } from './shared-storage.js'
 import type { StoreClient } from './store-client.js'
@@ -30,6 +32,8 @@ export interface StoredFileParts extends StoredFiles {
   client: StoreClient
   shared: SharedStorage
   options: ResolvedStorage
+  /** Returns whether the file is in the form of object storage mode, once every connection is closed. */
+  isStored: () => boolean
   /** Called once the files are closed, with the bytes of the database that stay on disk. */
   onReleased: (bytesOnDisk: number) => void
 }
@@ -108,6 +112,10 @@ export class StoredFile implements StoredDatabase {
   /** Whether connections use the database. */
   get isOpen(): boolean {
     return this.hosted !== null
+  }
+
+  get path(): string {
+    return this.parts.path
   }
 
   get driver(): SQLiteDriver {
@@ -233,8 +241,12 @@ export class StoredFile implements StoredDatabase {
     return this.releasing === null ? this.trimTo(Math.max(0, this.countCache() - bytes)) : 0
   }
 
+  private get keepsEveryPage(): boolean {
+    return this.state.phase === 'leaving'
+  }
+
   private async trimTo(bytes: number): Promise<number> {
-    if (this.releasing !== null) return 0
+    if (this.releasing !== null || this.keepsEveryPage) return 0
     const freed = await this.trimmer.trim(bytes)
     if (this.releasing === null) this.countCache()
     return freed
@@ -253,8 +265,9 @@ export class StoredFile implements StoredDatabase {
 
   private countCache(): number {
     const { stored, pageSize } = this.native.status()
-    this.parts.shared.cachedBytes.set(this, stored * pageSize)
-    return stored * pageSize
+    const bytes = this.keepsEveryPage ? 0 : stored * pageSize
+    this.parts.shared.cachedBytes.set(this, bytes)
+    return bytes
   }
 
   private noteCache(): void {
@@ -269,6 +282,30 @@ export class StoredFile implements StoredDatabase {
       )
     }
     this.parts.shared.onCacheGrowth()
+  }
+
+  async fetchEveryPage(cancelled: () => boolean): Promise<void> {
+    await this.state.record({ phase: 'leaving' })
+    await this.trimmer.settled()
+    this.countCache()
+    await fetchAbsentPages(this.native, this.fetcher, cancelled)
+  }
+
+  async cancelLeaving(): Promise<void> {
+    if (this.releasing !== null || !this.keepsEveryPage) return
+    await this.state.record({ phase: this.state.root.complete ? 'active' : 'entering' })
+    this.noteCache()
+  }
+
+  async restoreFile(): Promise<void> {
+    this.hosted = null
+    this.releasing ??= this.closeFiles(() => this.native.restoreLocalFile())
+    try {
+      await this.releasing
+    } catch (err) {
+      if (this.parts.isStored()) throw err
+    }
+    await removeLocalState(this.parts.path).catch(() => undefined)
   }
 
   finish(): Promise<void> {
@@ -302,7 +339,7 @@ export class StoredFile implements StoredDatabase {
     return this.releasing
   }
 
-  private async closeFiles(): Promise<void> {
+  private async closeFiles(convert?: () => Promise<void>): Promise<void> {
     const { shared, onReleased } = this.parts
     let bytesOnDisk = 0
     try {
@@ -311,7 +348,12 @@ export class StoredFile implements StoredDatabase {
       await this.trimmer.stop()
       const { stored, pageSize } = this.native.status()
       bytesOnDisk = stored * pageSize
-      await this.native.close()
+      try {
+        await convert?.()
+      } finally {
+        await this.native.close()
+      }
+      if (convert) bytesOnDisk = 0
     } finally {
       shared.cachedBytes.set(this, 0)
       onReleased(bytesOnDisk)

@@ -25,6 +25,7 @@ export interface BulkLoadRun {
   configuredSynchronous: SynchronousLevel
   walMode: boolean
   durability: BulkLoadDurability | undefined
+  keepsConfiguredLevel?: boolean
   checkpoint?: boolean
   capturesChangeLog?: boolean
   loadRows: () => Promise<BulkLoadResult>
@@ -93,6 +94,9 @@ function retriedRestore(writer: SQLiteConnection, restorePragma: string): () => 
  * capture would let SQLite overwrite the frames that this load wrote. The
  * backup cycle checkpoints once it has captured those frames.
  *
+ * With `keepsConfiguredLevel`, the load commits at the configured level. A database in object storage mode needs this,
+ * because its disk must hold a commit durably before an upload describes it.
+ *
  * @internal
  */
 export async function runBulkLoad(run: BulkLoadRun): Promise<BulkLoadResult> {
@@ -102,7 +106,9 @@ export async function runBulkLoad(run: BulkLoadRun): Promise<BulkLoadResult> {
   }
 
   const restorePragma = `PRAGMA synchronous = ${synchronousPragmaValue(run.configuredSynchronous)}`
-  await run.writer.exec(`PRAGMA synchronous = ${synchronousPragmaValue(durability)}`)
+  if (!run.keepsConfiguredLevel) {
+    await run.writer.exec(`PRAGMA synchronous = ${synchronousPragmaValue(durability)}`)
+  }
 
   let result: BulkLoadResult | undefined
   let loadError: unknown

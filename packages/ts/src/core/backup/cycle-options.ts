@@ -153,4 +153,6 @@ export interface BackupCycleRequest extends BackupCycleOptions {
   keyId?: () => string | undefined
   /** Called with the result of every checkpoint that a turn runs, whether the turn captured the log first or stood down from its chain. */
   onCheckpoint?: (result: CheckpointResult) => void
+  /** Called with the writer after a checkpoint that empties the log, before any other operation holds the writer. */
+  onEmptied?: (writer: SQLiteConnection) => Promise<void>
 }

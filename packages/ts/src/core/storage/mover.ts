@@ -1,0 +1,221 @@
+import { checkpointLog } from '../backup/checkpoint.js'
+import type { ConnectionPool } from '../connection-pool.js'
+import type { DatabaseBackupController } from '../database-backup.js'
+import type { DatabaseCdcController } from '../database-cdc.js'
+import type { DatabaseEncryptionController } from '../encryption/controller.js'
+import { EncryptionError } from '../encryption/errors.js'
+import { reopenPool } from '../encryption/key-change-steps.js'
+import { SirannonError } from '../errors.js'
+import type { DatabaseFileConnections } from '../file-connections.js'
+import type { RegisteredReplicationEngines } from '../replication-engines.js'
+import type { WriterLock } from '../writer-lock.js'
+import type { DatabaseStorageController } from './controller.js'
+import { StorageError } from './errors.js'
+import type { StorageOptions, StorageStatus } from './types.js'
+
+const READ_DRAIN_TIMEOUT_MS = 30_000
+const RESUME_RETRY_MS = 60_000
+
+/**
+ * What {@link StorageMover} needs from the open database.
+ *
+ * @internal
+ */
+export interface StorageMoverDeps {
+  databaseId: string
+  storage: DatabaseStorageController
+  encryption: DatabaseEncryptionController
+  replicationEngines: RegisteredReplicationEngines
+  pool: ConnectionPool
+  writerLock: WriterLock
+  fileConnections: DatabaseFileConnections
+  cdc: DatabaseCdcController
+  backups: DatabaseBackupController
+  /** Starts the uploads of the database through its current connections. */
+  attach: () => void
+  /** Receives the options that the next open of the database needs. */
+  onChanged?: (options: StorageOptions | null) => void
+}
+
+function moveInProgress(): StorageError {
+  return new StorageError(
+    'Another storage move of this database is under way, so wait for it to end',
+    'STORAGE_CONFLICT',
+  )
+}
+
+/**
+ * Moves an open database into object storage mode and out of it. Reads and writes proceed during the requests to the
+ * store, and wait only while the database closes its connections and opens them again.
+ *
+ * @internal
+ */
+export class StorageMover {
+  private step: Promise<void> | null = null
+  private closing = false
+  private retryTimer: ReturnType<typeof setTimeout> | null = null
+
+  constructor(private readonly deps: StorageMoverDeps) {}
+
+  private get moving(): boolean {
+    return this.step !== null
+  }
+
+  /**
+   * Returns the error for an operation that replaces the whole file, during a move and in object storage mode.
+   *
+   * @param operation - The operation.
+   * @returns The error, or `null` when the operation can start.
+   */
+  readonly replacementRefusal = (operation: string): SirannonError | null =>
+    this.moving ? moveInProgress() : this.deps.storage.replacementRefusal(operation)
+
+  /**
+   * Moves the database into the mode or out of it, or changes the limits of a database in the mode.
+   *
+   * @param options - The storage options, or `null` for an ordinary file on disk.
+   * @returns The status in the mode, or `null` out of it.
+   */
+  async change(options: StorageOptions | null): Promise<StorageStatus | null> {
+    const { storage } = this.deps
+    if (this.moving) throw moveInProgress()
+    if (options === null) {
+      if (storage.isStored) await this.move(() => this.leave(false))
+      return null
+    }
+    if (storage.isStored) {
+      storage.change(options)
+      this.deps.onChanged?.(options)
+      return storage.status()
+    }
+    await this.move(() => this.enter(options))
+    await storage.requireStored().upload()
+    const status = storage.status()
+    if (this.closing) throw this.closedDuringMove()
+    if (status?.state !== 'active') {
+      throw new StorageError(
+        `Database '${this.deps.databaseId}' starts another storage move before this one ends`,
+        'STORAGE_CONFLICT',
+      )
+    }
+    return status
+  }
+
+  /** Finishes a move out of the store that a restart interrupts, and tries again after a failure. */
+  resume(): void {
+    if (this.closing || this.deps.storage.status()?.state !== 'leaving' || this.moving) return
+    this.move(() => this.leave(true)).catch(() => {
+      if (this.closing) return
+      this.retryTimer = setTimeout(() => this.resume(), RESUME_RETRY_MS)
+      this.retryTimer.unref?.()
+    })
+  }
+
+  /** Stops a move before its next change to the files, and waits for the change under way. */
+  async cancel(): Promise<void> {
+    this.closing = true
+    if (this.retryTimer !== null) clearTimeout(this.retryTimer)
+    await this.step
+  }
+
+  private closedDuringMove(): SirannonError {
+    return new SirannonError(
+      `Database '${this.deps.databaseId}' closes before its storage move ends, and the next open resumes the move`,
+      'DATABASE_CLOSED',
+    )
+  }
+
+  private async move(operation: () => Promise<void>): Promise<void> {
+    const { encryption, replicationEngines } = this.deps
+    while (encryption.replacing) await encryption.waitForReplacement()
+    if (this.moving) throw moveInProgress()
+    if (this.closing) throw this.closedDuringMove()
+    const { end } = replicationEngines.beginReplacement('storage move', moveInProgress)
+    const moving = operation()
+    this.step = moving.catch(() => undefined)
+    try {
+      await moving
+    } finally {
+      this.step = null
+      end()
+    }
+  }
+
+  private async enter(options: StorageOptions): Promise<void> {
+    const { storage, attach, onChanged } = this.deps
+    await storage.prepareMove(options)
+    if (this.closing) throw this.closedDuringMove()
+    await this.withFileClosed(() => storage.install(options))
+    attach()
+    onChanged?.(options)
+  }
+
+  private async leave(resumed: boolean): Promise<void> {
+    const { storage, attach, onChanged } = this.deps
+    let detached = false
+    try {
+      await storage.requireStored().fetchEveryPage(() => this.closing)
+      if (this.closing) throw this.closedDuringMove()
+      detached = true
+      await storage.finish()
+      await this.withFileClosed(() => storage.restoreFile())
+    } catch (err) {
+      if (storage.isStored) {
+        if (!resumed && !this.closing) await storage.requireStored().cancelLeaving()
+        if (detached) attach()
+        throw err
+      }
+      onChanged?.(null)
+      throw err
+    }
+    onChanged?.(null)
+  }
+
+  private async withFileClosed(convert: () => Promise<void>): Promise<void> {
+    const { backups, fileConnections } = this.deps
+    const pausesCycle = await backups.pauseCycle()
+    try {
+      await backups.pauseCopies()
+      try {
+        await fileConnections.closeForReplacement(READ_DRAIN_TIMEOUT_MS).catch(err => {
+          throw err instanceof EncryptionError ? this.readTooLong(err) : err
+        })
+        await this.convertWithWritesHeld(convert, pausesCycle)
+      } finally {
+        await fileConnections.reopenAfterReplacement()
+      }
+    } finally {
+      backups.resumeCopies()
+      if (pausesCycle) await backups.resumeCycle({ newChain: false })
+    }
+  }
+
+  private readTooLong(cause: unknown): StorageError {
+    return new StorageError(
+      `A read holds a connection to database '${this.deps.databaseId}' for more than ${READ_DRAIN_TIMEOUT_MS} ms, so its storage move stops`,
+      'STORAGE_CONFLICT',
+      cause,
+    )
+  }
+
+  private convertWithWritesHeld(convert: () => Promise<void>, breaksChain: boolean): Promise<void> {
+    const { writerLock, pool, cdc, backups } = this.deps
+    return writerLock.run(async () => {
+      const writer = pool.acquireWriter()
+      await pool.closeReaders(READ_DRAIN_TIMEOUT_MS, 'storage move')
+      try {
+        if (breaksChain) await backups.forgetPausedChain()
+        if (!(await checkpointLog(writer)).emptied) {
+          throw new StorageError(
+            `Another connection reads database '${this.deps.databaseId}', so its storage move stops`,
+            'STORAGE_CONFLICT',
+          )
+        }
+        await pool.closeWriter()
+        await convert()
+      } finally {
+        await reopenPool(pool, cdc)
+      }
+    })
+  }
+}

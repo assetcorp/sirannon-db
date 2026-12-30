@@ -3,8 +3,10 @@ import type { SQLiteConnection } from './driver/types.js'
 import { EncryptionError } from './encryption/errors.js'
 import { ConnectionPoolError, SirannonError } from './errors.js'
 import type { FileReplacement } from './file-replacement.js'
+import { StorageError, StorageMoveUnderway } from './storage/errors.js'
 
 function replacementInProgress(replacement: FileReplacement): SirannonError {
+  if (replacement === 'storage move') return new StorageMoveUnderway()
   const message = `The database is replacing its file to finish a ${replacement}, so its connections reopen once the replacement ends; retry the call`
   if (replacement === 'snapshot installation')
     return new SirannonError('The replica is installing a snapshot', 'REPLICATION_ERROR')
@@ -34,6 +36,8 @@ export function poolUnavailableError(
     if (reopenFailure instanceof SirannonError) return reopenFailure
     if (suspendedFor === 'snapshot installation')
       return new ConnectionPoolError('The replica could not reopen the database after installing a snapshot')
+    if (suspendedFor === 'storage move')
+      return new ConnectionPoolError('The database cannot open its connections after a storage move, so open it again')
     return new ConnectionPoolError(
       suspendedFor === 'compaction'
         ? 'The database could not open its connections again after a compaction replaced its file; close it and open it again'
@@ -74,6 +78,11 @@ export function poolUnavailableRejection(
 export function readHeldPastDrainTimeout(drainTimeoutMs: number, replacement: FileReplacement): SirannonError {
   if (replacement === 'snapshot installation')
     return new SirannonError('A read held the replica open during snapshot installation', 'REPLICATION_ERROR')
+  if (replacement === 'storage move')
+    return new StorageError(
+      `A read holds a connection for more than ${drainTimeoutMs} ms, so the storage move stops and the database keeps its place`,
+      'STORAGE_CONFLICT',
+    )
   return new EncryptionError(
     `A read held a reader connection for longer than ${drainTimeoutMs} ms, so the ${replacement} stopped before it replaced the file`,
     'ENCRYPTION_CHANGE_ABORTED',

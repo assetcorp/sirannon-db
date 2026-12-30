@@ -198,13 +198,15 @@ export async function captureAndCheckpointTurn(turn: CaptureTurnRequest): Promis
       await writeCycleState(stagingDir, state)
     }
 
-    const checkpoint = await checkpointLog(request.acquireWriter())
+    const writer = request.acquireWriter()
+    const checkpoint = await checkpointLog(writer)
     const checkpointed = checkpoint.emptied
     const cursor = captured?.cursor ?? state.cursor
     if (cursor) cursor.checkpointed = checkpointed
     state.closedCleanly = false
     await writeCycleState(stagingDir, state)
     request.onCheckpoint?.(checkpoint)
+    if (checkpointed) await request.onEmptied?.(writer)
   })
 }
 

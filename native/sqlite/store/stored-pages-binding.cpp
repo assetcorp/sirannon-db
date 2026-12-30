@@ -76,6 +76,7 @@ private:
   Napi::Value Flush(const Napi::CallbackInfo& info);
   Napi::Value HoldCheckpoints(const Napi::CallbackInfo& info);
   Napi::Value ReleaseCheckpoints(const Napi::CallbackInfo& info);
+  Napi::Value LimitPending(const Napi::CallbackInfo& info);
   Napi::Value RestoreLocalFile(const Napi::CallbackInfo& info);
   Napi::Value Status(const Napi::CallbackInfo& info);
   Napi::Value Abandon(const Napi::CallbackInfo& info);
@@ -100,6 +101,7 @@ Napi::Function StoredPages::Init(Napi::Env env) {
     InstanceMethod<&StoredPages::Flush>("flush"),
     InstanceMethod<&StoredPages::HoldCheckpoints>("holdCheckpoints"),
     InstanceMethod<&StoredPages::ReleaseCheckpoints>("releaseCheckpoints"),
+    InstanceMethod<&StoredPages::LimitPending>("limitPending"),
     InstanceMethod<&StoredPages::RestoreLocalFile>("restoreLocalFile"),
     InstanceMethod<&StoredPages::Status>("status"),
     InstanceMethod<&StoredPages::Abandon>("abandon"),
@@ -295,6 +297,11 @@ Napi::Value StoredPages::HoldCheckpoints(const Napi::CallbackInfo& info) {
 
 Napi::Value StoredPages::ReleaseCheckpoints(const Napi::CallbackInfo& info) {
   if (running) store->ReleaseCheckpoints();
+  return info.Env().Undefined();
+}
+
+Napi::Value StoredPages::LimitPending(const Napi::CallbackInfo& info) {
+  if (Ready(info)) store->LimitPending(info[0].As<Napi::Number>().Int64Value());
   return info.Env().Undefined();
 }
 

@@ -21,6 +21,7 @@ export class RootState {
   private pieces: PieceTable
   private highestTried = -1
   private indicesChecked = false
+  private lastChange: Promise<void> = Promise.resolve()
 
   /**
    * @param client - The client of the database.
@@ -89,11 +90,18 @@ export class RootState {
    *
    * @param change - The fields to replace.
    */
-  async record(change: Partial<Pick<LocalState, 'phase' | 'term'>>): Promise<void> {
-    const next = { ...this.local, ...change }
-    await writeLocalState(this.path, next)
-    this.local = next
-    if (change.term !== undefined) this.indicesChecked = false
+  record(change: Partial<Pick<LocalState, 'phase' | 'term'>>): Promise<void> {
+    return this.inTurn(async () => {
+      await writeLocalState(this.path, { ...this.local, ...change })
+      this.local = { ...this.local, ...change }
+      if (change.term !== undefined) this.indicesChecked = false
+    })
+  }
+
+  private inTurn(change: () => Promise<void>): Promise<void> {
+    const result = this.lastChange.then(change)
+    this.lastChange = result.catch(() => undefined)
+    return result
   }
 
   /**
@@ -102,11 +110,13 @@ export class RootState {
    *
    * @param writerId - The identifier of the writer.
    */
-  async addWriter(writerId: string): Promise<void> {
-    if (this.local.writers.includes(writerId)) return
-    const next = { ...this.local, writers: [...this.local.writers, writerId] }
-    await writeLocalState(this.path, next)
-    this.local = next
+  addWriter(writerId: string): Promise<void> {
+    return this.inTurn(async () => {
+      if (this.local.writers.includes(writerId)) return
+      const writers = [...this.local.writers, writerId]
+      await writeLocalState(this.path, { ...this.local, writers })
+      this.local = { ...this.local, writers }
+    })
   }
 
   /**
@@ -183,19 +193,21 @@ export class RootState {
    * @throws The error of the disk when the state file cannot take the root. The root in memory is the new one even
    * then, so the caller must keep every page and every piece.
    */
-  async advance(found: FoundRoot, table: PieceTable, writerId: string): Promise<void> {
-    this.current = new PageIndex(this.client, this.cache, found.root)
-    this.pieces = table
-    const phase = this.local.phase === 'entering' && found.root.complete ? 'active' : this.local.phase
-    this.local = {
-      ...this.local,
-      databaseId: found.root.databaseId,
-      phase,
-      writers: [writerId],
-      nextPiece: Math.max(this.local.nextPiece, found.piece + 1),
-      rootPiece: found.piece,
-      root: found.bytes,
-    }
-    await writeLocalState(this.path, this.local)
+  advance(found: FoundRoot, table: PieceTable, writerId: string): Promise<void> {
+    return this.inTurn(async () => {
+      this.current = new PageIndex(this.client, this.cache, found.root)
+      this.pieces = table
+      const phase = this.local.phase === 'entering' && found.root.complete ? 'active' : this.local.phase
+      this.local = {
+        ...this.local,
+        databaseId: found.root.databaseId,
+        phase,
+        writers: [writerId],
+        nextPiece: Math.max(this.local.nextPiece, found.piece + 1),
+        rootPiece: found.piece,
+        root: found.bytes,
+      }
+      await writeLocalState(this.path, this.local)
+    })
   }
 }

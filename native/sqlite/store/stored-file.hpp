@@ -63,6 +63,7 @@ public:
   bool Verified() const { return map.LoadedClean(); }
   bool HoldCheckpoints();
   void ReleaseCheckpoints();
+  void LimitPending(int64_t pages);
   int BindCodec(sqlite3* db);
   StoredFileStatus Status();
   uint8_t StateOf(uint32_t page) const { return map.Get(page); }
@@ -89,6 +90,7 @@ private:
   int CreateMap(uint32_t page_size, uint32_t pages, uint8_t value);
   int WriteMagic();
   int Await(StoredConnection* connection, uint32_t first, uint32_t last);
+  int AwaitRoom(StoredConnection* connection);
   bool Rescue(uint32_t page);
   int ReadFile(sqlite3_file* file, void* buffer, int size, sqlite3_int64 offset);
   int WriteFile(sqlite3_file* file, const void* buffer, int size, sqlite3_int64 offset);
@@ -114,6 +116,8 @@ private:
   void* codec = nullptr;
   std::mutex wait_mutex;
   std::condition_variable arrived;
+  std::condition_variable room;
+  std::atomic<int64_t> most_pending{0};
   std::unordered_map<uint32_t, Miss> misses;
   std::vector<uint32_t> requests;
   bool closed = false;

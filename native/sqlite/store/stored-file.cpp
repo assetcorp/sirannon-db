@@ -99,6 +99,7 @@ void StoredFile::Abandon() {
   closed = true;
   wake = nullptr;
   arrived.notify_all();
+  room.notify_all();
 }
 
 int StoredFile::RestoreLocalFile() {
@@ -192,9 +193,11 @@ bool StoredFile::ReadIfPresent(sqlite3_file* file, uint32_t page, uint8_t* buffe
 
 int StoredFile::Write(StoredConnection* connection, const void* buffer, int size, sqlite3_int64 offset) {
   if (size <= 0) return SQLITE_OK;
+  int rc = AwaitRoom(connection);
+  if (rc != SQLITE_OK) return rc;
   std::unique_lock<std::mutex> lock(content_mutex);
   if (!opened) return SQLITE_IOERR_WRITE;
-  int rc = MarkUnclean();
+  rc = MarkUnclean();
   if (rc != SQLITE_OK) return rc;
   if (map.PageCount() == 0 && offset == 0) map.SetPageSize(uint32_t(size));
   uint32_t page_size = map.PageSize();

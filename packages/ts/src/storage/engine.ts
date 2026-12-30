@@ -13,7 +13,7 @@ import { ClosedCaches } from './closed-caches.js'
 import { rootProof } from './format.js'
 import { hostedDriver } from './hosted-driver.js'
 import { loadNativePages, type NativePagesConstructor } from './native-pages.js'
-import { openStoredFiles } from './open-stored.js'
+import { type EntryRequest, openStoredFiles, prepareEntry } from './open-stored.js'
 import { SharedStorage } from './shared-storage.js'
 import { StoreClient } from './store-client.js'
 import { StoredFile } from './stored-database.js'
@@ -22,7 +22,10 @@ const KEPT_SHARE = 0.9
 const PARALLEL_CLOSES = 16
 const DEFAULT_WRITER_THREADS = 4
 
-type HostStart = NonNullable<SQLiteDriver['startWriterHost']>
+interface CheckedRequest extends Omit<StoredDatabaseRequest, 'options'> {
+  options: ResolvedStorage
+  startHost: NonNullable<SQLiteDriver['startWriterHost']>
+}
 
 class RegistryStorage implements StorageEngine {
   private readonly shared: SharedStorage
@@ -60,7 +63,7 @@ class RegistryStorage implements StorageEngine {
     }
   }
 
-  async open(request: StoredDatabaseRequest): Promise<StoredDatabase> {
+  private check(request: StoredDatabaseRequest): CheckedRequest {
     const options = resolveStorageOptions(request.id, request.options)
     const startHost = request.driver.startWriterHost
     if (startHost === undefined) {
@@ -70,16 +73,34 @@ class RegistryStorage implements StorageEngine {
       )
     }
     if (this.ended) throw new StorageError('The registry is closed', 'STORAGE_CONFLICT')
-    const path = resolve(request.path)
-    return this.inTurn(path, () => this.openInTurn({ ...request, path }, options, startHost))
+    return { ...request, path: resolve(request.path), options, startHost }
   }
 
-  private async openInTurn(
-    request: StoredDatabaseRequest,
-    options: ResolvedStorage,
-    startHost: HostStart,
-  ): Promise<StoredDatabase> {
-    const { path } = request
+  async open(request: StoredDatabaseRequest): Promise<StoredDatabase> {
+    const checked = this.check(request)
+    return this.inTurn(checked.path, () => this.openInTurn(checked))
+  }
+
+  async prepareMove(request: StoredDatabaseRequest): Promise<void> {
+    const checked = this.check(request)
+    await this.inTurn(checked.path, async () => prepareEntry(await this.entryRequest(checked)))
+  }
+
+  private async entryRequest({ path, options, encryptionKey }: CheckedRequest): Promise<EntryRequest> {
+    const key = encryptionKey === undefined ? null : await encryptionKey()
+    const proof = rootProof(key)
+    key?.fill(0)
+    const { limiter, writerId } = this.shared
+    return {
+      path,
+      client: new StoreClient(options.store, options.name, options.requestTimeoutMs, limiter),
+      proof,
+      writerId,
+    }
+  }
+
+  private async openInTurn(request: CheckedRequest): Promise<StoredDatabase> {
+    const { path, options, startHost } = request
     const held = this.databases.get(path)
     if (held?.isOpen) {
       throw new StorageError(
@@ -88,7 +109,7 @@ class RegistryStorage implements StorageEngine {
       )
     }
     if (held?.released) await held.released.catch(() => undefined)
-    const database = this.databases.get(path) ?? (await this.openFiles(request, options, startHost))
+    const database = this.databases.get(path) ?? (await this.openFiles(request))
     const driver = hostedDriver({
       base: request.driver,
       startHost,
@@ -102,27 +123,18 @@ class RegistryStorage implements StorageEngine {
     return database
   }
 
-  private async openFiles(
-    { id, path, encryptionKey }: StoredDatabaseRequest,
-    options: ResolvedStorage,
-    startHost: HostStart,
-  ): Promise<StoredFile> {
+  private async openFiles(request: CheckedRequest): Promise<StoredFile> {
     const { shared } = this
+    const { id, path, options, startHost, encryptionKey } = request
     this.closedCaches.scan(dirname(path)).then(
       () => this.trimToLimit(),
       () => undefined,
     )
-    const key = encryptionKey === undefined ? null : await encryptionKey()
-    const proof = rootProof(key)
-    key?.fill(0)
-    const client = new StoreClient(options.store, options.name, options.requestTimeoutMs, shared.limiter)
+    const entry = await this.entryRequest(request)
     let serve = (): void => {}
     const files = await openStoredFiles({
-      path,
-      client,
+      ...entry,
       cache: shared.blocks,
-      proof,
-      writerId: shared.writerId,
       Native: this.Native,
       wake: () => serve(),
       openLocalFile: () =>
@@ -136,9 +148,10 @@ class RegistryStorage implements StorageEngine {
       ...files,
       id,
       path,
-      client,
+      client: entry.client,
       shared,
       options,
+      isStored: () => this.Native.isStored(path),
       onReleased: bytesOnDisk => {
         this.databases.delete(path)
         this.closedCaches.add(path, bytesOnDisk)

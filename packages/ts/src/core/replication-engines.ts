@@ -147,7 +147,7 @@ export class RegisteredReplicationEngines {
    * @param refuseEngine - The error for an engine that starts during replacement.
    * @returns The primary's copy operation, if any, and the call that releases the file.
    */
-  beginReplacement(operation: 'compaction' | 'key change', refuseEngine: () => SirannonError) {
+  beginReplacement(operation: 'compaction' | 'key change' | 'storage move', refuseEngine: () => SirannonError) {
     const pages = operation === 'compaction' && this.pooled && this.count === 1 ? this.writes?.compaction : undefined
     if (!pages && operation === 'compaction' && this.pooled && this.count > 0)
       throw new ReplicationError(

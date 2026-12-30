@@ -1,6 +1,6 @@
+import type { BackupChainLocation } from '../core/backup/capture-support.js'
 import { discardStagedChain } from '../core/backup/cycle-capture.js'
 import { restoreBackup } from '../core/backup/restore.js'
-import type { BackupChainLocation } from '../core/database-backup.js'
 import type { SQLiteDriver } from '../core/driver/types.js'
 import type { Sirannon } from '../core/sirannon.js'
 import type { BackupRestoreRequest, UncheckedBody } from './backup-protocol.js'

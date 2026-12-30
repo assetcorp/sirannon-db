@@ -36,3 +36,15 @@ export class StorageError extends SirannonError {
     }
   }
 }
+
+/**
+ * Thrown to a read that starts while the connections of its database close for a move into or out of the object store.
+ * The read can start again once the move releases the writer.
+ *
+ * @internal
+ */
+export class StorageMoveUnderway extends StorageError {
+  constructor() {
+    super('The database closes its connections to finish a storage move, so try the call again', 'STORAGE_UNAVAILABLE')
+  }
+}

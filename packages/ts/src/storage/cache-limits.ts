@@ -14,6 +14,7 @@ const MOST_IDLE_ROUNDS = 2
  */
 export class CacheTrimmer {
   private trimming: Promise<number> | null = null
+  private limit = 0
   private stopped = false
 
   /**
@@ -35,19 +36,32 @@ export class CacheTrimmer {
    */
   trim(maxBytes: number): Promise<number> {
     if (this.stopped) return Promise.resolve(0)
-    if (this.trimming !== null) return this.trimming
+    if (this.trimming !== null) {
+      return maxBytes >= this.limit ? this.trimming : this.trimFurther(this.trimming, maxBytes)
+    }
     const { stored, pageSize } = this.native.status()
     if (stored * pageSize <= maxBytes) return Promise.resolve(0)
+    this.limit = maxBytes
     this.trimming = this.removeDownTo(Math.floor((maxBytes * KEPT_SHARE) / pageSize)).finally(() => {
       this.trimming = null
     })
     return this.trimming
   }
 
-  /** Waits for a removal that is under way, and keeps later calls from starting another one. */
-  async stop(): Promise<void> {
-    this.stopped = true
+  private async trimFurther(trimming: Promise<number>, maxBytes: number): Promise<number> {
+    const freed = await trimming
+    return freed + (await this.trim(maxBytes))
+  }
+
+  /** Resolves once no removal is under way. */
+  async settled(): Promise<void> {
     await this.trimming?.catch(() => undefined)
+  }
+
+  /** Waits for a removal that is under way, and keeps later calls from starting another one. */
+  stop(): Promise<void> {
+    this.stopped = true
+    return this.settled()
   }
 
   private async removeDownTo(keptPages: number): Promise<number> {

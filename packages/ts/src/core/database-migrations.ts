@@ -13,6 +13,7 @@ import { MigrationRunner } from './migrations/runner.js'
 import type { Migration, MigrationResult, RollbackResult } from './migrations/types.js'
 import { SyncStamper } from './sync/stamper.js'
 import { type AppliedMigrationRow, selectAppliedMigrations, selectTableExists } from './system-catalog/index.js'
+import type { WriteGate } from './worker/gate.js'
 import type { WriterLock } from './writer-lock.js'
 
 async function refreshTriggersAfterSchemaChange(
@@ -133,6 +134,7 @@ export async function readAppliedMigrations(conn: SQLiteConnection): Promise<App
 
 export interface DatabaseMigrationDeps {
   pool: ConnectionPool
+  writeGate: WriteGate
   writerLock: WriterLock
   changeTracker: () => ChangeTracker | null
   stamper: () => SyncStamper | null
@@ -169,10 +171,12 @@ export class DatabaseMigrationController {
     step: 'up' | 'down',
     operation: (deadline: ExecutionDeadline | null) => Promise<T>,
   ): Promise<T> {
-    const { writerLock } = this.deps
+    const { writerLock, writeGate } = this.deps
     const callsApplication =
       Array.isArray(migrations) && migrations.some(migration => typeof migration?.[step] === 'function')
-    return callsApplication ? writerLock.runCallback(operation) : writerLock.run(() => operation(null))
+    return writeGate.confirm(() =>
+      callsApplication ? writerLock.runCallback(operation) : writerLock.run(() => operation(null)),
+    )
   }
 
   applied(): Promise<AppliedMigrationRow[]> {

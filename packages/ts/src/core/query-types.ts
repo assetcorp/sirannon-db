@@ -59,6 +59,12 @@ export interface QueryOptions extends ExecutionTimeoutOptions {
   writeConcern?: WriteConcern
   /** How current the data must be for a read; in coordinator mode, the replication engine enforces it and applies 'majority' when you omit it, while in static mode the engine ignores the setting. */
   readConcern?: ReadConcern
+  /**
+   * Whether a read uses only the pages on disk, on a database in object storage mode. When the disk lacks a page that
+   * the read needs, the read fails with `STORAGE_PAGE_ABSENT` and sends no request to the store. The option has no
+   * effect on a write or on a database without the mode, whose every page is on disk. The default is `false`.
+   */
+  localPagesOnly?: boolean
 }
 
 /**

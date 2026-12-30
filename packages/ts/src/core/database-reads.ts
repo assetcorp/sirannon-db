@@ -8,6 +8,7 @@ import { columnReadOutcome, readOneOutcome, readOutcome } from './metrics/outcom
 import { queryWithColumnsMetered, readLimitsFrom } from './query-columns.js'
 import { query, queryForWire, queryMetered, queryOne, queryOneMetered, queryRowsForWire } from './query-executor.js'
 import type { RegisteredReplicationEngines, TransactionReader } from './replication-engines.js'
+import { StorageMoveUnderway } from './storage/errors.js'
 import type { Params, QueryOptions, QueryWithColumnsOptions, QueryWithColumnsResult } from './types.js'
 import type { WriterLock } from './writer-lock.js'
 
@@ -18,6 +19,7 @@ export interface DatabaseReadDeps {
   executionTimeouts: boolean
   replicationEngines?: RegisteredReplicationEngines
   transactionReader?: TransactionReader
+  localPages?: () => Promise<ConnectionPool> | null
 }
 
 /**
@@ -44,6 +46,8 @@ export function readRows<T>(
     return authorize(options?.readConcern?.level).then(transactionReader =>
       readRows<T>({ ...deps, replicationEngines: undefined, transactionReader }, sql, params, options),
     )
+  const local = readLocalPages(deps, options, localDeps => readRows<T>(localDeps, sql, params, options))
+  if (local !== null) return local
   const limit = executionTimeoutOf(options, deps.executionTimeouts)
   if (readsUnobserved(deps)) {
     return onLeasedReader(deps, limit, (conn, remaining) => query<T>(conn, sql, params, deps.pool, remaining))
@@ -83,6 +87,8 @@ export function readWireRows(
     return authorize(options?.readConcern?.level).then(transactionReader =>
       readWireRows({ ...deps, replicationEngines: undefined, transactionReader }, sql, params, options),
     )
+  const local = readLocalPages(deps, options, localDeps => readWireRows(localDeps, sql, params, options))
+  if (local !== null) return local
   const limit = executionTimeoutOf(options, deps.executionTimeouts)
   if (readsUnobserved(deps)) {
     return onLeasedReader(deps, limit, (conn, remaining) => queryRowsForWire(conn, sql, params, deps.pool, remaining))
@@ -122,6 +128,8 @@ export function readOneRow<T>(
     return authorize(options?.readConcern?.level).then(transactionReader =>
       readOneRow<T>({ ...deps, replicationEngines: undefined, transactionReader }, sql, params, options),
     )
+  const local = readLocalPages(deps, options, localDeps => readOneRow<T>(localDeps, sql, params, options))
+  if (local !== null) return local
   const limit = executionTimeoutOf(options, deps.executionTimeouts)
   if (readsUnobserved(deps)) {
     return onLeasedReader(deps, limit, (conn, remaining) => queryOne<T>(conn, sql, params, deps.pool, remaining))
@@ -163,6 +171,8 @@ export function readColumnRows(
     return authorize(options?.readConcern?.level).then(transactionReader =>
       readColumnRows({ ...deps, replicationEngines: undefined, transactionReader }, sql, params, options, rawIntegers),
     )
+  const local = readLocalPages(deps, options, localDeps => readColumnRows(localDeps, sql, params, options, rawIntegers))
+  if (local !== null) return local
   const limits = readLimitsFrom(options, rawIntegers)
   const limit = executionTimeoutOf(options, deps.executionTimeouts)
   if (readsUnobserved(deps)) {
@@ -179,6 +189,40 @@ export function readColumnRows(
       limit,
     ),
   )
+}
+
+function readLocalPages<T>(
+  deps: DatabaseReadDeps,
+  options: QueryOptions | undefined,
+  read: (deps: DatabaseReadDeps) => Promise<T>,
+): Promise<T> | null {
+  const { localPages, writerLock } = deps
+  if (options?.localPagesOnly !== true || localPages === undefined || deps.transactionReader) return null
+  const readers = localPages()
+  if (readers === null) return null
+  return readers.then(async pool => {
+    try {
+      return await read({ ...deps, pool, localPages: undefined })
+    } catch (err) {
+      if (localPages() === readers) throw err
+      await writerLock.run(async () => undefined)
+      return read(deps)
+    }
+  })
+}
+
+async function onOpenReader<T>(deps: DatabaseReadDeps, opened: Promise<void>, call: () => Promise<T>): Promise<T> {
+  let opening: Promise<void> | null = opened
+  while (opening !== null) {
+    try {
+      await opening
+    } catch (err) {
+      if (!(err instanceof StorageMoveUnderway)) throw err
+      await deps.writerLock.run(async () => undefined)
+    }
+    opening = deps.pool.readerReady()
+  }
+  return call()
 }
 
 function readsUnobserved(deps: DatabaseReadDeps): boolean {
@@ -214,13 +258,14 @@ async function onReadConnection<T>(
     )
     return metered.value
   }
+  const call = () =>
+    deps.observer.track(
+      sql,
+      () => withReadDeadline(deps, limit, remaining => op(deps.pool.leaseReader(), deps.pool, remaining)),
+      measure,
+    )
   const opening = deps.pool.readerReady()
-  if (opening !== null) await opening
-  const metered = await deps.observer.track(
-    sql,
-    () => withReadDeadline(deps, limit, remaining => op(deps.pool.leaseReader(), deps.pool, remaining)),
-    measure,
-  )
+  const metered = await (opening === null ? call() : onOpenReader(deps, opening, call))
   return metered.value
 }
 
@@ -231,7 +276,7 @@ function onLeasedReader<T>(
 ): Promise<T> {
   const call = () => withReadDeadline(deps, limit, remaining => read(deps.pool.leaseReader(), remaining))
   const opening = deps.pool.readerReady()
-  return opening === null ? call() : opening.then(call)
+  return opening === null ? call() : onOpenReader(deps, opening, call)
 }
 
 function withReadDeadline<T>(

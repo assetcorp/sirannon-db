@@ -26,6 +26,8 @@ export interface EncryptionControllerDeps extends KeyChangeDeps {
   readOnly: boolean
   replicationEngines: RegisteredReplicationEngines
   onKeyChanged?: (key: EncryptionKeySource | null) => void
+  /** Returns the error that stops the replacement of the file at this time, or `null` when it can start. */
+  replacementRefusal: (operation: string) => SirannonError | null
 }
 
 interface CipherDescription {
@@ -168,6 +170,8 @@ export class DatabaseEncryptionController {
         'ENCRYPTION_UNSUPPORTED',
       )
     }
+    const refusal = this.deps.replacementRefusal('key change')
+    if (refusal !== null) throw refusal
     const { end: endReplacement } = this.deps.replicationEngines.beginReplacement('key change', engineDuringChange)
     try {
       return await this.runChange(target)
@@ -219,6 +223,8 @@ export class DatabaseEncryptionController {
   async compact(): Promise<CompactionResult> {
     if (this.deps.readOnly) throw new ReadOnlyError(this.deps.databaseId)
     if (this.running !== null) throw inProgress(this.runningReplacement)
+    const refusal = this.deps.replacementRefusal('compaction')
+    if (refusal !== null) throw refusal
     const { end: endReplacement, pages } = this.deps.replicationEngines.beginReplacement(
       'compaction',
       engineDuringCompaction,
@@ -276,6 +282,11 @@ export class DatabaseEncryptionController {
     } catch (err) {
       throw asCompactionError(err)
     }
+  }
+
+  /** Whether a key change or a compaction is under way. */
+  get replacing(): boolean {
+    return this.running !== null
   }
 
   async waitForReplacement() {

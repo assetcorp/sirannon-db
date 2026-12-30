@@ -7,6 +7,7 @@ import type { MetricsConfig } from './metrics-types.js'
 import type { MigrationSource } from './migrations/types.js'
 import type { ReadConcernLevel } from './query-types.js'
 import type { RowExpiry } from './row-expiry/types.js'
+import type { StorageLimits, StorageOptions } from './storage/types.js'
 
 /** One node that a client can read from, and the read concerns that the node meets now.
  * @public
@@ -220,6 +221,13 @@ export interface DatabaseOptions {
    * off, which keeps the file as plaintext.
    */
   encryption?: EncryptionOptions
+  /**
+   * Keeps the whole database in an object store that you supply, and uses the local disk as a cache for the pages in
+   * use. A write returns once the local disk holds it durably, and the upload follows. The mode needs the
+   * `better-sqlite3` driver with its `objectStorage` option on, and an open with any other driver throws
+   * `STORAGE_UNSUPPORTED`. The default is off, which keeps the whole file on disk.
+   */
+  storage?: StorageOptions
 }
 
 /** The limits and recovery settings for the writer worker thread.
@@ -264,6 +272,8 @@ export interface SirannonOptions {
    * passes. Omit it on a device, which receives those deletes from its server.
    */
   rowExpiry?: RowExpiry
+  /** The limits that all the databases in object storage mode share in this registry. */
+  storageLimits?: StorageLimits
 }
 
 /** The options for scheduled backups.

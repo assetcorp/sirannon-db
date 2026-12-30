@@ -158,10 +158,13 @@ export async function checkpointWithoutCapturing(request: {
   runExclusive: (op: () => Promise<void>) => Promise<void>
   acquireWriter: () => SQLiteConnection
   onCheckpoint?: (result: CheckpointResult) => void
+  onEmptied?: (writer: SQLiteConnection) => Promise<void>
 }): Promise<void> {
   await request.runExclusive(async () => {
-    const result = await checkpointLog(request.acquireWriter())
+    const writer = request.acquireWriter()
+    const result = await checkpointLog(writer)
     request.onCheckpoint?.(result)
+    if (result.emptied) await request.onEmptied?.(writer)
   })
 }
 

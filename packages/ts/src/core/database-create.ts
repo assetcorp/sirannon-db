@@ -1,3 +1,4 @@
+import { assertChangeLogCaptureSupported } from './backup/capture-support.js'
 import { toError } from './caller-callbacks.js'
 import { ChangeLogRetention } from './cdc/change-log-retention.js'
 import { DatabaseChangeSignal } from './cdc/change-signal.js'
@@ -6,21 +7,21 @@ import { applyDdlSideEffectsIfRelevant } from './cdc/ddl-handler.js'
 import { ServerChangeRetention } from './cdc/server-retention.js'
 import { ConnectionPool } from './connection-pool.js'
 import { configuredDriver, connectionPolicy } from './connection-settings.js'
-import { assertChangeLogCaptureSupported, DatabaseBackupController } from './database-backup.js'
+import { DatabaseBackupController } from './database-backup.js'
 import { DatabaseCdcController } from './database-cdc.js'
 import { DatabaseMigrationController } from './database-migrations.js'
 import { DatabaseObserver } from './database-observability.js'
+import { IN_MEMORY_PATH, isPlainFilePath } from './database-path.js'
 import type { DatabaseReadDeps } from './database-reads.js'
 import { DatabaseSyncController } from './database-sync.js'
 import { DatabaseWriteController } from './database-writes.js'
 import { DEFAULT_SYNCHRONOUS } from './driver/synchronous.js'
 import type { SQLiteConnection, SQLiteDriver } from './driver/types.js'
 import { DatabaseEncryptionController } from './encryption/controller.js'
-import { EncryptionError } from './encryption/errors.js'
 import type { EncryptionKeySource } from './encryption/key.js'
 import { explainKeyAfterInterruptedChange, recoverInterruptedKeyChange } from './encryption/key-change-recovery.js'
 import { writeKeyId } from './encryption/key-metadata.js'
-import { EncryptionKeyring } from './encryption/keyring.js'
+import { encryptionKeyringFor } from './encryption/open-keyring.js'
 import { SirannonError } from './errors.js'
 import { DatabaseFileConnections } from './file-connections.js'
 import { GroupCommitter } from './group-committer.js'
@@ -30,19 +31,19 @@ import type { MetricsCollector } from './metrics/collector.js'
 import { RegisteredReplicationEngines } from './replication-engines.js'
 import { assertRowExpiryLoaded, startExpirySweep } from './row-expiry/sweep-target.js'
 import type { ExpirySweep, RowExpiry } from './row-expiry/types.js'
+import { DatabaseStorageController } from './storage/controller.js'
+import { storageHostFor } from './storage/host.js'
+import { openLocalPageReaders } from './storage/local-readers.js'
+import { StorageMover } from './storage/mover.js'
+import { StorageRegistry } from './storage/registry.js'
+import type { StorageOptions } from './storage/types.js'
 import { snapshotLoadPending } from './sync/snapshot-apply.js'
 import type { DatabaseOptions } from './types.js'
 import { resolveWriterWorkerConfig } from './worker/config.js'
 import { WriteGate } from './worker/gate.js'
 import { WriterLock } from './writer-lock.js'
 
-const IN_MEMORY_PATH = ':memory:'
-const URI_PATH_PREFIX = 'file:'
 const DEFAULT_CDC_POLL_INTERVAL_MS = 50
-
-function isPlainFilePath(path: string): boolean {
-  return path !== '' && path !== IN_MEMORY_PATH && !path.startsWith(URI_PATH_PREFIX)
-}
 
 export interface DatabaseInternals {
   writerPool?: { size: number }
@@ -52,12 +53,19 @@ export interface DatabaseInternals {
   rowExpiry?: RowExpiry
   /** The retention settings of the servers that serve the registry. */
   serverRetention?: ServerChangeRetention
+  /** The storage engine that the databases of the registry share. */
+  storage?: StorageRegistry
+  onStorageChanged?: (storage: StorageOptions | null) => void
+  /** Whether the database is read-only because its file is larger than `maxSizeBytes`. */
+  opensOversized?: boolean
 }
 
 export interface DatabaseRuntime {
   driver: SQLiteDriver
   fileConnections: DatabaseFileConnections
   encryption: DatabaseEncryptionController
+  storage: DatabaseStorageController
+  storageMover: StorageMover
   replicationEngines: RegisteredReplicationEngines
   pool: ConnectionPool
   writeGate: WriteGate
@@ -77,24 +85,6 @@ export interface DatabaseRuntime {
   loadExtension: (extensionPath: string) => Promise<void>
 }
 
-function encryptionKeyringFor(driver: SQLiteDriver, options: DatabaseOptions | undefined): EncryptionKeyring {
-  const encryption = options?.encryption
-  if (encryption === undefined) return new EncryptionKeyring(null)
-  if (typeof encryption?.key !== 'function') {
-    throw new EncryptionError(
-      'The encryption option needs a key function that returns 32 key bytes',
-      'INVALID_ENCRYPTION_KEY',
-    )
-  }
-  if (!driver.capabilities.encryption) {
-    throw new EncryptionError(
-      'The driver that this Sirannon uses cannot encrypt a database, so it cannot open one with the encryption option',
-      'ENCRYPTION_UNSUPPORTED',
-    )
-  }
-  return new EncryptionKeyring(encryption.key)
-}
-
 export async function createDatabaseRuntime(
   id: string,
   path: string,
@@ -103,12 +93,12 @@ export async function createDatabaseRuntime(
   internals?: DatabaseInternals,
 ): Promise<DatabaseRuntime> {
   const policy = connectionPolicy(options)
-  const driver = policy ? configuredDriver(baseDriver, policy) : baseDriver
   const writerWorker = resolveWriterWorkerConfig(options?.writerWorker ?? internals?.writerPool !== undefined)
   writerWorker.host.policy = policy
   writerWorker.host.pool = internals?.writerPool
   const readOnly = options?.readOnly ?? false
-  if (writerWorker.enabled && !readOnly && !driver.startWriterHost) {
+  const walMode = options?.walMode ?? true
+  if (writerWorker.enabled && !readOnly && !baseDriver.startWriterHost) {
     throw new SirannonError(
       `writerWorker is enabled for database '${id}' but the driver does not carry a worker entry; use a driver that supports worker offload or disable writerWorker`,
       'WRITER_WORKER_UNSUPPORTED',
@@ -116,10 +106,20 @@ export async function createDatabaseRuntime(
   }
 
   if (options?.backups && !readOnly) {
-    assertChangeLogCaptureSupported(driver, id, path, options.walMode ?? true, options.backups)
+    assertChangeLogCaptureSupported(baseDriver, id, path, walMode, options.backups)
   }
 
-  const keyring = encryptionKeyringFor(driver, options)
+  const keyring = encryptionKeyringFor(baseDriver, options)
+  const storage = new DatabaseStorageController({
+    id,
+    path,
+    driver: baseDriver,
+    registry: internals?.storage ?? new StorageRegistry(baseDriver),
+    ownsRegistry: internals?.storage === undefined,
+    keyring,
+    walMode,
+  })
+  const driver = policy ? configuredDriver(storage.driver, policy) : storage.driver
   const interrupted = await recoverInterruptedKeyChange(driver, path, readOnly)
   const extensions = new LoadedExtensions(driver)
   const replicationEngines = new RegisteredReplicationEngines(id)
@@ -145,7 +145,10 @@ export async function createDatabaseRuntime(
   const writerLock = new WriterLock(
     driver.createWriterContext?.(),
     () => pool.writerReady(),
-    () => pool.recordHoldEnded(),
+    () => {
+      pool.recordHoldEnded()
+      storage.noteHoldEnded()
+    },
   )
   const backups = new DatabaseBackupController(
     op => writerLock.run(op),
@@ -158,6 +161,7 @@ export async function createDatabaseRuntime(
     closesIdleWriter && pooledBackup ? (needed, op) => writerLock.runMaintenance(needed, op) : undefined,
   )
   try {
+    await storage.open(options?.storage, readOnly && !internals?.opensOversized)
     pool = await ConnectionPool.create({
       driver,
       path,
@@ -166,7 +170,7 @@ export async function createDatabaseRuntime(
       connectionIdleTimeout: options?.connectionIdleTimeout,
       ...(closesIdleWriter ? { closeIdleWriterExclusively } : {}),
       keepsWriterOpen: () => opening || replicationEngines.keepsWriterOpen || backups.copying,
-      walMode: options?.walMode ?? true,
+      walMode,
       synchronous: options?.synchronous,
       ...(options?.backups ? { walAutoCheckpoint: 0 } : {}),
       useWriterWorker: writerWorker.enabled && !readOnly,
@@ -176,12 +180,17 @@ export async function createDatabaseRuntime(
       admitReader: (reader, add) => extensions.admit(reader, add),
     })
   } catch (err) {
+    await storage.close().catch(() => undefined)
     throw interrupted === null ? err : explainKeyAfterInterruptedChange(err, interrupted)
   }
   try {
     if (keyring.encrypted && !readOnly) await writeKeyId(pool.acquireWriter(), keyring.keyId)
 
-    const writeGate = new WriteGate(writerWorker.enabled ? writerWorker.maxPendingWrites : 0, writerWorker.retryAfterMs)
+    const writeGate = new WriteGate(
+      writerWorker.enabled ? writerWorker.maxPendingWrites : 0,
+      writerWorker.retryAfterMs,
+      () => (writerLock.isHeld() ? null : storage.admission),
+    )
     const hookRegistry = new HookRegistry()
     const observer = new DatabaseObserver(
       id,
@@ -190,8 +199,8 @@ export async function createDatabaseRuntime(
       internals?.metrics ?? null,
       driver.capabilities.rowCounts === true,
     )
-    const canOpenSnapshotConnection = driver.capabilities.multipleConnections && path !== ':memory:'
-    const fileConnections = new DatabaseFileConnections(baseDriver, path, keyring, extensions, policy)
+    const canOpenSnapshotConnection = driver.capabilities.multipleConnections && path !== IN_MEMORY_PATH
+    const fileConnections = new DatabaseFileConnections(storage.driver, path, keyring, extensions, policy)
     const openSnapshotConnection = () => fileConnections.open({ readonly: true, walMode: false })
     const watchFile = driver.watchDatabaseFile
     const changeSignal = new DatabaseChangeSignal(
@@ -259,14 +268,16 @@ export async function createDatabaseRuntime(
       groupCommitter,
       cdc,
       observer,
-      synchronous: options?.synchronous ?? DEFAULT_SYNCHRONOUS,
-      walMode: options?.walMode ?? true,
+      synchronous: () => storage.synchronous(options?.synchronous ?? DEFAULT_SYNCHRONOUS),
+      keepsLoadsDurable: () => storage.isStored,
+      walMode,
       capturesChangeLog: options?.backups !== undefined && !readOnly,
       executionTimeouts: driver.capabilities.executionTimeouts === true,
     })
 
     const migrations = new DatabaseMigrationController({
       pool,
+      writeGate,
       writerLock,
       changeTracker: () => cdc.changeTracker,
       stamper: () => cdc.activeStamper,
@@ -275,7 +286,8 @@ export async function createDatabaseRuntime(
     if (!readOnly) await assertRowExpiryLoaded(pool.acquireWriter(), internals?.rowExpiry, id)
 
     fileConnections.hold({ release: () => cdc.releaseLiveConnection(), reopen: async () => {} })
-    const encryption = new DatabaseEncryptionController({
+    fileConnections.hold({ release: storage.releaseLocalReaders, reopen: async () => {} })
+    const encryption: DatabaseEncryptionController = new DatabaseEncryptionController({
       databaseId: id,
       readOnly,
       replicationEngines,
@@ -288,6 +300,27 @@ export async function createDatabaseRuntime(
       cdc,
       backups,
       onKeyChanged: internals?.onEncryptionChanged,
+      replacementRefusal: operation => storageMover.replacementRefusal(operation),
+    })
+    const storageHost = storageHostFor({
+      storage,
+      pool,
+      writerLock,
+      fileConnections,
+      logCapture: options?.backups === undefined ? null : backups,
+    })
+    const storageMover = new StorageMover({
+      databaseId: id,
+      storage,
+      encryption,
+      replicationEngines,
+      pool,
+      writerLock,
+      fileConnections,
+      cdc,
+      backups,
+      attach: () => storage.attach(storageHost),
+      onChanged: internals?.onStorageChanged,
     })
 
     if (!readOnly) await retention.open(pool.acquireWriter())
@@ -305,10 +338,23 @@ export async function createDatabaseRuntime(
       replicationEngines,
     })
     opening = false
+    if (!readOnly) {
+      storage.attach(storageHost)
+      storageMover.resume()
+    }
+    const localReaders = {
+      driver: storage.driver,
+      path,
+      fileConnections,
+      readPoolSize: options?.readPoolSize,
+      connectionIdleTimeout: options?.connectionIdleTimeout,
+    }
     return {
       driver,
       fileConnections,
       encryption,
+      storage,
+      storageMover,
       replicationEngines,
       pool,
       writeGate,
@@ -327,6 +373,7 @@ export async function createDatabaseRuntime(
         observer,
         replicationEngines,
         executionTimeouts: driver.capabilities.executionTimeouts === true,
+        localPages: () => storage.localPageReaders(() => openLocalPageReaders(localReaders)),
       },
       migrations,
       rowExpiry: internals?.rowExpiry !== undefined,
@@ -336,51 +383,10 @@ export async function createDatabaseRuntime(
     }
   } catch (error) {
     retention?.stop()
+    await storage.finish().catch(() => undefined)
     await backups.stopCycle().catch(() => undefined)
     await pool.close().catch(() => undefined)
+    await storage.close().catch(() => undefined)
     throw error
-  }
-}
-
-export async function closeDatabaseRuntime(
-  runtime: DatabaseRuntime,
-  closeListeners: readonly (() => void | Promise<void>)[],
-): Promise<void> {
-  runtime.cdc.stop()
-  runtime.retention.stop()
-  runtime.backups.cancelAll()
-
-  const releaseSteps = [
-    async () => {
-      await runtime.expirySweep?.stop()
-    },
-    async () => {
-      await runtime.replicationEngines.writes?.stop()
-    },
-    () => runtime.encryption.cancel(),
-    () => runtime.cdc.closeLiveConnection(),
-    () => runtime.writes.drain(),
-    () => runtime.writerLock.settle(),
-    () => runtime.retention.close(),
-    () => runtime.backups.stopCycle(),
-    () => runtime.pool.close(),
-  ]
-  const failures: unknown[] = []
-  for (const release of releaseSteps) {
-    try {
-      await release()
-    } catch (err) {
-      failures.push(err)
-    }
-  }
-
-  for (const fn of [...closeListeners]) {
-    try {
-      await fn()
-    } catch {}
-  }
-
-  if (failures.length > 0) {
-    throw failures[0]
   }
 }

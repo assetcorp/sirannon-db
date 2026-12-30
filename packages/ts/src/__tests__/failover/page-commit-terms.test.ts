@@ -34,6 +34,7 @@ const binding = builtSirannonSqliteBindingPath()
 const externalEtcd = process.env.SIRANNON_ETCD_ENDPOINT
 const FIVE_VOTERS = ['warehouse', 'store', 'depot', 'harbour', 'airport']
 const FORMER_PRIMARY = 2
+const FORMER_PRIMARY_PROMOTIONS = 3
 
 async function writeWhileTheGroupChangesLevel(cluster: Cluster, groupId: string): Promise<string[]> {
   const { coordinators, engines, until } = cluster
@@ -92,11 +93,15 @@ async function leaveUnconfirmedWritesInLaterTerm(cluster: Cluster, groupId: stri
     await cluster.stop(FORMER_PRIMARY)
     await cluster.openNode(FORMER_PRIMARY)
     await everyCopyInSync(cluster)
-    await drain([FORMER_PRIMARY, 0], true)
-    await writerAmong(cluster, [1, 3, 4])
-    await drain([FORMER_PRIMARY], false)
-    await drain([1, 3, 4], true)
-    await until(() => engines[FORMER_PRIMARY].status().health.canWrite)
+    for (let promotions = 0; promotions < FORMER_PRIMARY_PROMOTIONS; promotions++) {
+      await drain([1, 3, 4], false)
+      await drain([FORMER_PRIMARY, 0], true)
+      await writerAmong(cluster, [1, 3, 4])
+      await until(() => !engines[FORMER_PRIMARY].status().health.canWrite)
+      await drain([FORMER_PRIMARY], false)
+      await drain([1, 3, 4], true)
+      await until(() => engines[FORMER_PRIMARY].status().health.canWrite)
+    }
     const term = engines[FORMER_PRIMARY].status().coordinator?.primaryTerm
     if (term === undefined) throw new Error('The former primary has no term')
     link.refuse(true)

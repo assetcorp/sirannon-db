@@ -107,11 +107,58 @@ export async function readDirectory(
  */
 export async function findRootAt(client: StoreClient, proof: RootProof, index: number): Promise<FoundRoot> {
   const piece = (await client.list()).find(listed => listed.index === index)
-  const bytes = piece ? rootOf(await readTail(client, piece)) : null
-  if (bytes === null) {
-    throw new StorageError(`The object store holds no root in piece ${index} of '${client.name}'`, 'STORAGE_CORRUPT')
+  if (piece === undefined) throw noRoot(client, index)
+  return readRoot(client, proof, piece)
+}
+
+function noRoot(client: StoreClient, index: number): StorageError {
+  return new StorageError(`The object store holds no root in piece ${index} of '${client.name}'`, 'STORAGE_CORRUPT')
+}
+
+/**
+ * Returns the root in a piece whose length the caller has, so that the read needs no listing.
+ *
+ * @param client - The client of the database.
+ * @param proof - The function that checks a root.
+ * @param piece - The index and the length of the piece.
+ * @returns The root.
+ * @throws A `StorageError` with `STORAGE_CORRUPT` when the piece holds no root.
+ * @internal
+ */
+export async function readRoot(client: StoreClient, proof: RootProof, piece: ListedPiece): Promise<FoundRoot> {
+  const bytes = rootOf(await readTail(client, piece))
+  if (bytes === null) throw noRoot(client, piece.index)
+  return { piece: piece.index, root: decodeRoot(bytes, proof), bytes }
+}
+
+/**
+ * Finds the newest root that a caller accepts.
+ *
+ * @param client - The client of the database.
+ * @param proof - The function that checks a root.
+ * @param pieces - The pieces in the store, in the order of their index.
+ * @param accepts - Returns whether the caller accepts a root, and receives the newest one first.
+ * @returns The root, or `null` when the caller accepts none.
+ * @internal
+ */
+export async function findRoot(
+  client: StoreClient,
+  proof: RootProof,
+  pieces: readonly ListedPiece[],
+  accepts: (root: StoredRoot) => boolean,
+): Promise<FoundRoot | null> {
+  for (let end = pieces.length; end > 0; end -= PARALLEL_TAILS) {
+    const group = pieces.slice(Math.max(0, end - PARALLEL_TAILS), end).reverse()
+    const tails = await Promise.all(group.map(piece => readTail(client, piece)))
+    for (const [i, tail] of tails.entries()) {
+      const bytes = rootOf(tail)
+      const piece = group[i]
+      if (bytes === null || !piece) continue
+      const root = decodeRoot(bytes, proof)
+      if (accepts(root)) return { piece: piece.index, root, bytes }
+    }
   }
-  return { piece: index, root: decodeRoot(bytes, proof), bytes }
+  return null
 }
 
 /**
@@ -130,25 +177,17 @@ export async function findNewestRoot(
   pieces: readonly ListedPiece[],
 ): Promise<FoundRoot | null> {
   let incomplete = false
-  for (let end = pieces.length; end > 0; end -= PARALLEL_TAILS) {
-    const group = pieces.slice(Math.max(0, end - PARALLEL_TAILS), end).reverse()
-    const tails = await Promise.all(group.map(piece => readTail(client, piece)))
-    for (const [i, tail] of tails.entries()) {
-      const bytes = rootOf(tail)
-      const piece = group[i]
-      if (bytes === null || !piece) continue
-      const root = decodeRoot(bytes, proof)
-      if (root.complete) return { piece: piece.index, root, bytes }
-      incomplete = true
-    }
-  }
-  if (incomplete) {
+  const found = await findRoot(client, proof, pieces, root => {
+    incomplete ||= !root.complete
+    return root.complete
+  })
+  if (found === null && incomplete) {
     throw new StorageError(
       `Another node is moving '${client.name}' into the object store, so this node cannot open it until the move ends`,
       'STORAGE_CONFLICT',
     )
   }
-  return null
+  return found
 }
 
 /**
@@ -167,6 +206,7 @@ export function emptyRoot(databaseId: string, term: bigint, complete: boolean): 
     term,
     commitId: randomBytes(16).toString('hex'),
     sequence: 0n,
+    order: 0n,
     pageSize: 0,
     pages: 0,
     depth: 0,
@@ -203,10 +243,21 @@ export async function claim(
   return { piece, root, bytes }
 }
 
-function withUnusedPieces(found: FoundRoot, pieces: readonly ListedPiece[]): StoredRoot['pieces'] {
-  const known = new Set(found.root.pieces.map(record => record.piece))
-  const unused = pieces.filter(({ index }) => index > found.piece && !known.has(index))
-  return [...found.root.pieces, ...unused.map(({ index, byteLength }) => ({ piece: index, byteLength, liveBytes: 0 }))]
+/**
+ * Returns the pieces that a root refers to, with every other piece in the store as an unused one, so that a later upload
+ * deletes what a stopped writer leaves.
+ *
+ * @param root - The root.
+ * @param pieces - The pieces in the store.
+ * @returns The records of the pieces in the order of their index.
+ * @internal
+ */
+export function withUnusedPieces(root: StoredRoot, pieces: readonly ListedPiece[]): StoredRoot['pieces'] {
+  const known = new Set(root.pieces.map(record => record.piece))
+  const unused = pieces.filter(({ index }) => !known.has(index))
+  return [...root.pieces, ...unused.map(({ index, byteLength }) => ({ piece: index, byteLength, liveBytes: 0 }))].sort(
+    (a, b) => a.piece - b.piece,
+  )
 }
 
 /**
@@ -236,7 +287,7 @@ export async function takeOverNewestRoot(
           'STORAGE_CORRUPT',
         )
       }
-      const root = { ...found.root, term: found.root.term + 1n, pieces: withUnusedPieces(found, pieces) }
+      const root = { ...found.root, term: found.root.term + 1n, pieces: withUnusedPieces(found.root, pieces) }
       return await claim(client, last.index + 1, root, writerId, proof)
     } catch (err) {
       const deletedMeanwhile = err instanceof StorageError && err.code === 'STORAGE_UNAVAILABLE'

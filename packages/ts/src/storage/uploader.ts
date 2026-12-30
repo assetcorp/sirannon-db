@@ -21,6 +21,7 @@ const UPLOAD_TRIES = 3
 export interface FixedCommit {
   commitId: string
   sequence: bigint
+  order: bigint
   pages: number
   release(): Promise<void>
 }
@@ -33,9 +34,21 @@ export interface FixedCommit {
 export interface UploadSource {
   /** Copies the write-ahead log into the file, and keeps the file at one commit until the caller releases it. */
   fixCommit(): Promise<FixedCommit>
-  /** Confirms that this node can write to the store. A replication group checks the authority of its primary here. */
-  authorize(): Promise<void>
+  /**
+   * Confirms that this node can write to the store. A replication group checks the authority of its primary here, and
+   * waits until every in-sync member has the commit of the next root.
+   *
+   * @param commit - The commit of the root that the upload is ready to store, or nothing before the upload starts.
+   */
+  authorize(commit?: CommitPosition): Promise<void>
 }
+
+/**
+ * The commit that a connection reads, with the page count of its database.
+ *
+ * @internal
+ */
+export type CommitPosition = Omit<FixedCommit, 'release'>
 
 /**
  * The newest index of the file that an {@link Uploader} uploads, and the indices that its pieces can take.
@@ -155,7 +168,7 @@ export class Uploader {
     const { writesRoots, proof } = this.state
     const complete = takesBacklog && writesRoots
     const finished = await draft.index.finish(commit.pages, complete)
-    await source.authorize()
+    await source.authorize(commit)
 
     const fields: Omit<StoredRoot, 'pieces'> = {
       ...finished,
@@ -164,6 +177,7 @@ export class Uploader {
       term: this.state.term,
       commitId: commit.commitId,
       sequence: commit.sequence,
+      order: commit.order,
       pageSize: draft.pageSize,
       holds: [...holds],
     }

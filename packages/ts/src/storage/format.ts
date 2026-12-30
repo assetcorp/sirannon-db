@@ -18,7 +18,7 @@ const ID_BYTES = 16
 const PROOF_BYTES = 32
 const PIECE_RECORD_BYTES = 12
 const HOLD_BYTES = 28
-const FIXED_ROOT_BYTES = 8 + ID_BYTES + 8 + ID_BYTES + 8 + 12 + ENTRY_BYTES + 4 + ENTRY_BYTES
+const FIXED_ROOT_BYTES = 8 + ID_BYTES + 8 + ID_BYTES + 16 + 12 + ENTRY_BYTES + 4 + ENTRY_BYTES
 const PROOF_KEY_INFO = 'sirannon storage root'
 
 /**
@@ -54,6 +54,8 @@ export interface StoredRoot {
   term: bigint
   commitId: string
   sequence: bigint
+  /** The position of the commit in the history of a replication group, or zero for a database without page commits. */
+  order: bigint
   pageSize: number
   pages: number
   depth: number
@@ -239,6 +241,7 @@ export function encodeRoot(root: StoredRoot, proof: RootProof): Buffer {
   at = fixed.writeBigInt64BE(root.term, at)
   at += fixed.write(root.commitId, at, 'hex')
   at = fixed.writeBigInt64BE(root.sequence, at)
+  at = fixed.writeBigInt64BE(root.order, at)
   at = fixed.writeUInt32BE(root.pageSize, at)
   at = fixed.writeUInt32BE(root.pages, at)
   at = fixed.writeUInt32BE(root.depth, at)
@@ -318,6 +321,7 @@ export function decodeRoot(bytes: Uint8Array, proof: RootProof): StoredRoot {
     term: reader.int64(),
     commitId: reader.take(ID_BYTES).toString('hex'),
     sequence: reader.int64(),
+    order: reader.int64(),
     pageSize: reader.uint32(),
     pages: reader.uint32(),
     depth: reader.uint32(),

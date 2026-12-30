@@ -1,84 +1,68 @@
-import { setTimeout as delay } from 'node:timers/promises'
 import type { KeptLog } from '../core/backup/kept-log.js'
 import type { StorageHost } from '../core/storage/engine.js'
 import { StorageError } from '../core/storage/errors.js'
-import type { ResolvedStorage } from '../core/storage/options.js'
+import type { GroupRoot, StorageLeader, StorageMember } from '../core/storage/group.js'
 import type { StorageHold } from '../core/storage/types.js'
-import {
-  CheckpointHold,
-  type CommitPosition,
-  CommitSource,
-  CommitUnavailable,
-  pauseBeforeRetry,
-  readCommitPosition,
-} from './commit-source.js'
+import { CommitUnavailable } from './commit-source.js'
+import { DatabaseCommits } from './database-commits.js'
 import type { PieceHold } from './format.js'
-import { LogGuard } from './log-guard.js'
-import type { NativePages } from './native-pages.js'
-import type { PageFetcher } from './page-fetcher.js'
+import { claimDatabase } from './leader-claim.js'
+import { PendingWrites } from './pending-writes.js'
 import { PieceCollector } from './piece-collector.js'
+import { RootAdoption } from './root-adoption.js'
 import { type CommitListener, type PinnedRoot, RootPins } from './root-pins.js'
-import type { RootState } from './root-state.js'
-import type { SharedStorage } from './shared-storage.js'
-import type { StoreClient } from './store-client.js'
 import { UploadHolds } from './upload-holds.js'
+import type { UploadParts } from './upload-parts.js'
 import { UploadSchedule } from './upload-schedule.js'
-import { type FixedCommit, Uploader } from './uploader.js'
+import { type CommitPosition, Uploader } from './uploader.js'
 
 const LONGEST_COMMIT_WAIT_MS = 30_000
-const LONGEST_CHECKPOINT_WAIT_MS = 30_000
 const LONGEST_RETRY_DELAY_MS = 60_000
-const CLOSED_COMMIT_RETRY_MS = 10
 
 /**
- * The files and the store of the database that {@link DatabaseUploads} uploads.
+ * Which node uploads the database. A database outside a group uploads alone, and one that opens for a replication group
+ * waits until the group makes this node its primary or a replica.
+ */
+type UploadRole = 'alone' | 'waiting' | 'primary' | 'replica'
+
+/**
+ * Uploads the committed writes of one database while it is open, and the ones that wait on disk after it closes. On a
+ * replica of a group, the class follows the roots that the primary uploads.
  *
  * @internal
  */
-export interface UploadParts {
-  client: StoreClient
-  native: NativePages
-  state: RootState
-  fetcher: PageFetcher
-  shared: SharedStorage
-  /** Returns the options of the database. */
-  options: () => ResolvedStorage
-  /** Called after each upload with its failure, or with `null` when it succeeds. */
-  onSettled: (failure: unknown) => void
-}
-
-/**
- * Uploads the committed writes of one database while it is open, and the ones that wait on disk after it closes.
- *
- * @internal
- */
-export class DatabaseUploads {
+export class DatabaseUploads implements StorageMember {
   private readonly schedule: UploadSchedule
   private readonly uploader: Uploader
-  private readonly checkpoints: CheckpointHold
-  private commits: CommitSource | null = null
-  private host: StorageHost | null = null
-  private guard: LogGuard | null = null
-  private closedAt: CommitPosition | null = null
-  private canUploadClosed = false
-  private fixing: Promise<unknown> | null = null
-  private ending = new AbortController()
+  private readonly collector: PieceCollector
+  private readonly commits: DatabaseCommits
+  private readonly adoption: RootAdoption
+  private readonly holds: UploadHolds
+  private readonly pending: PendingWrites
+  private readonly pins = new RootPins()
+  private isOpen = false
   private paused = true
   private uploading = false
   private stopListening: () => void = () => {}
-  private readonly holds: UploadHolds
-  private readonly pins = new RootPins()
-  private waiting = 0
+  private role: UploadRole = 'alone'
+  private leader: StorageLeader | null = null
+  private claimed = true
   private failures = 0
   private conflict: StorageError | null = null
 
   constructor(private readonly parts: UploadParts) {
-    const { client, native, state, shared, fetcher } = parts
+    const { client, native, state, shared, fetcher, options } = parts
+    const { writerId } = shared
     this.holds = new UploadHolds(state)
-    this.checkpoints = new CheckpointHold(native)
-    const collector = new PieceCollector(client, () => [...(this.host?.rootsInUse?.() ?? []), ...this.pins.pieces])
-    this.uploader = new Uploader(client, native, state, shared.blocks, fetcher, shared.writerId, () =>
-      collector.collect(state),
+    this.pending = new PendingWrites(native, shared, options)
+    this.commits = new DatabaseCommits(native)
+    this.adoption = new RootAdoption({ client, native, state, fetcher, commits: this.commits, writerId })
+    this.collector = new PieceCollector(client, () => ({
+      pinned: this.pins.pieces,
+      ...(this.leader && { oldestOfGroup: this.leader.oldestRootInUse() }),
+    }))
+    this.uploader = new Uploader(client, native, state, shared.blocks, fetcher, writerId, () =>
+      this.collector.collect(state),
     )
     this.schedule = new UploadSchedule(
       () => this.upload(),
@@ -86,9 +70,18 @@ export class DatabaseUploads {
     )
   }
 
+  private get uploadsHere(): boolean {
+    return this.role === 'alone' || this.role === 'primary'
+  }
+
+  /** Whether another node of a replication group uploads the database. */
+  get isReplica(): boolean {
+    return this.role === 'replica'
+  }
+
   /** Whether the disk holds a write that the store lacks, and an upload can store it. */
   get hasWork(): boolean {
-    return this.conflict === null && this.uploader.hasChanges()
+    return this.uploadsHere && this.conflict === null && this.uploader.hasChanges()
   }
 
   private nextDelay(): number {
@@ -103,56 +96,39 @@ export class DatabaseUploads {
    * @param host - The open database.
    */
   attach(host: StorageHost): void {
-    const { native } = this.parts
-    this.host = host
-    this.guard = host.keepsLog ? new LogGuard(() => host.openReader()) : null
-    this.commits = new CommitSource(native, this.checkpoints, host, this.guard)
-    this.closedAt = null
-    this.canUploadClosed = false
-    this.ending = new AbortController()
-    this.paused = false
+    this.isOpen = true
+    this.commits.attach(host)
     this.stopListening = host.onWrite(() => this.noteWrites())
+    this.start()
+  }
+
+  private start(): void {
+    this.paused = false
     this.schedule.resume()
     this.noteWrites()
   }
 
   /** Counts the bytes that wait on disk, and starts or plans their upload. */
   noteWrites(): void {
-    const { native, shared, options } = this.parts
-    const { pageSize, pending, backlog, logFrames, logFramesCopied } = native.status()
-    this.waiting = (pending - backlog + Math.max(0, logFrames - logFramesCopied)) * pageSize
-    shared.waitingBytes.set(this, this.waiting)
-    if (this.uploading || !this.hasWork) return
-    const isUrgent = this.waiting >= options().uploadPendingBytes || !this.parts.state.root.complete
+    if (this.isReplica) this.pending.clear()
+    else this.pending.count()
+    if (this.uploading || this.paused || !this.hasWork) return
+    const isUrgent = this.pending.reachesUploadSize || !this.parts.state.root.complete
     if (isUrgent && this.failures === 0) this.schedule.startNow()
     else this.schedule.startLater()
   }
 
   /**
-   * Refuses a write while the bytes that wait for an upload reach a limit.
+   * Refuses a write while the bytes that wait for an upload reach a limit. A replica admits every write, because its
+   * primary limits them.
    *
    * @throws A `StorageError` with `STORAGE_PENDING_LIMIT` when too many bytes wait for an upload, and with
    * `STORAGE_CONFLICT` when another node writes to the database.
    */
   admitWrite(): void {
+    if (this.isReplica) return
     if (this.conflict !== null) throw this.conflict
-    const { shared, options } = this.parts
-    const { maxPendingBytes } = options()
-    if (this.waiting < maxPendingBytes && shared.waitingBytes.value < shared.limits.maxPendingBytes) return
-    this.noteWrites()
-    if (this.waiting >= maxPendingBytes) {
-      throw new StorageError(
-        `${this.waiting} bytes of writes wait for their upload to the object store, and maxPendingBytes allows ${maxPendingBytes}`,
-        'STORAGE_PENDING_LIMIT',
-      )
-    }
-    const { value } = shared.waitingBytes
-    if (value >= shared.limits.maxPendingBytes) {
-      throw new StorageError(
-        `The databases of this registry hold ${value} bytes that wait for their upload to the object store, and storageLimits.maxPendingBytes allows ${shared.limits.maxPendingBytes}`,
-        'STORAGE_PENDING_LIMIT',
-      )
-    }
+    this.pending.admit()
   }
 
   /** Uploads every write that commits before this call. */
@@ -162,16 +138,7 @@ export class DatabaseUploads {
 
   /** Keeps the frames of the write-ahead log until the continuous backup of the open database captures them. */
   get keptLog(): KeptLog {
-    const { checkpoints, guard } = this
-    return {
-      isFree: checkpoints.isFree,
-      untilFree: async () => {
-        if (checkpoints.isFree) return
-        await Promise.race([checkpoints.free(), delay(LONGEST_CHECKPOINT_WAIT_MS, undefined, { ref: false })])
-      },
-      confirm: async () => guard?.confirm(),
-      release: async () => guard?.release(),
-    }
+    return this.commits.keptLog
   }
 
   /**
@@ -199,8 +166,19 @@ export class DatabaseUploads {
   }
 
   /** Confirms that this node can write to the store. */
-  readonly authorize = async (): Promise<void> => {
-    await this.host?.authorizeUpload?.()
+  readonly authorize = async (commit?: CommitPosition): Promise<void> => {
+    const { leader } = this
+    this.assertUploadsHere()
+    await leader?.authorize(commit)
+    if (this.leader !== leader) throw new CommitUnavailable('The replication group changes its primary')
+    this.assertUploadsHere()
+  }
+
+  private assertUploadsHere(): void {
+    if (this.uploadsHere) return
+    throw this.isReplica
+      ? new StorageError('This node is a replica, so make the call on the primary of its group', 'STORAGE_UNSUPPORTED')
+      : new StorageError('The database waits for its replication group before it uploads', 'STORAGE_UNAVAILABLE')
   }
 
   /**
@@ -209,10 +187,12 @@ export class DatabaseUploads {
    * @param holdId - The identifier of the hold.
    */
   async release(holdId: string): Promise<void> {
+    this.assertUploadsHere()
     if (this.holds.release(holdId)) await this.run()
   }
 
   private async upload(): Promise<void> {
+    this.assertUploadsHere()
     if (this.conflict !== null) throw this.conflict
     const { holds, pins } = this
     const { state, shared, options, onSettled } = this.parts
@@ -220,6 +200,7 @@ export class DatabaseUploads {
     this.uploading = true
     pins.take()
     try {
+      if (!this.claimed) await this.claim()
       const hasWork = pins.isPinning || holds.hasChanges || this.uploader.hasChanges()
       if (hasWork) await this.uploadCommit(holds.unexpired)
       while (!state.root.complete && !this.paused) await this.uploadCommit(holds.unexpired)
@@ -238,59 +219,98 @@ export class DatabaseUploads {
     }
   }
 
+  private async claim(): Promise<void> {
+    const { leader, adoption } = this
+    const { client, state, shared } = this.parts
+    if (leader === null) return
+    await this.authorize()
+    await state.exclusively(() => claimDatabase({ client, state, adoption, leader, writerId: shared.writerId }))
+    if (this.leader !== leader) return
+    this.holds.reload()
+    this.claimed = true
+  }
+
   private noteFailure(err: unknown): void {
     const { shared, options, onSettled } = this.parts
-    if (err instanceof StorageError && err.code === 'STORAGE_CONFLICT') this.conflict = err
+    const isConflict = err instanceof StorageError && err.code === 'STORAGE_CONFLICT'
+    if (isConflict && this.leader === null) this.conflict = err
     else {
       this.failures++
-      if (!(err instanceof CommitUnavailable)) shared.noteUpload(options().store, true)
+      if (isConflict) this.claimed = false
+      else if (!(err instanceof CommitUnavailable)) shared.noteUpload(options().store, true)
     }
     onSettled(err)
   }
 
   private async uploadCommit(holds: readonly PieceHold[]): Promise<void> {
-    const { native, shared } = this.parts
-    if (this.commits !== null && !this.ending.signal.aborted) await this.awaitOlderReads()
+    const { native, shared, state } = this.parts
+    await this.commits.awaitOlderReads()
     const { pending, pageSize } = native.status()
     const source = {
-      fixCommit: () => this.fixCommit(AbortSignal.timeout(LONGEST_COMMIT_WAIT_MS), this.pins.noteCommit),
+      fixCommit: () => this.commits.fix(AbortSignal.timeout(LONGEST_COMMIT_WAIT_MS), this.commitListener),
       authorize: this.authorize,
     }
     await shared.withUploadMemory(pending * pageSize, () => this.uploader.upload(source, holds))
     this.holds.noteRecorded()
+    if (state.root.complete) this.leader?.announce(state.position)
   }
 
-  private async awaitOlderReads(): Promise<void> {
-    const { signal } = this.ending
+  private get commitListener(): CommitListener | undefined {
+    const { leader, pins } = this
+    if (leader === null) return pins.isPinning ? pins.noteCommit : undefined
+    return async writer => {
+      leader.noteCommit()
+      await pins.noteCommit(writer)
+    }
+  }
+
+  get root(): GroupRoot {
+    return this.parts.state.position
+  }
+
+  lead(leader: StorageLeader): void {
+    this.role = 'primary'
+    this.leader = leader
+    this.claimed = false
+    this.conflict = null
+    this.failures = 0
+    this.noteWrites()
+  }
+
+  async follow(): Promise<void> {
+    this.role = 'replica'
+    this.leader = null
+    this.conflict = null
+    this.noteWrites()
+    await this.schedule.settled()
+  }
+
+  uploadAlone(): void {
+    if (this.role === 'alone') return
+    this.role = 'alone'
+    this.leader = null
+    this.claimed = true
+    this.adoption.releasePages()
+    this.noteWrites()
+  }
+
+  async adopt(root: GroupRoot): Promise<boolean> {
+    if (!this.isReplica) return false
+    const { onSettled } = this.parts
     try {
-      const commit = await this.fixCommit(signal)
-      await commit.release()
+      const adopted = await this.adoption.adopt(root)
+      onSettled(null)
+      return adopted
     } catch (err) {
-      if (!signal.aborted) throw err
+      onSettled(err)
+      throw err
     }
   }
 
-  private async fixCommit(signal: AbortSignal, atCommit?: CommitListener): Promise<FixedCommit> {
-    const { commits } = this
-    const fixing = commits === null ? this.fixClosedFile(signal) : commits.fix(signal, atCommit)
-    this.fixing = fixing
-    try {
-      return await fixing
-    } finally {
-      this.fixing = null
-    }
-  }
-
-  private async fixClosedFile(signal: AbortSignal): Promise<FixedCommit> {
-    const { closedAt } = this
-    if (closedAt === null || !this.canUploadClosed || this.pins.isPinning) {
-      throw new CommitUnavailable('The database is opening or closing, so its upload waits')
-    }
-    for (;;) {
-      const fixed = await this.checkpoints.take(async () => closedAt)
-      if (fixed !== null) return fixed
-      await pauseBeforeRetry(CLOSED_COMMIT_RETRY_MS, signal)
-    }
+  removeUnusedPieces(): void {
+    const { state } = this.parts
+    if (this.leader === null || !this.claimed) return
+    state.exclusively(() => this.collector.collect(state)).catch(() => undefined)
   }
 
   /**
@@ -306,15 +326,9 @@ export class DatabaseUploads {
     this.paused = true
     this.schedule.suspend()
     if (!skipsLastUpload && this.wantsLastUpload()) await this.schedule.run().catch(() => undefined)
-    this.ending.abort()
-    this.commits = null
-    while (this.fixing !== null) await this.fixing.catch(() => undefined)
-    await this.checkpoints.free()
-    const { host, guard } = this
-    this.guard = null
-    await guard?.release()
-    this.host = null
-    if (host !== null && this.hasWork) this.closedAt = await host.withWriter(readCommitPosition).catch(() => null)
+    await this.commits.end(() => this.hasWork)
+    this.adoption.releasePages()
+    this.isOpen = false
   }
 
   private wantsLastUpload(): boolean {
@@ -322,7 +336,8 @@ export class DatabaseUploads {
     const { uploadOnClose, store, requestTimeoutMs } = options()
     return (
       uploadOnClose &&
-      this.host !== null &&
+      this.leader === null &&
+      this.isOpen &&
       this.hasWork &&
       state.root.complete &&
       !shared.failsRecently(store, requestTimeoutMs)
@@ -335,27 +350,28 @@ export class DatabaseUploads {
    * @returns `false` when the closed file has no commit that an upload can describe.
    */
   continueClosed(): boolean {
-    if (this.closedAt === null || !this.hasWork) return false
-    this.canUploadClosed = true
-    this.paused = false
-    this.schedule.resume()
-    this.noteWrites()
+    if (!this.hasWork || this.leader !== null || !this.commits.continueClosed()) return false
+    this.start()
     return true
   }
 
   /** Plans the next upload again, after a change of the options. */
   reschedule(): void {
     this.schedule.suspend()
-    if (this.paused) return
-    this.schedule.resume()
-    this.noteWrites()
+    if (!this.paused) this.start()
   }
 
-  /** Keeps the uploads of a closed database from starting while it opens again. */
-  prepareReopen(): void {
+  /**
+   * Keeps the uploads of a closed database from starting while it opens again.
+   *
+   * @param waitsForGroup - Whether a replication group chooses the node that uploads the database.
+   */
+  prepareReopen(waitsForGroup: boolean): void {
     this.paused = true
-    this.canUploadClosed = false
+    this.commits.prepareReopen()
     this.schedule.suspend()
+    this.role = waitsForGroup ? 'waiting' : 'alone'
+    this.leader = null
   }
 
   /** Resolves once no upload is under way, after which none starts. */
@@ -363,6 +379,6 @@ export class DatabaseUploads {
     this.paused = true
     this.schedule.suspend()
     await this.schedule.settled()
-    this.parts.shared.waitingBytes.set(this, 0)
+    this.pending.clear()
   }
 }

@@ -5,22 +5,15 @@ import { CHANGES_TABLE, PAGE_COMMITS_TABLE } from '../core/internal-tables.js'
 import type { StorageHost } from '../core/storage/engine.js'
 import { StorageError } from '../core/storage/errors.js'
 import { selectMaxAssignedChangeSeq, selectTableExists } from '../core/system-catalog/index.js'
-import { selectPageCommit } from '../core/system-catalog/page-commits-table.js'
+import { selectPageCommit, selectPageCommitRowids } from '../core/system-catalog/page-commits-table.js'
 import type { LogGuard } from './log-guard.js'
 import type { NativePages } from './native-pages.js'
 import type { CommitListener } from './root-pins.js'
-import type { FixedCommit } from './uploader.js'
+import type { CommitPosition, FixedCommit } from './uploader.js'
 
 const FIRST_WAIT_MS = 25
 const LONGEST_WAIT_MS = 1_000
 const LONGEST_PIN_MS = 5_000
-
-/**
- * The commit that a connection reads, with the page count of its database.
- *
- * @internal
- */
-export type CommitPosition = Omit<FixedCommit, 'release'>
 
 async function pageCount(conn: SQLiteConnection): Promise<number> {
   const row = await (await conn.prepare('PRAGMA page_count')).get<{ page_count: number | bigint }>()
@@ -39,12 +32,16 @@ export async function readCommitPosition(conn: SQLiteConnection): Promise<Commit
   const pages = await pageCount(conn)
   if (pages > 0 && (await selectTableExists(conn, PAGE_COMMITS_TABLE))) {
     const commit = await selectPageCommit(conn)
-    if (commit) return { ...commit, pages }
+    if (commit) {
+      const order = (await selectPageCommitRowids(conn, [commit.commitId])).get(commit.commitId) ?? 0n
+      return { ...commit, order, pages }
+    }
   }
   const logged = pages > 0 && (await selectTableExists(conn, CHANGES_TABLE))
   return {
     commitId: randomBytes(16).toString('hex'),
     sequence: logged ? BigInt(await selectMaxAssignedChangeSeq(conn)) : 0n,
+    order: 0n,
     pages,
   }
 }

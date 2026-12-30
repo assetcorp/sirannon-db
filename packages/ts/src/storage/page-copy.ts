@@ -119,6 +119,7 @@ export class PageCopy {
       term: state.term,
       commitId: randomBytes(16).toString('hex'),
       sequence: 0n,
+      order: 0n,
       pageSize,
       pieces: this.table.records(),
       holds: [],

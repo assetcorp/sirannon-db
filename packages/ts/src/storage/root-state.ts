@@ -1,4 +1,5 @@
 import { StorageError } from '../core/storage/errors.js'
+import type { GroupRoot } from '../core/storage/group.js'
 import { decodeRoot, encodeRoot, type PieceRecord, type RootProof, type StoredRoot, TRAILER_BYTES } from './format.js'
 import { type LocalState, writeLocalState } from './local-state.js'
 import { type BlockCache, PageIndex } from './page-index.js'
@@ -68,6 +69,21 @@ export class RootState {
   /** The piece that holds the newest root. */
   get rootPiece(): number {
     return this.local.rootPiece ?? 0
+  }
+
+  /** The position of the newest root, which another node of a replication group can read it from. */
+  get position(): GroupRoot {
+    const { rootPiece } = this
+    return { piece: rootPiece, byteLength: this.pieces.lengthOf(rootPiece), order: this.root.order }
+  }
+
+  /**
+   * Returns whether a process of this node is a writer.
+   *
+   * @param writerId - The identifier of the writer in a piece.
+   */
+  isOwnWriter(writerId: string): boolean {
+    return this.local.writers.includes(writerId)
   }
 
   /** The bytes of each piece that the newest root uses. */
@@ -163,8 +179,7 @@ export class RootState {
     const later = listed.filter(({ index }) => index >= this.local.nextPiece)
     for (const piece of later) {
       const { term, writerId } = await readTrailer(this.client, piece)
-      const isOwn = this.local.writers.includes(writerId)
-      if (!isOwn && term >= author.term) throw this.conflict()
+      if (!this.isOwnWriter(writerId) && term >= author.term) throw this.conflict()
     }
     if (!listed.some(({ index }) => index === this.rootPiece)) {
       throw new StorageError(

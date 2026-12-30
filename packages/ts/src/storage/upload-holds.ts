@@ -69,6 +69,12 @@ export class UploadHolds {
     return true
   }
 
+  /** Takes the holds of the newest root, after this node takes over the uploads of another one. */
+  reload(): void {
+    this.held = [...this.state.root.holds]
+    this.changed = false
+  }
+
   /** Notes that the newest root in the store records every change of the holds. */
   noteRecorded(): void {
     this.changed = false

@@ -218,7 +218,7 @@ export class FileRestore implements StoredRestore {
       }
     }
     this.keepsPieces = true
-    await new PieceCollector(this.parts.client).collect(state)
+    await new PieceCollector(this.parts.client, () => ({ pinned: [] })).collect(state)
     await file.trimCache()
     await file.close()
     await finishReplacement(this.parts.path, async () => undefined)

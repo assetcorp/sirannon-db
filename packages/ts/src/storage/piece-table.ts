@@ -57,6 +57,16 @@ export class PieceTable {
   }
 
   /**
+   * Returns the length of a piece in the store.
+   *
+   * @param piece - The index of the piece.
+   * @returns The length, or zero for a piece that the table lacks.
+   */
+  lengthOf(piece: number): number {
+    return this.pieces.get(piece)?.byteLength ?? 0
+  }
+
+  /**
    * Counts bytes that the next root leaves out.
    *
    * @param piece - The index of the piece that holds the bytes.

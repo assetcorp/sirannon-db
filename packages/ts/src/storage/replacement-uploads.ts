@@ -76,6 +76,7 @@ export class ReplacementUploads {
       fixCommit: async () => ({
         commitId: randomBytes(16).toString('hex'),
         sequence: 0n,
+        order: 0n,
         pages: native.status().pages,
         release: async () => undefined,
       }),

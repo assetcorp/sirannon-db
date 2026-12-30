@@ -1,6 +1,7 @@
 import type { DatabaseSnapshot } from '../backup/database-snapshot.js'
 import type { KeptLog } from '../backup/kept-log.js'
 import type { SQLiteConnection, SQLiteDriver } from '../driver/types.js'
+import type { StorageMember } from './group.js'
 import type { ReplacementRequest, StoredReplacement } from './replacement.js'
 import type { StoredRestore, StoredRestoreRequest } from './restore.js'
 import type { StorageHold, StorageLimits, StorageOptions, StorageStatus } from './types.js'
@@ -32,10 +33,6 @@ export interface StorageHost {
    * @returns A function that removes the registration.
    */
   onWrite(listener: () => void): () => void
-  /** Confirms that this node can upload, on a database that a replication group shares. */
-  authorizeUpload?(): Promise<void>
-  /** Returns the pieces of the older roots that other nodes read from. */
-  rootsInUse?(): readonly number[]
 }
 
 /**
@@ -55,6 +52,10 @@ export interface StoredDatabaseRequest {
   /** Returns a copy of the key of an encrypted database, which the engine wipes. */
   encryptionKey?: () => Promise<Uint8Array>
   /**
+   * Whether a replication group chooses the node that uploads the database, so that the uploads wait for that choice.
+   */
+  waitsForGroup?: boolean
+  /**
    * Moves the copy of the database's store of rolled-back changes into place, where a key change leaves one. The engine
    * calls the function once the database is under the key of that copy.
    */
@@ -71,6 +72,8 @@ export interface StoredDatabase {
   readonly path: string
   /** The driver whose connections fetch absent pages from the store. */
   readonly driver: SQLiteDriver
+  /** The database as a member of a replication group. */
+  readonly member: StorageMember
   /**
    * Starts the uploads of the database.
    *

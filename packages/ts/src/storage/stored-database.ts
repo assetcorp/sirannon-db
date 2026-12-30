@@ -3,58 +3,28 @@ import type { KeptLog } from '../core/backup/kept-log.js'
 import type { SQLiteDriver } from '../core/driver/types.js'
 import type { StorageHost, StoredDatabase } from '../core/storage/engine.js'
 import { StorageError } from '../core/storage/errors.js'
+import type { StorageMember } from '../core/storage/group.js'
 import { type ResolvedStorage, resolveStorageOptions } from '../core/storage/options.js'
 import type { ReplacementRequest, StoredReplacement } from '../core/storage/replacement.js'
 import type { StorageHold, StorageOptions, StorageStatus } from '../core/storage/types.js'
 import { CacheTrimmer } from './cache-limits.js'
 import { DatabaseUploads } from './database-uploads.js'
 import { FailureLog, unconfirmedWrite } from './failure-log.js'
-import { FileReplacement, type FileReplacementParts } from './file-replacement.js'
+import { FileReplacement } from './file-replacement.js'
 import { removeLocalState } from './local-state.js'
-import type { NativePages, NativePagesConstructor } from './native-pages.js'
-import type { StoredFiles } from './open-stored.js'
+import type { NativePages } from './native-pages.js'
 import { PageFetcher } from './page-fetcher.js'
 import { fetchAbsentPages } from './page-return.js'
 import { RootSnapshots } from './root-snapshots.js'
 import type { RootState } from './root-state.js'
-import type { SharedStorage } from './shared-storage.js'
-import type { StoreClient } from './store-client.js'
 import { StoredCache } from './stored-cache.js'
+import type { StoredFileParts, StoredFileUse } from './stored-file-parts.js'
 import { holdsBytes } from './stored-paths.js'
 
 const MOST_PREFETCHED_BYTES = 8 * 1024 * 1024
 const PREFETCHED_CACHE_SHARE = 0.25
 const PAGES_ALWAYS_ON_DISK = 2
 const CACHE_SHARE_DURING_REPLACEMENT = 0.5
-
-/**
- * What {@link StoredFile} needs from the engine that opens it.
- *
- * @internal
- */
-export interface StoredFileParts extends StoredFiles {
-  id: string
-  path: string
-  client: StoreClient
-  shared: SharedStorage
-  options: ResolvedStorage
-  Native: NativePagesConstructor
-  /** Performs an operation while no other caller opens the database or clears its cache. */
-  inTurn: (operation: () => Promise<void>) => Promise<void>
-  /** Called once the files are closed, with the bytes of the database that stay on disk. */
-  onReleased: (bytesOnDisk: number) => void
-}
-
-/**
- * What one open of a database gives to {@link StoredFile}.
- *
- * @internal
- */
-export interface StoredFileUse extends Pick<FileReplacementParts, 'base' | 'startHost' | 'encryptionKey'> {
-  options: ResolvedStorage
-  /** Moves the copies of the other files that are under the key of a replacement. */
-  moveStoreCopy: () => Promise<void>
-}
 
 /**
  * One database whose pages are in an object store, from its first open until the store holds every write after a close.
@@ -160,7 +130,7 @@ export class StoredFile implements StoredDatabase {
         'STORAGE_CONFLICT',
       )
     }
-    this.uploads.prepareReopen()
+    this.uploads.prepareReopen(use.waitsForGroup)
     this.apply(options)
     this.use = use
     this.hosted = driver
@@ -190,12 +160,16 @@ export class StoredFile implements StoredDatabase {
   }
 
   async confirmWrite(): Promise<void> {
-    if (this.options.confirmWrites === 'disk') return
+    if (this.options.confirmWrites === 'disk' || this.uploads.isReplica) return
     try {
       await this.uploads.run()
     } catch (err) {
       throw unconfirmedWrite(err)
     }
+  }
+
+  get member(): StorageMember {
+    return this.uploads
   }
 
   get keptLog(): KeptLog {

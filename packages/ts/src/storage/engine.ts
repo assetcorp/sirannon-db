@@ -149,8 +149,8 @@ class RegistryStorage implements StorageEngine {
       encryptionKey: request.encryptionKey,
       lastFailure: database.lastFetchFailure,
     })
-    const { driver: base, encryptionKey, moveStoreCopy } = request
-    database.open(driver, { base, startHost, encryptionKey, moveStoreCopy, options })
+    const { driver: base, encryptionKey, moveStoreCopy, waitsForGroup = false } = request
+    database.open(driver, { base, startHost, encryptionKey, moveStoreCopy, options, waitsForGroup })
     return database
   }
 

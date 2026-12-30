@@ -1,4 +1,5 @@
 import { randomBytes } from 'node:crypto'
+import { rm } from 'node:fs/promises'
 import { StorageError } from '../core/storage/errors.js'
 import type { GroupEntry } from '../core/storage/group.js'
 import { readLocalState, writeLocalState } from './local-state.js'
@@ -6,6 +7,7 @@ import type { NativePagesConstructor } from './native-pages.js'
 import { activeState, discardStorageFiles, type EntryRequest } from './open-stored.js'
 import { hasReplacement } from './replacement-files.js'
 import { createFirstRoot, emptyRoot, type FoundRoot, findRoot, readRoot } from './root-discovery.js'
+import { holdsBytes, pageMapPath, retirePageMap } from './stored-paths.js'
 
 /**
  * Records that the ordinary database file of a replication group moves into the store, so that a later open connects
@@ -54,4 +56,24 @@ async function firstRootOf({ client, proof, writerId }: EntryRequest, entry: Gro
 export async function holdsStoredFiles(path: string, Native: NativePagesConstructor): Promise<boolean> {
   if (Native.isStored(path) || (await hasReplacement(path))) return true
   return (await readLocalState(path))?.phase === 'active'
+}
+
+/**
+ * Returns whether the disk holds the ordinary file of a database whose move out of the store is complete, although a
+ * crash keeps the recorded state next to the file. That file can hold later writes than the store, so every open uses
+ * it. The call deletes the page map that such a crash can leave.
+ *
+ * @param path - The path of the database file.
+ * @param name - The name of the database in the store.
+ * @param Native - The native layer.
+ * @returns `true` for such a file.
+ * @internal
+ */
+export async function isOutOfStore(path: string, name: string, Native: NativePagesConstructor): Promise<boolean> {
+  if (Native.isStored(path) || (await hasReplacement(path)) || !(await holdsBytes(path))) return false
+  const local = await readLocalState(path)
+  if (local?.phase !== 'leaving' || local.name !== name) return false
+  await retirePageMap(path)
+  await rm(pageMapPath(path), { force: true })
+  return true
 }

@@ -253,6 +253,13 @@ export interface StorageEngine {
    */
   holdsStoredFiles(path: string): Promise<boolean>
   /**
+   * Returns whether the disk holds the ordinary file of a database whose move out of the store is complete, so that an
+   * open with the storage option uses that file as it is.
+   *
+   * @param request - The settings of the database.
+   */
+  isOutOfStore(request: StoredDatabaseRequest): Promise<boolean>
+  /**
    * Removes the uploaded pages of a closed database from disk.
    *
    * @param path - The path of the database file.

@@ -82,7 +82,7 @@ export async function openStoredFiles(request: StoredFilesRequest): Promise<Stor
   const local = await readLocalState(path)
   const isStored = request.Native.isStored(path)
   if (local !== null && local.name !== client.name) {
-    if (local.phase === 'entering' && !isStored) {
+    if (local.phase !== 'active' && !isStored) {
       await discardStorageFiles(path)
       return openWithoutState(request, false)
     }
@@ -117,7 +117,7 @@ export async function discardStorageFiles(path: string): Promise<void> {
 
 function bothHoldDatabase({ path, client }: EntryRequest): StorageError {
   return new StorageError(
-    `Both ${path} and the object store hold a database under '${client.name}'. Remove the file to use the stored one, or choose another name`,
+    `Both ${path} and the object store hold a database under '${client.name}', and each one can hold writes that the other lacks. Open the file without the storage option, or choose another name`,
     'STORAGE_CONFLICT',
   )
 }

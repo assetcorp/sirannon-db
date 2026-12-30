@@ -138,15 +138,15 @@ export class DatabaseStorageController implements StoredCopySource {
   async open(options: StorageOptions | undefined, refusesWrites: boolean): Promise<void> {
     if (options === undefined) return assertWholeFile(this.request)
     assertStorableFile(this.request)
+    const { request } = this
+    const engine = await request.registry.get()
     if (refusesWrites) {
-      const engine = await this.request.registry.get()
-      this.reader = await engine.openReader(storedRequestFor(this.request, options))
+      this.reader = await engine.openReader(storedRequestFor(request, options))
       return
     }
-    if (this.request.replicated) {
-      const engine = await this.request.registry.get()
-      if (!(await engine.holdsStoredFiles(this.request.path))) return this.awaitGroup(options)
-    }
+    if (!request.replicated) {
+      if (await engine.isOutOfStore(storedRequestFor(request, options))) return
+    } else if (!(await engine.holdsStoredFiles(request.path))) return this.awaitGroup(options)
     await this.install(options)
   }
 

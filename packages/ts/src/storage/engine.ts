@@ -15,7 +15,7 @@ import type { StorageLimits } from '../core/storage/types.js'
 import { ClosedCaches } from './closed-caches.js'
 import { FileRestore } from './file-restore.js'
 import { rootProof } from './format.js'
-import { holdsStoredFiles, prepareGroupEntry } from './group-entry.js'
+import { holdsStoredFiles, isOutOfStore, prepareGroupEntry } from './group-entry.js'
 import { hostedDriver } from './hosted-driver.js'
 import { loadNativeLayer, type NativeLayer } from './native-pages.js'
 import { type EntryRequest, openStoredFiles, prepareEntry } from './open-stored.js'
@@ -127,6 +127,11 @@ class RegistryStorage implements StorageEngine {
   holdsStoredFiles(databasePath: string): Promise<boolean> {
     const path = resolve(databasePath)
     return this.inTurn(path, () => holdsStoredFiles(path, this.layer.Native))
+  }
+
+  isOutOfStore(request: StoredDatabaseRequest): Promise<boolean> {
+    const { path, options } = this.check(request)
+    return this.inTurn(path, () => isOutOfStore(path, options.name, this.layer.Native))
   }
 
   private async entryRequest({ path, options, encryptionKey }: Checked<EngineRequest>): Promise<EntryRequest> {

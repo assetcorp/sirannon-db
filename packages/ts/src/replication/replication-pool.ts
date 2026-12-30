@@ -180,6 +180,7 @@ export class ReplicationPool {
         continue
       }
       entry.users++
+      entry.callers++
       let held = true
       const release = () => {
         if (!held) return
@@ -238,6 +239,8 @@ export class ReplicationPool {
       throw new TopologyError('The group ID must contain between 1 and 1024 bytes')
     const entry: Entry = {
       users: 0,
+      callers: 0,
+      opensForUpload: false,
       idleAt: Infinity,
       lastUse: 0,
       closing: false,

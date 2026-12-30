@@ -66,7 +66,14 @@ export class IdleGroup {
     if (engine.inSync.copyProofs.size) this.proofs = new Map(engine.inSync.copyProofs)
   }
 
-  static settled(engine: ReplicationEngine): boolean {
+  /**
+   * Returns whether a node can close a group without the loss of a write that another member lacks.
+   *
+   * @param engine - The engine of the group.
+   * @param leavesOutAbsent - Whether a primary can close the group while a member outside the in-sync set is away. The
+   * pool allows that for a group that it opens only for an upload, because it finds the group closed in that state.
+   */
+  static settled(engine: ReplicationEngine, leavesOutAbsent = false): boolean {
     const state = engine.coordinatorState
     const primary = state?.currentPrimary?.nodeId
     if (
@@ -91,20 +98,24 @@ export class IdleGroup {
       if (primary !== engine.nodeId || !state.inSyncNodeIds.includes(id)) return false
       if (!lease || lease !== engine.host.peerLease(engine, id)) return false
     }
+    const peers = engine.config.transport.peers()
+    const members = groupMemberIds(state).filter(
+      id => !leavesOutAbsent || state.inSyncNodeIds.includes(id) || peers.has(id),
+    )
     if (replicatesPages(state)) {
       const pages = pageGroups.get(engine)
       const point = pages?.history.current
       if (!pages || pages.replaced || !point || point.sequence !== engine.lastLocalSeq) return false
-      if (primary !== engine.nodeId) return !engine.config.transport.peers().has(primary)
+      if (primary !== engine.nodeId) return !peers.has(primary)
       return (
         engine.coordinatorAuthority &&
-        groupMemberIds(state).every(id => state.inSyncNodeIds.includes(id) && pages.history.holds(id, point.order))
+        members.every(id => state.inSyncNodeIds.includes(id) && pages.history.holds(id, point.order))
       )
     }
-    if (primary !== engine.nodeId) return !engine.config.transport.peers().has(primary)
+    if (primary !== engine.nodeId) return !peers.has(primary)
     return (
       engine.coordinatorAuthority &&
-      groupMemberIds(state).every(
+      members.every(
         id =>
           id === primary ||
           (state.inSyncNodeIds.includes(id) &&

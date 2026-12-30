@@ -12,6 +12,8 @@ export interface PoolEntry {
   opening: Promise<ReplicationEngine>
   engine?: ReplicationEngine
   users: number
+  callers: number
+  opensForUpload: boolean
   idleAt: number
   lastUse: number
   maintenance?: Promise<void>
@@ -44,6 +46,7 @@ export class PoolSchedule {
   retire(id: string): void {
     const entry = this.entries.get(id)
     if (!entry || entry.users) return
+    entry.opensForUpload = true
     entry.idleAt = performance.now()
     clearTimeout(entry.deadline)
     entry.deadline = undefined
@@ -75,7 +78,14 @@ export class PoolSchedule {
   }
 
   private releasable(entry: PoolEntry, engine: ReplicationEngine): boolean {
-    return IdleGroup.settled(engine) || (performance.now() >= entry.idleAt && IdleGroup.awaitsPrimary(engine))
+    return (
+      IdleGroup.settled(engine, this.servesOnlyUpload(entry)) ||
+      (performance.now() >= entry.idleAt && IdleGroup.awaitsPrimary(engine))
+    )
+  }
+
+  private servesOnlyUpload(entry: PoolEntry): boolean {
+    return entry.opensForUpload && entry.callers === 1
   }
 
   private available(entry: PoolEntry): boolean {
@@ -210,7 +220,7 @@ export class PoolSchedule {
       }
     }
     if (!unchanged()) return
-    await this.finishUploads(engine.database)
+    if (!this.servesOnlyUpload(entry)) await this.finishUploads(engine.database)
     if (!unchanged() || claim?.()) return
     entry.closing = true
     try {

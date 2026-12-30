@@ -98,7 +98,7 @@ async function serveUntilKilled(directory: string, binding: string, point: KillP
   if (point.work === 'key change') {
     await Promise.race([db.changeEncryption({ key: () => Uint8Array.from(SECOND_KEY) }), writes])
   }
-  if (point.work === 'writes') await writes
+  if (point.work !== 'move in' && point.work !== 'move out') await writes
 }
 
 const [directory, binding, point] = process.argv.slice(2)

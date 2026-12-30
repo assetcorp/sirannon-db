@@ -163,27 +163,40 @@ describe('planning a restore', () => {
     expect(names(beforeGap.changes)).toEqual([newerChanges[0]?.name])
   })
 
-  it('restores a group from the whole chain of a term, and keeps that chain while the other one has a gap', async () => {
+  it('passes over a broken chain only for a whole one whose full copy is newer, and keeps that one', async () => {
     const { node, older, newer } = await twoChains()
     const olderBase = older[0]
     const newerBase = newer[0]
+    const lateCapture = Date.now() + 1000
     if (!olderBase || newerBase?.finishedAt === undefined) throw new Error('a chain holds no full copy')
-    node.destination.remove(`${CHAIN_LIST_NAME}.${newerBase.chainId}`, 2)
-    const chainsWithOlderTerm = async (olderTerm: number) =>
-      (await node.db.backupChain()).map(chain => {
-        const term = chain.chainId === newerBase.chainId ? 4 : olderTerm
-        return chain.base ? { ...chain, base: { ...chain.base, term } } : chain
+    const restorableFrom = newerBase.finishedAt
+    const latestMoment = lateCapture + 1000
+    const chains = await node.db.backupChain()
+    const withTerm = (term: number | undefined, brokenChainId: string) =>
+      chains.map(chain => {
+        const base = chain.base && { ...chain.base, term }
+        if (chain.chainId !== brokenChainId) return { ...chain, base }
+        const [first] = chain.changes
+        if (!first) throw new Error('the broken chain holds no change piece')
+        const second = { ...first, name: `${first.name}-second`, sequence: 2, capturedAt: lateCapture }
+        const afterGap = { ...first, name: `${first.name}-after-gap`, sequence: 4, capturedAt: latestMoment }
+        return { ...chain, base, changes: [first, second, afterGap] }
       })
 
-    const sharedTerm = await chainsWithOlderTerm(4)
-    expect(planBackupRestore(sharedTerm, Date.now()).chainId).toBe(olderBase.chainId)
-    expect(planBackupRestore(sharedTerm, newerBase.finishedAt).chainId).toBe(newerBase.chainId)
-    const deletable = names(backupPiecesSafeToDelete(sharedTerm, { restorableFrom: newerBase.finishedAt }))
-    expect(deletable.filter(name => names(older).includes(name))).toEqual([])
+    for (const term of [undefined, 4]) {
+      const newerIsBroken = withTerm(term, newerBase.chainId)
+      const failure = await failureOf(Promise.resolve().then(() => planBackupRestore(newerIsBroken, latestMoment)))
+      expect(codeOf(failure)).toBe('BACKUP_CHAIN_BROKEN')
+      expect(failure.message).toContain(newerBase.chainId)
 
-    const earlierTerm = await chainsWithOlderTerm(3)
-    const failure = await failureOf(Promise.resolve().then(() => planBackupRestore(earlierTerm, Date.now())))
-    expect(codeOf(failure)).toBe('BACKUP_CHAIN_BROKEN')
+      const olderIsBroken = withTerm(term, olderBase.chainId)
+      expect(planBackupRestore(olderIsBroken, latestMoment).chainId).toBe(newerBase.chainId)
+      expect(planBackupRestore(olderIsBroken, lateCapture).chainId).toBe(olderBase.chainId)
+      for (const moment of [restorableFrom, lateCapture, latestMoment]) {
+        const deletable = names(backupPiecesSafeToDelete(olderIsBroken, { restorableFrom: moment }))
+        expect(deletable.filter(name => names(newer).includes(name))).toEqual([])
+      }
+    }
   })
 })
 

@@ -64,10 +64,6 @@ function hasGapUpTo(chain: UsableChain, moment: number): boolean {
   return firstMissingSequence(changesUpTo(chain, moment)) !== undefined
 }
 
-function ranksLowerForGap(chain: UsableChain, moment: number): boolean {
-  return chain.base.term !== undefined && hasGapUpTo(chain, moment)
-}
-
 function isWholeAtEveryMoment(chain: UsableChain): boolean {
   const { changes } = chain
   const isInOrder = changes.every(({ capturedAt }, i) => capturedAt >= (changes[i - 1]?.capturedAt ?? capturedAt))
@@ -75,15 +71,22 @@ function isWholeAtEveryMoment(chain: UsableChain): boolean {
 }
 
 function chainFor(chains: readonly UsableChain[], moment: number): UsableChain | undefined {
-  return chains
+  const ranked = chains
     .filter(({ base }) => base.finishedAt <= moment)
     .sort(
       (left, right) =>
         (right.base.term ?? 0) - (left.base.term ?? 0) ||
-        Number(ranksLowerForGap(left, moment)) - Number(ranksLowerForGap(right, moment)) ||
         newestWrites(right, moment) - newestWrites(left, moment) ||
         right.base.finishedAt - left.base.finishedAt,
-    )[0]
+    )
+  const [newest] = ranked
+  if (newest === undefined) return undefined
+  const sameTerm = ranked.filter(({ base }) => (base.term ?? 0) === (newest.base.term ?? 0))
+  const wholeAt = sameTerm.findIndex(chain => !hasGapUpTo(chain, moment))
+  const whole = sameTerm[wholeAt]
+  if (whole === undefined) return newest
+  const startsAfterBroken = sameTerm.slice(0, wholeAt).every(({ base }) => base.finishedAt < whole.base.finishedAt)
+  return startsAfterBroken ? whole : newest
 }
 
 /**
@@ -93,10 +96,11 @@ function chainFor(chains: readonly UsableChain[], moment: number): UsableChain |
  * the one with the highest term, and a full copy without a term ranks below
  * every full copy with one. Several chains can share that term, because two
  * nodes of a group can each start a chain while the backups move from one node
- * to the other. Among those chains, Sirannon prefers the ones without a gap up
- * to that moment, and takes the chain with the newest record up to it. Chains
- * without a term come from one node, so Sirannon takes the newest of them even
- * when it has a gap, and the plan then fails.
+ * to the other. Among those chains, Sirannon takes the one with the newest
+ * record up to that moment. When that chain has a gap, Sirannon takes the next
+ * chain without one, provided that its full copy finishes after the full copy
+ * of each chain that it passes over. Otherwise the plan fails, because a
+ * restore from an older full copy can lack writes that the broken chain holds.
  *
  * The plan also states the moment that the restored database reflects, which
  * is the capture time of its last piece. Each change piece holds every write
@@ -153,9 +157,9 @@ export function planBackupRestore(chains: readonly BackupChain[], moment: number
  * includes every chain that no restore to that moment or a later one can read,
  * which is each chain of a lower term than the one that a restore to that
  * moment selects, and each chain of the same term without a newer record. When
- * the selected chain has a gap after that moment, the list leaves out each
- * other chain of the same term without a gap up to that moment, because a
- * restore to a later moment can read it.
+ * the selected chain has a gap, the list leaves out each chain of the same term
+ * that has no gap up to that moment and whose full copy finishes later, because
+ * a restore to a later moment can read it.
  *
  * @param chains - The chains at a destination, as {@link readBackupChains} returns them.
  * @param options - The earliest moment that a restore must still reach.
@@ -173,8 +177,8 @@ export function backupPiecesSafeToDelete(
     if (kept === undefined || restorableFrom === undefined || chain === kept) return false
     const termsAhead = (kept.base.term ?? 0) - (chain.base.term ?? 0)
     if (termsAhead !== 0) return termsAhead > 0
-    const canGiveWay = kept.base.term !== undefined && !isWholeAtEveryMoment(kept)
-    if (canGiveWay && !hasGapUpTo(chain, restorableFrom)) return false
+    const canTakeOver = chain.base.finishedAt > kept.base.finishedAt && !hasGapUpTo(chain, restorableFrom)
+    if (canTakeOver && !isWholeAtEveryMoment(kept)) return false
     return newestWrites(chain, Number.POSITIVE_INFINITY) <= newestWrites(kept, restorableFrom)
   }
 

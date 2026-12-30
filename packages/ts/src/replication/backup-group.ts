@@ -1,5 +1,5 @@
 import type { BackupGroupMembership, BackupGroupSource } from '../core/backup/preferred-node.js'
-import type { ClusterCoordinator } from './coordinator/types.js'
+import type { ClusterCoordinator, ReplicationGroupState } from './coordinator/types.js'
 import { CoordinatorError } from './errors.js'
 
 /**
@@ -20,6 +20,19 @@ export interface CoordinatorBackupGroupOptions {
   nodeId: string
 }
 
+async function nodesWithLiveSessions(
+  coordinator: ClusterCoordinator,
+  clusterId: string,
+  { inSyncNodeIds, inSyncSessionLeases: leases }: ReplicationGroupState,
+): Promise<string[]> {
+  if (leases === undefined) return inSyncNodeIds
+  const sessions = await Promise.all(inSyncNodeIds.map(nodeId => coordinator.getLiveNodeSession(clusterId, nodeId)))
+  return inSyncNodeIds.filter((nodeId, i) => {
+    const session = sessions[i]
+    return session !== null && session !== undefined && session.lease.id === leases[nodeId]
+  })
+}
+
 /**
  * Returns a backup group source that reads the group's membership from the
  * coordinator that the group already uses for failover. The backup cycle calls
@@ -31,8 +44,9 @@ export interface CoordinatorBackupGroupOptions {
  * failover can change which node takes the backups, but you keep the same
  * schedule on every node.
  *
- * The membership lists the nodes in the group's in-sync set, minus any node
- * that the group state marks as draining, repairing, or faulted.
+ * The membership lists the nodes in the group's in-sync set that have a live
+ * session, minus any node that the group state marks as draining, repairing, or
+ * faulted.
  *
  * @param options - The coordinator, the cluster, the group, and this node's identifier.
  * @returns The source, ready to pass as `replicationGroup`.
@@ -51,9 +65,10 @@ export function coordinatorBackupGroup(options: CoordinatorBackupGroupOptions): 
         })
       }
       const unavailable = new Set([...state.drainingNodeIds, ...state.repairingNodeIds, ...state.faultedNodeIds])
+      const inSync = await nodesWithLiveSessions(coordinator, clusterId, state)
       return {
         primaryNodeId: state.currentPrimary?.nodeId ?? null,
-        nodeIds: state.inSyncNodeIds.filter(candidate => !unavailable.has(candidate)),
+        nodeIds: inSync.filter(candidate => !unavailable.has(candidate)),
         primaryTerm: Number(state.primaryTerm),
       }
     },

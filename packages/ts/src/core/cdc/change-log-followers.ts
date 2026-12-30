@@ -39,14 +39,21 @@ export async function rewindToInstalledLog(
   conn: SQLiteConnection,
   replacedEpoch: string | null,
 ): Promise<boolean> {
-  const { changeLogTable, cursor } = tracker
+  const { changeLogTable, subscribersNeedAfter } = tracker
+  const cursor = subscribersNeedAfter ?? tracker.cursor
   const holdsLog = await selectTableExists(conn, changeLogTable)
   const extent = holdsLog ? await readLogExtent(conn, tracker) : { end: 0n, gaps: [] }
   const readsAnotherLog = replacedEpoch !== null || cursor > 0n
   const foreignEpoch = readsAnotherLog && (await findCdcEpoch(conn)) !== replacedEpoch
+  const minSeq = holdsLog ? await tracker.getMinSeq(conn) : null
   if (foreignEpoch || extent.end < cursor) await tracker.seekToLatest(conn)
-  if (foreignEpoch || liesOutsideLog(cursor, extent)) return true
-  return missesChanges(cursor, holdsLog ? await tracker.getMinSeq(conn) : null, extent.end, extent)
+  const resyncs =
+    subscribersNeedAfter === null ||
+    foreignEpoch ||
+    liesOutsideLog(cursor, extent) ||
+    missesChanges(cursor, minSeq, extent.end, extent)
+  if (resyncs) tracker.startSubscribersAfter(extent.end)
+  return resyncs
 }
 
 /**
@@ -55,8 +62,8 @@ export async function rewindToInstalledLog(
  *
  * @param tracker - The tracker to poll.
  * @param conn - The connection to read through.
- * @param onMissed - Called when the log lacks changes above the tracker's cursor, so that the subscribers have to read again.
- * @returns The changes that the log holds above the cursor.
+ * @param onMissed - Called when the log lacks changes that the subscribers need, so that they have to read again.
+ * @returns The changes that the log holds above the tracker's cursor.
  * @internal
  */
 export async function pollPageGroupLog(
@@ -64,9 +71,9 @@ export async function pollPageGroupLog(
   conn: SQLiteConnection,
   onMissed: () => void,
 ): Promise<ChangeEvent[]> {
-  const { cursor } = tracker
+  const cursor = await tracker.readSubscribersNeedAfter(conn)
   const events = await tracker.poll(conn)
-  if (cursor === 0n || events[0]?.seq === cursor + 1n) return events
+  if (events[0]?.seq === cursor + 1n || !(await tracker.changeLogReady(conn))) return events
   const extent = await readLogExtent(conn, tracker)
   if (extent.end <= cursor || !missesChanges(cursor, await tracker.getMinSeq(conn), extent.end, extent)) return events
   if (events.length === 0) await tracker.seekToLatest(conn)

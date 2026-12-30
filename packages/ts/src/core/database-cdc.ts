@@ -145,7 +145,8 @@ export class DatabaseCdcController {
    */
   async rewindToInstalledLog(writer: SQLiteConnection): Promise<void> {
     const epoch = this.replaced?.epoch ?? null
-    if (this.tracker && (await rewindToInstalledLog(this.tracker, writer, epoch))) this.resyncNotice.require()
+    const resyncs = this.tracker !== null && (await rewindToInstalledLog(this.tracker, writer, epoch))
+    if (resyncs && this.subscriptionManager?.size) this.resyncNotice.require()
     await this.followers.rewindToInstalledLog(writer, epoch)
     this.replaced = null
   }
@@ -342,6 +343,7 @@ export class DatabaseCdcController {
   ensure(): { tracker: ChangeTracker; subscriptions: SubscriptionManager } {
     const tracker = this.tracker ?? new ChangeTracker()
     const subscriptions = this.subscriptionManager ?? new SubscriptionManager(this.deps.onDispatched)
+    if (this.subscriptionManager === null) subscriptions.onActivityChange(() => tracker.startSubscribersAfter(null))
     this.tracker = tracker
     this.subscriptionManager = subscriptions
     this.deps.retention.recordsChanges()
@@ -370,13 +372,16 @@ export class DatabaseCdcController {
     if (!tracker || !manager) return
 
     const { retention } = this.deps
+    const onMissed = (): void => {
+      this.resyncNotice.require()
+      this.replanLiveQueries()
+    }
     this.feed = startChangeFeed({
       tracker,
       manager,
       signal: this.deps.signal,
       intervalMs: this.deps.pollInterval,
-      readChanges: () =>
-        this.pollChangeLog(tracker, () => this.resyncNotice.require()).finally(() => this.resyncNotice.deliver()),
+      readChanges: () => this.pollChangeLog(tracker, onMissed).finally(() => this.resyncNotice.deliver()),
       onChangesRead: () => {
         retention.noteWrite()
         retention.noteProgress()

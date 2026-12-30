@@ -22,6 +22,10 @@ import { WatchedSet } from './watched-set.js'
 
 const DEFAULT_POLL_BATCH_SIZE = 1000
 
+function later(a: bigint, b: bigint): bigint {
+  return a > b ? a : b
+}
+
 /**
  * Records every insert, update, and delete on each table that you watch as a row in the change log, so that subscribers and replication can consume the changes in order.
  *
@@ -32,6 +36,7 @@ const DEFAULT_POLL_BATCH_SIZE = 1000
 export class ChangeTracker {
   private readonly watched = new WatchedSet()
   private lastSeq = 0n
+  private startSeq: bigint | null = null
   private readonly changesTable: string
   private readonly pollBatchSize: number
   private changesTableReady = false
@@ -258,6 +263,7 @@ export class ChangeTracker {
 
   /** @internal */
   async poll(conn: SQLiteConnection): Promise<ChangeEvent[]> {
+    await this.readSubscribersNeedAfter(conn)
     if (!(await this.changeLogReady(conn))) return []
     const result = await pollChanges(conn, this.stmtCache, this.changesTable, this.lastSeq, this.pollBatchSize)
     if (result === null) {
@@ -283,6 +289,36 @@ export class ChangeTracker {
    */
   get cursor(): bigint {
     return this.lastSeq
+  }
+
+  /**
+   * Returns the sequence above which the subscribers need every change, or `null` when the next poll has to read it
+   * from the log because the tracker gains its first subscriber.
+   *
+   * @internal
+   */
+  get subscribersNeedAfter(): bigint | null {
+    return this.startSeq === null ? null : later(this.startSeq, this.lastSeq)
+  }
+
+  /** @internal */
+  async readSubscribersNeedAfter(conn: SQLiteConnection): Promise<bigint> {
+    if (this.startSeq === null) {
+      const ready = await this.changeLogReady(conn)
+      const assigned = ready ? await selectMaxAssignedChangeSeq(conn, this.changesTable) : 0n
+      this.startSeq ??= assigned
+    }
+    return later(this.startSeq, this.lastSeq)
+  }
+
+  /**
+   * Records the sequence above which the subscribers need every change.
+   *
+   * @param seq - The sequence, or `null` when the next poll has to read it from the log.
+   * @internal
+   */
+  startSubscribersAfter(seq: bigint | null): void {
+    this.startSeq = seq
   }
 
   /** @internal */
@@ -320,6 +356,7 @@ export class ChangeTracker {
     this.changesTableReady = false
     const ready = await this.changeLogReady(conn)
     this.lastSeq = ready ? await selectMaxAssignedChangeSeq(conn, this.changesTable) : 0n
+    this.startSeq = this.lastSeq
     this.lastPollAtTxBoundary = true
   }
 
@@ -333,7 +370,8 @@ export class ChangeTracker {
     return this.watched.names
   }
 
-  private async changeLogReady(conn: SQLiteConnection): Promise<boolean> {
+  /** @internal */
+  async changeLogReady(conn: SQLiteConnection): Promise<boolean> {
     if (!this.changesTableReady && (await selectTableExists(conn, this.changesTable))) {
       this.changesTableReady = true
     }

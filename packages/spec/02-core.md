@@ -423,7 +423,12 @@ SubscriptionOptions {
 
 A subscription must not wait for what its callback returns. An error the callback throws must not stop delivery to any other subscriber, and neither must a failure of what it returns. An implementation must pass each of those to `onError` where the subscription declares one, and must drop each one otherwise. An implementation must drop an error thrown by `onError`.
 
-When a full copy replaces the database, an implementation must pass one `CDC_ERROR` to the `onError` of every active subscription if the [resumption rules](05-server.md#subscription-resumption) require `resync: true` for the highest sequence that it has read for those subscriptions and the epoch of the replaced database. The implementation must keep each subscription open and must deliver at least every change above the copy's highest assigned sequence.
+An implementation must pass one `CDC_ERROR` to the `onError` of every active subscription when the [resumption rules](05-server.md#subscription-resumption) require `resync: true` for the highest sequence that it has read for those subscriptions. It must check this at two points:
+
+- After a full copy replaces the database, it must check with the epoch of the replaced database.
+- From replication feature level 6, it must check at each read of the change log, before it delivers the changes that it reads.
+
+The implementation must hold the error until the node serves `majority` reads. It must keep each subscription open and must deliver at least every change above the sequence that is the highest assigned at the check.
 
 A filter holds key-value pairs, and a row matches when it holds the filter's value under every key. The subscription evaluates the filter against the row before the change and against the row after it. What the subscriber receives follows from the two results:
 
@@ -477,7 +482,7 @@ Opening a live query must watch the statement's table, read once, and subscribe 
 
 Each live query owns a temporary probe table whose columns match the declared types and collations of the base table. For each transaction, the implementation must write the row before and after every change into that table, then run the `WHERE` clause of the statement and select list over those rows. Affinity, collation, and `ORDER BY` therefore match a read of the base table.
 
-The implementation must run the read a second time in three cases: a transaction carries more changes than the result has rows, a `LIMIT` window loses a row the held rows cannot replace, or buffered changes exceed `maxTransactionChanges` or an implementation-defined byte bound. `revalidating` is true for the duration of that read, and the previous rows remain readable. `rereadJitterMs` bounds a random delay before it.
+The implementation must run the read a second time in three cases: a transaction carries more changes than the result has rows, a `LIMIT` window loses a row the held rows cannot replace, or buffered changes exceed `maxTransactionChanges` or an implementation-defined byte bound. It must also run the read again when a full copy replaces the database, and when a check at a read of the change log requires a `CDC_ERROR` for [subscriptions](#change-events-and-subscriptions). `revalidating` is true for the duration of that read, and the previous rows remain readable. `rereadJitterMs` bounds a random delay before it.
 
 A live query maintains the result of a single-table statement. `live` must fail with `CDC_ERROR` for a join, an aggregate, `GROUP BY`, `HAVING`, `DISTINCT`, a compound `SELECT`, a window function, a subquery, or `LIMIT` without `ORDER BY`.
 

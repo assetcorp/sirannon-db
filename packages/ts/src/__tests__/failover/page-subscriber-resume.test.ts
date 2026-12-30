@@ -179,6 +179,7 @@ it.skipIf(!binding).each([
         const port = await serve(2)
         const follower = await subscribe(port)
         const inProcess = await subscribeInProcess(2)
+        const live = await engines[2].database.live('SELECT label FROM items ORDER BY id')
         await engines[0].execute(INSERT_ITEM, ['shared'], all)
         await receives(follower.client, ['shared'])
         await until(() => inProcess.labels.length === 1)
@@ -196,11 +197,63 @@ it.skipIf(!binding).each([
 
         const returned = await subscribe(port, cursor, { epoch: follower.reply.epoch })
         expect(returned.reply).toMatchObject({ resync: true, epoch: follower.reply.epoch })
-        expect(inProcess.errors).toMatchObject([{ code: 'CDC_ERROR' }])
+        await until(() => inProcess.errors.length > 0)
         expect(await inProcess.rowsAtError[0]).toEqual(rows)
+        await until(() => JSON.stringify(live.getState()).includes(JSON.stringify(rows)))
         await engines[0].execute(INSERT_ITEM, ['later'], all)
         await receives(returned.client, ['later'])
         await until(() => inProcess.labels.at(-1) === 'later')
+        expect(inProcess.errors).toMatchObject([{ code: 'CDC_ERROR' }])
+        await live.close()
+      } finally {
+        await close()
+        await stopAll(cluster)
+      }
+    }),
+)
+
+it.skipIf(!binding).each([
+  {
+    returns: 'receives the missing commits',
+    maxPendingBatches: 1_000,
+    statement: INSERT_ITEM,
+    errors: [{ code: 'CDC_ERROR' }],
+  },
+  { returns: 'takes a full copy', maxPendingBatches: 1, statement: INSERT_ITEM, errors: [{ code: 'CDC_ERROR' }] },
+  { returns: 'takes a full copy without a missing change', maxPendingBatches: 1, statement: 'ANALYZE', errors: [] },
+])(
+  'tells a subscription that starts on an empty change log to read again only for missing changes when the replica $returns',
+  ({ maxPendingBatches, statement, errors }) =>
+    onEtcd(async (directory, hosts) => {
+      const groupId = groupPreferring(ids[0])
+      const cluster = pageCluster(hosts, randomUUID(), groupId, directory)
+      const { engines, openNode, until } = cluster
+      const { subscribeInProcess, close } = subscribersOf(cluster, groupId)
+      const count = (nodeId: string, from: string) =>
+        readRowsInSeparateProcess(join(directory, `${nodeId}.db`), `SELECT rowid FROM ${from}`).length
+      try {
+        for (const i of ids.keys()) await openNode(i, i === 0 ? 6 : undefined, { maxPendingBatches }, SHORT_RETENTION)
+        await everyCopyInSync(cluster)
+        await engines[0].execute(CREATE_ITEMS, [], all)
+        await engines[0].database.watch('items')
+        await engines[0].execute(INSERT_ITEM, ['before'], all)
+        await until(() => ids.every(nodeId => count(nodeId, '_sirannon_changes') === 0))
+        const inProcess = await subscribeInProcess(2)
+        await new Promise(resolve => setTimeout(resolve, SHORT_RETENTION.cdcRetention))
+
+        await engines[2].stop()
+        for (const label of CONFIRMED)
+          await engines[0].execute(statement, statement === INSERT_ITEM ? [label] : [], majority)
+        await until(() => count(ids[0], '_sirannon_changes') === 0)
+        await engines[2].start()
+        await everyCopyInSync(cluster)
+        await until(() => count(ids[2], 'items') === count(ids[0], 'items'))
+        await until(() => inProcess.errors.length === errors.length)
+        await engines[0].execute(INSERT_ITEM, ['later'], all)
+        await until(() => inProcess.labels.at(-1) === 'later')
+        if (errors.length === 0) expect(inProcess.labels).toEqual(['later'])
+        expect(inProcess.errors).toMatchObject(errors)
+        expect(inProcess.errors).toHaveLength(errors.length)
       } finally {
         await close()
         await stopAll(cluster)

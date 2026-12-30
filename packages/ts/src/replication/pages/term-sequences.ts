@@ -42,8 +42,10 @@ export async function startTermSequences(
   const terms = term > lastTerm ? term - lastTerm : 1n
   const start = after > floor ? after : floor
   const through = start + terms * SKIPPED_SEQUENCES_PER_TERM + BigInt(randomInt(RANDOM_SKIP_LIMIT))
-  const beforeOldest = await selectSeqBeforeOldestChange(tx, CHANGES_TABLE)
-  const retained = (recorded?.gaps ?? []).filter(gap => gap.through >= beforeOldest)
+  const gaps = recorded?.gaps ?? []
+  let highestDeleted = await selectSeqBeforeOldestChange(tx, CHANGES_TABLE)
+  for (const gap of [...gaps].reverse()) if (gap.through === highestDeleted) highestDeleted = gap.after
+  const retained = gaps.filter(gap => gap.through >= highestDeleted)
   await upsertMaxAssignedChangeSeq(tx, through)
   await upsertChangeLogTerm(tx, { term, group, gaps: [...retained, { after, through }] })
 }

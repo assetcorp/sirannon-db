@@ -17,6 +17,7 @@ import type { ConflictResolver, ReplicationStatus, TopologyRole } from '../types
 import { DEFAULT_COORDINATOR_SESSION_TTL_MS } from './constants.js'
 import type { ReplicationEngine } from './engine.js'
 import { acceptsGroupState, errorDetails } from './group-state-version.js'
+import { noteReturnToReads } from './majority-reads.js'
 import { hasCurrentPrimaryAuthorityFor, holdsPrimaryAuthorityFor } from './primary-duty.js'
 import { readPrivateGroup } from './private-authority.js'
 import { abortTransactionStream } from './transaction-stream.js'
@@ -88,6 +89,7 @@ export function applyCoordinatorState(engine: ReplicationEngine, next: Replicati
   )
     pageGroups.get(engine)?.changed()
   if (!wroteVersions && canWriteRowVersions(engine)) engine.database.noteRowVersionsAllowed()
+  noteReturnToReads(engine, previous)
   engine.peerTracker.recheckWaiters()
   if (!next || !wasPrimary || hasCurrentPrimaryAuthorityFor(engine, next)) return false
   if (next.primaryTerm <= (previous?.primaryTerm ?? 0n)) return false

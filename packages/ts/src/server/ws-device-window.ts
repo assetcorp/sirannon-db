@@ -1,7 +1,7 @@
 import { SKIPPED_SEQUENCES_PER_TERM } from '../core/cdc/change-log-gaps.js'
 
 export class DeviceWindow {
-  private readonly skips: { through: bigint; size: bigint }[] = []
+  private readonly skips: { after: bigint; before: bigint }[] = []
   private highest: bigint
   private acked: bigint
 
@@ -19,19 +19,22 @@ export class DeviceWindow {
 
   queued(seq: bigint): void {
     if (seq <= this.highest) return
-    const size = seq - this.highest - 1n
-    if (size >= SKIPPED_SEQUENCES_PER_TERM) this.skips.push({ through: seq, size })
+    if (seq > this.acked && seq - this.highest > SKIPPED_SEQUENCES_PER_TERM) {
+      this.skips.push({ after: this.highest, before: seq })
+    }
     this.highest = seq
   }
 
   acknowledged(seq: bigint): void {
     if (seq > this.acked) this.acked = seq
-    while (this.skips[0] && this.skips[0].through <= this.acked) this.skips.shift()
+    while (this.skips[0] && this.skips[0].before <= this.acked) this.skips.shift()
   }
 
   get closed(): boolean {
     let unacknowledged = this.highest - this.acked
-    for (const skip of this.skips) unacknowledged -= skip.size
+    for (const { after, before } of this.skips) {
+      unacknowledged -= before - (after > this.acked ? after : this.acked) - 1n
+    }
     return unacknowledged > BigInt(this.maxUnacknowledgedChanges)
   }
 }

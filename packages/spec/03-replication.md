@@ -239,7 +239,7 @@ if localChange.nodeId == primaryNodeId:  return keep_local
 return LWW(ctx)
 ```
 
-**FieldMerge.** Merges non-overlapping column changes; the per-column HLC resolves an overlap.
+**FieldMerge.** Merges non-overlapping column changes; the per-column HLC resolves an overlap. For a delete, FieldMerge must return LWW(ctx).
 
 ```text
 versions = columnVersions(table, rowId)
@@ -254,6 +254,8 @@ for col in overlap:
   else if equal and remoteChange.nodeId > versions[col].nodeId: merged[col] = remoteData[col]
 return merge(merged)
 ```
+
+After a `merge`, the batch applier must keep the version of each column that keeps its stored value, unless the update changes the column to that same value. For every other column, the batch applier must record the update's version when it is higher than the column's version.
 
 ---
 

@@ -20,6 +20,24 @@ export async function selectMaxColumnVersionHlc(
 }
 
 /**
+ * Returns whether any row of one table has a column version.
+ *
+ * @param conn - The connection to read the table through.
+ * @param versions - The table that holds the versions.
+ * @param table - The stored name of the table to look for.
+ * @returns `true` when a row of that table has a version.
+ * @internal
+ */
+export async function selectColumnVersionExists(
+  conn: SQLiteConnection,
+  versions: EarlierVersionsTable,
+  table: string,
+): Promise<boolean> {
+  const stmt = await trustedStatement(conn, `SELECT 1 AS present FROM ${versions} WHERE table_name = ? LIMIT 1`)
+  return (await stmt.get(table)) !== undefined
+}
+
+/**
  * Deletes every column version stamped later than one timestamp.
  *
  * @param conn - The writer connection.
@@ -87,8 +105,8 @@ export async function updateColumnVersionsTableName(
 }
 
 /**
- * Moves every version of one column to the column's new name, after `ALTER TABLE ... RENAME COLUMN`, and replaces a
- * version that an earlier column left under that name.
+ * Moves every version of one column to the column's new name, after `ALTER TABLE ... RENAME COLUMN`, in place of the
+ * versions of an earlier column with that name.
  *
  * @param conn - The writer connection, inside the transaction that renames the column.
  * @param versions - The table that holds the versions.
@@ -105,6 +123,7 @@ export async function updateColumnVersionsColumnName(
   from: string,
   to: string,
 ): Promise<void> {
+  if (from.toLowerCase() !== to.toLowerCase()) await deleteColumnVersionsOfColumn(conn, versions, table, to)
   const stmt = await trustedStatement(
     conn,
     `UPDATE OR REPLACE ${versions} SET column_name = ? WHERE table_name = ? AND column_name = ? COLLATE NOCASE`,

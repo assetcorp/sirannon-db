@@ -109,7 +109,7 @@ export class DatabaseSyncController {
 
   devicePort(): DeviceSyncPort {
     return {
-      identity: () => this.runExclusive(async () => ({ nodeId: (await this.cdc.ensureStamper()).nodeId })),
+      identity: () => this.runExclusive(async () => ({ nodeId: (await this.cdc.stamps.ensure()).nodeId })),
       applyPulledTransaction: (changes, pullSeq, resolver) => this.applyPulledTransaction(changes, pullSeq, resolver),
       stagePulledChanges: events => this.stagePulled(events),
       applyStagedPull: (resolver, onChange) => this.applyStagedPull(resolver, onChange),
@@ -259,7 +259,7 @@ export class DatabaseSyncController {
     return this.runExclusive(async () => {
       const writer = this.acquireWriter()
       await this.ensureSyncTables(writer)
-      const stamper = await this.cdc.ensureStamper()
+      const stamper = await this.cdc.stamps.ensure()
       return selectCountOutboundChanges(writer, CHANGES_TABLE, afterSeq, stamper.nodeId)
     })
   }
@@ -348,7 +348,7 @@ export class DatabaseSyncController {
   private async ensureOutboxReader(): Promise<BatchReader> {
     const writer = this.acquireWriter()
     await this.ensureSyncTables(writer)
-    const stamper = await this.cdc.ensureStamper()
+    const stamper = await this.cdc.stamps.ensure()
     const pkResolver = this.resolverOn(writer)
     this.outboxReader ??= new BatchReader(writer, stamper.nodeId, CHANGES_TABLE, pkResolver, true, true)
     return this.outboxReader
@@ -357,7 +357,7 @@ export class DatabaseSyncController {
   private async ensureApplier(): Promise<BatchApplier> {
     const writer = this.acquireWriter()
     await this.ensureSyncTables(writer)
-    const stamper = await this.cdc.ensureStamper()
+    const stamper = await this.cdc.stamps.ensure()
 
     return new BatchApplier(writer, stamper.nodeId, stamper.hlc, fromNodeId => this.lastAppliedSeq(fromNodeId), {
       tracker: this.cdc.changeTracker ?? undefined,

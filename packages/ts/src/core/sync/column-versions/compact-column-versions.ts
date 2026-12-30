@@ -21,6 +21,7 @@ import {
   selectRowDeletesUpToSeq,
   selectRowDeletesWithOlderVersions,
   selectVersionOfMissingTableExists,
+  selectVersionOfTableExists,
   updateVersionName,
   type VersionedRow,
   type VersionRange,
@@ -169,9 +170,16 @@ export class CompactColumnVersions implements ColumnVersions {
     return true
   }
 
+  async holdsTable(table: string): Promise<boolean> {
+    await this.store.flush()
+    const versioned = await this.store.names.table(table)
+    if (versioned !== null && (await selectVersionOfTableExists(this.conn, versioned.id))) return true
+    return (await this.unconverted?.holdsTable(table)) ?? false
+  }
+
   async renameTable(from: string, to: string): Promise<void> {
     await this.store.flush()
-    if (from === to) return
+    if (from === to || !(await this.holdsTable(from))) return
     const replaced = await this.store.names.table(to)
     if (replaced !== null) await this.deleteTable(replaced.id)
     const renamed = await this.store.names.table(from)

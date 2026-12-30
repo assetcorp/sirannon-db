@@ -15,6 +15,7 @@ import {
   type RecordedRowDelete,
   ROW_TOMBSTONE_COLUMN,
   recordRowDeletes,
+  selectColumnVersionExists,
   selectConvertedRowDeletesUpToSeq,
   selectMaxColumnVersionHlc,
   selectMaxColumnVersionHlcForRow,
@@ -47,6 +48,10 @@ export class EarlierVersionSets {
 
   deleteAll(): Promise<void> {
     return deleteColumnVersions(this.conn, this.versions)
+  }
+
+  holdsTable(table: string): Promise<boolean> {
+    return selectColumnVersionExists(this.conn, this.versions, table)
   }
 
   renameTable(from: string, to: string): Promise<void> {
@@ -115,6 +120,10 @@ export class EarlierColumnVersions extends EarlierVersionSets implements ColumnV
   }
 
   async flush(): Promise<void> {}
+
+  async renameTable(from: string, to: string): Promise<void> {
+    if (await this.holdsTable(from)) await super.renameTable(from, to)
+  }
 
   async deleteBeforeLoggedDeletes(throughSeq: bigint): Promise<void> {
     await deleteColumnVersionsBeforeLoggedDeletes(this.conn, CHANGES_TABLE, throughSeq)

@@ -47,7 +47,13 @@ export interface ColumnVersions {
   deleteAll(): Promise<void>
   /** Deletes the versions from before each delete that the change log holds up to a sequence. */
   deleteBeforeLoggedDeletes(throughSeq: bigint): Promise<void>
-  /** Moves the versions of a renamed table to its new name, without those from before a delete. */
+  /** Returns whether any row of a table has a version. */
+  holdsTable(table: string): Promise<boolean>
+  /**
+   * Moves the versions of a renamed table to its new name, without those from before a delete, and deletes the versions
+   * of a dropped table with that name. When the renamed table has no versions, those of the dropped table stay, so
+   * that they apply to a table that the application rebuilds.
+   */
   renameTable(from: string, to: string): Promise<void>
   /** Moves the versions of a renamed column to its new name. */
   renameColumn(table: string, from: string, to: string): Promise<void>

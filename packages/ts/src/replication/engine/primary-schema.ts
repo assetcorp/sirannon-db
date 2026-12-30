@@ -279,7 +279,7 @@ export class PrimarySchemaWrite {
       this.engine.tracker ?? null,
       this.effects,
       sql => execute(sql, guarded),
-      !this.engine.isCoordinatorMode() || (this.engine.coordinatorState?.featureLevel ?? 0) >= 4,
+      { watchCreated: !this.engine.isCoordinatorMode() || (this.engine.coordinatorState?.featureLevel ?? 0) >= 4 },
     )
     await this.log(tx, statement)
     this.sawSchemaChange = true

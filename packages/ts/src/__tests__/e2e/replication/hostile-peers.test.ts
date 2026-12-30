@@ -105,6 +105,41 @@ describe('a replica receiving batches from a peer that holds a valid certificate
     ])
   })
 
+  it('commits nothing of a split transaction until its last batch, and drops it when a batch breaks the sequence or the source leaves', async () => {
+    const { source, replica, deliver } = await replicaOfHostileSource()
+    const hlc = stampAt(0, PRIMARY)
+    const piece = (seq: bigint, afterSeq: bigint, txId: string, txContinues: boolean) =>
+      signedBatch(PRIMARY, seq, [insertChange('orders', order(Number(seq), txId, 1), PRIMARY, hlc, txId)], {
+        afterSeq,
+        ...(txContinues ? { txContinues: true, changeSeqs: [seq] } : {}),
+      })
+    const acknowledged = (batchId: string) => source.acks.filter(({ message }) => message.batchId === batchId)
+    const positions = () => acknowledged('').map(({ message }) => message.ackedSeq)
+
+    expect(await deliver(piece(2n, 1n, 'split', true))).toBe('skipped')
+    expect(acknowledged(`${PRIMARY}-2-2`)[0]?.message.ackedSeq).toBe(1n)
+    expect(tableRows(replica.dbPath, 'orders')).toEqual([])
+    const reportsBefore = positions().length
+    expect(await deliver(piece(4n, 3n, 'split', false))).toMatch(/^BATCH_VALIDATION_ERROR: /)
+    await eventually(() => positions().length > reportsBefore, 'the replica to report its position')
+    expect(positions().at(-1)).toBe(1n)
+
+    expect(await deliver(piece(2n, 1n, 'split', true))).toBe('skipped')
+    expect(await deliver(piece(3n, 2n, 'another transaction', false))).toMatch(/^BATCH_VALIDATION_ERROR: /)
+    const withoutSequences = { ...piece(2n, 1n, 'split', true), batchId: 'without-sequences', changeSeqs: undefined }
+    expect(await deliver(withoutSequences)).toMatch(/^BATCH_VALIDATION_ERROR: /)
+    expect(tableRows(replica.dbPath, 'orders')).toEqual([])
+
+    await source.transport.send(REPLICA, piece(2n, 1n, 'split', true))
+    expect(await deliver(piece(3n, 2n, 'split', false))).toBe('applied')
+    expect(tableRows(replica.dbPath, 'orders')).toEqual([order(2, 'split', 1), order(3, 'split', 1)])
+
+    await deliver(piece(4n, 3n, 'unfinished', true))
+    await source.transport.disconnect()
+    await replica.conn.exec("INSERT INTO orders (id, customer, total) VALUES (900, 'after the source left', 1)")
+    expect(tableRows(replica.dbPath, 'orders').map(row => row.id)).toEqual([2, 3, 900])
+  })
+
   it('refuses a batch whose checksum does not match the spec canonical form of its changes, and applies nothing from it', async () => {
     const { replica, nextSeq, deliver } = await replicaOfHostileSource()
     const honest = signedBatch(PRIMARY, nextSeq(), orders([order(1, 'amara', 10)], PRIMARY))

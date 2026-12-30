@@ -1,13 +1,27 @@
 import { createHash } from 'node:crypto'
+import { join } from 'node:path'
+import { setTimeout as delay } from 'node:timers/promises'
 import { afterEach, describe, expect, it } from 'vitest'
 import { HookDeniedError } from '../../../core/errors.js'
 import type { PushHookContext } from '../../../core/hooks/types.js'
 import { decodeHlc, encodeHlc, oracleDisagreementsWithSpecVectors, specChecksum } from '../lib/device-sync-oracle.js'
-import { errorCodeOf, readSqlite, releaseServedRegistries, sendRaw, within } from '../lib/served-registry.js'
 import {
+  errorCodeOf,
+  readSqlite,
+  releaseServedRegistries,
+  scratchDirectory,
+  sendRaw,
+  serveRegistry,
+  trackedRegistry,
+  within,
+} from '../lib/served-registry.js'
+import {
+  authenticateSession,
+  DATABASE_ID,
   DEVICE,
   deviceChange,
   OTHER_DEVICE,
+  openNotesDatabase,
   push,
   pushBody,
   SESSION_TOKEN,
@@ -361,6 +375,70 @@ describe('pushing a device batch', () => {
       { id: 1, body: 'newer device edit' },
       { id: 3, body: 'edit of a deleted row' },
     ])
+  })
+
+  it('keeps a server row that is newer than a device change when the server writes it straight after a restart', async () => {
+    for (const writerWorker of [false, true]) {
+      const directory = scratchDirectory('device-sync-restart')
+      const path = join(directory, `${DATABASE_ID}.db`)
+      const first = trackedRegistry()
+      const before = await openNotesDatabase(first, path)
+      await before.executeBatch('INSERT INTO notes (id, body) VALUES (?, ?)', [
+        [1, 'original'],
+        [2, 'original'],
+      ])
+      await first.shutdown()
+      const deviceEdit = encodeHlc(Date.now(), 0, DEVICE)
+
+      const sirannon = trackedRegistry()
+      const db = await sirannon.open(DATABASE_ID, path, { writerWorker })
+      await delay(2)
+      await db.execute("UPDATE notes SET body = 'newer server value' WHERE id = 1")
+      await db.execute('DELETE FROM notes WHERE id = 2')
+      await db.watch('notes')
+      const server = await serveRegistry(sirannon, { acceptDeviceSync: true, authenticate: authenticateSession })
+      const answer = await push(
+        server.base,
+        wireBatch([
+          deviceChange({ operation: 'update', id: 1, hlc: deviceEdit, newData: { id: 1, body: 'older edit' } }),
+          deviceChange({ operation: 'update', id: 2, hlc: deviceEdit, newData: { id: 2, body: 'older edit' } }),
+        ]),
+      )
+
+      expect([answer.status, answer.body]).toEqual([200, { applied: 0, skipped: 2, conflicts: 1 }])
+      expect(storedNotes(path)).toEqual([{ id: 1, body: 'newer server value' }])
+    }
+  })
+
+  it('deletes a row by its primary key when the device sends no old row, and refuses a delete without the whole key', async () => {
+    const server = await startDeviceServer()
+    await server.db.execute('CREATE TABLE stock (shop TEXT, sku TEXT, held INTEGER, PRIMARY KEY (shop, sku))')
+    await server.db.watch('stock')
+    await server.db.executeBatch('INSERT INTO stock VALUES (?, ?, 5)', [
+      ['accra', 'tea'],
+      ['kumasi', 'tea'],
+    ])
+    await server.db.execute("INSERT INTO notes (id, body) VALUES (1, 'kept until the delete')")
+    const deletion = (table: string, rowId: string, primaryKey: Record<string, unknown>) => ({
+      ...deviceChange({ operation: 'delete', id: 1, table, hlc: encodeHlc(Date.now() + 1_000, 0, DEVICE) }),
+      rowId,
+      primaryKey,
+    })
+    const heldIn = () => readSqlite(server.path, 'SELECT shop FROM stock ORDER BY shop').map(row => row.shop)
+
+    for (const primaryKey of [{}, { shop: 'accra' }, { SHOP: 'accra', sku: 'tea' }]) {
+      const refused = await push(server.base, wireBatch([deletion('stock', 'accra-tea', primaryKey)]))
+      expect([refused.status, errorCodeOf(refused.body)]).toEqual([400, 'BATCH_VALIDATION_ERROR'])
+    }
+    expect(heldIn()).toEqual(['accra', 'kumasi'])
+
+    const deleted = await push(
+      server.base,
+      wireBatch([deletion('stock', 'accra-tea', { shop: 'accra', sku: 'tea' }), deletion('notes', '1', { id: 1 })]),
+    )
+    expect([deleted.status, deleted.body]).toEqual([200, { applied: 2, skipped: 0, conflicts: 2 }])
+    expect(heldIn()).toEqual(['kumasi'])
+    expect(storedNotes(server.path)).toEqual([])
   })
 
   it('refuses a device whose schema version differs from the server with the version the server holds', async () => {

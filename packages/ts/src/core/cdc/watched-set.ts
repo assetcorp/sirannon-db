@@ -65,4 +65,19 @@ export class WatchedSet {
     this.byFoldedName.delete(table.toLowerCase())
     this.namesCache = null
   }
+
+  /**
+   * Returns a function that restores the records that the set holds at this call.
+   *
+   * @returns The function, which replaces every record of the set.
+   */
+  restorePoint(): () => void {
+    const records = [...this.byName.values()]
+    return () => {
+      this.byName.clear()
+      this.byFoldedName.clear()
+      this.namesCache = null
+      for (const { table, shape } of records) this.add(table, shape)
+    }
+  }
 }

@@ -160,6 +160,41 @@ describe('rows that a primary writes', () => {
     expect(tableRows(primary.dbPath, 'transfers').map(row => row.id)).toEqual(transferIds)
   })
 
+  it('commit on a replica as one transaction when a transaction fills more batches than the sender keeps in flight', async () => {
+    const { scene } = handle
+    const inserted = 2_500
+    const primary = await scene.primary(PRIMARY, {
+      schema: [ORDERS_SCHEMA],
+      watch: ['orders'],
+      config: { batchSize: 100, maxPendingBatches: 4 },
+    })
+    await primary.engine.execute(INSERT_ORDER, [1, 'before the transaction', 0])
+    const replica = await scene.replica(REPLICA, { port: primary.port })
+    await ready(replica)
+
+    const values = Array.from({ length: inserted }, (_, at) => `(${at + 2}, 'bulk', ${at})`)
+    const rename = 'UPDATE orders SET customer = ? WHERE id = 1'
+    await primary.engine.executeTransaction([
+      { sql: rename, params: ['first value in the transaction'] },
+      { sql: `INSERT INTO orders (id, customer, total) VALUES ${values.join(', ')}` },
+      { sql: rename, params: ['last value in the transaction'] },
+    ])
+
+    const counts = new Set<unknown>()
+    await eventually(() => {
+      const count = readRows(replica.dbPath, 'SELECT count(*) AS n FROM orders')[0]?.n
+      counts.add(count)
+      return count === inserted + 1
+    }, 'the replica to commit the transaction')
+    expect([...counts].filter(count => count !== 1)).toEqual([inserted + 1])
+    await converged(primary, [replica], 'orders', [
+      order(1, 'last value in the transaction', 0),
+      ...Array.from({ length: inserted }, (_, at) => order(at + 2, 'bulk', at)),
+    ])
+    expect(errorsOf(replica)).toEqual([])
+    expect(errorsOf(primary)).toEqual([])
+  })
+
   it('reach a replica that enforces foreign keys, parents first on insert and children first on delete', async () => {
     const { scene } = handle
     const schema = [

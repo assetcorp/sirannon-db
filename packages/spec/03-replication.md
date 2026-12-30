@@ -210,6 +210,8 @@ The delete entry of a row holds the `hlc` and `node_id` of the latest delete app
 - The batch applier must record the update's `hlc` and `nodeId` for each column of the row under the `rowId` of the key that the row holds.
 - The batch applier must skip the whole change when any rule above skips the update.
 
+When a delete has no `oldData`, the batch applier must identify its row by `primaryKey`.
+
 **Tables without a primary key.** A receiver must find, insert, update, and delete a row of such a table by the `rowid` in `rowId`.
 
 - The receiver must refer to the `rowid` by the first of `rowid`, `oid`, and `_rowid_` that the table leaves free as a column name.
@@ -321,17 +323,18 @@ A batch holds at most 1000 changes (normative); a sender splits larger sets. A s
 
 ### Transactions Across Batches
 
-From feature level 4, a sender may split one transaction across consecutive batches.
+In static mode, and in coordinator mode from feature level 4, a sender may split one transaction across consecutive batches.
 
 - A sender must set `txContinues` on a batch whose last change shares its `txId` with the next change.
 - A sender must set `changeSeqs` only on a batch that sets `txContinues` or whose sequences are not contiguous.
-- A receiver must refuse `txContinues` below feature level 4 with `BATCH_VALIDATION_ERROR`.
+- In coordinator mode, a receiver must refuse `txContinues` below feature level 4 with `BATCH_VALIDATION_ERROR`.
 - A receiver must apply the batches of a split transaction in one database transaction and commit it with the batch that holds its last change.
-- Each continuation must come from the same sender in the same term, start with the open `txId`, and carry an `afterSeq` equal to the receiver's last staged sequence.
+- Each continuation must come from the same sender, start with the open `txId`, and carry an `afterSeq` equal to the receiver's last staged sequence, and in coordinator mode it must also have the same term.
 - A receiver must roll the open transaction back on a continuation outside these rules, or when the receiver loses the sender's stream, the group, or the term.
 - For a continuation outside these rules, the receiver must also fail the batch with `BATCH_VALIDATION_ERROR` and send its last committed sequence as a `ReplicationAck` with an empty `batchId`.
 - A receiver must acknowledge each staged batch with its last committed sequence, and the sender must free that pending batch without advancing `lastAckedSeq`.
 - Only a committed sequence counts towards a write concern.
+- In static mode, an operator must upgrade every replica before the primary (see [DDL Safety](#ddl-safety)).
 
 ### Checksum (Normative)
 

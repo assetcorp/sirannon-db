@@ -232,7 +232,7 @@ INSERT INTO other_log VALUES ('INSERT INTO "_sirannon_changes"'); END;`,
     expect(readRaw(path, 'SELECT * FROM other_log')).toEqual([{ value: 'INSERT INTO "_sirannon_changes"' }])
   })
 
-  it('removes capture from a renamed table until the application watches its new name', async () => {
+  it('keeps capturing a table that a migration renames', async () => {
     const db = await open('renamed-away')
     await db.migrate([
       {
@@ -247,6 +247,7 @@ INSERT INTO other_log VALUES ('INSERT INTO "_sirannon_changes"'); END;`,
       readRaw(workspace.path('renamed-away'), 'SELECT table_name, row_id FROM _sirannon_changes ORDER BY seq'),
     ).toEqual([
       { table_name: 'Notes', row_id: '1' },
+      { table_name: 'archived_notes', row_id: '2' },
       { table_name: 'archived_notes', row_id: '3' },
     ])
   })

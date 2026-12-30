@@ -1,5 +1,7 @@
 import { isPlainFilePath } from '../database-path.js'
+import type { DatabaseFileSystem } from '../driver/file-system.js'
 import type { SQLiteDriver } from '../driver/types.js'
+import { EncryptionError } from '../encryption/errors.js'
 import { StorageError } from './errors.js'
 
 const PAGE_MAP_SUFFIX = '-pages'
@@ -40,6 +42,15 @@ export function assertStorableFile({ id, path, walMode }: CheckedFile): void {
   }
 }
 
+async function findsFile(files: DatabaseFileSystem, path: string): Promise<boolean> {
+  try {
+    return await files.exists(path)
+  } catch (err) {
+    if (err instanceof EncryptionError && err.code === 'ENCRYPTION_UNSUPPORTED') return false
+    throw err
+  }
+}
+
 /**
  * Checks that the file of a database without the storage option holds every page, and that no unfinished restore into
  * an object store is waiting to replace it.
@@ -49,14 +60,15 @@ export function assertStorableFile({ id, path, walMode }: CheckedFile): void {
  * a restore is next to the file.
  */
 export async function assertWholeFile({ id, path, driver }: CheckedFile): Promise<void> {
-  if (driver.files === undefined || !isPlainFilePath(path)) return
-  if (await driver.files.exists(`${path}${PAGE_MAP_SUFFIX}`)) {
+  const { files } = driver
+  if (files === undefined || !isPlainFilePath(path)) return
+  if (await findsFile(files, `${path}${PAGE_MAP_SUFFIX}`)) {
     throw new StorageError(
       `The file of database '${id}' lacks pages that the object store holds, so open it with the storage option`,
       'STORAGE_REQUIRED',
     )
   }
-  if (await driver.files.exists(`${path}${REPLACEMENT_STATE_SUFFIX}`)) {
+  if (await findsFile(files, `${path}${REPLACEMENT_STATE_SUFFIX}`)) {
     throw new StorageError(
       `A restore of database '${id}' into the object store is unfinished, so open it with the storage option to finish it`,
       'STORAGE_REQUIRED',

@@ -1,6 +1,7 @@
 import type { ConnectionPool } from '../connection-pool.js'
 import { isPlainFilePath } from '../database-path.js'
 import type { SQLiteDriver, SynchronousLevel } from '../driver/types.js'
+import { moveLocalStoreCopy } from '../encryption/key-change-store.js'
 import type { EncryptionKeyring } from '../encryption/keyring.js'
 import type { WriteAdmission } from '../worker/gate.js'
 import type { StorageHost, StoredDatabase, StoredDatabaseRequest } from './engine.js'
@@ -43,6 +44,11 @@ export class DatabaseStorageController {
   private readonly writeListeners = new Set<() => void>()
   private localReaders: Promise<ConnectionPool> | null = null
   private finishing = false
+  private replacing: Promise<void> | null = null
+  private readonly writeAdmission: WriteAdmission = {
+    admitWrite: () => this.current?.admitWrite(),
+    confirmWrite: () => this.confirmWrite(),
+  }
 
   constructor(private readonly request: DatabaseStorageRequest) {
     const { driver } = request
@@ -85,9 +91,42 @@ export class DatabaseStorageController {
     return this.current !== null
   }
 
-  /** Returns the database in the storage engine, whose limits and uploads every write meets, or `null`. */
+  /** Returns the checks that every write makes in object storage mode, or `null` for an ordinary database. */
   get admission(): WriteAdmission | null {
-    return this.current
+    return this.current === null ? null : this.writeAdmission
+  }
+
+  private async confirmWrite(): Promise<void> {
+    for (;;) {
+      while (this.replacing !== null) await this.replacing
+      const { current } = this
+      try {
+        await current?.confirmWrite()
+        return
+      } catch (err) {
+        if (this.current === current && this.replacing === null) throw err
+      }
+    }
+  }
+
+  /**
+   * Replaces the files of the database. A write that waits for the store waits until the replacement ends, and then for
+   * the uploads of the new files.
+   *
+   * @param replace - Replaces the files, and starts their uploads again.
+   * @returns What `replace` returns.
+   */
+  async whileReplacing<T>(replace: () => Promise<T>): Promise<T> {
+    const running = Promise.resolve().then(replace)
+    this.replacing = running.then(
+      () => undefined,
+      () => undefined,
+    )
+    try {
+      return await running
+    } finally {
+      this.replacing = null
+    }
   }
 
   /**
@@ -133,6 +172,9 @@ export class DatabaseStorageController {
       options,
       driver,
       ...(keyring.encrypted ? { encryptionKey: () => keyring.freshKeyBytes() } : {}),
+      moveStoreCopy: async () => {
+        if (driver.files !== undefined) await moveLocalStoreCopy(driver.files, path)
+      },
     }
   }
 
@@ -158,6 +200,17 @@ export class DatabaseStorageController {
     const engine = await this.request.registry.get()
     this.current = await engine.open(this.storedRequest(options))
     this.options = options
+  }
+
+  /**
+   * Closes the files of a database in object storage mode, and opens the ones in their place under the current key. The
+   * caller closes every connection first.
+   */
+  async reopenFiles(): Promise<void> {
+    const { current, options } = this
+    if (current === null || options === null) return
+    await current.close()
+    await this.install(options)
   }
 
   /**
@@ -258,20 +311,6 @@ export class DatabaseStorageController {
       .catch(() => undefined)
   }
 
-  /**
-   * Returns the error for an operation that replaces the whole file of a stored database.
-   *
-   * @param operation - The operation.
-   * @returns The error, or `null` for an ordinary database.
-   */
-  replacementRefusal(operation: string): StorageError | null {
-    if (this.current === null) return null
-    return new StorageError(
-      `Database '${this.request.id}' is in object storage mode, which has no ${operation}`,
-      'STORAGE_UNSUPPORTED',
-    )
-  }
-
   /** Returns how much of the database is in the store and on disk, or `null` for an ordinary database. */
   status(): StorageStatus | null {
     return this.current?.status() ?? null
@@ -308,13 +347,17 @@ export class DatabaseStorageController {
     this.options = options
   }
 
-  /** Ends the uploads before the connections of the database close. */
-  async finish(): Promise<void> {
+  /**
+   * Ends the uploads before the connections of the database close.
+   *
+   * @param skipsLastUpload - Whether to leave out the last upload that the options ask for.
+   */
+  async finish(skipsLastUpload = false): Promise<void> {
     const { localReaders } = this
     this.localReaders = null
     this.finishing = true
     await localReaders?.then(readers => readers.close()).catch(() => undefined)
-    await this.current?.finish()
+    await this.current?.finish(skipsLastUpload)
   }
 
   /** Releases the files after the last connection closes. */

@@ -1,25 +1,27 @@
-import { stat } from 'node:fs/promises'
 import type { SQLiteDriver } from '../core/driver/types.js'
 import type { StorageHost, StoredDatabase } from '../core/storage/engine.js'
 import { StorageError } from '../core/storage/errors.js'
 import { type ResolvedStorage, resolveStorageOptions } from '../core/storage/options.js'
+import type { ReplacementRequest, StoredReplacement } from '../core/storage/replacement.js'
 import type { StorageHold, StorageOptions, StorageStatus } from '../core/storage/types.js'
 import { CacheTrimmer } from './cache-limits.js'
 import { DatabaseUploads } from './database-uploads.js'
+import { FailureLog, unconfirmedWrite } from './failure-log.js'
+import { FileReplacement, type FileReplacementParts } from './file-replacement.js'
 import { removeLocalState } from './local-state.js'
-import type { NativePages } from './native-pages.js'
+import type { NativePages, NativePagesConstructor } from './native-pages.js'
 import type { StoredFiles } from './open-stored.js'
 import { PageFetcher } from './page-fetcher.js'
 import { fetchAbsentPages } from './page-return.js'
 import type { RootState } from './root-state.js'
 import type { SharedStorage } from './shared-storage.js'
 import type { StoreClient } from './store-client.js'
+import { holdsBytes } from './stored-paths.js'
 
 const MOST_PREFETCHED_BYTES = 8 * 1024 * 1024
 const PREFETCHED_CACHE_SHARE = 0.25
 const PAGES_ALWAYS_ON_DISK = 2
-
-type Failure = NonNullable<StorageStatus['lastError']>
+const CACHE_SHARE_DURING_REPLACEMENT = 0.5
 
 /**
  * What {@link StoredFile} needs from the engine that opens it.
@@ -32,27 +34,22 @@ export interface StoredFileParts extends StoredFiles {
   client: StoreClient
   shared: SharedStorage
   options: ResolvedStorage
-  /** Returns whether the file is in the form of object storage mode, once every connection is closed. */
-  isStored: () => boolean
+  Native: NativePagesConstructor
+  /** Performs an operation while no other caller opens the database or clears its cache. */
+  inTurn: (operation: () => Promise<void>) => Promise<void>
   /** Called once the files are closed, with the bytes of the database that stay on disk. */
   onReleased: (bytesOnDisk: number) => void
 }
 
-function describeFailure(err: unknown): Failure {
-  const { code } = (err ?? {}) as { code?: unknown }
-  return {
-    code: typeof code === 'string' ? code : 'STORAGE_UNAVAILABLE',
-    message: err instanceof Error ? err.message : String(err),
-    at: Date.now(),
-  }
-}
-
-async function holdsLog(path: string): Promise<boolean> {
-  try {
-    return (await stat(`${path}-wal`)).size > 0
-  } catch {
-    return false
-  }
+/**
+ * What one open of a database gives to {@link StoredFile}.
+ *
+ * @internal
+ */
+export interface StoredFileUse extends Pick<FileReplacementParts, 'base' | 'startHost' | 'encryptionKey'> {
+  options: ResolvedStorage
+  /** Moves the copies of the other files that are under the key of a replacement. */
+  moveStoreCopy: () => Promise<void>
 }
 
 /**
@@ -68,8 +65,9 @@ export class StoredFile implements StoredDatabase {
   private readonly uploads: DatabaseUploads
   private options: ResolvedStorage
   private hosted: SQLiteDriver | null = null
-  private fetchFailure: Failure | null = null
-  private uploadFailure: Failure | null = null
+  private use: StoredFileUse | null = null
+  private replacement: FileReplacement | null = null
+  private readonly failures = new FailureLog()
   private releasing: Promise<void> | null = null
   private startsEmpty: boolean
 
@@ -107,7 +105,7 @@ export class StoredFile implements StoredDatabase {
   }
 
   /** Returns the last failure of a fetch, or `null` when the last fetch succeeds. */
-  readonly lastFetchFailure = (): string | null => this.fetchFailure?.message ?? null
+  readonly lastFetchFailure = (): string | null => this.failures.lastFetch
 
   /** Whether connections use the database. */
   get isOpen(): boolean {
@@ -119,8 +117,12 @@ export class StoredFile implements StoredDatabase {
   }
 
   get driver(): SQLiteDriver {
-    if (this.hosted === null) throw new StorageError(`The database at ${this.parts.path} is closed`, 'STORAGE_CONFLICT')
+    if (this.hosted === null) throw this.closedError()
     return this.hosted
+  }
+
+  private closedError(): StorageError {
+    return new StorageError(`The database at ${this.parts.path} is closed`, 'STORAGE_CONFLICT')
   }
 
   /** The end of the files, or `null` while they are open. */
@@ -132,10 +134,11 @@ export class StoredFile implements StoredDatabase {
    * Takes the connections of a new open, or of the first one.
    *
    * @param driver - The driver that opens the connections.
-   * @param options - The options of the open.
+   * @param use - The options and the key of the open.
    */
-  open(driver: SQLiteDriver, options: ResolvedStorage): void {
+  open(driver: SQLiteDriver, use: StoredFileUse): void {
     const { client } = this.parts
+    const { options } = use
     if (options.name !== client.name) {
       throw new StorageError(
         `The database at ${this.parts.path} is stored under '${client.name}', so it cannot open under '${options.name}'`,
@@ -143,12 +146,13 @@ export class StoredFile implements StoredDatabase {
       )
     }
     this.uploads.prepareReopen()
-    this.use(options)
+    this.apply(options)
+    this.use = use
     this.hosted = driver
     this.fetchPathsToRows()
   }
 
-  private use(options: ResolvedStorage): void {
+  private apply(options: ResolvedStorage): void {
     this.parts.client.use(options.store, options.requestTimeoutMs)
     if (options.store !== this.options.store) this.state.noteStopped()
     this.options = options
@@ -175,12 +179,7 @@ export class StoredFile implements StoredDatabase {
     try {
       await this.uploads.run()
     } catch (err) {
-      const { code, message } = describeFailure(err)
-      throw new StorageError(
-        `The local disk holds this write, but the object store does not confirm it: ${message}`,
-        code === 'STORAGE_CONFLICT' ? 'STORAGE_CONFLICT' : 'STORAGE_UNAVAILABLE',
-        err,
-      )
+      throw unconfirmedWrite(err)
     }
   }
 
@@ -200,11 +199,45 @@ export class StoredFile implements StoredDatabase {
     return this.uploads.release(holdId)
   }
 
+  async startReplacement({ encryptionKey, atCommit }: ReplacementRequest): Promise<StoredReplacement> {
+    const { use, parts, options, state } = this
+    if (use === null) throw this.closedError()
+    const pinned = await this.uploads.pin(atCommit)
+    try {
+      const replacement = await FileReplacement.start({
+        ...parts,
+        ...use,
+        options,
+        state,
+        pinned,
+        targetKey: encryptionKey,
+        authorize: this.uploads.authorize,
+        replaceClosedFiles: replace => parts.inTurn(() => this.replaceFiles(replace)),
+        onEnded: () => {
+          this.replacement = null
+          this.noteCache()
+        },
+      })
+      this.replacement = replacement
+      this.noteCache()
+      return replacement
+    } catch (err) {
+      pinned.release()
+      throw err
+    }
+  }
+
+  private async replaceFiles(replace: () => Promise<void>): Promise<void> {
+    this.hosted = null
+    this.releasing ??= this.closeFiles(async () => undefined)
+    await this.releasing
+    await replace()
+  }
+
   status(): StorageStatus {
     const { root, rootPiece, phase } = this.state
     const { pageSize, stored, pending, logFrames, logFramesCopied } = this.native.status()
-    const failures = [this.fetchFailure, this.uploadFailure].filter(failure => failure !== null)
-    const latest = failures.sort((a, b) => b.at - a.at)[0]
+    const { latest } = this.failures
     return {
       state: phase,
       uploadedPiece: root.complete ? rootPiece : null,
@@ -222,7 +255,7 @@ export class StoredFile implements StoredDatabase {
         'INVALID_STORAGE',
       )
     }
-    this.use(next)
+    this.apply(next)
     this.uploads.reschedule()
     this.noteCache()
   }
@@ -253,12 +286,12 @@ export class StoredFile implements StoredDatabase {
   }
 
   private noteFetch(failure: unknown): void {
-    this.fetchFailure = failure === null ? null : describeFailure(failure)
+    this.failures.noteFetch(failure)
     if (failure === null) this.noteCache()
   }
 
   private noteUpload(failure: unknown): void {
-    this.uploadFailure = failure === null ? null : describeFailure(failure)
+    this.failures.noteUpload(failure)
     if (failure === null) this.noteCache()
     if (!this.isOpen && !this.uploads.hasWork) void this.release()
   }
@@ -272,7 +305,8 @@ export class StoredFile implements StoredDatabase {
 
   private noteCache(): void {
     if (this.releasing !== null) return
-    const { cacheBytes } = this.options
+    const share = this.replacement === null ? 1 : CACHE_SHARE_DURING_REPLACEMENT
+    const cacheBytes = this.options.cacheBytes * share
     if (this.countCache() > cacheBytes) {
       this.trimmer.trim(cacheBytes).then(
         () => {
@@ -303,19 +337,20 @@ export class StoredFile implements StoredDatabase {
     try {
       await this.releasing
     } catch (err) {
-      if (this.parts.isStored()) throw err
+      if (this.parts.Native.isStored(this.parts.path)) throw err
     }
     await removeLocalState(this.parts.path).catch(() => undefined)
   }
 
-  finish(): Promise<void> {
-    return this.uploads.finish()
+  finish(skipsLastUpload?: boolean): Promise<void> {
+    return this.uploads.finish(skipsLastUpload)
   }
 
   async close(): Promise<void> {
     if (this.hosted === null) return
     this.hosted = null
-    if (!(await holdsLog(this.parts.path)) && this.uploads.continueClosed()) return
+    const holdsLog = await holdsBytes(`${this.parts.path}-wal`).catch(() => true)
+    if (!holdsLog && this.uploads.continueClosed()) return
     await this.release()
   }
 
@@ -331,6 +366,7 @@ export class StoredFile implements StoredDatabase {
 
   /** Fails every statement that waits for a page, because the process ends. */
   abandon(): void {
+    this.replacement?.interrupt()
     if (this.releasing === null) this.native.abandon()
   }
 

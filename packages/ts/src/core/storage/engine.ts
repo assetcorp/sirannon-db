@@ -1,4 +1,5 @@
 import type { SQLiteConnection, SQLiteDriver } from '../driver/types.js'
+import type { ReplacementRequest, StoredReplacement } from './replacement.js'
 import type { StorageHold, StorageLimits, StorageOptions, StorageStatus } from './types.js'
 
 /**
@@ -52,6 +53,11 @@ export interface StoredDatabaseRequest {
   driver: SQLiteDriver
   /** Returns a copy of the key of an encrypted database, which the engine wipes. */
   encryptionKey?: () => Promise<Uint8Array>
+  /**
+   * Moves the copy of the database's store of rolled-back changes into place, where a key change leaves one. The engine
+   * calls the function once the database is under the key of that copy.
+   */
+  moveStoreCopy: () => Promise<void>
 }
 
 /**
@@ -122,8 +128,20 @@ export interface StoredDatabase {
    * closes every connection first.
    */
   restoreFile(): Promise<void>
-  /** Ends the uploads, after a last one when the options ask for it. The connections stay open. */
-  finish(): Promise<void>
+  /**
+   * Uploads every committed write, and opens a second file that a key change or a compaction writes to while this one
+   * serves the application.
+   *
+   * @param request - The key of the second file, and the function that starts to record later writes.
+   * @returns The second file, with a view of this one at the commit of the upload.
+   */
+  startReplacement(request: ReplacementRequest): Promise<StoredReplacement>
+  /**
+   * Ends the uploads while the connections are open.
+   *
+   * @param skipsLastUpload - Whether to leave out the last upload that the options ask for.
+   */
+  finish(skipsLastUpload?: boolean): Promise<void>
   /** Releases the files once every connection is closed. */
   close(): Promise<void>
 }

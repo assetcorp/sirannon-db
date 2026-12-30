@@ -5,15 +5,12 @@ import type { SQLiteConnection } from '../driver/types.js'
 import { ReadOnlyError, SirannonError } from '../errors.js'
 import type { FileReplacement } from '../file-replacement.js'
 import type { PageCompaction, RegisteredReplicationEngines } from '../replication-engines.js'
+import { StorageError } from '../storage/errors.js'
 import { EncryptionError } from './errors.js'
 import type { EncryptionKeySource } from './key.js'
-import {
-  type KeyChangeDeps,
-  type KeyChangeProgress,
-  type KeyChangeReopenFailure,
-  KeyChangeRun,
-} from './key-change-job.js'
+import { type KeyChangeProgress, type KeyChangeReopenFailure, KeyChangeRun } from './key-change-job.js'
 import { readKeyMetadata, type StoredKeyMetadata } from './key-metadata.js'
+import { type StoredKeyChangeDeps, StoredKeyChangeRun } from './stored-key-change.js'
 import type { EncryptionChange, EncryptionChangeStatus, EncryptionStatus } from './types.js'
 
 /**
@@ -21,13 +18,13 @@ import type { EncryptionChange, EncryptionChangeStatus, EncryptionStatus } from 
  *
  * @internal
  */
-export interface EncryptionControllerDeps extends KeyChangeDeps {
+export interface EncryptionControllerDeps extends StoredKeyChangeDeps {
   databaseId: string
   readOnly: boolean
   replicationEngines: RegisteredReplicationEngines
   onKeyChanged?: (key: EncryptionKeySource | null) => void
   /** Returns the error that stops the replacement of the file at this time, or `null` when it can start. */
-  replacementRefusal: (operation: string) => SirannonError | null
+  replacementRefusal: () => SirannonError | null
 }
 
 interface CipherDescription {
@@ -121,6 +118,7 @@ export class DatabaseEncryptionController {
   private change: EncryptionChangeStatus = { state: 'idle' }
   private running: Promise<void> | null = null
   private runningReplacement: FileReplacement | null = null
+  private storedRun: StoredKeyChangeRun | null = null
   private closing = false
   private described: FileDescription | null = null
 
@@ -170,14 +168,47 @@ export class DatabaseEncryptionController {
         'ENCRYPTION_UNSUPPORTED',
       )
     }
-    const refusal = this.deps.replacementRefusal('key change')
+    const refusal = this.deps.replacementRefusal()
     if (refusal !== null) throw refusal
     const { end: endReplacement } = this.deps.replicationEngines.beginReplacement('key change', engineDuringChange)
+    let status: EncryptionStatus
     try {
-      return await this.runChange(target)
+      status = await this.runChange(target)
     } finally {
       endReplacement()
     }
+    if (this.deps.storage.isStored && status.change.reopenError === undefined) await this.uploadUnderNewKey()
+    return status
+  }
+
+  private async uploadUnderNewKey(): Promise<void> {
+    try {
+      await this.deps.storage.requireStored().upload()
+    } catch (err) {
+      const reason = err instanceof Error ? err.message : String(err)
+      throw new StorageError(
+        `The database is under its new key on this node, but the object store holds it under the earlier key, so keep both keys until uploadToStorage succeeds: ${reason}`,
+        'STORAGE_UNAVAILABLE',
+        err,
+      )
+    }
+  }
+
+  private createRun(
+    target: EncryptionKeySource | null,
+    progress: KeyChangeProgress,
+    replacement: FileReplacement,
+    pages?: PageCompaction,
+  ): KeyChangeRun | StoredKeyChangeRun {
+    if (!this.deps.storage.isStored) return new KeyChangeRun(this.deps, target, progress, replacement, pages)
+    if (pages !== undefined) {
+      throw new CompactionError(
+        'A replication group in object storage mode cannot compact its database',
+        'COMPACTION_UNSUPPORTED',
+      )
+    }
+    this.storedRun = new StoredKeyChangeRun(this.deps, target, progress, replacement)
+    return this.storedRun
   }
 
   private async runChange(target: EncryptionKeySource | null): Promise<EncryptionStatus> {
@@ -190,7 +221,7 @@ export class DatabaseEncryptionController {
         return isClosing()
       },
     }
-    const run = new KeyChangeRun(this.deps, target, progress)
+    const run = this.createRun(target, progress, 'key change')
     this.change = { state: 'copying', target: target === null ? 'plaintext' : 'encrypted', startedAt: Date.now() }
     const outcome = run.run().then(
       reopenFailure => this.finished(target, reopenFailure),
@@ -202,6 +233,7 @@ export class DatabaseEncryptionController {
       const failure = await outcome
       if (failure !== null) throw failure
     } finally {
+      this.storedRun = null
       this.running = null
       this.runningReplacement = null
     }
@@ -223,7 +255,7 @@ export class DatabaseEncryptionController {
   async compact(): Promise<CompactionResult> {
     if (this.deps.readOnly) throw new ReadOnlyError(this.deps.databaseId)
     if (this.running !== null) throw inProgress(this.runningReplacement)
-    const refusal = this.deps.replacementRefusal('compaction')
+    const refusal = this.deps.replacementRefusal()
     if (refusal !== null) throw refusal
     const { end: endReplacement, pages } = this.deps.replicationEngines.beginReplacement(
       'compaction',
@@ -241,6 +273,7 @@ export class DatabaseEncryptionController {
         const failure = await outcome
         if (failure !== null) throw failure.cause
       } finally {
+        this.storedRun = null
         this.running = null
         this.runningReplacement = null
       }
@@ -250,7 +283,10 @@ export class DatabaseEncryptionController {
     }
   }
 
-  private async runCompaction(run: KeyChangeRun, pages?: PageCompaction): Promise<KeyChangeReopenFailure | null> {
+  private async runCompaction(
+    run: KeyChangeRun | StoredKeyChangeRun,
+    pages?: PageCompaction,
+  ): Promise<KeyChangeReopenFailure | null> {
     const { pool, writerLock, replicationEngines } = this.deps
     try {
       const { writes } = replicationEngines
@@ -269,7 +305,7 @@ export class DatabaseEncryptionController {
     return run.run()
   }
 
-  private compactionRun(pages?: PageCompaction): KeyChangeRun {
+  private compactionRun(pages?: PageCompaction): KeyChangeRun | StoredKeyChangeRun {
     const isClosing = () => this.closing
     const progress: KeyChangeProgress = {
       update: () => undefined,
@@ -278,7 +314,7 @@ export class DatabaseEncryptionController {
       },
     }
     try {
-      return new KeyChangeRun(this.deps, this.deps.keyring.keySource, progress, 'compaction', pages)
+      return this.createRun(this.deps.keyring.keySource, progress, 'compaction', pages)
     } catch (err) {
       throw asCompactionError(err)
     }
@@ -296,6 +332,7 @@ export class DatabaseEncryptionController {
   /** Stops a running key change or compaction at its next step, and waits for it to leave the database as it was. */
   async cancel(): Promise<void> {
     this.closing = true
+    this.storedRun?.interrupt()
     await this.running
   }
 

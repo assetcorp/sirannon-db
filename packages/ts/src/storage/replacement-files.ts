@@ -1,0 +1,100 @@
+import { rename, rm } from 'node:fs/promises'
+import { localStatePath, syncDirectory } from './local-state.js'
+import { pageMapPath, sizeOf } from './stored-paths.js'
+
+const REPLACEMENT_SUFFIX = '.sirannon-replacement'
+const SOURCE_SUFFIX = '.sirannon-source'
+const LOG_SUFFIXES = ['-journal', '-wal', '-shm'] as const
+
+/**
+ * Returns the path of the file that replaces a stored database once a key change or a compaction ends.
+ *
+ * @param path - The path of the database file.
+ * @returns The path of the replacement.
+ * @internal
+ */
+export function replacementPath(path: string): string {
+  return `${path}${REPLACEMENT_SUFFIX}`
+}
+
+/**
+ * Returns the path of the file through which a key change or a compaction reads one root of a stored database.
+ *
+ * @param path - The path of the database file.
+ * @returns The path of the source.
+ * @internal
+ */
+export function sourcePath(path: string): string {
+  return `${path}${SOURCE_SUFFIX}`
+}
+
+/**
+ * Returns whether a file is the replacement or the source of another database.
+ *
+ * @param path - The path of the file.
+ * @returns `true` for such a file.
+ * @internal
+ */
+export function belongsToReplacement(path: string): boolean {
+  return path.endsWith(REPLACEMENT_SUFFIX) || path.endsWith(SOURCE_SUFFIX)
+}
+
+/**
+ * Deletes a source or a replacement with its page map and its journal files. The page map goes last, so that a later
+ * open finds the rest of the files after a crash.
+ *
+ * @param path - The path of the source or the replacement.
+ * @internal
+ */
+export async function removeSideFiles(path: string): Promise<void> {
+  for (const suffix of ['', ...LOG_SUFFIXES]) await rm(`${path}${suffix}`, { force: true })
+  await rm(`${localStatePath(path)}-new`, { force: true })
+  await rm(pageMapPath(path), { force: true })
+}
+
+/**
+ * Deletes what a stopped key change or compaction leaves next to a database.
+ *
+ * @param path - The path of the database file.
+ * @internal
+ */
+export async function discardReplacement(path: string): Promise<void> {
+  for (const side of [sourcePath(path), replacementPath(path)]) {
+    if ((await sizeOf(pageMapPath(side))) !== null) await removeSideFiles(side)
+  }
+}
+
+/**
+ * Returns whether a replacement is complete, so that it takes the place of the database file.
+ *
+ * @param path - The path of the database file.
+ * @returns `true` while the state file of the replacement exists.
+ * @internal
+ */
+export async function hasReplacement(path: string): Promise<boolean> {
+  return (await sizeOf(localStatePath(replacementPath(path)))) !== null
+}
+
+async function renameWhenPresent(from: string, to: string): Promise<void> {
+  if ((await sizeOf(from)) !== null) await rename(from, to)
+}
+
+/**
+ * Moves a complete replacement into the place of the database file. The call can run again after a crash at any step,
+ * because the state file moves last.
+ *
+ * @param path - The path of the database file.
+ * @param moveStoreCopy - Moves the copies of the other files that are under the key of the database.
+ * @internal
+ */
+export async function finishReplacement(path: string, moveStoreCopy: () => Promise<void>): Promise<void> {
+  if (!(await hasReplacement(path))) return
+  const replacement = replacementPath(path)
+  for (const suffix of LOG_SUFFIXES) await rm(`${path}${suffix}`, { force: true })
+  await renameWhenPresent(pageMapPath(replacement), pageMapPath(path))
+  await renameWhenPresent(replacement, path)
+  await moveStoreCopy()
+  await syncDirectory(path)
+  await rename(localStatePath(replacement), localStatePath(path))
+  await syncDirectory(path)
+}

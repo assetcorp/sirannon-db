@@ -92,7 +92,14 @@ export async function readLocalState(path: string): Promise<LocalState | null> {
   return { ...fields, root: root === null ? null : Buffer.from(root, 'base64') }
 }
 
-async function syncDirectory(path: string): Promise<void> {
+/**
+ * Makes the renames and the deletions in the directory of a file durable. Windows offers no such call, so there the
+ * function does nothing.
+ *
+ * @param path - The path of a file in the directory.
+ * @internal
+ */
+export async function syncDirectory(path: string): Promise<void> {
   if (process.platform === 'win32') return
   const directory = await open(dirname(path), 'r')
   try {

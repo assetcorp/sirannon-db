@@ -119,13 +119,14 @@ class RegistryStorage implements StorageEngine {
       encryptionKey: request.encryptionKey,
       lastFailure: database.lastFetchFailure,
     })
-    database.open(driver, options)
+    const { driver: base, encryptionKey, moveStoreCopy } = request
+    database.open(driver, { base, startHost, encryptionKey, moveStoreCopy, options })
     return database
   }
 
   private async openFiles(request: CheckedRequest): Promise<StoredFile> {
     const { shared } = this
-    const { id, path, options, startHost, encryptionKey } = request
+    const { id, path, options, startHost, encryptionKey, moveStoreCopy } = request
     this.closedCaches.scan(dirname(path)).then(
       () => this.trimToLimit(),
       () => undefined,
@@ -137,6 +138,7 @@ class RegistryStorage implements StorageEngine {
       cache: shared.blocks,
       Native: this.Native,
       wake: () => serve(),
+      moveStoreCopy,
       openLocalFile: () =>
         startHost(
           path,
@@ -151,7 +153,8 @@ class RegistryStorage implements StorageEngine {
       client: entry.client,
       shared,
       options,
-      isStored: () => this.Native.isStored(path),
+      Native: this.Native,
+      inTurn: operation => this.inTurn(path, operation),
       onReleased: bytesOnDisk => {
         this.databases.delete(path)
         this.closedCaches.add(path, bytesOnDisk)

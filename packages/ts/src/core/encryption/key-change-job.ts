@@ -12,6 +12,7 @@ import type { PageCompaction } from '../replication-engines.js'
 import type { WriterLock } from '../writer-lock.js'
 import { type EncryptionKeySource, resolveEncryptionKey, wipeEncryptionKey } from './key.js'
 import { startKeyChangeCapture } from './key-change-capture.js'
+import { assertDatabaseOpen, catchUpWithWrites } from './key-change-catch-up.js'
 import {
   attachNewFile,
   attachOriginal,
@@ -42,7 +43,6 @@ import { writeKeyChange } from './key-metadata.js'
 import { EncryptionKeyring } from './keyring.js'
 import type { EncryptionChangeStatus } from './types.js'
 
-const MAX_CATCH_UP_ROUNDS = 16
 const READ_CONNECTION_DRAIN_TIMEOUT_MS = 30_000
 
 /**
@@ -167,10 +167,6 @@ export class KeyChangeRun {
     }
   }
 
-  private checkOpen(): void {
-    if (this.progress.cancelled) throw keyChangeAborted('The database closed while the key change ran')
-  }
-
   private requireCapture(): KeyChangeCapture {
     return requireKeyChangePart(this.capture, 'The key change lost its record of the writes made since the copy')
   }
@@ -220,7 +216,7 @@ export class KeyChangeRun {
     await this.pages?.endExport()
     if (plan !== null) await finishSchemaThroughSql(plan, openNewFile)
     this.progress.update({ rowsCopied })
-    this.checkOpen()
+    assertDatabaseOpen(this.progress)
   }
 
   private async markNewFile(): Promise<void> {
@@ -246,33 +242,26 @@ export class KeyChangeRun {
   }
 
   private async catchUp(): Promise<void> {
-    const { pool, writerLock } = this.deps
-    this.progress.update({ state: 'catching-up', rounds: 0 })
-    for (let round = 0; round < MAX_CATCH_UP_ROUNDS; round++) {
-      this.checkOpen()
-      const drained = await writerLock.run(async () => {
-        const writer = pool.acquireWriter()
-        await assertSchemaUnchanged(writer, this.schemaVersion)
-        return this.requireCapture().drain(writer)
-      })
-      await drained.apply(this.requireTarget())
-      await this.pages?.catchUp(this.requireTarget())
-      this.rounds++
-      this.progress.update({ rounds: this.rounds })
-      if (drained.small) return
-    }
+    this.rounds = await catchUpWithWrites({
+      ...this.deps,
+      progress: this.progress,
+      schemaVersion: this.schemaVersion,
+      capture: this.requireCapture(),
+      target: this.requireTarget(),
+      afterRound: async () => this.pages?.catchUp(this.requireTarget()),
+    })
   }
 
   private async replaceFile(): Promise<void> {
     const { backups, fileConnections, writerLock } = this.deps
-    this.checkOpen()
+    assertDatabaseOpen(this.progress)
     this.progress.update({ state: 'swapping' })
     this.cyclePaused = await backups.pauseCycle()
     this.copiesPaused = true
     await backups.pauseCopies()
     this.connectionsClosed = true
     await fileConnections.closeForReplacement(READ_CONNECTION_DRAIN_TIMEOUT_MS)
-    this.checkOpen()
+    assertDatabaseOpen(this.progress)
     await writerLock.run(() => this.finishWithWritesHeld())
     this.connectionsClosed = false
     await fileConnections.reopenAfterReplacement()

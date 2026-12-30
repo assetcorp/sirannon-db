@@ -62,13 +62,12 @@ export class StorageMover {
   }
 
   /**
-   * Returns the error for an operation that replaces the whole file, during a move and in object storage mode.
+   * Returns the error for an operation that replaces the whole file while the database moves in or out of the mode.
    *
-   * @param operation - The operation.
    * @returns The error, or `null` when the operation can start.
    */
-  readonly replacementRefusal = (operation: string): SirannonError | null =>
-    this.moving ? moveInProgress() : this.deps.storage.replacementRefusal(operation)
+  readonly replacementRefusal = (): SirannonError | null =>
+    this.moving || this.deps.storage.status()?.state === 'leaving' ? moveInProgress() : null
 
   /**
    * Moves the database into the mode or out of it, or changes the limits of a database in the mode.
@@ -152,17 +151,20 @@ export class StorageMover {
 
   private async leave(resumed: boolean): Promise<void> {
     const { storage, attach, onChanged } = this.deps
-    let detached = false
     try {
       await storage.requireStored().fetchEveryPage(() => this.closing)
       if (this.closing) throw this.closedDuringMove()
-      detached = true
-      await storage.finish()
-      await this.withFileClosed(() => storage.restoreFile())
+      await storage.whileReplacing(async () => {
+        await storage.finish()
+        try {
+          await this.withFileClosed(() => storage.restoreFile())
+        } finally {
+          if (storage.isStored) attach()
+        }
+      })
     } catch (err) {
       if (storage.isStored) {
         if (!resumed && !this.closing) await storage.requireStored().cancelLeaving()
-        if (detached) attach()
         throw err
       }
       onChanged?.(null)

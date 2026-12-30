@@ -157,13 +157,14 @@ export class PieceWriter {
   }
 
   /**
-   * Stores the last piece, which holds the root, once the store has every other piece.
+   * Stores the last piece, which holds the root of the upload, once the store has every other piece.
    *
-   * @param rootBytes - The length of the encoded root.
-   * @param encode - Returns the encoded root, after the table has the length of the last piece.
-   * @returns The index of the piece with the root.
+   * @param rootBytes - The length of the encoded root, which is zero for an upload without a root.
+   * @param encode - Returns the encoded root after the table has the length of the last piece, or `null` for an upload
+   * without a root.
+   * @returns The index of the last piece.
    */
-  async finish(rootBytes: (pieces: number) => number, encode: () => Buffer): Promise<number> {
+  async finish(rootBytes: (pieces: number) => number, encode: () => Buffer | null): Promise<number> {
     await this.settle()
     if (this.failure) throw this.failure.error
     this.table.add(this.piece, 0)

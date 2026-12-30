@@ -1,14 +1,16 @@
 import { randomBytes } from 'node:crypto'
-import { open, rm, stat } from 'node:fs/promises'
+import { open, rm } from 'node:fs/promises'
 import type { SQLiteConnection } from '../core/driver/types.js'
 import { StorageError } from '../core/storage/errors.js'
 import { decodeRoot, type RootProof } from './format.js'
 import { type LocalState, localStatePath, readLocalState, removeLocalState, writeLocalState } from './local-state.js'
 import { NATIVE_OPEN, type NativePages, type NativePagesConstructor, withNativeFailures } from './native-pages.js'
 import type { BlockCache } from './page-index.js'
+import { discardReplacement, finishReplacement } from './replacement-files.js'
 import { createFirstRoot, emptyRoot, type FoundRoot, takeOverNewestRoot } from './root-discovery.js'
 import { RootState } from './root-state.js'
 import type { StoreClient } from './store-client.js'
+import { holdsBytes, pageMapPath, sizeOf } from './stored-paths.js'
 
 const FIRST_TERM = 1n
 const FILE_START_BYTES = 16
@@ -30,6 +32,8 @@ export interface StoredFilesRequest {
   wake: () => void
   /** Opens the ordinary SQLite file at the path for writes. */
   openLocalFile: () => Promise<SQLiteConnection>
+  /** Moves the copies of the other files that are under the key of a complete replacement. */
+  moveStoreCopy: () => Promise<void>
 }
 
 /**
@@ -49,30 +53,6 @@ export interface StoredFiles {
   state: RootState
 }
 
-/**
- * Returns the path of the file that records which pages of a stored database are on disk.
- *
- * @param path - The path of the database file.
- * @returns The path of the page map.
- * @internal
- */
-export function pageMapPath(path: string): string {
-  return `${path}-pages`
-}
-
-async function sizeOf(path: string): Promise<number | null> {
-  try {
-    return (await stat(path)).size
-  } catch (err) {
-    if ((err as { code?: unknown }).code === 'ENOENT') return null
-    throw err
-  }
-}
-
-async function holdsBytes(path: string): Promise<boolean> {
-  return ((await sizeOf(path)) ?? 0) > 0
-}
-
 function corrupt(message: string): StorageError {
   return new StorageError(message, 'STORAGE_CORRUPT')
 }
@@ -90,6 +70,8 @@ function corrupt(message: string): StorageError {
  */
 export async function openStoredFiles(request: StoredFilesRequest): Promise<StoredFiles> {
   const { path, client } = request
+  await finishReplacement(path, request.moveStoreCopy)
+  await discardReplacement(path)
   const local = await readLocalState(path)
   const isStored = request.Native.isStored(path)
   if (local !== null && local.name !== client.name) {

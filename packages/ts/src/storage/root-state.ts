@@ -1,5 +1,5 @@
 import { StorageError } from '../core/storage/errors.js'
-import { decodeRoot, type RootProof, type StoredRoot } from './format.js'
+import { decodeRoot, encodeRoot, type PieceRecord, type RootProof, type StoredRoot } from './format.js'
 import { type LocalState, writeLocalState } from './local-state.js'
 import { type BlockCache, PageIndex } from './page-index.js'
 import { encodePieceEnd } from './piece-format.js'
@@ -22,6 +22,10 @@ export class RootState {
   private highestTried = -1
   private indicesChecked = false
   private lastChange: Promise<void> = Promise.resolve()
+  private lastUpload: Promise<unknown> = Promise.resolve()
+  private readonly reserved = new Set<number>()
+  /** Whether each upload stores a root in its last piece. */
+  readonly writesRoots: boolean = true
 
   /**
    * @param client - The client of the database.
@@ -172,6 +176,58 @@ export class RootState {
     }
     for (const { index, byteLength } of later) this.pieces.setLength(index, byteLength)
     this.local = { ...this.local, nextPiece: Math.max(this.local.nextPiece, highest + 1) }
+  }
+
+  /**
+   * Starts an upload after the ones under way end, so that two uploads never take the same index.
+   *
+   * @param upload - The upload.
+   * @returns What the upload returns.
+   */
+  exclusively<T>(upload: () => Promise<T>): Promise<T> {
+    const result = this.lastUpload.then(upload)
+    this.lastUpload = result.catch(() => undefined)
+    return result
+  }
+
+  /** The pieces that neither the newest root nor a replacement of the database uses. */
+  get unusedPieces(): number[] {
+    return this.pieces.unused().filter(piece => piece !== this.rootPiece && !this.reserved.has(piece))
+  }
+
+  /**
+   * Keeps the pieces of a replacement in the store.
+   *
+   * @param records - The bytes of each piece that the replacement uses.
+   * @param nextPiece - The first index after them.
+   */
+  reservePieces(records: readonly PieceRecord[], nextPiece: number): void {
+    this.reserved.clear()
+    for (const { piece, byteLength, liveBytes } of records) {
+      this.pieces.setLength(piece, byteLength)
+      if (liveBytes > 0) this.reserved.add(piece)
+    }
+    this.local = { ...this.local, nextPiece: Math.max(this.local.nextPiece, nextPiece) }
+  }
+
+  /** Lets a later upload delete the pieces of a replacement that ends. */
+  releaseReservedPieces(): void {
+    this.reserved.clear()
+  }
+
+  /**
+   * Returns the state of a node whose replacement of the database is complete on disk, before the store holds a root
+   * of it. The next upload deletes the pieces that only the replaced database uses.
+   *
+   * @param root - The pages of the replacement that the store holds.
+   * @param proof - The function that proves the roots of the replacement.
+   * @returns The state.
+   */
+  replacedBy(root: StoredRoot, proof: RootProof): LocalState {
+    const pieces = new Map(this.pieces.records().map(record => [record.piece, { ...record, liveBytes: 0 }]))
+    for (const record of root.pieces) pieces.set(record.piece, record)
+    const sorted = [...pieces.values()].sort((a, b) => a.piece - b.piece)
+    return { ...this.local, root: encodeRoot({ ...root, pieces: sorted, holds: this.root.holds }, proof) }
   }
 
   /**

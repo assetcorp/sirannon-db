@@ -287,6 +287,9 @@ export async function createDatabaseRuntime(
 
     fileConnections.hold({ release: () => cdc.releaseLiveConnection(), reopen: async () => {} })
     fileConnections.hold({ release: storage.releaseLocalReaders, reopen: async () => {} })
+    const logCapture = options?.backups === undefined ? null : backups
+    const storageHost = storageHostFor({ storage, pool, writerLock, fileConnections, logCapture })
+    const attachStorage = () => storage.attach(storageHost)
     const encryption: DatabaseEncryptionController = new DatabaseEncryptionController({
       databaseId: id,
       readOnly,
@@ -299,15 +302,11 @@ export async function createDatabaseRuntime(
       fileConnections,
       cdc,
       backups,
-      onKeyChanged: internals?.onEncryptionChanged,
-      replacementRefusal: operation => storageMover.replacementRefusal(operation),
-    })
-    const storageHost = storageHostFor({
       storage,
-      pool,
-      writerLock,
-      fileConnections,
-      logCapture: options?.backups === undefined ? null : backups,
+      extensions,
+      attachStorage,
+      onKeyChanged: internals?.onEncryptionChanged,
+      replacementRefusal: () => storageMover.replacementRefusal(),
     })
     const storageMover = new StorageMover({
       databaseId: id,
@@ -319,7 +318,7 @@ export async function createDatabaseRuntime(
       fileConnections,
       cdc,
       backups,
-      attach: () => storage.attach(storageHost),
+      attach: attachStorage,
       onChanged: internals?.onStorageChanged,
     })
 
@@ -339,7 +338,7 @@ export async function createDatabaseRuntime(
     })
     opening = false
     if (!readOnly) {
-      storage.attach(storageHost)
+      attachStorage()
       storageMover.resume()
     }
     const localReaders = {

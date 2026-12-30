@@ -65,6 +65,7 @@ export interface NativePages {
   flush(): Promise<void>
   holdCheckpoints(): boolean
   releaseCheckpoints(): void
+  limitPending(pages: number): void
   restoreLocalFile(): Promise<void>
   status(): NativePagesStatus
   abandon(): void

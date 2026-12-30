@@ -3,7 +3,6 @@ import { DIGEST_BYTES, encodeRoot, PAGE_LEVEL, type PieceHold, rootLength, type 
 import type { NativePages } from './native-pages.js'
 import { type PageFetcher, readPages } from './page-fetcher.js'
 import type { BlockCache } from './page-index.js'
-import type { PieceCollector } from './piece-collector.js'
 import { type PieceAuthor, PieceTaken, PieceWriter } from './piece-writer.js'
 import { readDirectory } from './root-discovery.js'
 import type { RootState } from './root-state.js'
@@ -38,6 +37,28 @@ export interface UploadSource {
   authorize(): Promise<void>
 }
 
+/**
+ * The newest index of the file that an {@link Uploader} uploads, and the indices that its pieces can take.
+ *
+ * @internal
+ */
+export type UploadState = Pick<
+  RootState,
+  | 'index'
+  | 'root'
+  | 'table'
+  | 'nextPiece'
+  | 'term'
+  | 'databaseId'
+  | 'proof'
+  | 'writesRoots'
+  | 'exclusively'
+  | 'addWriter'
+  | 'checkIndices'
+  | 'noteStopped'
+  | 'advance'
+>
+
 interface Draft {
   writer: PieceWriter
   index: DraftIndex
@@ -55,11 +76,11 @@ export class Uploader {
   constructor(
     private readonly client: StoreClient,
     private readonly native: NativePages,
-    private readonly state: RootState,
+    private readonly state: UploadState,
     private readonly cache: BlockCache,
     private readonly fetcher: PageFetcher,
-    private readonly collector: PieceCollector,
     private readonly writerId: string,
+    private readonly removeUnusedPieces: () => Promise<void> = async () => {},
   ) {}
 
   /** Returns whether the disk holds a change that the store lacks. */
@@ -75,7 +96,11 @@ export class Uploader {
    * @param source - The database.
    * @param holds - The holds that the root records.
    */
-  async upload(source: UploadSource, holds: readonly PieceHold[]): Promise<void> {
+  upload(source: UploadSource, holds: readonly PieceHold[]): Promise<void> {
+    return this.state.exclusively(() => this.uploadInTurn(source, holds))
+  }
+
+  private async uploadInTurn(source: UploadSource, holds: readonly PieceHold[]): Promise<void> {
     for (let attempt = 1; ; attempt++) {
       try {
         await this.tryUpload(source, holds)
@@ -85,7 +110,7 @@ export class Uploader {
       }
     }
     await this.fetcher.settled()
-    await this.collector.collect(this.state)
+    await this.removeUnusedPieces()
   }
 
   private async tryUpload(source: UploadSource, holds: readonly PieceHold[]): Promise<void> {
@@ -118,17 +143,23 @@ export class Uploader {
     const takesBacklog = firstCommit !== null || (await this.collectBeforeCommit(draft))
     const commit = firstCommit ?? (await source.fixCommit())
     try {
-      while (await this.collectRound(draft, takesBacklog)) await draft.writer.makeRoom()
+      const waitingBytes = this.native.status().pending * draft.pageSize
+      for (let bytes = 0; this.state.writesRoots || bytes <= waitingBytes; bytes += ROUND_BYTES) {
+        if (!(await this.collectRound(draft, takesBacklog))) break
+        await draft.writer.makeRoom()
+      }
     } finally {
       await commit.release()
     }
     if (takesBacklog) await this.rewritePieces(draft)
-    const finished = await draft.index.finish(commit.pages, takesBacklog)
+    const { writesRoots, proof } = this.state
+    const complete = takesBacklog && writesRoots
+    const finished = await draft.index.finish(commit.pages, complete)
     await source.authorize()
 
     const fields: Omit<StoredRoot, 'pieces'> = {
       ...finished,
-      complete: takesBacklog,
+      complete,
       databaseId: this.state.databaseId,
       term: this.state.term,
       commitId: commit.commitId,
@@ -139,10 +170,11 @@ export class Uploader {
     let root: StoredRoot = { ...fields, pieces: [] }
     let bytes: Buffer = Buffer.alloc(0)
     const piece = await draft.writer.finish(
-      pieces => rootLength(pieces, holds.length),
+      pieces => (writesRoots ? rootLength(pieces, holds.length) : 0),
       () => {
         root = { ...fields, pieces: draft.table.records() }
-        bytes = encodeRoot(root, this.state.proof)
+        if (!writesRoots) return null
+        bytes = encodeRoot(root, proof)
         return bytes
       },
     )

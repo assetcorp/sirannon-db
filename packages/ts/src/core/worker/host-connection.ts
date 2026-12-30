@@ -138,6 +138,12 @@ export function workerHostConnection(
     stopChangeCapture: async () => {
       await request({ kind: 'stopChangeCapture' })
     },
+    applyCapturedChanges: async changes => {
+      await request({ kind: 'applyCapturedChanges', changes })
+    },
+    permitSchemaWrites: async () => {
+      await request({ kind: 'permitSchemaWrites' })
+    },
     ...ownCalls,
   }
   bindPages(

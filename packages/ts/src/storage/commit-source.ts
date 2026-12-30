@@ -7,6 +7,7 @@ import { StorageError } from '../core/storage/errors.js'
 import { selectMaxAssignedChangeSeq, selectTableExists } from '../core/system-catalog/index.js'
 import { selectPageCommit } from '../core/system-catalog/page-commits-table.js'
 import type { NativePages } from './native-pages.js'
+import type { CommitListener } from './root-pins.js'
 import type { FixedCommit } from './uploader.js'
 
 const FIRST_WAIT_MS = 25
@@ -151,22 +152,27 @@ export class CommitSource {
    * Copies the write-ahead log into the file and keeps the file at the newest commit in it.
    *
    * @param signal - Ends the wait for older reads, which keep SQLite from copying the whole log.
+   * @param atCommit - Receives the writer at that commit, before another write can commit.
    * @returns The commit, which the caller releases.
    */
-  async fix(signal: AbortSignal): Promise<FixedCommit> {
-    if (this.host.captureLog) return this.fixAfterCapture(this.host.captureLog, signal)
-    const newest = await this.host.withWriter(async writer =>
-      (await copyLog(writer)) ? this.hold.take(() => readCommitPosition(writer)) : null,
-    )
-    return newest ?? this.fixBehindOlderReads(signal)
+  async fix(signal: AbortSignal, atCommit: CommitListener = async () => {}): Promise<FixedCommit> {
+    const take = (writer: SQLiteConnection) =>
+      this.hold.take(async () => {
+        await atCommit(writer)
+        return readCommitPosition(writer)
+      })
+    if (this.host.captureLog) return this.fixAfterCapture(this.host.captureLog, take, signal)
+    const newest = await this.host.withWriter(async writer => ((await copyLog(writer)) ? take(writer) : null))
+    return newest ?? this.fixBehindOlderReads(signal, atCommit)
   }
 
   private async fixAfterCapture(
     captureLog: NonNullable<StorageHost['captureLog']>,
+    take: (writer: SQLiteConnection) => Promise<FixedCommit | null>,
     signal: AbortSignal,
   ): Promise<FixedCommit> {
     for (let wait = FIRST_WAIT_MS; ; wait = Math.min(wait * 2, LONGEST_WAIT_MS)) {
-      const fixed = await captureLog(writer => this.hold.take(() => readCommitPosition(writer))).catch(err => {
+      const fixed = await captureLog(take).catch(err => {
         throw new CommitUnavailable(
           `The continuous backup of the database fails, so its upload waits: ${err instanceof Error ? err.message : String(err)}`,
           err,
@@ -177,11 +183,11 @@ export class CommitSource {
     }
   }
 
-  private async fixBehindOlderReads(signal: AbortSignal): Promise<FixedCommit> {
+  private async fixBehindOlderReads(signal: AbortSignal, atCommit: CommitListener): Promise<FixedCommit> {
     const reader = await this.host.openReader()
     try {
       for (;;) {
-        const fixed = await this.fixAtReader(reader, signal)
+        const fixed = await this.fixAtReader(reader, signal, atCommit)
         if (fixed) return fixed
       }
     } finally {
@@ -189,8 +195,13 @@ export class CommitSource {
     }
   }
 
-  private async fixAtReader(reader: SQLiteConnection, signal: AbortSignal): Promise<FixedCommit | null> {
-    const pinned = await this.host.withWriter(async () => {
+  private async fixAtReader(
+    reader: SQLiteConnection,
+    signal: AbortSignal,
+    atCommit: CommitListener,
+  ): Promise<FixedCommit | null> {
+    const pinned = await this.host.withWriter(async writer => {
+      await atCommit(writer)
       await reader.exec('BEGIN')
       return { position: await readCommitPosition(reader), frames: this.native.status().logFrames }
     })

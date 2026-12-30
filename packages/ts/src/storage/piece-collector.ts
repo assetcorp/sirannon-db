@@ -28,7 +28,7 @@ export class PieceCollector {
    * @param state - The newest root of the database.
    */
   async collect(state: RootState): Promise<void> {
-    const unused = state.table.unused().filter(piece => piece !== state.rootPiece)
+    const unused = state.unusedPieces
     if (unused.length === 0) return
     let kept: Set<number>
     try {

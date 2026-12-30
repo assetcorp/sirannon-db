@@ -8,6 +8,8 @@ import { ThreadSet } from './worker-threads.js'
 
 const BLOCK_CACHE_BYTES = 64 * 1024 * 1024
 const UPLOAD_MEMORY_BYTES = 128 * 1024 * 1024
+const LEAST_UPLOAD_MEMORY_BYTES = 1024 * 1024
+const MOST_UPLOAD_MEMORY_BYTES = 48 * 1024 * 1024
 
 /**
  * A total across the databases of one registry, to which each database adds its latest value.
@@ -51,7 +53,7 @@ export class SharedStorage {
   readonly writerId = randomBytes(16).toString('hex')
   readonly limiter: RequestLimiter
   readonly blocks = new BlockCache(BLOCK_CACHE_BYTES)
-  readonly uploadMemory = new ByteBudget(UPLOAD_MEMORY_BYTES)
+  private readonly uploadMemory = new ByteBudget(UPLOAD_MEMORY_BYTES)
   readonly readers: ThreadSet
   readonly writers: ThreadSet
   /** The bytes that wait on disk for an upload. */
@@ -73,6 +75,17 @@ export class SharedStorage {
     this.limiter = new RequestLimiter(limits.parallelRequests)
     this.readers = new ThreadSet(limits.readThreads)
     this.writers = new ThreadSet(writerThreads)
+  }
+
+  /**
+   * Starts an upload once the uploads of the registry leave enough memory for it.
+   *
+   * @param pendingBytes - The bytes that wait for the upload.
+   * @param upload - The upload.
+   * @returns What the upload returns.
+   */
+  withUploadMemory<T>(pendingBytes: number, upload: () => Promise<T>): Promise<T> {
+    return this.uploadMemory.run(Math.min(pendingBytes + LEAST_UPLOAD_MEMORY_BYTES, MOST_UPLOAD_MEMORY_BYTES), upload)
   }
 
   /**

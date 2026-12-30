@@ -2,7 +2,8 @@ import { readdir, stat } from 'node:fs/promises'
 import { join } from 'node:path'
 import { CacheTrimmer } from './cache-limits.js'
 import { NATIVE_OPEN, type NativePagesConstructor } from './native-pages.js'
-import { pageMapPath } from './open-stored.js'
+import { belongsToReplacement, hasReplacement } from './replacement-files.js'
+import { pageMapPath } from './stored-paths.js'
 
 const PARALLEL_CHECKS = 32
 const BYTES_PER_BLOCK = 512
@@ -77,6 +78,7 @@ export class ClosedCaches {
     const paths = (await readdir(directory).catch(() => []))
       .filter(name => name.endsWith(suffix))
       .map(name => join(directory, name.slice(0, -suffix.length)))
+      .filter(path => !belongsToReplacement(path))
     for (let at = 0; at < paths.length; at += PARALLEL_CHECKS) {
       await Promise.all(paths.slice(at, at + PARALLEL_CHECKS).map(path => this.count(path)))
     }
@@ -96,7 +98,7 @@ export class ClosedCaches {
    */
   async clear(path: string): Promise<number> {
     this.forget(path)
-    if (!this.Native.isStored(path)) return 0
+    if (!this.Native.isStored(path) || (await hasReplacement(path))) return 0
     const native = new this.Native(path, NATIVE_OPEN.recorded, 0, 0, () => undefined)
     try {
       const trimmer = new CacheTrimmer(

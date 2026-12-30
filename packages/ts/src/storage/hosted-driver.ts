@@ -23,6 +23,8 @@ export interface HostedDatabase {
   readers: ThreadSet
   writers: ThreadSet
   encryptionKey: KeySource | undefined
+  /** Whether a writer uses the journal mode in its options. A writer uses the write-ahead log by default. */
+  keepsJournalMode?: boolean
   /** Returns the last failure of a fetch, or `null` when the last fetch succeeds. */
   lastFailure: () => string | null
 }
@@ -101,7 +103,11 @@ export function hostedDriver(database: HostedDatabase): SQLiteDriver {
     try {
       connection = await startHost(
         path,
-        { ...options, walMode: true, synchronous: durableLevel(options.synchronous) },
+        {
+          ...options,
+          ...(database.keepsJournalMode ? {} : { walMode: true }),
+          synchronous: durableLevel(options.synchronous),
+        },
         { ...hostOptions, pool: thread.pool },
       )
     } catch (err) {

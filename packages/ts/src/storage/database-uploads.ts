@@ -21,9 +21,10 @@ const LONGEST_RETRY_DELAY_MS = 60_000
 
 /**
  * Which node uploads the database. A database outside a group uploads alone, and one that opens for a replication group
- * waits until the group makes this node its primary or a replica.
+ * waits until the group makes this node its primary or a replica. A replica follows the uploads of the primary, or
+ * uploads under a separate name.
  */
-type UploadRole = 'alone' | 'waiting' | 'primary' | 'replica'
+type UploadRole = 'alone' | 'waiting' | 'primary' | 'follower' | 'separate replica'
 
 /**
  * Uploads the committed writes of one database while it is open, and the ones that wait on disk after it closes. On a
@@ -71,12 +72,12 @@ export class DatabaseUploads implements StorageMember {
   }
 
   private get uploadsHere(): boolean {
-    return this.role === 'alone' || this.role === 'primary'
+    return this.role !== 'waiting' && this.role !== 'follower'
   }
 
-  /** Whether another node of a replication group uploads the database. */
+  /** Whether another node of a replication group takes the writes of the database. */
   get isReplica(): boolean {
-    return this.role === 'replica'
+    return this.role === 'follower' || this.role === 'separate replica'
   }
 
   /** Whether the disk holds a write that the store lacks, and an upload can store it. */
@@ -110,7 +111,7 @@ export class DatabaseUploads implements StorageMember {
 
   /** Counts the bytes that wait on disk, and starts or plans their upload. */
   noteWrites(): void {
-    if (this.isReplica) this.pending.clear()
+    if (this.role === 'follower') this.pending.clear()
     else this.pending.count()
     if (this.uploading || this.paused || !this.hasWork) return
     const isUrgent = this.pending.reachesUploadSize || !this.parts.state.root.complete
@@ -176,7 +177,7 @@ export class DatabaseUploads implements StorageMember {
 
   private assertUploadsHere(): void {
     if (this.uploadsHere) return
-    throw this.isReplica
+    throw this.role === 'follower'
       ? new StorageError('This node is a replica, so make the call on the primary of its group', 'STORAGE_UNSUPPORTED')
       : new StorageError('The database waits for its replication group before it uploads', 'STORAGE_UNAVAILABLE')
   }
@@ -278,16 +279,17 @@ export class DatabaseUploads implements StorageMember {
   }
 
   async follow(): Promise<void> {
-    this.role = 'replica'
+    this.role = 'follower'
     this.leader = null
     this.conflict = null
     this.noteWrites()
     await this.schedule.settled()
   }
 
-  uploadAlone(): void {
-    if (this.role === 'alone') return
-    this.role = 'alone'
+  uploadAlone(onReplica: boolean): void {
+    const role = onReplica ? 'separate replica' : 'alone'
+    if (this.role === role) return
+    this.role = role
     this.leader = null
     this.claimed = true
     this.adoption.releasePages()
@@ -295,7 +297,7 @@ export class DatabaseUploads implements StorageMember {
   }
 
   async adopt(root: GroupRoot): Promise<boolean> {
-    if (!this.isReplica) return false
+    if (this.role !== 'follower') return false
     const { onSettled } = this.parts
     try {
       const adopted = await this.adoption.adopt(root)

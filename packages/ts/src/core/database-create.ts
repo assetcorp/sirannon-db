@@ -118,6 +118,7 @@ export async function createDatabaseRuntime(
     ownsRegistry: internals?.storage === undefined,
     keyring,
     walMode,
+    replicated: options?.replicated === true,
   })
   const driver = policy ? configuredDriver(storage.driver, policy) : storage.driver
   const interrupted = await recoverInterruptedKeyChange(driver, path, readOnly)
@@ -287,7 +288,7 @@ export async function createDatabaseRuntime(
     if (!readOnly) await assertRowExpiryLoaded(pool.acquireWriter(), internals?.rowExpiry, id)
 
     fileConnections.hold({ release: () => cdc.releaseLiveConnection(), reopen: async () => {} })
-    fileConnections.hold({ release: storage.releaseLocalReaders, reopen: async () => {} })
+    fileConnections.hold({ release: storage.localReaders.release, reopen: async () => {} })
     const capturesLog = options?.backups !== undefined && !readOnly
     const storageHost = storageHostFor({ storage, pool, writerLock, fileConnections, capturesLog })
     const attachStorage = () => storage.attach(storageHost)

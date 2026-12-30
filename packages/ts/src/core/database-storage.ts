@@ -1,6 +1,7 @@
 import { DatabaseColumnQueries } from './database-column-queries.js'
 import { SirannonError } from './errors.js'
 import { StorageError } from './storage/errors.js'
+import type { GroupStorage } from './storage/group.js'
 import type { StorageHold, StorageOptions, StorageStatus } from './storage/types.js'
 
 /**
@@ -95,6 +96,25 @@ export class DatabaseStorage extends DatabaseColumnQueries {
   async clearStorageCache(): Promise<number> {
     this.ensureNotClosed()
     return this.runtime.storage.requireStored().clearCache()
+  }
+
+  /**
+   * Returns the object storage mode of this database for its replication group.
+   *
+   * @internal
+   */
+  get groupStorage(): GroupStorage {
+    const { storage, storageMover } = this.runtime
+    return {
+      get storeName() {
+        return storage.storeName
+      },
+      get member() {
+        return storage.member
+      },
+      enter: entry => storageMover.enterGroup(entry),
+      onChange: storage.onChange,
+    }
   }
 
   private ensureOutsideTransaction(): void {

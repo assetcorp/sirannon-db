@@ -18,3 +18,21 @@ export interface KeptLog {
   /** Lets SQLite empty the log. The caller holds a copy of every frame or gives up its chain first. */
   release(): Promise<void>
 }
+
+/**
+ * Returns the log of a database that can move in and out of an object store while it is open.
+ *
+ * @param current - Returns the log while the database is in the store, and `undefined` for an ordinary database.
+ * @returns A log that passes each call to the current one, and that SQLite can always empty for an ordinary database.
+ * @internal
+ */
+export function movingKeptLog(current: () => KeptLog | undefined): KeptLog {
+  return {
+    get isFree() {
+      return current()?.isFree ?? true
+    },
+    untilFree: async () => current()?.untilFree(),
+    confirm: async () => current()?.confirm(),
+    release: async () => current()?.release(),
+  }
+}

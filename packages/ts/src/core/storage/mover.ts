@@ -11,6 +11,7 @@ import type { RegisteredReplicationEngines } from '../replication-engines.js'
 import type { WriterLock } from '../writer-lock.js'
 import type { DatabaseStorageController } from './controller.js'
 import { StorageError } from './errors.js'
+import type { GroupEntry } from './group.js'
 import type { StorageOptions, StorageStatus } from './types.js'
 
 const READ_DRAIN_TIMEOUT_MS = 30_000
@@ -80,12 +81,17 @@ export class StorageMover {
     if (this.moving) throw moveInProgress()
     if (options === null) {
       if (storage.isStored) await this.move(() => this.leave(false))
+      else if (storage.awaitedOptions !== null) this.awaitGroup(null)
       return null
     }
     if (storage.isStored) {
       storage.change(options)
       this.deps.onChanged?.(options)
       return storage.status()
+    }
+    if (storage.waitsForGroup) {
+      this.awaitGroup(options)
+      return null
     }
     await this.move(() => this.enter(options))
     await storage.requireStored().upload()
@@ -98,6 +104,22 @@ export class StorageMover {
       )
     }
     return status
+  }
+
+  private awaitGroup(options: StorageOptions | null): void {
+    this.deps.storage.awaitGroup(options)
+    this.deps.onChanged?.(options)
+  }
+
+  /**
+   * Moves the ordinary file of a replication group into the store with the options that the database has for the move.
+   *
+   * @param entry - The root to start from.
+   */
+  async enterGroup(entry: GroupEntry): Promise<void> {
+    const options = this.deps.storage.awaitedOptions
+    if (options === null) return
+    await this.move(() => this.enter(options, entry))
   }
 
   /** Finishes a move out of the store that a restart interrupts, and tries again after a failure. */
@@ -140,9 +162,9 @@ export class StorageMover {
     }
   }
 
-  private async enter(options: StorageOptions): Promise<void> {
+  private async enter(options: StorageOptions, group?: GroupEntry): Promise<void> {
     const { storage, attach, onChanged } = this.deps
-    await storage.prepareMove(options)
+    await storage.prepareMove(options, group)
     if (this.closing) throw this.closedDuringMove()
     await this.withBackupsPaused(async pausesCycle => {
       try {

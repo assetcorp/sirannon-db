@@ -2,6 +2,7 @@ import { dirname, resolve } from 'node:path'
 import type { SQLiteDriver } from '../core/driver/types.js'
 import type { StorageEngine, StoredDatabase, StoredDatabaseRequest } from '../core/storage/engine.js'
 import { StorageError } from '../core/storage/errors.js'
+import type { GroupEntry } from '../core/storage/group.js'
 import {
   type ResolvedStorage,
   type ResolvedStorageLimits,
@@ -13,6 +14,7 @@ import type { StorageLimits } from '../core/storage/types.js'
 import { ClosedCaches } from './closed-caches.js'
 import { FileRestore } from './file-restore.js'
 import { rootProof } from './format.js'
+import { holdsStoredFiles, prepareGroupEntry } from './group-entry.js'
 import { hostedDriver } from './hosted-driver.js'
 import { loadNativeLayer, type NativeLayer } from './native-pages.js'
 import { type EntryRequest, openStoredFiles, prepareEntry } from './open-stored.js'
@@ -87,9 +89,17 @@ class RegistryStorage implements StorageEngine {
     return this.inTurn(checked.path, () => this.openInTurn(checked))
   }
 
-  async prepareMove(request: StoredDatabaseRequest): Promise<void> {
+  async prepareMove(request: StoredDatabaseRequest, group?: GroupEntry): Promise<void> {
     const checked = this.check(request)
-    await this.inTurn(checked.path, async () => prepareEntry(await this.entryRequest(checked)))
+    await this.inTurn(checked.path, async () => {
+      const entry = await this.entryRequest(checked)
+      await (group === undefined ? prepareEntry(entry) : prepareGroupEntry(entry, group))
+    })
+  }
+
+  holdsStoredFiles(databasePath: string): Promise<boolean> {
+    const path = resolve(databasePath)
+    return this.inTurn(path, () => holdsStoredFiles(path, this.layer.Native))
   }
 
   private async entryRequest({ path, options, encryptionKey }: Checked<EngineRequest>): Promise<EntryRequest> {

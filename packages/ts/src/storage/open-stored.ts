@@ -96,7 +96,13 @@ export async function openStoredFiles(request: StoredFilesRequest): Promise<Stor
   return openActive(request, local, hasMap)
 }
 
-async function discardStorageFiles(path: string): Promise<void> {
+/**
+ * Deletes the page map and the recorded state next to an ordinary database file.
+ *
+ * @param path - The path of the database file.
+ * @internal
+ */
+export async function discardStorageFiles(path: string): Promise<void> {
   await rm(pageMapPath(path), { force: true })
   await removeLocalState(path)
 }
@@ -201,7 +207,16 @@ async function openWithoutState(request: StoredFilesRequest, hasMap: boolean): P
   return openFromRoot(request, local)
 }
 
-function activeState(name: string, { piece, root, bytes }: FoundRoot, writerId: string): LocalState {
+/**
+ * Returns the state of a node that starts from a root in the store.
+ *
+ * @param name - The name of the database in the store.
+ * @param found - The root.
+ * @param writerId - The identifier of this writer.
+ * @returns The state, whose phase is `'entering'` when the root describes an incomplete database.
+ * @internal
+ */
+export function activeState(name: string, { piece, root, bytes }: FoundRoot, writerId: string): LocalState {
   return {
     name,
     databaseId: root.databaseId,

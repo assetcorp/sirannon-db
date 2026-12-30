@@ -1,7 +1,7 @@
 import type { DatabaseSnapshot } from '../backup/database-snapshot.js'
 import type { KeptLog } from '../backup/kept-log.js'
 import type { SQLiteConnection, SQLiteDriver } from '../driver/types.js'
-import type { StorageMember } from './group.js'
+import type { GroupEntry, StorageMember } from './group.js'
 import type { ReplacementRequest, StoredReplacement } from './replacement.js'
 import type { StoredRestore, StoredRestoreRequest } from './restore.js'
 import type { StorageHold, StorageLimits, StorageOptions, StorageStatus } from './types.js'
@@ -174,9 +174,16 @@ export interface StorageEngine {
    * ordinary file needs none. The file and its connections stay as they are.
    *
    * @param request - The settings of the database.
-   * @throws A `StorageError` with `STORAGE_CONFLICT` when the store holds a database under the same name.
+   * @param group - The root from which a database of a replication group starts.
+   * @throws A `StorageError` with `STORAGE_CONFLICT` when the store holds another database under the same name.
    */
-  prepareMove(request: StoredDatabaseRequest): Promise<void>
+  prepareMove(request: StoredDatabaseRequest, group?: GroupEntry): Promise<void>
+  /**
+   * Returns whether the disk holds the files of a stored database, and `false` for an ordinary SQLite file.
+   *
+   * @param path - The path of the database file.
+   */
+  holdsStoredFiles(path: string): Promise<boolean>
   /**
    * Removes the uploaded pages of a closed database from disk.
    *

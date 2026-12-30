@@ -53,7 +53,13 @@ export class RootAdoption {
    * @throws A `StorageError` with `STORAGE_CONFLICT` when the root describes an incomplete copy of the database.
    */
   async adopt({ piece, byteLength }: Pick<GroupRoot, 'piece' | 'byteLength'>): Promise<boolean> {
-    const { client, state } = this.parts
+    const { client, state, native } = this.parts
+    const isNewest = piece === state.rootPiece && state.phase !== 'entering' && state.root.complete
+    if (isNewest) {
+      const { pending, logFrames, logFramesCopied } = native.status()
+      if (pending === 0 && logFrames <= logFramesCopied) return true
+      return state.exclusively(() => this.settleAtNewestRoot())
+    }
     const found = await readRoot(client, state.proof, { index: piece, byteLength })
     if (!found.root.complete) {
       throw new StorageError(`Piece ${piece} of '${client.name}' describes an incomplete copy`, 'STORAGE_CONFLICT')
@@ -82,6 +88,18 @@ export class RootAdoption {
     }
     await fetcher.settled()
     return true
+  }
+
+  private async settleAtNewestRoot(): Promise<boolean> {
+    const { state, commits } = this.parts
+    const commit = await commits.fix(AbortSignal.timeout(LONGEST_COMMIT_WAIT_MS))
+    try {
+      if (commit.order < state.root.order) return false
+      await this.settleUpTo(state.root.order, state.root.pages, commit.order)
+      return true
+    } finally {
+      await commit.release()
+    }
   }
 
   private async settleUpTo(order: bigint, databasePages: number, fileOrder: bigint): Promise<void> {

@@ -154,7 +154,8 @@ export class RegisteredReplicationEngines {
         'Only a primary at feature level 6 or higher can compact a live group',
         'REPLICATION_ACTIVE',
       )
-    if (!pages) this.assertNone(operation)
+    const movesUnderGroup = operation === 'storage move' && this.pooled && this.count === 1
+    if (!pages && !movesUnderGroup) this.assertNone(operation)
     const refusal = () => refuseEngine()
     this.replacements.add(refusal)
     return {

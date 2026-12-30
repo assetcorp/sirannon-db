@@ -9,9 +9,10 @@ export interface GroupCommit {
 }
 
 /**
- * The position of a root in the object store, which the primary of a group sends to the replicas.
+ * The position of a root in the object store, which the primary of a replication group sends to the replicas. A root
+ * describes the whole database at one commit.
  *
- * @internal
+ * @public
  */
 export interface GroupRoot {
   /** The index of the piece that holds the root. */
@@ -20,6 +21,8 @@ export interface GroupRoot {
   byteLength: number
   /** The position of the root's commit in the history of the group. */
   order: bigint
+  /** Identifies the root's commit. */
+  commitId: string
 }
 
 /**
@@ -75,8 +78,12 @@ export interface StorageMember {
   lead(leader: StorageLeader): void
   /** Ends the uploads of this node, and resolves once none is under way. */
   follow(): Promise<void>
-  /** Uploads without a group, for a database whose replicas have separate names in the store. */
-  uploadAlone(): void
+  /**
+   * Uploads under a name that no other node of the group uses.
+   *
+   * @param onReplica - Whether this node is a replica, whose uploads neither delay nor refuse a write of the primary.
+   */
+  uploadAlone(onReplica: boolean): void
   /**
    * Makes a root of the primary the newest one of this replica, so that the pages in it can leave the disk.
    *
@@ -86,4 +93,37 @@ export interface StorageMember {
   adopt(root: GroupRoot): Promise<boolean>
   /** Deletes the pieces that no root in use refers to, after a replica adopts a newer root. */
   removeUnusedPieces(): void
+}
+
+/**
+ * How a database of a replication group moves into the object store. The primary uses the newest root in the store, or
+ * stores the first one at its newest commit, and a replica uses a root that the primary sends.
+ *
+ * @internal
+ */
+export type GroupEntry = { leader: StorageLeader; commit: GroupCommit & { order: bigint } } | { root: GroupRoot }
+
+/**
+ * The object storage mode of one open database, as its replication group uses it.
+ *
+ * @internal
+ */
+export interface GroupStorage {
+  /** The name of the database in the store, or `null` for a database without the storage option. */
+  readonly storeName: string | null
+  /** The stored database, or `null` while the local disk holds an ordinary database file. */
+  readonly member: StorageMember | null
+  /**
+   * Moves an ordinary database file into the store. Reads and writes wait only while the connections open again.
+   *
+   * @param entry - The root to start from.
+   */
+  enter(entry: GroupEntry): Promise<void>
+  /**
+   * Registers a function that the database calls when its member or its name in the store changes.
+   *
+   * @param listener - The function to call.
+   * @returns A function that removes the registration.
+   */
+  onChange(listener: () => void): () => void
 }

@@ -1,5 +1,5 @@
 import type { DatabaseSnapshot, StoredCopySource } from '../backup/database-snapshot.js'
-import type { KeptLog } from '../backup/kept-log.js'
+import { type KeptLog, movingKeptLog } from '../backup/kept-log.js'
 import type { ConnectionPool } from '../connection-pool.js'
 import { isPlainFilePath } from '../database-path.js'
 import type { SQLiteDriver, SynchronousLevel } from '../driver/types.js'
@@ -8,11 +8,15 @@ import type { EncryptionKeyring } from '../encryption/keyring.js'
 import type { WriteAdmission } from '../worker/gate.js'
 import type { StorageHost, StoredDatabase, StoredDatabaseRequest } from './engine.js'
 import { StorageError } from './errors.js'
+import type { GroupEntry, StorageMember } from './group.js'
+import { Listeners } from './listeners.js'
+import { LocalPageReaders } from './local-readers.js'
+import { resolveStorageOptions } from './options.js'
 import type { StorageRegistry } from './registry.js'
+import { switchableDriver } from './switchable-driver.js'
 import type { StorageOptions, StorageStatus } from './types.js'
 
 const PAGE_MAP_SUFFIX = '-pages'
-const READ_DRAIN_TIMEOUT_MS = 30_000
 
 /**
  * What {@link DatabaseStorageController} needs to open one database.
@@ -30,6 +34,8 @@ export interface DatabaseStorageRequest {
   ownsRegistry: boolean
   /** Whether the database uses the write-ahead log. */
   walMode: boolean
+  /** Whether the database belongs to a replication group, which chooses the node that uploads it. */
+  replicated: boolean
 }
 
 /**
@@ -43,69 +49,74 @@ export class DatabaseStorageController implements StoredCopySource {
   readonly driver: SQLiteDriver
   private current: StoredDatabase | null = null
   private options: StorageOptions | null = null
-  private readonly writeListeners = new Set<() => void>()
-  private localReaders: Promise<ConnectionPool> | null = null
-  private finishing = false
+  private awaited: StorageOptions | null = null
+  private readonly changes = new Listeners()
+  private readonly writes = new Listeners()
+  /** The readers that use only the pages on disk. */
+  readonly localReaders = new LocalPageReaders()
   private replacing: Promise<void> | null = null
   private readonly writeAdmission: WriteAdmission = {
     admitWrite: () => this.current?.admitWrite(),
     confirmWrite: () => this.confirmWrite(),
   }
   /** Keeps the frames of the write-ahead log for the backup cycle, and does nothing for an ordinary database. */
-  readonly keptLog: KeptLog
-
-  private delegatedLog(): KeptLog {
-    const kept = () => this.current?.keptLog
-    return {
-      get isFree() {
-        return kept()?.isFree ?? true
-      },
-      untilFree: async () => kept()?.untilFree(),
-      confirm: async () => kept()?.confirm(),
-      release: async () => kept()?.release(),
-    }
-  }
+  readonly keptLog: KeptLog = movingKeptLog(() => this.current?.keptLog)
 
   constructor(private readonly request: DatabaseStorageRequest) {
     const { driver } = request
-    this.keptLog = this.delegatedLog()
-    this.driver = driver.createStorageEngine === undefined ? driver : this.switchable(driver)
-  }
-
-  private storedAt(path: string): StoredDatabase | null {
-    return path === this.request.path ? this.current : null
-  }
-
-  private switchable(base: SQLiteDriver): SQLiteDriver {
-    const { startWriterHost, watchDatabaseFile } = base
-    return {
-      ...base,
-      open: (path, options) => {
-        const stored = this.storedAt(path)
-        return stored === null ? base.open(path, options) : stored.driver.open(stored.path, options)
-      },
-      ...(startWriterHost && {
-        startWriterHost: (path, options, hostOptions) => {
-          const stored = this.storedAt(path)
-          return stored?.driver.startWriterHost
-            ? stored.driver.startWriterHost(stored.path, options, hostOptions)
-            : startWriterHost.call(base, path, options, hostOptions)
-        },
-      }),
-      ...(watchDatabaseFile && {
-        watchDatabaseFile: (path, onChange, onLost) => {
-          const stored = this.storedAt(path)
-          return stored?.driver.watchDatabaseFile
-            ? stored.driver.watchDatabaseFile(stored.path, onChange, onLost)
-            : watchDatabaseFile.call(base, path, onChange, onLost)
-        },
-      }),
-    }
+    this.driver =
+      driver.createStorageEngine === undefined
+        ? driver
+        : switchableDriver(driver, path => (path === request.path ? this.current : null))
   }
 
   /** Whether the database is in object storage mode. */
   get isStored(): boolean {
     return this.current !== null
+  }
+
+  /**
+   * The storage options of an ordinary database file that moves into the store once its replication group chooses the
+   * node that uploads it, or `null` for any other database.
+   */
+  get awaitedOptions(): StorageOptions | null {
+    return this.awaited
+  }
+
+  /** Whether an ordinary file of this database moves into the store only through its replication group. */
+  get waitsForGroup(): boolean {
+    return this.request.replicated && this.current === null
+  }
+
+  /** The name of the database in the store, or `null` for a database without the storage option. */
+  get storeName(): string | null {
+    const options = this.options ?? this.awaited
+    return options === null ? null : resolveStorageOptions(this.request.id, options).name
+  }
+
+  /** The database as a member of a replication group, or `null` for an ordinary file. */
+  get member(): StorageMember | null {
+    return this.current?.member ?? null
+  }
+
+  /**
+   * Registers a function that the controller calls when the database moves in or out of the mode, or changes its name.
+   * The function returns the call that removes the registration.
+   */
+  readonly onChange = this.changes.add
+
+  /**
+   * Keeps the options of an ordinary database file until its replication group moves the file into the store.
+   *
+   * @param options - The options, or `null` to leave the database on the local disk alone.
+   */
+  awaitGroup(options: StorageOptions | null): void {
+    if (options !== null) {
+      this.assertCanStore()
+      resolveStorageOptions(this.request.id, options)
+    }
+    this.awaited = options
+    this.changes.notify()
   }
 
   /** Returns the checks that every write makes in object storage mode, or `null` for an ordinary database. */
@@ -162,6 +173,11 @@ export class DatabaseStorageController implements StoredCopySource {
         'STORAGE_UNSUPPORTED',
       )
     }
+    if (this.request.replicated) {
+      this.assertCanStore()
+      const engine = await this.request.registry.get()
+      if (!(await engine.holdsStoredFiles(this.request.path))) return this.awaitGroup(options)
+    }
     await this.install(options)
   }
 
@@ -182,12 +198,13 @@ export class DatabaseStorageController implements StoredCopySource {
   }
 
   private storedRequest(options: StorageOptions): StoredDatabaseRequest {
-    const { id, path, driver, keyring } = this.request
+    const { id, path, driver, keyring, replicated } = this.request
     return {
       id,
       path,
       options,
       driver,
+      waitsForGroup: replicated,
       ...(keyring.encrypted ? { encryptionKey: () => keyring.freshKeyBytes() } : {}),
       moveStoreCopy: async () => {
         if (driver.files !== undefined) await moveLocalStoreCopy(driver.files, path)
@@ -199,11 +216,12 @@ export class DatabaseStorageController implements StoredCopySource {
    * Sends the requests to the store that a move into the mode needs, while the connections stay open.
    *
    * @param options - The storage options.
+   * @param group - The root from which a database of a replication group starts.
    */
-  async prepareMove(options: StorageOptions): Promise<void> {
+  async prepareMove(options: StorageOptions, group?: GroupEntry): Promise<void> {
     this.assertCanStore()
     const engine = await this.request.registry.get()
-    await engine.prepareMove(this.storedRequest(options))
+    await engine.prepareMove(this.storedRequest(options), group)
   }
 
   /**
@@ -217,6 +235,8 @@ export class DatabaseStorageController implements StoredCopySource {
     const engine = await this.request.registry.get()
     this.current = await engine.open(this.storedRequest(options))
     this.options = options
+    this.awaited = null
+    this.changes.notify()
   }
 
   /**
@@ -246,6 +266,7 @@ export class DatabaseStorageController implements StoredCopySource {
     }
     this.current = null
     this.options = null
+    this.changes.notify()
   }
 
   private async assertWholeFile(): Promise<void> {
@@ -275,27 +296,18 @@ export class DatabaseStorageController implements StoredCopySource {
    * @param host - The open database.
    */
   attach(host: StorageHost): void {
-    this.finishing = false
+    this.localReaders.start()
     this.current?.attach(host)
   }
 
   /** Tells the uploads that a hold of the writer ends. */
-  readonly noteHoldEnded = (): void => {
-    for (const listener of this.writeListeners) listener()
-  }
+  readonly noteHoldEnded = this.writes.notify
 
   /**
-   * Registers a function that the database calls after each hold of the writer.
-   *
-   * @param listener - The function to call.
-   * @returns A function that removes the registration.
+   * Registers a function that the database calls after each hold of the writer. The function returns the call that
+   * removes the registration.
    */
-  readonly onWrite = (listener: () => void): (() => void) => {
-    this.writeListeners.add(listener)
-    return () => {
-      this.writeListeners.delete(listener)
-    }
-  }
+  readonly onWrite = this.writes.add
 
   /**
    * Returns the readers that use only the pages on disk, and opens them for the first read that needs them.
@@ -305,27 +317,7 @@ export class DatabaseStorageController implements StoredCopySource {
    * uploads end.
    */
   localPageReaders(open: () => Promise<ConnectionPool>): Promise<ConnectionPool> | null {
-    if (this.current === null || this.finishing) return null
-    if (this.localReaders === null) {
-      const opening = open()
-      this.localReaders = opening
-      opening.catch(() => {
-        if (this.localReaders === opening) this.localReaders = null
-      })
-    }
-    return this.localReaders
-  }
-
-  /**
-   * Starts to close the readers that use only the pages on disk, each once its read ends. The call returns before that,
-   * and {@link DatabaseFileConnections.closeForReplacement} waits for the connections.
-   */
-  readonly releaseLocalReaders = async (): Promise<void> => {
-    const { localReaders } = this
-    this.localReaders = null
-    localReaders
-      ?.then(readers => readers.closeReaders(READ_DRAIN_TIMEOUT_MS, 'storage move').finally(() => readers.close()))
-      .catch(() => undefined)
+    return this.current === null ? null : this.localReaders.get(open)
   }
 
   /** Returns how much of the database is in the store and on disk, or `null` for an ordinary database. */
@@ -349,13 +341,17 @@ export class DatabaseStorageController implements StoredCopySource {
    * @throws A `StorageError` with `STORAGE_UNSUPPORTED` for an ordinary database.
    */
   requireStored(): StoredDatabase {
-    if (this.current === null) {
-      throw new StorageError(
-        `Database '${this.request.id}' is on the local disk alone, because it opens without the storage option`,
-        'STORAGE_UNSUPPORTED',
-      )
-    }
-    return this.current
+    if (this.current !== null) return this.current
+    const { id } = this.request
+    throw this.awaited === null
+      ? new StorageError(
+          `Database '${id}' is on the local disk alone, because it opens without the storage option`,
+          'STORAGE_UNSUPPORTED',
+        )
+      : new StorageError(
+          `Database '${id}' waits for its replication group before it moves into the object store`,
+          'STORAGE_UNAVAILABLE',
+        )
   }
 
   /**
@@ -374,10 +370,7 @@ export class DatabaseStorageController implements StoredCopySource {
    * @param skipsLastUpload - Whether to leave out the last upload that the options ask for.
    */
   async finish(skipsLastUpload = false): Promise<void> {
-    const { localReaders } = this
-    this.localReaders = null
-    this.finishing = true
-    await localReaders?.then(readers => readers.close()).catch(() => undefined)
+    await this.localReaders.end()
     await this.current?.finish(skipsLastUpload)
   }
 

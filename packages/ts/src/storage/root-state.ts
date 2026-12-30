@@ -73,8 +73,9 @@ export class RootState {
 
   /** The position of the newest root, which another node of a replication group can read it from. */
   get position(): GroupRoot {
-    const { rootPiece } = this
-    return { piece: rootPiece, byteLength: this.pieces.lengthOf(rootPiece), order: this.root.order }
+    const { rootPiece, root } = this
+    const { order, commitId } = root
+    return { piece: rootPiece, byteLength: this.pieces.lengthOf(rootPiece), order, commitId }
   }
 
   /**

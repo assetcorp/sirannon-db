@@ -307,6 +307,21 @@ export async function selectMaxAssignedChangeSeq(
 }
 
 /**
+ * Raises the highest sequence that the change log assigns, so that the next change takes a sequence above `seq`.
+ *
+ * @param tx - The transaction that raises the sequence.
+ * @param seq - The lowest value to leave as the highest assigned sequence.
+ * @returns A promise that settles once SQLite holds `seq` or a higher sequence.
+ * @internal
+ */
+export async function upsertMaxAssignedChangeSeq(tx: SQLiteConnection, seq: bigint): Promise<void> {
+  if ((await selectMaxAssignedChangeSeq(tx)) >= seq) return
+  const update = await tx.prepare(`UPDATE ${SQLITE_SEQUENCE_TABLE} SET seq = ? WHERE name = ?`)
+  if ((await update.run(seq, CHANGES_TABLE)).changes > 0) return
+  await (await tx.prepare(`INSERT INTO ${SQLITE_SEQUENCE_TABLE} (seq, name) VALUES (?, ?)`)).run(seq, CHANGES_TABLE)
+}
+
+/**
  * Returns the highest sequence among the changes that one node made itself, leaving out the changes that it applied
  * from another node.
  *

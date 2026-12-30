@@ -35,7 +35,7 @@ const handedOutPorts = new Set<number>()
 const ephemeralPortRange = readEphemeralPortRange()
 let nextListenPortOffset = Math.floor(Math.random() * (LISTEN_PORT_CEILING - LISTEN_PORT_FLOOR + 1))
 
-const ETCD_IMAGE = 'gcr.io/etcd-development/etcd:v3.6.0'
+export const ETCD_IMAGE = 'gcr.io/etcd-development/etcd:v3.6.0'
 const TOXIPROXY_IMAGE = 'ghcr.io/shopify/toxiproxy:2.12.0'
 
 export async function docker(args: string[], timeoutMs = 60_000): Promise<DockerRunResult> {
@@ -278,7 +278,7 @@ async function existingNetworks(networkNames: readonly string[]): Promise<string
     .filter(line => line !== '' && expected.has(line))
 }
 
-async function waitForHttpOk(url: string, timeoutMs: number): Promise<void> {
+export async function waitForHttpOk(url: string, timeoutMs: number): Promise<void> {
   const deadline = Date.now() + timeoutMs
   let lastError: Error | null = null
 

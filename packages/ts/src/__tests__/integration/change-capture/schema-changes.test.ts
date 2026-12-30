@@ -337,7 +337,7 @@ describe('a renamed watched table', () => {
     const after = collect(db.on('journal'))
 
     await db.execute("INSERT INTO notes VALUES (1, 'before the rename')")
-    await db.execute('ALTER TABLE notes RENAME TO journal')
+    await db.execute('ALTER /* the notes */ -- become\n TABLE notes RENAME TO journal')
     await db.execute("INSERT INTO journal VALUES (2, 'after the rename')")
     await db.watch('journal')
     await db.execute("INSERT INTO journal VALUES (3, 'watched again under the new name')")

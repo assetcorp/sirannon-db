@@ -1685,6 +1685,8 @@ export class Transaction {
     withDeadline(deadline: ExecutionDeadline | null): this;
     // @internal
     withMeter(meter: StatementMeter | null): this;
+    // @internal
+    withMigrationRules(rules: MigrationExpiryRules | null): this;
 }
 
 // @public

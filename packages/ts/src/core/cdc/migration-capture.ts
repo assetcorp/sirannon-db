@@ -4,8 +4,9 @@ import { isKeyword, type SqlToken, tokenizeSql } from '../live/sql-tokens.js'
 import { ensureReplacedRowsTable, selectCapturedTableNames } from '../system-catalog/index.js'
 import { ChangeTracker } from './change-tracker.js'
 import { executeLiftingColumnDropTriggers } from './column-drop.js'
-import { followMigrationStatement } from './migration-renames.js'
+import { beginMigrationRenames, followMigrationStatement } from './migration-renames.js'
 import { splitMigrationScript, statementCallsAround } from './migration-statements.js'
+import { identifierOf } from './schema-statement.js'
 import { cdcTriggersMatch, dropCdcTriggers, installCdcTriggers } from './trigger-sql.js'
 
 const SCHEMA_WORD_RE = /\b(?:CREATE|ALTER|DROP)\b/i
@@ -35,7 +36,9 @@ export async function migrationCaptureTracker(
   await ensureReplacedRowsTable(conn)
   const capture = new ChangeTracker({ changesTable })
   for (const table of tables) await capture.adoptTable(conn, table)
-  return capture.watchedTables.size === 0 ? null : capture
+  if (capture.watchedTables.size === 0) return null
+  await beginMigrationRenames(capture, conn)
+  return capture
 }
 
 const tablesAwaitingCapture = new WeakMap<ChangeTracker, Set<string>>()
@@ -73,7 +76,7 @@ async function restoreAfterSchemaStatement(
   }
   if (isKeyword(tokens[0], 'alter') || isKeyword(tokens[0], 'drop')) awaiting.clear()
   const created = createdTable(tokens)
-  if (created !== undefined) awaiting.add(created.toLowerCase())
+  if (created !== null) awaiting.add(created.toLowerCase())
   await installMissingCapture(capture, conn, awaiting)
 }
 
@@ -166,24 +169,17 @@ function statementKeepingCapture(
   })
 }
 
-function createdTable(tokens: readonly SqlToken[]): string | undefined {
-  if (!isKeyword(tokens[0], 'create') || !isKeyword(tokens[1], 'table')) return undefined
+function createdTable(tokens: readonly SqlToken[]): string | null {
+  if (!isKeyword(tokens[0], 'create') || !isKeyword(tokens[1], 'table')) return null
   let at = 2
   if (isKeyword(tokens[at], 'if') && isKeyword(tokens[at + 1], 'not') && isKeyword(tokens[at + 2], 'exists')) at += 3
   const qualified = tokens[at + 1]?.kind === 'punct' && tokens[at + 1]?.value === '.'
-  if (qualified && identifier(tokens[at])?.toLowerCase() !== 'main') return undefined
-  const name = tokens[qualified ? at + 2 : at]
-  return identifier(name)
+  if (qualified && identifierOf(tokens[at])?.toLowerCase() !== 'main') return null
+  return identifierOf(tokens[qualified ? at + 2 : at])
 }
 
 function changesSchema(tokens: readonly SqlToken[]): boolean {
   return ['create', 'alter', 'drop'].some(word => isKeyword(tokens[0], word))
-}
-
-function identifier(token: SqlToken | undefined): string | undefined {
-  if (token?.kind === 'word') return token.value
-  if (token?.kind === 'string' && token.value.startsWith("'")) return token.value.slice(1, -1).replaceAll("''", "'")
-  return undefined
 }
 
 function columnDropSql(sql: string): string {
@@ -192,11 +188,10 @@ function columnDropSql(sql: string): string {
   const qualified = tokens[3]?.kind === 'punct' && tokens[3].value === '.'
   const table = tokens[qualified ? 4 : 2]
   if (table === undefined) return sql
-  const name = identifier(table)
-  if (name === undefined) return sql
-  const schema = qualified ? identifier(tokens[2]) : undefined
-  if (qualified && schema === undefined) return sql
-  const prefix = schema === undefined ? '' : `"${schema.replaceAll('"', '""')}".`
+  const name = identifierOf(table)
+  const schema = qualified ? identifierOf(tokens[2]) : null
+  if (name === null || (qualified && schema === null)) return sql
+  const prefix = schema === null ? '' : `"${schema.replaceAll('"', '""')}".`
   return `ALTER TABLE ${prefix}"${name.replaceAll('"', '""')}"${sql.slice(table.end)}`
 }
 

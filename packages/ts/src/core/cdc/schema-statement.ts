@@ -37,7 +37,14 @@ function withoutOuterSemicolons(tokens: SqlToken[]): SqlToken[] {
   return tokens.slice(start, end)
 }
 
-function identifier(token: SqlToken | undefined): string | null {
+/**
+ * Returns the identifier that a token spells, as a bare word or as a word in any of SQLite's quotes.
+ *
+ * @param token - The token, or `undefined` past the end of the statement.
+ * @returns The identifier without its quotes, or `null` for every other token.
+ * @internal
+ */
+export function identifierOf(token: SqlToken | undefined): string | null {
   if (token?.kind === 'word') return token.value
   if (token?.kind === 'string' && token.value.startsWith("'")) return token.value.slice(1, -1).replaceAll("''", "'")
   return null
@@ -48,10 +55,10 @@ function after(tokens: readonly SqlToken[], at: number, words: readonly string[]
 }
 
 function nameInMain(tokens: readonly SqlToken[], at: number): { name: string; next: number } | null {
-  const first = identifier(tokens[at])
+  const first = identifierOf(tokens[at])
   if (first === null) return null
   if (!isPunctuation(tokens[at + 1], '.')) return { name: first, next: at + 1 }
-  const second = identifier(tokens[at + 2])
+  const second = identifierOf(tokens[at + 2])
   return second === null || first.toLowerCase() !== 'main' ? null : { name: second, next: at + 3 }
 }
 
@@ -78,13 +85,13 @@ function alterChange(tokens: readonly SqlToken[]): SchemaChange | null {
   const verb = tokens[named.next]
   const rest = tokens.slice(named.next + 1)
   if (isKeyword(verb, 'rename') && rest.length === 2 && isKeyword(rest[0], 'to')) {
-    const to = identifier(rest[1])
+    const to = identifierOf(rest[1])
     return to === null ? null : { kind: 'rename-table', table, to }
   }
   const columnWords = rest.length % 2 === 0 && isKeyword(rest[0], 'column') ? rest.slice(1) : rest
-  const column = identifier(columnWords[0])
+  const column = identifierOf(columnWords[0])
   if (isKeyword(verb, 'rename') && columnWords.length === 3 && isKeyword(columnWords[1], 'to')) {
-    const to = identifier(columnWords[2])
+    const to = identifierOf(columnWords[2])
     if (column !== null && to !== null) return { kind: 'rename-column', table, column, to }
   }
   if (isKeyword(verb, 'drop') && columnWords.length === 1 && column !== null) {

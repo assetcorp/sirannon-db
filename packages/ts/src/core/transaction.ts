@@ -12,7 +12,7 @@ import {
 } from './metrics/outcomes.js'
 import { queryWithColumnsMetered, readLimitsFrom } from './query-columns.js'
 import { execute, executeBatch, queryMetered, queryOne, withoutRowCounts } from './query-executor.js'
-import { followExpiryRules } from './row-expiry/expiry-rules.js'
+import { followExpiryRules, type MigrationExpiryRules } from './row-expiry/expiry-rules.js'
 import { withoutLeadingComments } from './sql-statement-start.js'
 import type { ExecuteResult, Params, QueryWithColumnsResult, TransactionColumnReadOptions } from './types.js'
 import { runTransactionStatement, runWriterTransaction, type WriterTransactionRunner } from './writer-transaction.js'
@@ -66,6 +66,7 @@ export class Transaction {
   private _lastInsertRowId: number | bigint = 0
   private meter: StatementMeter | null = null
   private deadline: ExecutionDeadline | null = null
+  private migrationRules: MigrationExpiryRules | null = null
   private ended = false
   private abandoned = false
 
@@ -162,6 +163,10 @@ export class Transaction {
     return apply()
   }
 
+  private followRules<T>(sql: string, apply: () => Promise<T>): Promise<T> {
+    return this.migrationRules?.follow(sql, apply) ?? followExpiryRules(this.conn, sql, apply)
+  }
+
   private inTurn<T>(sql: string, apply: () => Promise<T>): Promise<T> {
     return this.inOrder(() => this.aroundStatement(sql, apply))
   }
@@ -194,7 +199,7 @@ export class Transaction {
       deadline === null || deadline.remainingMs() === undefined
         ? () => execute(this.conn, sql, params)
         : () => deadline.run(timeLimitMs => execute(this.conn, sql, params, false, timeLimitMs))
-    const write = () => this.inTurn(sql, () => followExpiryRules(this.conn, sql, statement))
+    const write = () => this.inTurn(sql, () => this.followRules(sql, statement))
     const result = this.meter
       ? await this.meter.track(sql, write, writeOutcome, failedStatementOutcome, params)
       : await write()
@@ -234,7 +239,7 @@ export class Transaction {
       deadline === null || deadline.remainingMs() === undefined
         ? () => executeBatch(this.conn, sql, paramsBatch, undefined, check)
         : () => deadline.run(timeLimitMs => executeBatch(this.conn, sql, paramsBatch, timeLimitMs, check))
-    const write = () => this.inOrder(() => this.aroundBatch(sql, () => followExpiryRules(this.conn, sql, statements)))
+    const write = () => this.inOrder(() => this.aroundBatch(sql, () => this.followRules(sql, statements)))
     const results = this.meter
       ? await this.meter.track(sql, write, batchWriteOutcome, failedStatementOutcome)
       : await write()
@@ -283,6 +288,18 @@ export class Transaction {
    */
   withDeadline(deadline: ExecutionDeadline | null): this {
     this.deadline = deadline
+    return this
+  }
+
+  /**
+   * Has the expiry rules follow the statements of this transaction as `rules` sets out, and returns this transaction.
+   *
+   * @param rules - The rules of the migration step that this transaction executes, or `null` outside a migration.
+   * @returns This transaction.
+   * @internal
+   */
+  withMigrationRules(rules: MigrationExpiryRules | null): this {
+    this.migrationRules = rules
     return this
   }
 

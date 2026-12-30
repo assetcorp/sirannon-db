@@ -353,6 +353,7 @@ export class PeerTracker {
     restartProgress(sentSeq: bigint): void;
     // (undocumented)
     resumeFrom(nodeId: string, appliedSeq: bigint): void;
+    sentBatch(nodeId: string, batchId: string): InFlightBatch | undefined;
     // (undocumented)
     waitForAll(seq: bigint, timeoutMs: number): Promise<void>;
     // (undocumented)

@@ -44,7 +44,7 @@ Sirannon records every change to a watched table in the `_sirannon_changes` tabl
 const db = await sirannon.open('orders', './orders.db', { cdcRetention: 15 * 60_000 })
 ```
 
-When you rename a watched table or one of its columns, Sirannon records the later changes under the new name. Subscribe with `db.on` to the table's new name to receive those changes.
+When you rename a watched table or one of its columns, Sirannon records the later changes under the new name. Subscribe with `db.on` to the table's new name to receive those changes. The new name can hold only letters, digits, and underscores, and it can't start with a digit, because Sirannon refuses any other name for a watched table with `CDC_ERROR`. To rebuild a watched table, use a migration, because Sirannon keeps recording the changes of a table that a migration replaces under the same name. When you drop a watched table outside a migration, call `db.watch` again for the table that replaces it.
 
 Sirannon deletes the oldest changes first, in short transactions that let other writes commit between them. A log that already contains millions of changes therefore empties in the background after you open the database. With the default window, Sirannon looks for expired changes at most once a minute, and it sets no timer while the log is empty.
 
@@ -283,7 +283,7 @@ const sirannon = new Sirannon({ driver, migrations, rowExpiry: rowExpiry() })
 
 Sirannon stores the rule in the database file and starts a sweep when it opens the database. After each sweep, it schedules the next one for the earliest expiry time that remains, at most 60 seconds ahead, so a query that must never return an expired row has to filter on the expiry column as well. On each sweep, Sirannon deletes up to 1,000 rows from one table in a single write transaction before it moves to the next table with a rule, until every one of those tables is free of expired rows.
 
-When you rename the table or its expiry column, Sirannon moves the rule to the new name. When you drop the table, Sirannon deletes its rule as well. Sirannon refuses, with `EXPIRY_RULE_ERROR`, a statement that drops the last index that a rule can use. When the registry has no `rowExpiry`, Sirannon refuses, with `ROW_EXPIRY_NOT_LOADED`, to open a writable database that contains a rule, because only a process with `rowExpiry` deletes expired rows.
+When you rename the table or its expiry column, Sirannon moves the rule to the new name. When you drop the table, Sirannon deletes its rule as well, unless the same migration puts another table with the expiry column under the original name. Sirannon refuses, with `EXPIRY_RULE_ERROR`, a statement that drops the last index that a rule can use. When the registry has no `rowExpiry`, Sirannon refuses, with `ROW_EXPIRY_NOT_LOADED`, to open a writable database that contains a rule, because only a process with `rowExpiry` deletes expired rows.
 
 SQLite ignores an unrecognised pragma and reports no error, so a misspelt `sirannon_expire_row` can leave a table without its rule. Sirannon therefore refuses a pending migration with `MIGRATION_VALIDATION_ERROR` when one of its pragmas is neither a Sirannon pragma nor one that SQLite's `pragma_list` reports. `query` and `execute` refuse a Sirannon pragma with `FORBIDDEN_SQL`, so you can change a rule only through a migration.
 

@@ -2,6 +2,7 @@ import { randomBytes } from 'node:crypto'
 import { type PageImage, type PagePosition, replicationPages } from '../../core/driver/pages.js'
 import type { SQLiteConnection } from '../../core/driver/types.js'
 import { DEFAULT_MAX_CHANGE_BYTES } from '../../core/sync/change-bytes.js'
+import { upsertMaxAssignedChangeSeq } from '../../core/system-catalog/changes-table.js'
 import { insertPageCommit, selectPageCommit } from '../../core/system-catalog/page-commits-table.js'
 import { framePageCommit, pagePrefixBytes } from '../../transport/grpc/group-message-size.js'
 import type { GroupTransport } from '../../transport/grpc/group-transport.js'
@@ -19,6 +20,7 @@ import { ReplicationError, WriteConcernError } from '../errors.js'
 import { commitHooks } from '../node/pooled-writer.js'
 import type { ReplicationAck } from '../types.js'
 import { type Commit, CopyLog, commitParts, type Follower, type Point } from './copy-log.js'
+import { includesReport } from './position-reports.js'
 
 function positionOf({ commitId, sequence, order, time }: Point): Point {
   return { commitId, sequence, order, time }
@@ -37,6 +39,7 @@ export class PageHistory {
   private retained = 0
   private writer?: SQLiteConnection
   current?: Point
+  sequenceFloor = 0n
 
   constructor(
     readonly engine: ReplicationEngine,
@@ -92,6 +95,7 @@ export class PageHistory {
       try {
         const value = await transaction(async tx => {
           check()
+          if (this.sequenceFloor > previous.sequence) await upsertMaxAssignedChangeSeq(tx, this.sequenceFloor)
           sequence = await insertPageCommit(tx, commitId)
           if (sequence < previous.sequence) throw new ReplicationError('The page commit would lower the sequence')
           check()
@@ -237,7 +241,7 @@ export class PageHistory {
       const opening = this.transport.remoteIds.get(peer)
       const lease = this.engine.host?.peerLease(this.engine, peer)
       if (!opening || !lease) return
-      void this.contains(ack.commitId, ack.ackedSeq)
+      void includesReport(this, state, ack.commitId, ack.ackedSeq)
         .then(holds => {
           if (
             this.engine.inSync.restartProof !== proof ||

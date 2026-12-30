@@ -17,6 +17,13 @@ extern "C" {
 #define SIRANNON_FREE_UNIT_BYTES 4096
 #endif
 #endif
+#ifndef SIRANNON_FILLED_GAP_BYTES
+#ifdef __APPLE__
+#define SIRANNON_FILLED_GAP_BYTES 16777216
+#else
+#define SIRANNON_FILLED_GAP_BYTES 0
+#endif
+#endif
 
 typedef struct SirannonAheadState {
   unsigned int scanRoot;

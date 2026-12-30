@@ -125,6 +125,11 @@ private:
   int FreeRemoved(const std::vector<uint32_t>& pages, uint32_t* removed);
   std::vector<uint32_t> CandidateUnits(uint32_t limit, bool interior);
   PageRange WidenToUnits(PageRange range) const;
+  bool IsHole(uint64_t page) const;
+  int FlushRecords(int flags);
+  void NoteGaps(uint32_t first, uint32_t last);
+  void FreeGaps(std::vector<uint32_t> written);
+  void FreeInstalledGaps(const uint32_t* pages, size_t count);
 
   sqlite3_filename name = nullptr;
   sqlite3_file* main = nullptr;
@@ -135,6 +140,8 @@ private:
   std::mutex content_mutex;
   std::mutex record_mutex;
   std::mutex codec_mutex;
+  std::mutex gaps_mutex;
+  std::vector<uint32_t> beside_gaps;
   void* codec = nullptr;
   std::condition_variable arrived;
   std::condition_variable room;

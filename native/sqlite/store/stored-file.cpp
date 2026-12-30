@@ -79,6 +79,7 @@ int StoredFile::Open(OpenMode mode, uint32_t page_size, uint32_t pages) {
     if (rc == SQLITE_OK) rc = CreateMap(page_size, pages, kPending | kBacklog);
   }
   if (rc == SQLITE_OK && (size > 0 || mode == kOpenRoot)) rc = WriteMagic();
+  if (rc == SQLITE_OK && mode == kOpenRoot) FreeGaps({1});
   if (rc == SQLITE_OK && mode == kOpenLocalFile) rc = main->pMethods->xUnlock(main, SQLITE_LOCK_NONE);
   opened = rc == SQLITE_OK;
   return rc;
@@ -135,6 +136,22 @@ int StoredFile::MarkUnclean() {
 }
 
 int StoredFile::Flush(int flags) {
+  std::vector<uint32_t> written;
+  {
+    std::lock_guard<std::mutex> lock(gaps_mutex);
+    written.swap(beside_gaps);
+  }
+  int rc = FlushRecords(flags);
+  if (rc == SQLITE_OK) {
+    FreeGaps(std::move(written));
+  } else {
+    std::lock_guard<std::mutex> lock(gaps_mutex);
+    beside_gaps.insert(beside_gaps.end(), written.begin(), written.end());
+  }
+  return rc;
+}
+
+int StoredFile::FlushRecords(int flags) {
   std::lock_guard<std::mutex> lock(record_mutex);
   if (!opened) return SQLITE_IOERR_FSYNC;
   if (plain) return main->pMethods->xSync(main, flags);
@@ -225,6 +242,7 @@ int StoredFile::Write(StoredConnection* connection, const void* buffer, int size
   if (rc != SQLITE_OK) return rc;
   rc = map.NoteWritten(first, last);
   if (rc != SQLITE_OK) return rc;
+  NoteGaps(first, last);
   lock.unlock();
   if (!awaited.empty()) Arrived(awaited.data(), awaited.size());
   return SQLITE_OK;

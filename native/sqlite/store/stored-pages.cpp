@@ -182,6 +182,7 @@ int StoredFile::Install(const uint32_t* pages, size_t count, const uint8_t* data
     }
   }
   if (rc == SQLITE_OK) Arrived(pages, count);
+  if (rc == SQLITE_OK) FreeInstalledGaps(pages, count);
   return rc;
 }
 

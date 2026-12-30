@@ -118,7 +118,8 @@ export class GroupStorageLeader implements StorageLeader {
    * @param peer - The node ID of the replica.
    */
   sendNewest(peer: string): void {
-    const { newest, group, term, sent } = this
+    const sent = this.sent
+    const { newest, group, term } = this
     const { transport, engine } = group
     if (newest === undefined || !this.sharesUploads(peer) || !transport.admitted(peer)) return
     const opening = transport.remoteIds.get(peer)

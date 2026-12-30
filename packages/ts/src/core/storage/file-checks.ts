@@ -1,0 +1,55 @@
+import { isPlainFilePath } from '../database-path.js'
+import type { SQLiteDriver } from '../driver/types.js'
+import { StorageError } from './errors.js'
+
+const PAGE_MAP_SUFFIX = '-pages'
+
+/**
+ * The database file that {@link assertStorableFile} and {@link assertWholeFile} check.
+ *
+ * @internal
+ */
+export interface CheckedFile {
+  id: string
+  path: string
+  driver: SQLiteDriver
+  /** Whether the database uses the write-ahead log. */
+  walMode: boolean
+}
+
+/**
+ * Checks that a database can be in object storage mode, which needs an ordinary file path and the write-ahead log.
+ *
+ * @param file - The database file.
+ * @throws A `StorageError` with `STORAGE_UNSUPPORTED` for a path that is not an ordinary file path, and with
+ * `INVALID_STORAGE` for a database without the write-ahead log.
+ */
+export function assertStorableFile({ id, path, walMode }: CheckedFile): void {
+  if (!isPlainFilePath(path)) {
+    throw new StorageError(
+      `Database '${id}' needs an ordinary file path for object storage mode`,
+      'STORAGE_UNSUPPORTED',
+    )
+  }
+  if (!walMode) {
+    throw new StorageError(
+      `Database '${id}' has walMode set to false, and object storage mode needs the write-ahead log`,
+      'INVALID_STORAGE',
+    )
+  }
+}
+
+/**
+ * Checks that the file of a database without the storage option holds every page.
+ *
+ * @param file - The database file.
+ * @throws A `StorageError` with `STORAGE_REQUIRED` when the object store holds pages that the file lacks.
+ */
+export async function assertWholeFile({ id, path, driver }: CheckedFile): Promise<void> {
+  if (driver.files === undefined || !isPlainFilePath(path)) return
+  if (!(await driver.files.exists(`${path}${PAGE_MAP_SUFFIX}`))) return
+  throw new StorageError(
+    `The file of database '${id}' lacks pages that the object store holds, so open it with the storage option`,
+    'STORAGE_REQUIRED',
+  )
+}

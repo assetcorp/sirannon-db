@@ -116,6 +116,7 @@ export class PageCopy {
       ...finished,
       complete: false,
       databaseId: state.databaseId,
+      lineage: state.root.lineage,
       term: state.term,
       commitId: randomBytes(16).toString('hex'),
       sequence: 0n,

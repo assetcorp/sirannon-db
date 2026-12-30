@@ -15,6 +15,7 @@ import { removeLocalState } from './local-state.js'
 import type { NativePages } from './native-pages.js'
 import { PageFetcher } from './page-fetcher.js'
 import { fetchAbsentPages } from './page-return.js'
+import { replaceWithOrdinaryFile } from './root-copy.js'
 import { RootSnapshots } from './root-snapshots.js'
 import type { RootState } from './root-state.js'
 import { StoredCache } from './stored-cache.js'
@@ -25,6 +26,8 @@ const MOST_PREFETCHED_BYTES = 8 * 1024 * 1024
 const PREFETCHED_CACHE_SHARE = 0.25
 const PAGES_ALWAYS_ON_DISK = 2
 const CACHE_SHARE_DURING_REPLACEMENT = 0.5
+const SHORTEST_ROOT_WAIT_MS = 60_000
+const ROOT_WAIT_INTERVALS = 2
 
 /**
  * One database whose pages are in an object store, from its first open until the store holds every write after a close.
@@ -81,7 +84,7 @@ export class StoredFile implements StoredDatabase {
       options: () => this.options,
       onSettled: failure => this.noteUpload(failure),
     })
-    this.snapshots = new RootSnapshots(client, shared.blocks, atCommit => this.uploads.pin(atCommit))
+    this.snapshots = new RootSnapshots(client, shared.blocks, this.uploads)
   }
 
   /** Starts a fetch for every page that a statement waits for. */
@@ -177,7 +180,8 @@ export class StoredFile implements StoredDatabase {
   }
 
   openSnapshot(): Promise<DatabaseSnapshot> {
-    return this.snapshots.open()
+    const { uploadIntervalMs } = this.options
+    return this.snapshots.open(Math.max(SHORTEST_ROOT_WAIT_MS, uploadIntervalMs * ROOT_WAIT_INTERVALS))
   }
 
   upload(): Promise<void> {
@@ -205,7 +209,7 @@ export class StoredFile implements StoredDatabase {
         pinned,
         targetKey: encryptionKey,
         authorize: this.uploads.authorize,
-        replaceClosedFiles: replace => parts.inTurn(() => this.replaceFiles(replace)),
+        replaceClosedFiles: replace => parts.inTurn(() => this.replaceClosedFiles(replace)),
         onEnded: () => {
           this.replacement = null
           this.cache.note()
@@ -220,11 +224,24 @@ export class StoredFile implements StoredDatabase {
     }
   }
 
-  private async replaceFiles(replace: () => Promise<void>): Promise<void> {
+  /**
+   * Closes the files, and calls a function that replaces them. The caller closes every connection first.
+   *
+   * @param replace - Replaces the files.
+   */
+  async replaceClosedFiles(replace: () => Promise<void>): Promise<void> {
     this.hosted = null
     this.releasing ??= this.closeFiles(async () => undefined)
     await this.releasing
     await replace()
+  }
+
+  replaceFile(sourcePath: string): Promise<void> {
+    const { parts, state, use } = this
+    if (use === null) throw this.closedError()
+    return parts.inTurn(() =>
+      this.replaceClosedFiles(() => replaceWithOrdinaryFile(parts.path, sourcePath, state.recorded, use.moveStoreCopy)),
+    )
   }
 
   status(): StorageStatus {

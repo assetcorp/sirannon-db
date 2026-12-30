@@ -1,5 +1,6 @@
 import { randomUUID } from 'node:crypto'
 import type { PageLayout, PagePosition } from '../../core/driver/pages.js'
+import type { GroupRoot, PinnedGroupRoot } from '../../core/storage/group.js'
 import type { PagePart } from '../../transport/grpc/generated/replication.js'
 import { PageEncoder } from '../../transport/grpc/page-transfer.js'
 import { markCoordinatorSyncReady } from '../engine/coordinator-membership.js'
@@ -8,6 +9,7 @@ import { markRepairingBeforeCopy } from '../engine/local-membership.js'
 import { reportEngineError } from '../engine/report-error.js'
 import { ReplicationError } from '../errors.js'
 import type { SyncAck, SyncComplete, SyncRequest } from '../types.js'
+import { copyFromFile, copyFromStore, verifySnapshot } from './full-copy.js'
 import type { PageGroup } from './group.js'
 import { SnapshotWindow } from './snapshot-window.js'
 import { IncomingPages, PageFile, readSnapshot, SnapshotBlocks } from './staging.js'
@@ -18,10 +20,12 @@ interface Copy {
   resume?: PagePosition
   incoming?: IncomingPages
   upgrade: boolean
+  storageName?: string
 }
 
 export class PageCopies {
   private request?: Copy
+  private storeFails = false
   private readonly progress = new Map<string, SnapshotWindow>()
   private readonly blocks = new Map<string, { readers: number; blocks: SnapshotBlocks }>()
   private readonly serial = new Set<string>()
@@ -52,7 +56,8 @@ export class PageCopies {
         ? history.current
         : undefined
     const id = upgrade?.id ?? randomUUID()
-    const copy = { id, peer, resume, upgrade: !!upgrade }
+    const storageName = resume || upgrade || this.storeFails ? undefined : this.group.storage.nameSharedWith(peer)
+    const copy: Copy = { id, peer, resume, upgrade: !!upgrade, storageName }
     this.request = copy
     try {
       if (resume) await this.group.report(peer)
@@ -71,6 +76,7 @@ export class PageCopies {
         completedTables: [],
         commitId: resume?.commitId,
         sequence: resume?.sequence,
+        storageName: copy.storageName,
       })
     } catch (error) {
       this.close(peer, id)
@@ -133,6 +139,9 @@ export class PageCopies {
           history.current !== copy.resume
         )
           throw new ReplicationError('The primary resumed a different commit')
+      } else if (result.storageRoot) {
+        await this.installFromStore(copy, result, result.storageRoot, state.primaryTerm)
+        engine.rejoin.copiedTerm = state.primaryTerm
       } else {
         if (result.resumed || !copy.incoming) throw new ReplicationError('The snapshot is absent')
         const image = await copy.incoming.finish(copy.upgrade)
@@ -142,7 +151,8 @@ export class PageCopies {
           await this.group.upgrade.saveUpgrade(image, peer)
           return
         }
-        await this.group.replace(image, copy.id, peer, state.primaryTerm)
+        const recheck = await verifySnapshot(this.group, image, this.group.epoch)
+        await this.group.replace(copyFromFile(this.group, image, recheck), copy.id, { peer, term: state.primaryTerm })
         engine.rejoin.copiedTerm = state.primaryTerm
       }
       if (this.request !== copy) return
@@ -154,10 +164,14 @@ export class PageCopies {
       if (this.request !== copy) return
       this.group.check(peer, state.primaryTerm)
       this.group.joined = true
+      this.storeFails = false
       this.group.storage.reconcile()
       await this.group.report(peer)
     } catch (error) {
-      if (this.request === copy) this.group.joined = false
+      if (this.request === copy) {
+        this.group.joined = false
+        if (result.storageRoot) this.storeFails = true
+      }
       if (copy.upgrade) await this.group.upgrade.abortUpgrade(copy.id)
       throw error
     } finally {
@@ -165,6 +179,36 @@ export class PageCopies {
       if (copy.upgrade) await copy.incoming?.cancel()
       else await copy.incoming?.file.remove()
     }
+  }
+
+  private async installFromStore(copy: Copy, { commitId, snapshotSeq }: SyncComplete, root: GroupRoot, term: bigint) {
+    if (!copy.storageName || copy.incoming || commitId !== root.commitId)
+      throw new ReplicationError('Unexpected copy in the object store')
+    const stored = await this.group.engine.database.groupStorage.openCopy(root)
+    try {
+      const full = await copyFromStore(this.group, stored, { commitId, sequence: snapshotSeq })
+      if (this.request !== copy) throw new ReplicationError('The primary changed during the copy')
+      await this.group.replace(full, copy.id, { peer: copy.peer, term })
+    } finally {
+      await stored.discard()
+    }
+  }
+
+  private async pinInStore(peer: string, storageName: string | undefined): Promise<PinnedGroupRoot | null> {
+    const { engine, history, retention, storage } = this.group
+    if (storageName === undefined) return null
+    try {
+      const pinned = await storage.pinFor(peer, storageName, point => {
+        history.copies.readers.set(peer, point)
+        retention.noteInstall(peer, point.commitId)
+      })
+      if (pinned === null || pinned.root.commitId === history.copies.readers.get(peer)?.commitId) return pinned
+      pinned.release()
+    } catch (error) {
+      reportEngineError(engine, error, 'pin-storage-root', true)
+    }
+    history.copies.release(peer)
+    return null
   }
 
   acknowledge(peer: string, ack: SyncAck) {
@@ -219,6 +263,7 @@ export class PageCopies {
         throw new ReplicationError('The group changed during the copy')
       return current
     }
+    let pinned: PinnedGroupRoot | null = null
     try {
       let position: PagePosition | undefined
       if (commitId !== undefined && sequence !== undefined) {
@@ -250,6 +295,11 @@ export class PageCopies {
           history.copies.release(peer)
           await resetJoinerForCopy(engine, peer, request)
           if (check().inSyncNodeIds.includes(peer)) throw new ReplicationError('The replica joined during the copy')
+          pinned = await this.pinInStore(peer, request.storageName)
+          check()
+          position = pinned === null ? undefined : history.copies.readers.get(peer)
+        }
+        if (!upgrade && pinned === null) {
           if (!engine.snapshotConnectionFactory)
             throw new ReplicationError('A page copy requires a snapshot connection')
           const reader = await (this.group.openSnapshot?.() ??
@@ -288,6 +338,7 @@ export class PageCopies {
         resumed: !!position && commitId !== undefined,
         snapshotSeq: position?.sequence ?? 0n,
         commitId: position?.commitId ?? '',
+        storageRoot: pinned?.root,
       })
     } catch (error) {
       if (!upgrade && commitId === undefined) {
@@ -298,6 +349,7 @@ export class PageCopies {
       if (upgrade) await this.group.upgrade.abortUpgrade(upgrade.id)
       throw error
     } finally {
+      pinned?.release()
       window.close()
       this.progress.delete(peer)
     }

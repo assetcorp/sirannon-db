@@ -2,7 +2,7 @@ import { dirname, resolve } from 'node:path'
 import type { SQLiteDriver } from '../core/driver/types.js'
 import type { StorageEngine, StoredDatabase, StoredDatabaseRequest } from '../core/storage/engine.js'
 import { StorageError } from '../core/storage/errors.js'
-import type { GroupEntry } from '../core/storage/group.js'
+import type { GroupCopy, GroupEntry, GroupRoot } from '../core/storage/group.js'
 import {
   type ResolvedStorage,
   type ResolvedStorageLimits,
@@ -18,6 +18,7 @@ import { holdsStoredFiles, prepareGroupEntry } from './group-entry.js'
 import { hostedDriver } from './hosted-driver.js'
 import { loadNativeLayer, type NativeLayer } from './native-pages.js'
 import { type EntryRequest, openStoredFiles, prepareEntry } from './open-stored.js'
+import { RootCopy } from './root-copy.js'
 import { SharedStorage } from './shared-storage.js'
 import { StoreClient } from './store-client.js'
 import { StoredFile } from './stored-database.js'
@@ -36,7 +37,7 @@ type Checked<Request extends EngineRequest> = Omit<Request, 'options'> & {
 class RegistryStorage implements StorageEngine {
   private readonly shared: SharedStorage
   private readonly databases = new Map<string, StoredFile>()
-  private readonly restores = new Set<FileRestore>()
+  private readonly sideFiles = new Set<{ interrupt(): void }>()
   private readonly closedCaches: ClosedCaches
   private readonly turns = new Map<string, Promise<void>>()
   private trimming = false
@@ -54,7 +55,7 @@ class RegistryStorage implements StorageEngine {
 
   private readonly abandonAll = (): void => {
     for (const database of this.databases.values()) database.abandon()
-    for (const restore of this.restores) restore.interrupt()
+    for (const file of this.sideFiles) file.interrupt()
   }
 
   private async inTurn<T>(path: string, operation: () => Promise<T>): Promise<T> {
@@ -95,6 +96,28 @@ class RegistryStorage implements StorageEngine {
       const entry = await this.entryRequest(checked)
       await (group === undefined ? prepareEntry(entry) : prepareGroupEntry(entry, group))
     })
+  }
+
+  async openRootCopy(request: StoredDatabaseRequest, root: GroupRoot): Promise<GroupCopy> {
+    const checked = this.check(request)
+    const { driver: base, startHost, path, encryptionKey, options, moveStoreCopy } = checked
+    const copy: RootCopy = await RootCopy.open(
+      {
+        ...(await this.entryRequest(checked)),
+        ...{ base, startHost, encryptionKey, options, moveStoreCopy },
+        Native: this.layer.Native,
+        shared: this.shared,
+        replaceClosedFiles: replace =>
+          this.inTurn(path, async () => {
+            const held = this.databases.get(path)
+            await (held === undefined ? replace() : held.replaceClosedFiles(replace))
+          }),
+        onEnded: () => this.sideFiles.delete(copy),
+      },
+      root,
+    )
+    this.sideFiles.add(copy)
+    return copy
   }
 
   holdsStoredFiles(databasePath: string): Promise<boolean> {
@@ -138,9 +161,9 @@ class RegistryStorage implements StorageEngine {
         layer: this.layer,
         shared: this.shared,
         ...{ base, startHost, path, encryptionKey, options, copyBytes, replacesExisting, client, proof },
-        onEnded: () => this.restores.delete(restore),
+        onEnded: () => this.sideFiles.delete(restore),
       })
-      this.restores.add(restore)
+      this.sideFiles.add(restore)
       return restore
     })
   }

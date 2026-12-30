@@ -26,13 +26,14 @@ import { countBufferMemoryInGlobalHeapLimit } from './buffer-memory-accounting.j
 import { CommitRetention } from './commit-retention.js'
 import { LiveCompaction } from './compaction.js'
 import { PageCopies } from './copies.js'
+import type { FullCopy } from './full-copy.js'
 import { PageHistory } from './history.js'
-import { installSnapshot } from './install.js'
+import { type CopySender, installFullCopy, installUpgrade } from './install.js'
 import { removePageLeftovers } from './leftovers.js'
 import { groupPageSnapshot } from './lost-snapshot.js'
 import { PageInstalls } from './page-installs.js'
 import { pageGroups } from './registry.js'
-import { IncomingPages, Installation, PageFile, type StagedImage } from './staging.js'
+import { IncomingPages, Installation, PageFile } from './staging.js'
 import { StoredGroup } from './stored-group.js'
 import { PageUpgrade } from './upgrade.js'
 
@@ -310,7 +311,8 @@ export class PageGroup {
     const base = await selectMetaValue(engine.writerConn, PAGE_BASE)
     if (saved && base !== id) {
       if (saved.commitId !== id) throw new ReplicationError('The staged file belongs to another upgrade')
-      await this.replace(saved, id)
+      await installUpgrade(this, saved, id)
+      this.startAt(saved, id)
     } else if (base === id) {
       const current = await withReplicationLease(engine.writerConn, async conn => {
         const { serial } = await replicationPages(conn, { kind: 'enable' })
@@ -334,10 +336,14 @@ export class PageGroup {
     if (id && id !== engine.nodeId) engine.appliedSeqByPeer.set(id, position.sequence)
   }
 
-  async replace(image: StagedImage, requestId: string, peer?: string, term?: bigint) {
-    await installSnapshot(this, image, requestId, peer, term)
+  async replace(copy: FullCopy, requestId: string, sender: CopySender) {
+    await installFullCopy(this, copy, requestId, sender)
+    this.startAt(copy, requestId)
+  }
+
+  private startAt(position: PagePosition, requestId: string) {
     this.replaced = false
-    this.installed(image)
+    this.installed(position)
     this.engine.history.copyRequestId = requestId
   }
 

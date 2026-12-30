@@ -113,6 +113,8 @@ export class DatabaseStorage extends DatabaseColumnQueries {
         return storage.member
       },
       enter: entry => storageMover.enterGroup(entry),
+      openCopy: root => storage.openCopy(root),
+      replaceFile: sourcePath => storage.replaceFile(sourcePath),
       onChange: storage.onChange,
     }
   }

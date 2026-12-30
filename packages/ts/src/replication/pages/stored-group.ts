@@ -1,8 +1,16 @@
 import { StorageError } from '../../core/storage/errors.js'
-import type { GroupRoot, GroupStorage, StorageLeader, StorageMember } from '../../core/storage/group.js'
+import type {
+  GroupRoot,
+  GroupStorage,
+  PinnedGroupRoot,
+  StorageLeader,
+  StorageMember,
+} from '../../core/storage/group.js'
 import { selectPageCommit, selectPageCommitRowids } from '../../core/system-catalog/page-commits-table.js'
+import { hasInSyncMajority } from '../coordinator/group-rules.js'
 import { reportEngineError } from '../engine/report-error.js'
 import type { ReplicationAck } from '../types.js'
+import type { Point } from './copy-log.js'
 import type { PageGroup } from './group.js'
 import { GroupStorageLeader } from './storage-leader.js'
 
@@ -68,8 +76,46 @@ export class StoredGroup {
   }
 
   private sharesNameWith(peer: string): boolean {
+    return this.nameSharedWith(peer) !== undefined
+  }
+
+  /**
+   * Returns the name that this node and a peer both use in the object store.
+   *
+   * @param peer - The node ID of the peer.
+   * @returns The name, or `undefined` when the two nodes share none.
+   */
+  nameSharedWith(peer: string): string | undefined {
     const { storeName } = this.storage
-    return storeName !== null && this.group.transport.storageNames.get(peer) === storeName
+    return storeName !== null && this.group.transport.storageNames.get(peer) === storeName ? storeName : undefined
+  }
+
+  /**
+   * Keeps the pieces of a root in the store for a replica that opens the root as its copy.
+   *
+   * @param peer - The node ID of the replica.
+   * @param storageName - The name that the replica uses in the store.
+   * @param keepFrom - Keeps every commit after a point of the history for the replica.
+   * @returns The root, which the caller releases, or `null` when the replica needs a copy from this node.
+   */
+  async pinFor(peer: string, storageName: string, keepFrom: (point: Point) => void): Promise<PinnedGroupRoot | null> {
+    if (!this.leadsGroup || this.storage.storeName !== storageName) return null
+    const { history } = this.group
+    const pinned = await this.storage.member?.pinForReplica({
+      startsAt: ({ commitId }) => {
+        const point = history.find(commitId)
+        if (!point || point.sequence !== history.current?.sequence) return false
+        keepFrom(point)
+        return true
+      },
+      canConfirm: () => !!this.state && hasInSyncMajority(this.state),
+      atCommit: () => {
+        if (history.current) keepFrom(history.current)
+      },
+    })
+    if (!pinned) return null
+    this.replicaPieces.set(peer, pinned.root.piece)
+    return pinned
   }
 
   /** The commits that the store describes, which the primary keeps in the history of the group. */
@@ -210,9 +256,9 @@ export class StoredGroup {
   }
 
   private async adopt(root: GroupRoot, primary: string): Promise<void> {
-    const { group, adopted } = this
+    const { group } = this
     const { member } = this.storage
-    if (member === null || (adopted?.member === member && adopted.piece === root.piece)) return
+    if (member === null || (this.adopted?.member === member && this.adopted.piece === root.piece)) return
     if ((await selectPageCommit(group.engine.writerConn, root.commitId)) === null) return
     if (!(await member.adopt(root))) return
     this.adopted = { member, piece: root.piece }
@@ -238,7 +284,7 @@ export class StoredGroup {
    * @returns The index of the piece, or `undefined` when this node shares no uploads with that peer.
    */
   pieceInUse(peer: string): number | undefined {
-    return this.sharesNameWith(peer) ? this.storage.member?.root.piece : undefined
+    return this.sharesNameWith(peer) ? this.storage.member?.oldestPieceInUse : undefined
   }
 
   /**

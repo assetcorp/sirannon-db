@@ -51,6 +51,11 @@ export class RootState {
     }
   }
 
+  /** The recorded state of this node. */
+  get recorded(): LocalState {
+    return this.local
+  }
+
   /** Whether each upload stores a root in its last piece. */
   get writesRoots(): boolean {
     return true

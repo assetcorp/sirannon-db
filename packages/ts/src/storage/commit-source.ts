@@ -70,7 +70,7 @@ export class CheckpointHold {
    * @returns The commit, or `null` while SQLite copies the write-ahead log into the file.
    */
   async take(position: () => Promise<CommitPosition>): Promise<FixedCommit | null> {
-    if (!this.native.holdCheckpoints()) return null
+    if (this.held !== null || !this.native.holdCheckpoints()) return null
     let release = () => {}
     const free = new Promise<void>(resolve => {
       release = resolve

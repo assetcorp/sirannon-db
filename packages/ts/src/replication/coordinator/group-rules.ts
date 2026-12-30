@@ -44,6 +44,19 @@ export function majorityOf(voterCount: number): number {
 }
 
 /**
+ * Returns whether the in-sync set of a group holds a majority of its voters, which the group needs to confirm a write.
+ *
+ * @param state - The group state.
+ * @returns `true` while the in-sync voters are more than half of the voters.
+ *
+ * @internal
+ */
+export function hasInSyncMajority(state: ReplicationGroupState): boolean {
+  const voters = state.votingDataBearingNodeIds
+  return state.inSyncNodeIds.filter(nodeId => voters.includes(nodeId)).length >= majorityOf(voters.length)
+}
+
+/**
  * Returns the group state with its in-sync majority term set to the current term when the in-sync set holds a
  * majority of the voters, so that every coordinator write that gives the set a majority also records that fact.
  *
@@ -53,9 +66,7 @@ export function majorityOf(voterCount: number): number {
  * @internal
  */
 export function recordInSyncMajority(state: ReplicationGroupState): ReplicationGroupState {
-  const voters = state.votingDataBearingNodeIds
-  const inSyncVoters = state.inSyncNodeIds.filter(nodeId => voters.includes(nodeId)).length
-  if (state.inSyncMajorityTerm >= state.primaryTerm || inSyncVoters < majorityOf(voters.length)) return state
+  if (state.inSyncMajorityTerm >= state.primaryTerm || !hasInSyncMajority(state)) return state
   return { ...state, inSyncMajorityTerm: state.primaryTerm }
 }
 

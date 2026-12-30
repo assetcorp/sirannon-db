@@ -1,22 +1,21 @@
 import type { DatabaseSnapshot, StoredCopySource } from '../backup/database-snapshot.js'
 import { type KeptLog, movingKeptLog } from '../backup/kept-log.js'
 import type { ConnectionPool } from '../connection-pool.js'
-import { isPlainFilePath } from '../database-path.js'
 import type { SQLiteDriver, SynchronousLevel } from '../driver/types.js'
 import { moveLocalStoreCopy } from '../encryption/key-change-store.js'
 import type { EncryptionKeyring } from '../encryption/keyring.js'
 import type { WriteAdmission } from '../worker/gate.js'
 import type { StorageHost, StoredDatabase, StoredDatabaseRequest } from './engine.js'
 import { StorageError } from './errors.js'
-import type { GroupEntry, StorageMember } from './group.js'
+import { assertStorableFile, assertWholeFile } from './file-checks.js'
+import type { GroupCopy, GroupEntry, GroupRoot, StorageMember } from './group.js'
 import { Listeners } from './listeners.js'
 import { LocalPageReaders } from './local-readers.js'
 import { resolveStorageOptions } from './options.js'
 import type { StorageRegistry } from './registry.js'
+import { StoredWrites } from './stored-writes.js'
 import { switchableDriver } from './switchable-driver.js'
 import type { StorageOptions, StorageStatus } from './types.js'
-
-const PAGE_MAP_SUFFIX = '-pages'
 
 /**
  * What {@link DatabaseStorageController} needs to open one database.
@@ -54,11 +53,7 @@ export class DatabaseStorageController implements StoredCopySource {
   private readonly writes = new Listeners()
   /** The readers that use only the pages on disk. */
   readonly localReaders = new LocalPageReaders()
-  private replacing: Promise<void> | null = null
-  private readonly writeAdmission: WriteAdmission = {
-    admitWrite: () => this.current?.admitWrite(),
-    confirmWrite: () => this.confirmWrite(),
-  }
+  private readonly storedWrites = new StoredWrites(() => this.current)
   /** Keeps the frames of the write-ahead log for the backup cycle, and does nothing for an ordinary database. */
   readonly keptLog: KeptLog = movingKeptLog(() => this.current?.keptLog)
 
@@ -112,7 +107,7 @@ export class DatabaseStorageController implements StoredCopySource {
    */
   awaitGroup(options: StorageOptions | null): void {
     if (options !== null) {
-      this.assertCanStore()
+      assertStorableFile(this.request)
       resolveStorageOptions(this.request.id, options)
     }
     this.awaited = options
@@ -121,40 +116,17 @@ export class DatabaseStorageController implements StoredCopySource {
 
   /** Returns the checks that every write makes in object storage mode, or `null` for an ordinary database. */
   get admission(): WriteAdmission | null {
-    return this.current === null ? null : this.writeAdmission
-  }
-
-  private async confirmWrite(): Promise<void> {
-    for (;;) {
-      while (this.replacing !== null) await this.replacing
-      const { current } = this
-      try {
-        await current?.confirmWrite()
-        return
-      } catch (err) {
-        if (this.current === current && this.replacing === null) throw err
-      }
-    }
+    return this.current === null ? null : this.storedWrites
   }
 
   /**
-   * Replaces the files of the database. A write that waits for the store waits until the replacement ends, and then for
-   * the uploads of the new files.
+   * Replaces the files of the database, while each write that waits for the store waits for the uploads of the new files.
    *
    * @param replace - Replaces the files, and starts their uploads again.
    * @returns What `replace` returns.
    */
-  async whileReplacing<T>(replace: () => Promise<T>): Promise<T> {
-    const running = Promise.resolve().then(replace)
-    this.replacing = running.then(
-      () => undefined,
-      () => undefined,
-    )
-    try {
-      return await running
-    } finally {
-      this.replacing = null
-    }
+  whileReplacing<T>(replace: () => Promise<T>): Promise<T> {
+    return this.storedWrites.whileReplacing(replace)
   }
 
   /**
@@ -166,7 +138,7 @@ export class DatabaseStorageController implements StoredCopySource {
    * the code of the failure when the database cannot open in the mode.
    */
   async open(options: StorageOptions | undefined, refusesWrites: boolean): Promise<void> {
-    if (options === undefined) return this.assertWholeFile()
+    if (options === undefined) return assertWholeFile(this.request)
     if (refusesWrites) {
       throw new StorageError(
         `Database '${this.request.id}' is read-only, and object storage mode opens a database for writes`,
@@ -174,27 +146,11 @@ export class DatabaseStorageController implements StoredCopySource {
       )
     }
     if (this.request.replicated) {
-      this.assertCanStore()
+      assertStorableFile(this.request)
       const engine = await this.request.registry.get()
       if (!(await engine.holdsStoredFiles(this.request.path))) return this.awaitGroup(options)
     }
     await this.install(options)
-  }
-
-  private assertCanStore(): void {
-    const { id, path, walMode } = this.request
-    if (!isPlainFilePath(path)) {
-      throw new StorageError(
-        `Database '${id}' needs an ordinary file path for object storage mode`,
-        'STORAGE_UNSUPPORTED',
-      )
-    }
-    if (!walMode) {
-      throw new StorageError(
-        `Database '${id}' has walMode set to false, and object storage mode needs the write-ahead log`,
-        'INVALID_STORAGE',
-      )
-    }
   }
 
   private storedRequest(options: StorageOptions): StoredDatabaseRequest {
@@ -219,7 +175,7 @@ export class DatabaseStorageController implements StoredCopySource {
    * @param group - The root from which a database of a replication group starts.
    */
   async prepareMove(options: StorageOptions, group?: GroupEntry): Promise<void> {
-    this.assertCanStore()
+    assertStorableFile(this.request)
     const engine = await this.request.registry.get()
     await engine.prepareMove(this.storedRequest(options), group)
   }
@@ -231,7 +187,7 @@ export class DatabaseStorageController implements StoredCopySource {
    * @param options - The storage options.
    */
   async install(options: StorageOptions): Promise<void> {
-    this.assertCanStore()
+    assertStorableFile(this.request)
     const engine = await this.request.registry.get()
     this.current = await engine.open(this.storedRequest(options))
     this.options = options
@@ -247,6 +203,47 @@ export class DatabaseStorageController implements StoredCopySource {
     const { current, options } = this
     if (current === null || options === null) return
     await current.close()
+    await this.install(options)
+  }
+
+  /**
+   * Opens a copy of a replica's database from a root of the primary.
+   *
+   * @param root - The root.
+   * @returns The copy, whose install puts the database in object storage mode.
+   */
+  async openCopy(root: GroupRoot): Promise<GroupCopy> {
+    const options = this.options ?? this.awaited
+    if (options === null) throw this.ordinaryError()
+    const engine = await this.request.registry.get()
+    const copy = await engine.openRootCopy(this.storedRequest(options), root)
+    return {
+      databaseBytes: copy.databaseBytes,
+      open: () => copy.open(),
+      install: () => this.replaceFiles(options, () => copy.install()),
+      discard: () => copy.discard(),
+    }
+  }
+
+  /**
+   * Puts an ordinary database file in the place of a stored database. The caller closes every connection first.
+   *
+   * @param sourcePath - The path of the ordinary file.
+   */
+  async replaceFile(sourcePath: string): Promise<void> {
+    const { options } = this
+    const stored = this.requireStored()
+    if (options !== null) await this.replaceFiles(options, () => stored.replaceFile(sourcePath))
+  }
+
+  private async replaceFiles(options: StorageOptions, replace: () => Promise<void>): Promise<void> {
+    try {
+      await replace()
+    } catch (err) {
+      const engine = await this.request.registry.get()
+      if (await engine.holdsStoredFiles(this.request.path)) await this.install(options)
+      throw err
+    }
     await this.install(options)
   }
 
@@ -267,16 +264,6 @@ export class DatabaseStorageController implements StoredCopySource {
     this.current = null
     this.options = null
     this.changes.notify()
-  }
-
-  private async assertWholeFile(): Promise<void> {
-    const { id, path, driver } = this.request
-    if (driver.files === undefined || !isPlainFilePath(path)) return
-    if (!(await driver.files.exists(`${path}${PAGE_MAP_SUFFIX}`))) return
-    throw new StorageError(
-      `The file of database '${id}' lacks pages that the object store holds, so open it with the storage option`,
-      'STORAGE_REQUIRED',
-    )
   }
 
   /**
@@ -342,8 +329,12 @@ export class DatabaseStorageController implements StoredCopySource {
    */
   requireStored(): StoredDatabase {
     if (this.current !== null) return this.current
+    throw this.ordinaryError()
+  }
+
+  private ordinaryError(): StorageError {
     const { id } = this.request
-    throw this.awaited === null
+    return this.awaited === null
       ? new StorageError(
           `Database '${id}' is on the local disk alone, because it opens without the storage option`,
           'STORAGE_UNSUPPORTED',

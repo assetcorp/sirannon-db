@@ -1,3 +1,4 @@
+import { setTimeout as delay } from 'node:timers/promises'
 import { StorageError } from '../core/storage/errors.js'
 import type { GroupRoot } from '../core/storage/group.js'
 import type { DatabaseCommits } from './database-commits.js'
@@ -10,6 +11,7 @@ import type { StoreClient } from './store-client.js'
 
 const LONGEST_COMMIT_WAIT_MS = 30_000
 const PAGES_PER_ROUND = 4096
+const ROOT_CHECK_MS = 100
 
 /**
  * The database that {@link RootAdoption} connects to the roots of another node.
@@ -49,33 +51,44 @@ export class RootAdoption {
    * Reads a root from the store and makes it the newest one.
    *
    * @param root - The position of the root.
-   * @returns `false` while the file of this replica lacks the commit of the root.
+   * @param follows - Whether this node follows the roots of its primary.
+   * @returns `false` while the file of this replica lacks the commit of the root, once this node follows no primary,
+   * and for a root of another file or of an earlier commit.
    * @throws A `StorageError` with `STORAGE_CONFLICT` when the root describes an incomplete copy of the database.
    */
-  async adopt({ piece, byteLength }: Pick<GroupRoot, 'piece' | 'byteLength'>): Promise<boolean> {
+  async adopt(
+    { piece, byteLength }: Pick<GroupRoot, 'piece' | 'byteLength'>,
+    follows: () => boolean,
+  ): Promise<boolean> {
     const { client, state, native } = this.parts
     const isNewest = piece === state.rootPiece && state.phase !== 'entering' && state.root.complete
     if (isNewest) {
       const { pending, logFrames, logFramesCopied } = native.status()
       if (pending === 0 && logFrames <= logFramesCopied) return true
-      return state.exclusively(() => this.settleAtNewestRoot())
+      return state.exclusively(async () => follows() && this.settleAtNewestRoot())
     }
     const found = await readRoot(client, state.proof, { index: piece, byteLength })
     if (!found.root.complete) {
       throw new StorageError(`Piece ${piece} of '${client.name}' describes an incomplete copy`, 'STORAGE_CONFLICT')
     }
-    return state.exclusively(() => this.take(found, byteLength))
+    return state.exclusively(async () => follows() && this.take(found, byteLength))
   }
 
   /**
    * Makes a root the newest one while the caller keeps every upload from starting.
    *
+   * This node can remove a page from disk once its newest root describes the page, so it refuses a root of an earlier
+   * commit, which describes older content of the same page.
+   *
    * @param found - The root.
    * @param byteLength - The length of the piece that holds the root.
-   * @returns `false` while the file of this replica lacks the commit of the root.
+   * @returns `false` while the file of this replica lacks the commit of the root, for a root of an earlier commit than
+   * the newest one, and for a root of another file, whose pages are in other places since a compaction or a key change.
    */
   async take(found: FoundRoot, byteLength: number): Promise<boolean> {
     const { state, fetcher, commits, writerId } = this.parts
+    const isLater = found.root.lineage === state.root.lineage && found.root.order >= state.root.order
+    if (state.phase !== 'entering' && !isLater) return false
     const commit = await commits.fix(AbortSignal.timeout(LONGEST_COMMIT_WAIT_MS))
     try {
       if (commit.order < found.root.order) return false
@@ -88,6 +101,24 @@ export class RootAdoption {
     }
     await fetcher.settled()
     return true
+  }
+
+  /**
+   * Waits until the newest root has every commit that this replica has at the call.
+   *
+   * @param follows - Whether this node follows the roots of its primary.
+   * @param signal - Ends the wait.
+   * @returns `false` once this node follows no primary.
+   */
+  async awaitNewestCommit(follows: () => boolean, signal: AbortSignal): Promise<boolean> {
+    const { state, commits } = this.parts
+    if (!follows()) return false
+    const { order } = await commits.newest()
+    while (follows()) {
+      if (state.root.complete && state.phase !== 'entering' && state.root.order >= order) return true
+      await delay(ROOT_CHECK_MS, undefined, { signal })
+    }
+    return false
   }
 
   private async settleAtNewestRoot(): Promise<boolean> {

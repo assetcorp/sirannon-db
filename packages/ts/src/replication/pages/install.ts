@@ -1,137 +1,123 @@
-import { renameSync } from 'node:fs'
 import { lstat } from 'node:fs/promises'
 import { replicationPages } from '../../core/driver/pages.js'
-import { selectMetaValue } from '../../core/system-catalog/meta-table.js'
+import type { SQLiteConnection } from '../../core/driver/types.js'
 import { ReplicationError } from '../errors.js'
 import { withReplicationLease } from '../node/pooled-writer.js'
-import { PAGE_BASE } from './base.js'
+import type { FullCopy } from './full-copy.js'
 import type { PageGroup } from './group.js'
 import { keepRolledBackChanges } from './kept-changes.js'
 import type { StagedImage } from './staging.js'
-import { syncDirectory } from './staging.js'
 
 /**
- * Checks the contents and identity of a private database before installation.
- * @param group - The group that receives the snapshot.
- * @param image - The saved file and the position that the sender advertised.
- * @param epoch - Cancels verification when the primary changes.
- * @returns A check that detects changes to the verified file.
+ * The primary that sends a full copy, and the term in which it sends the copy.
+ *
  * @internal
  */
-export async function verifySnapshot(group: PageGroup, image: StagedImage, epoch: Int32Array) {
-  const { engine } = group
-  const path = image.data.path
-  const before = await lstat(path, { bigint: true })
-  if (!before.isFile() || before.size !== BigInt(image.databasePages * image.pageSize))
-    throw new ReplicationError('The snapshot has the wrong length')
-  const copy = await engine.database.openReplicationSnapshot(path, true)
-  try {
-    await replicationPages(copy, {
+export interface CopySender {
+  peer: string
+  term: bigint
+}
+
+function installationCheck(group: PageGroup, sender?: CopySender) {
+  const { engine, epoch } = group
+  return () => {
+    if (group.epoch !== epoch || !engine.running) throw new ReplicationError('The group closed during installation')
+    if (sender) group.check(sender.peer, sender.term)
+  }
+}
+
+async function assertUnused(path: string): Promise<void> {
+  for (const suffix of ['-wal', '-shm', '-journal']) {
+    const other = await lstat(`${path}${suffix}`).catch(error => {
+      if (error.code !== 'ENOENT') throw error
+    })
+    if (other) throw new ReplicationError('Another connection holds the replica open')
+  }
+}
+
+async function assertFits(conn: SQLiteConnection, databaseBytes: number): Promise<void> {
+  const { pageSize } = await replicationPages(conn, { kind: 'enable' })
+  const limit = await (await conn.prepare('PRAGMA main.max_page_count')).get<{ max_page_count: bigint | number }>()
+  if (!limit || Number(limit.max_page_count) * pageSize < databaseBytes)
+    throw new ReplicationError('The snapshot exceeds the size limit of the replica')
+}
+
+async function markReplaced(group: PageGroup): Promise<void> {
+  await group.installation.invalidate()
+  group.replaced = true
+  group.engine.history.copyRequestId = null
+}
+
+/**
+ * Installs the pages of a saved upgrade in the live database.
+ * @param group - The group that installs the upgrade.
+ * @param image - The pages of the upgrade.
+ * @param requestId - The request that acknowledgements must match after installation.
+ * @internal
+ */
+export async function installUpgrade(group: PageGroup, image: StagedImage, requestId: string): Promise<void> {
+  const { engine, epoch, installation } = group
+  const check = installationCheck(group)
+  check()
+  await withReplicationLease(engine.writerConn, live => keepRolledBackChanges(engine, live))
+  check()
+  await engine.database.installReplicationSnapshot(async conn => {
+    check()
+    await markReplaced(group)
+    check()
+    await replicationPages(conn, {
       ...image,
-      kind: 'inspect',
+      kind: 'install',
       previousId: '',
       cancelled: epoch,
       stallTimeoutMs: engine.maxSyncDurationMs,
     })
-    if ((await selectMetaValue(copy, PAGE_BASE)) !== engine.coordinatorState?.pageSnapshotId)
-      throw new ReplicationError('The snapshot belongs to a different group')
-  } finally {
-    await copy.close()
-  }
-  return unchanged(path, before)
-}
-
-/**
- * Records the identity of a private file after a verified page update.
- * @param path - The private database.
- * @returns A check to perform before opening or moving the file.
- * @internal
- */
-export async function checkFile(path: string) {
-  return unchanged(path, await lstat(path, { bigint: true }))
-}
-
-function unchanged(path: string, before: import('node:fs').BigIntStats) {
-  return async () => {
-    const after = await lstat(path, { bigint: true })
-    if (before.ino !== after.ino || before.ctimeNs !== after.ctimeNs || before.dev !== after.dev)
-      throw new ReplicationError('The snapshot changed during verification')
-  }
-}
-
-/**
- * Preserves the previous history before the replica publishes a complete database.
- * @param group - The group that requested the copy.
- * @param image - The incoming database or the pages of a saved upgrade.
- * @param requestId - The request that acknowledgements must match after installation.
- * @param peer - The primary that sent a full copy.
- * @param compacted - Checks the verified replacement of the current live history.
- * @param term - The term in which the primary sent the copy.
- * @internal
- */
-export async function installSnapshot(
-  group: PageGroup,
-  image: StagedImage,
-  requestId: string,
-  peer?: string,
-  term?: bigint,
-  compacted?: () => Promise<void>,
-) {
-  const { engine, epoch, installation } = group
-  const path = engine.database.path
-  const check = () => {
-    if (group.epoch !== epoch || !engine.running) throw new ReplicationError('The group closed during installation')
-    if (peer) group.check(peer, term)
-  }
-  const verified = compacted ?? (peer && (await verifySnapshot(group, image, epoch)))
-  check()
-  if (!compacted) {
-    const copy = peer && term !== undefined ? { path: image.data.path, primaryNodeId: peer, term } : undefined
-    await withReplicationLease(engine.writerConn, live => keepRolledBackChanges(engine, live, copy))
-    check()
-  }
-  async function replace() {
-    if (!verified) throw new ReplicationError('The replica has no verified snapshot')
-    for (const suffix of ['-wal', '-shm', '-journal']) {
-      const other = await lstat(`${path}${suffix}`).catch(error => {
-        if (error.code !== 'ENOENT') throw error
-      })
-      if (other) throw new ReplicationError('Another connection holds the replica open')
-    }
-    await verified()
-    check()
-    renameSync(image.data.path, path)
-    await syncDirectory(path)
     await installation.record(requestId, image.commitId)
+  })
+  check()
+}
+
+/**
+ * Replaces the database of a replica with a verified copy.
+ * @param group - The group that requests the copy.
+ * @param copy - The copy.
+ * @param requestId - The request that acknowledgements must match after installation.
+ * @param sender - The primary that sends the copy.
+ * @param sharesHistory - Whether the copy holds the whole history of the live database, as a compacted file does. The
+ * replica otherwise keeps the changes that the copy lacks.
+ * @internal
+ */
+export async function installFullCopy(
+  group: PageGroup,
+  copy: FullCopy,
+  requestId: string,
+  sender: CopySender,
+  sharesHistory = false,
+): Promise<void> {
+  const { engine, installation } = group
+  const { path } = engine.database
+  const check = installationCheck(group, sender)
+  check()
+  if (!sharesHistory) {
+    const incoming = { open: () => copy.open(), primaryNodeId: sender.peer, term: sender.term }
+    await withReplicationLease(engine.writerConn, live => keepRolledBackChanges(engine, live, incoming))
+    check()
   }
   await engine.database.installReplicationSnapshot(
     async conn => {
       check()
-      if (peer) {
-        const { pageSize } = await replicationPages(conn, { kind: 'enable' })
-        const limit = await (await conn.prepare('PRAGMA main.max_page_count')).get<{
-          max_page_count: bigint | number
-        }>()
-        if (!limit || Number(limit.max_page_count) * pageSize < image.databasePages * image.pageSize)
-          throw new ReplicationError('The snapshot exceeds the size limit of the replica')
-      }
+      await assertFits(conn, copy.databaseBytes)
       check()
-      await installation.invalidate()
-      group.replaced = true
-      engine.history.copyRequestId = null
+      await markReplaced(group)
       check()
-      if (!peer) {
-        await replicationPages(conn, {
-          ...image,
-          kind: 'install',
-          previousId: '',
-          cancelled: epoch,
-          stallTimeoutMs: engine.maxSyncDurationMs,
-        })
-        await installation.record(requestId, image.commitId)
-      }
     },
-    verified ? replace : undefined,
+    async () => {
+      await assertUnused(path)
+      await copy.recheck()
+      check()
+      await copy.install()
+      await installation.record(requestId, copy.commitId)
+    },
   )
   check()
 }

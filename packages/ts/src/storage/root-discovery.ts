@@ -203,6 +203,7 @@ export function emptyRoot(databaseId: string, term: bigint, complete: boolean): 
   return {
     complete,
     databaseId,
+    lineage: randomBytes(16).toString('hex'),
     term,
     commitId: randomBytes(16).toString('hex'),
     sequence: 0n,

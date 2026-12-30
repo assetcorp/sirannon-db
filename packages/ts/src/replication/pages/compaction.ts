@@ -6,8 +6,9 @@ import type { PagePart, ReplicationMessage } from '../../transport/grpc/generate
 import { ReplicationError } from '../errors.js'
 import { PAGE_BASE } from './base.js'
 import { COMPACT_WINDOW, PrimaryCompaction } from './compact-primary.js'
+import { checkFile, copyFromFile, verifySnapshot } from './full-copy.js'
 import type { PageGroup } from './group.js'
-import { checkFile, installSnapshot, verifySnapshot } from './install.js'
+import { installFullCopy } from './install.js'
 import { IncomingPages, type StagedImage } from './staging.js'
 
 type Data = StagedImage['data'] | Uint8Array
@@ -100,7 +101,8 @@ class PrivateCopy {
       throw new ReplicationError('The replica cannot prove its live position')
     await this.apply(part, data, epoch, true)
     if (!this.verified || !this.image || epoch !== group.epoch) throw new ReplicationError('The private copy expired')
-    await installSnapshot(group, this.image, request, peer, part.primaryTerm, this.verified)
+    const copy = copyFromFile(group, this.image, this.verified)
+    await installFullCopy(group, copy, request, { peer, term: part.primaryTerm }, true)
     group.replaced = false
     group.engine.history.copyRequestId = request
   }

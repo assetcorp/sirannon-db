@@ -117,6 +117,7 @@ export class StorageMover {
    * @param entry - The root to start from, or nothing for a group whose nodes each store a separate copy.
    */
   async enterGroup(entry?: GroupEntry): Promise<void> {
+    await this.earlierReplacement()
     const options = this.deps.storage.awaitedOptions
     if (options === null) return
     await this.move(() => this.enter(options, entry))
@@ -152,14 +153,52 @@ export class StorageMover {
     if (this.moving) throw moveInProgress()
     if (this.closing) throw this.closedDuringMove()
     const { end } = replicationEngines.beginReplacement('storage move', moveInProgress)
-    const moving = operation()
-    this.step = moving.catch(() => undefined)
     try {
-      await moving
+      await this.asStep(operation)
     } finally {
-      this.step = null
       end()
     }
+  }
+
+  private async earlierReplacement(): Promise<void> {
+    const { encryption } = this.deps
+    while (encryption.replacing || this.step !== null) {
+      if (encryption.replacing) await encryption.waitForReplacement()
+      else await this.step
+    }
+  }
+
+  private async asStep(operation: () => Promise<void>): Promise<void> {
+    const running = operation()
+    this.step = running.catch(() => undefined)
+    try {
+      await running
+    } finally {
+      this.step = null
+    }
+  }
+
+  /**
+   * Installs the copy of the database that a replica receives from its primary, once any storage move ends.
+   *
+   * @param replacesFile - Whether the copy takes the place of the database file.
+   * @param install - Installs the copy.
+   */
+  async installCopy(replacesFile: boolean, install: () => Promise<void>): Promise<void> {
+    const { storage, attach } = this.deps
+    await this.earlierReplacement()
+    if (this.closing) throw this.closedDuringMove()
+    if (!replacesFile) return this.asStep(install)
+    await this.asStep(() =>
+      storage.whileReplacing(async () => {
+        try {
+          await storage.finish(true)
+          await install()
+        } finally {
+          if (storage.isStored) attach()
+        }
+      }),
+    )
   }
 
   private async enter(options: StorageOptions, group?: GroupEntry): Promise<void> {

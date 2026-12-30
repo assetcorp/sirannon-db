@@ -24,7 +24,7 @@ export class DatabaseCommits {
   private guard: LogGuard | null = null
   private closedAt: CommitPosition | null = null
   private canFixClosed = false
-  private fixing: Promise<unknown> | null = null
+  private readonly fixing = new Set<Promise<unknown>>()
   private ending = new AbortController()
 
   constructor(private readonly native: NativePages) {
@@ -76,6 +76,12 @@ export class DatabaseCommits {
     }
   }
 
+  /** Returns the newest commit of the open database. */
+  newest(): Promise<CommitPosition> {
+    if (this.host === null) throw new CommitUnavailable('The database is opening or closing, so its backup waits')
+    return this.host.withWriter(readCommitPosition)
+  }
+
   /**
    * Keeps the file at its newest commit.
    *
@@ -86,11 +92,11 @@ export class DatabaseCommits {
   async fix(signal: AbortSignal, atCommit?: CommitListener): Promise<FixedCommit> {
     const { source } = this
     const fixing = source === null ? this.fixClosedFile(signal, atCommit) : source.fix(signal, atCommit)
-    this.fixing = fixing
+    this.fixing.add(fixing)
     try {
       return await fixing
     } finally {
-      this.fixing = null
+      this.fixing.delete(fixing)
     }
   }
 
@@ -114,7 +120,7 @@ export class DatabaseCommits {
   async end(continues: () => boolean): Promise<void> {
     this.ending.abort()
     this.source = null
-    while (this.fixing !== null) await this.fixing.catch(() => undefined)
+    while (this.fixing.size > 0) await Promise.allSettled([...this.fixing])
     await this.checkpoints.free()
     const { host, guard } = this
     this.guard = null

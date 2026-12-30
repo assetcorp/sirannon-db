@@ -1,3 +1,5 @@
+import type { SQLiteConnection } from '../driver/types.js'
+
 /**
  * A commit in the history of a replication group.
  *
@@ -70,6 +72,8 @@ export interface StorageLeader {
 export interface StorageMember {
   /** The newest root that the pages on disk belong to. */
   readonly root: GroupRoot
+  /** The piece with the oldest root that this node reads, for its pages or for a backup. */
+  readonly oldestPieceInUse: number
   /**
    * Makes this node the only writer of the database in the store, and starts its uploads.
    *
@@ -97,6 +101,69 @@ export interface StorageMember {
   adopt(root: GroupRoot): Promise<boolean>
   /** Deletes the pieces that no root in use refers to, after a replica adopts a newer root. */
   removeUnusedPieces(): void
+  /**
+   * Keeps the pieces of a root in the store, so that a new replica can start from that root. The primary takes the
+   * newest root when the replica can start there, and uploads every committed write for a new root otherwise.
+   *
+   * @param start - The commits from which the replica can start.
+   * @returns The root, which the caller releases, or `null` while the store holds no complete copy of the database and
+   * while the replica can start from no root.
+   */
+  pinForReplica(start: ReplicaStart): Promise<PinnedGroupRoot | null>
+}
+
+/**
+ * The commits from which a new replica can start, as the replication group of the primary knows them.
+ *
+ * @internal
+ */
+export interface ReplicaStart {
+  /**
+   * Returns whether a root holds every change of the group, and keeps each later commit for the replica from the call
+   * on. The replica compares its changes with the root and records each change that the root lacks as rolled back, so a
+   * root without a confirmed change is no start for it.
+   *
+   * @param root - The newest root.
+   */
+  startsAt(root: GroupRoot): boolean
+  /**
+   * Returns whether the group can confirm a commit without the replica. An upload waits for that confirmation, so
+   * without it the replica needs another copy.
+   */
+  canConfirm(): boolean
+  /**
+   * Called at the commit of a new root, while no other write can commit. A later try of the same upload calls the
+   * function again at a newer commit.
+   */
+  atCommit(): void
+}
+
+/**
+ * A root whose pieces stay in the store until its release.
+ *
+ * @internal
+ */
+export interface PinnedGroupRoot {
+  readonly root: GroupRoot
+  /** Lets a later upload delete the pieces that no newer root uses. */
+  release(): void
+}
+
+/**
+ * A copy of the database that a replica opens from a root of the primary. The disk holds only the pages that the replica
+ * reads.
+ *
+ * @internal
+ */
+export interface GroupCopy {
+  /** The size of the whole database at that root. */
+  readonly databaseBytes: number
+  /** Opens a connection for reads, which the caller closes. */
+  open(): Promise<SQLiteConnection>
+  /** Puts the copy in the place of the database file. The caller closes every connection to both first. */
+  install(): Promise<void>
+  /** Closes the copy, and deletes it unless it is the database of this node. */
+  discard(): Promise<void>
 }
 
 /**
@@ -126,6 +193,20 @@ export interface GroupStorage {
    * separate copy.
    */
   enter(entry?: GroupEntry): Promise<void>
+  /**
+   * Opens a copy of the database from a root of the primary, next to the database file.
+   *
+   * @param root - The root.
+   * @returns The copy, which the caller discards after it installs the copy or gives it up.
+   */
+  openCopy(root: GroupRoot): Promise<GroupCopy>
+  /**
+   * Puts a full copy from the primary in the place of a stored database, whose connections the caller closes first. The
+   * pages of the copy leave the disk after the replica adopts a root that includes them.
+   *
+   * @param sourcePath - The path of the copy, which is an ordinary database file in the same directory.
+   */
+  replaceFile(sourcePath: string): Promise<void>
   /**
    * Registers a function that the database calls when its member or its name in the store changes.
    *

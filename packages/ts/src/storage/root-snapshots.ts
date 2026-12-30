@@ -1,10 +1,11 @@
 import { setTimeout as delay } from 'node:timers/promises'
 import type { DatabaseSnapshot } from '../core/backup/database-snapshot.js'
 import { StorageError } from '../core/storage/errors.js'
+import type { DatabaseUploads } from './database-uploads.js'
 import { lockBytePage } from './format.js'
 import { readPages } from './page-fetcher.js'
 import { type BlockCache, PageIndex } from './page-index.js'
-import type { CommitListener, PinnedRoot } from './root-pins.js'
+import type { PinnedRoot } from './root-pins.js'
 import type { StoreClient } from './store-client.js'
 
 const PART_BYTES = 8 * 1024 * 1024
@@ -89,26 +90,45 @@ export class RootSnapshots {
   /**
    * @param client - The client of the database.
    * @param cache - Keeps the index blocks in memory.
-   * @param pin - Uploads every committed write, and keeps the pieces of the new root in the store.
+   * @param uploads - The uploads that store the roots.
    */
   constructor(
     private readonly client: StoreClient,
     private readonly cache: BlockCache,
-    private readonly pin: (atCommit: CommitListener) => Promise<PinnedRoot>,
+    private readonly uploads: Pick<DatabaseUploads, 'pin' | 'pinFollowed'>,
   ) {}
 
   /**
-   * Uploads every committed write, and opens the root that describes them.
+   * Opens a root that describes every write that commits before this call. A replica waits until its primary stores that
+   * root, and any other node uploads it.
    *
-   * @returns The whole database at that commit, which the caller releases.
+   * @param longestWaitMs - The longest that a replica waits, in milliseconds.
+   * @returns The whole database at the commit of the root, which the caller releases.
    */
-  async open(): Promise<DatabaseSnapshot> {
+  async open(longestWaitMs: number): Promise<DatabaseSnapshot> {
     const { signal } = this.ending
+    let pinned = await this.pinFollowed(signal, longestWaitMs)
     let takenAt = Date.now()
-    const pinned = await this.pin(async () => {
+    pinned ??= await this.uploads.pin(async () => {
       takenAt = Date.now()
     })
-    return new RootSnapshot(this.client, this.cache, pinned, takenAt, signal, () => pinned.release())
+    const { release } = pinned
+    return new RootSnapshot(this.client, this.cache, pinned, takenAt, signal, release)
+  }
+
+  private async pinFollowed(signal: AbortSignal, longestWaitMs: number): Promise<PinnedRoot | null> {
+    const limit = AbortSignal.timeout(longestWaitMs)
+    try {
+      return await this.uploads.pinFollowed(AbortSignal.any([signal, limit]))
+    } catch (err) {
+      signal.throwIfAborted()
+      if (!limit.aborted) throw err
+      throw new StorageError(
+        `The primary stores no root with the newest writes of this replica within ${longestWaitMs} ms, so its backup stops`,
+        'STORAGE_UNAVAILABLE',
+        err,
+      )
+    }
   }
 
   /** Fails every read of an open snapshot, because the database closes. */

@@ -60,7 +60,8 @@ export async function removeSideFiles(path: string): Promise<void> {
  */
 export async function discardReplacement(path: string): Promise<void> {
   for (const side of [sourcePath(path), replacementPath(path)]) {
-    if ((await sizeOf(pageMapPath(side))) !== null) await removeSideFiles(side)
+    const exists = (await sizeOf(pageMapPath(side))) !== null || (await sizeOf(side)) !== null
+    if (exists) await removeSideFiles(side)
   }
 }
 
@@ -97,8 +98,9 @@ async function renameWhenPresent(from: string, to: string): Promise<void> {
 }
 
 /**
- * Moves a complete replacement into the place of the database file. The call can run again after a crash at any step,
- * because the state file moves last.
+ * Moves a complete replacement into the place of the database file. A later call can finish the move after a crash at
+ * any step, because the database file moves first and the state file moves last. A replacement without a page map is an
+ * ordinary database file, so the call deletes the page map of the file that it replaces.
  *
  * @param path - The path of the database file.
  * @param moveStoreCopy - Moves the copies of the other files that are under the key of the database.
@@ -108,8 +110,13 @@ export async function finishReplacement(path: string, moveStoreCopy: () => Promi
   if (!(await hasReplacement(path))) return
   const replacement = replacementPath(path)
   for (const suffix of LOG_SUFFIXES) await rm(`${path}${suffix}`, { force: true })
+  if ((await sizeOf(replacement)) !== null) {
+    if ((await sizeOf(pageMapPath(replacement))) === null) await rm(pageMapPath(path), { force: true })
+    await syncDirectory(path)
+    await rename(replacement, path)
+    await syncDirectory(path)
+  }
   await renameWhenPresent(pageMapPath(replacement), pageMapPath(path))
-  await renameWhenPresent(replacement, path)
   await moveStoreCopy()
   await syncDirectory(path)
   await rename(localStatePath(replacement), localStatePath(path))

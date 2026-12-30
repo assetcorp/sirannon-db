@@ -1,7 +1,7 @@
 import type { DatabaseSnapshot } from '../backup/database-snapshot.js'
 import type { KeptLog } from '../backup/kept-log.js'
 import type { SQLiteConnection, SQLiteDriver } from '../driver/types.js'
-import type { GroupEntry, StorageMember } from './group.js'
+import type { GroupCopy, GroupEntry, GroupRoot, StorageMember } from './group.js'
 import type { ReplacementRequest, StoredReplacement } from './replacement.js'
 import type { StoredRestore, StoredRestoreRequest } from './restore.js'
 import type { StorageHold, StorageLimits, StorageOptions, StorageStatus } from './types.js'
@@ -147,6 +147,13 @@ export interface StoredDatabase {
    */
   startReplacement(request: ReplacementRequest): Promise<StoredReplacement>
   /**
+   * Puts an ordinary database file in the place of the files and closes the database, whose connections the caller
+   * closes first. The caller opens the database again afterwards.
+   *
+   * @param sourcePath - The path of the ordinary file, in the directory of the database.
+   */
+  replaceFile(sourcePath: string): Promise<void>
+  /**
    * Ends the uploads while the connections are open.
    *
    * @param skipsLastUpload - Whether to leave out the last upload that the options ask for.
@@ -178,6 +185,14 @@ export interface StorageEngine {
    * @throws A `StorageError` with `STORAGE_CONFLICT` when the store holds another database under the same name.
    */
   prepareMove(request: StoredDatabaseRequest, group?: GroupEntry): Promise<void>
+  /**
+   * Opens a copy of a replica's database from a root of the primary, next to the database file.
+   *
+   * @param request - The settings of the database.
+   * @param root - The root.
+   * @returns The copy, which the caller installs or discards.
+   */
+  openRootCopy(request: StoredDatabaseRequest, root: GroupRoot): Promise<GroupCopy>
   /**
    * Returns whether the disk holds the files of a stored database, and `false` for an ordinary SQLite file.
    *

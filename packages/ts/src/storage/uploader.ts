@@ -174,6 +174,7 @@ export class Uploader {
       ...finished,
       complete,
       databaseId: this.state.databaseId,
+      lineage: this.state.root.lineage,
       term: this.state.term,
       commitId: commit.commitId,
       sequence: commit.sequence,

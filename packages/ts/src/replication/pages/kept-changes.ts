@@ -27,20 +27,20 @@ const KEPT_CHANGES_PER_READ = 64
  * @internal
  */
 export interface IncomingCopy {
-  path: string
+  /** Opens a connection for reads, which the caller closes. */
+  open(): Promise<SQLiteConnection>
   primaryNodeId: string
   term: bigint
 }
 
 async function sharedPointHlc(
-  engine: ReplicationEngine,
   live: SQLiteConnection,
-  copyPath: string,
+  incoming: IncomingCopy,
   origins: readonly string[],
 ): Promise<string | null> {
   let page = await selectHistoryChangesBeforeSeq(live, CHANGES_TABLE, origins, null, KEPT_CHANGES_PER_READ)
   if (!page.length) return null
-  const copy = await engine.database.openReplicationSnapshot(copyPath, true)
+  const copy = await incoming.open()
   try {
     if (!(await selectTableExists(copy, CHANGES_TABLE))) return null
     const oldest = await (await copy.prepare(selectMinChangeSeqSql(CHANGES_TABLE))).get<{ seq: unknown }>()
@@ -84,7 +84,7 @@ async function* unsharedChanges(
 ): AsyncGenerator<RolledBackChangeRow[]> {
   if (!(await selectTableExists(live, CHANGES_TABLE))) return
   const origins = historyOrigins(engine)
-  const cut = await sharedPointHlc(engine, live, copy.path, origins)
+  const cut = await sharedPointHlc(live, copy, origins)
   const unshared: UnsharedChanges = cut === null ? { notFromPrimary: copy.primaryNodeId } : { afterHlc: cut }
   const stamp = { term: copy.term, nowSeconds: Date.now() / 1000 }
   let after = 0n

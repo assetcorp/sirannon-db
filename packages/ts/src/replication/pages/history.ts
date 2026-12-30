@@ -177,10 +177,14 @@ export class PageHistory {
     return (await selectPageCommit(this.engine.writerConn, id))?.sequence === sequence
   }
 
-  lookup(id: string, sequence: bigint): Point | undefined {
+  find(id: string): Point | undefined {
     const point = this.origin?.commitId === id ? this.origin : this.commits.find(c => c.commitId === id)
-    if (point?.sequence !== sequence || point.order < this.resumeFloor) return
-    return point
+    return point && point.order >= this.resumeFloor ? positionOf(point) : undefined
+  }
+
+  lookup(id: string, sequence: bigint): Point | undefined {
+    const point = this.find(id)
+    return point?.sequence === sequence ? point : undefined
   }
 
   offer(id: string, position: PagePosition, snapshot: boolean) {

@@ -1,5 +1,6 @@
 import type { SQLiteConnection } from '../core/driver/types.js'
 import { StorageError } from '../core/storage/errors.js'
+import type { GroupRoot } from '../core/storage/group.js'
 import type { StoredRoot } from './format.js'
 import type { RootState } from './root-state.js'
 
@@ -10,6 +11,8 @@ import type { RootState } from './root-state.js'
  */
 export interface PinnedRoot {
   readonly root: StoredRoot
+  /** Where the store holds the root. */
+  readonly position: GroupRoot
   /** Lets a later upload delete the pieces that no newer root uses. */
   release(): void
 }
@@ -73,16 +76,24 @@ export class RootPins {
    *
    * @param state - The newest root of the database.
    */
-  settle({ root, rootPiece }: RootState): void {
-    if (!root.complete) {
+  settle(state: RootState): void {
+    if (!state.root.complete) {
       this.reject(new StorageError('The store holds no complete copy of the database yet', 'STORAGE_UNAVAILABLE'))
       return
     }
-    for (const { resolve } of this.taken.splice(0)) {
-      const key = {}
-      this.pinned.set(key, rootPiece)
-      resolve({ root, release: () => void this.pinned.delete(key) })
-    }
+    for (const { resolve } of this.taken.splice(0)) resolve(this.pin(state))
+  }
+
+  /**
+   * Pins the newest root at once.
+   *
+   * @param state - The newest root of the database.
+   * @returns The root, which the caller releases.
+   */
+  pin({ root, rootPiece, position }: RootState): PinnedRoot {
+    const key = {}
+    this.pinned.set(key, rootPiece)
+    return { root, position, release: () => void this.pinned.delete(key) }
   }
 
   /**

@@ -18,7 +18,7 @@ const ID_BYTES = 16
 const PROOF_BYTES = 32
 const PIECE_RECORD_BYTES = 12
 const HOLD_BYTES = 28
-const FIXED_ROOT_BYTES = 8 + ID_BYTES + 8 + ID_BYTES + 16 + 12 + ENTRY_BYTES + 4 + ENTRY_BYTES
+const FIXED_ROOT_BYTES = 8 + 2 * ID_BYTES + 8 + ID_BYTES + 16 + 12 + ENTRY_BYTES + 4 + ENTRY_BYTES
 const PROOF_KEY_INFO = 'sirannon storage root'
 
 /**
@@ -51,6 +51,11 @@ export interface PieceHold {
 export interface StoredRoot {
   complete: boolean
   databaseId: string
+  /**
+   * The random identifier of the file whose pages the root describes. A key change and a compaction write a new file, so
+   * they start another lineage. An absent page has the same content in two roots of one lineage only.
+   */
+  lineage: string
   term: bigint
   commitId: string
   sequence: bigint
@@ -238,6 +243,7 @@ export function encodeRoot(root: StoredRoot, proof: RootProof): Buffer {
   let at = fixed.writeUInt32BE(FORMAT_VERSION, 0)
   at = fixed.writeUInt32BE(root.complete ? 1 : 0, at)
   at += fixed.write(root.databaseId, at, 'hex')
+  at += fixed.write(root.lineage, at, 'hex')
   at = fixed.writeBigInt64BE(root.term, at)
   at += fixed.write(root.commitId, at, 'hex')
   at = fixed.writeBigInt64BE(root.sequence, at)
@@ -318,6 +324,7 @@ export function decodeRoot(bytes: Uint8Array, proof: RootProof): StoredRoot {
   const root: StoredRoot = {
     complete: reader.uint32() === 1,
     databaseId: reader.take(ID_BYTES).toString('hex'),
+    lineage: reader.take(ID_BYTES).toString('hex'),
     term: reader.int64(),
     commitId: reader.take(ID_BYTES).toString('hex'),
     sequence: reader.int64(),

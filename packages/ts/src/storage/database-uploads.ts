@@ -1,7 +1,7 @@
 import type { KeptLog } from '../core/backup/kept-log.js'
 import type { StorageHost } from '../core/storage/engine.js'
 import { CommitUnavailable, StorageError } from '../core/storage/errors.js'
-import type { GroupRoot, StorageLeader, StorageMember } from '../core/storage/group.js'
+import type { GroupRoot, PinnedGroupRoot, ReplicaStart, StorageLeader, StorageMember } from '../core/storage/group.js'
 import type { StorageHold } from '../core/storage/types.js'
 import { DatabaseCommits } from './database-commits.js'
 import type { PieceHold } from './format.js'
@@ -12,18 +12,12 @@ import { RootAdoption } from './root-adoption.js'
 import { type CommitListener, type PinnedRoot, RootPins } from './root-pins.js'
 import { UploadHolds } from './upload-holds.js'
 import type { UploadParts } from './upload-parts.js'
+import { assertUploads, type UploadRole } from './upload-role.js'
 import { UploadSchedule } from './upload-schedule.js'
 import { type CommitPosition, Uploader } from './uploader.js'
 
 const LONGEST_COMMIT_WAIT_MS = 30_000
 const LONGEST_RETRY_DELAY_MS = 60_000
-
-/**
- * Which node uploads the database. A database outside a group uploads alone, and one that opens for a replication group
- * waits until the group makes this node its primary or a replica. A replica follows the uploads of the primary, or
- * uploads under a separate name.
- */
-type UploadRole = 'alone' | 'waiting' | 'primary' | 'follower' | 'separate replica'
 
 /**
  * Uploads the committed writes of one database while it is open, and the ones that wait on disk after it closes. On a
@@ -168,17 +162,22 @@ export class DatabaseUploads implements StorageMember {
   /** Confirms that this node can write to the store. */
   readonly authorize = async (commit?: CommitPosition): Promise<void> => {
     const { leader } = this
-    this.assertUploadsHere()
+    assertUploads(this.role)
     await leader?.authorize(commit)
     if (this.leader !== leader) throw new CommitUnavailable('The replication group changes its primary')
-    this.assertUploadsHere()
+    assertUploads(this.role)
   }
 
-  private assertUploadsHere(): void {
-    if (this.uploadsHere) return
-    throw this.role === 'follower'
-      ? new StorageError('This node is a replica, so make the call on the primary of its group', 'STORAGE_UNSUPPORTED')
-      : new StorageError('The database waits for its replication group before it uploads', 'STORAGE_UNAVAILABLE')
+  /**
+   * Waits on a replica until the newest root of the primary has every commit that this replica has at the call, and
+   * keeps the pieces of that root in the store.
+   *
+   * @param signal - Ends the wait.
+   * @returns The root, which the caller releases, or `null` on a node that uploads the database.
+   */
+  async pinFollowed(signal: AbortSignal): Promise<PinnedRoot | null> {
+    const isCurrent = await this.adoption.awaitNewestCommit(() => this.role === 'follower', signal)
+    return isCurrent ? this.pins.pin(this.parts.state) : null
   }
 
   /**
@@ -187,12 +186,12 @@ export class DatabaseUploads implements StorageMember {
    * @param holdId - The identifier of the hold.
    */
   async release(holdId: string): Promise<void> {
-    this.assertUploadsHere()
+    assertUploads(this.role)
     if (this.holds.release(holdId)) await this.run()
   }
 
   private async upload(): Promise<void> {
-    this.assertUploadsHere()
+    assertUploads(this.role)
     if (this.conflict !== null) throw this.conflict
     const { holds, pins } = this
     const { state, shared, options, onSettled } = this.parts
@@ -206,6 +205,7 @@ export class DatabaseUploads implements StorageMember {
       while (!state.root.complete && !this.paused) await this.uploadCommit(holds.unexpired)
       pins.settle(state)
       await holds.record(recorded => this.uploadCommit(recorded))
+      if (this.claimed && state.root.complete) this.leader?.announce(state.position)
       this.failures = 0
       shared.noteUpload(store, false)
       onSettled(null)
@@ -243,7 +243,7 @@ export class DatabaseUploads implements StorageMember {
   }
 
   private async uploadCommit(holds: readonly PieceHold[]): Promise<void> {
-    const { native, shared, state } = this.parts
+    const { native, shared } = this.parts
     await this.commits.awaitOlderReads()
     const { pending, pageSize } = native.status()
     const source = {
@@ -252,7 +252,6 @@ export class DatabaseUploads implements StorageMember {
     }
     await shared.withUploadMemory(pending * pageSize, () => this.uploader.upload(source, holds))
     this.holds.noteRecorded()
-    if (state.root.complete) this.leader?.announce(state.position)
   }
 
   private get commitListener(): CommitListener | undefined {
@@ -268,6 +267,10 @@ export class DatabaseUploads implements StorageMember {
     return this.parts.state.position
   }
 
+  get oldestPieceInUse(): number {
+    return Math.min(this.parts.state.rootPiece, ...this.pins.pieces)
+  }
+
   private take(role: UploadRole, leader: StorageLeader | null): void {
     if (this.role === role && this.leader === leader) return
     this.role = role
@@ -280,10 +283,7 @@ export class DatabaseUploads implements StorageMember {
   }
 
   lead(leader: StorageLeader): void {
-    if (this.leader === leader) return
     this.take('primary', leader)
-    const { root, position } = this.parts.state
-    if (root.complete) leader.announce(position)
   }
 
   follow(): void {
@@ -302,13 +302,23 @@ export class DatabaseUploads implements StorageMember {
     if (this.role !== 'follower') return false
     const { onSettled } = this.parts
     try {
-      const adopted = await this.adoption.adopt(root)
+      const adopted = await this.adoption.adopt(root, () => this.role === 'follower')
       onSettled(null)
       return adopted
     } catch (err) {
       onSettled(err)
       throw err
     }
+  }
+
+  async pinForReplica({ startsAt, canConfirm, atCommit }: ReplicaStart): Promise<PinnedGroupRoot | null> {
+    const { state } = this.parts
+    if (this.role === 'primary' && !this.claimed) await this.claim()
+    if (this.role !== 'primary' || !this.claimed || !state.root.complete) return null
+    const isUsable = startsAt(state.position)
+    if (!isUsable && !canConfirm()) return null
+    const { position, release } = isUsable ? this.pins.pin(state) : await this.pin(async () => atCommit())
+    return { root: position, release }
   }
 
   removeUnusedPieces(): void {

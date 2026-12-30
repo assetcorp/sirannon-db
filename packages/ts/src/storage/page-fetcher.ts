@@ -179,8 +179,11 @@ export class PageFetcher {
     const located = await Promise.all(
       pages.map(async page => {
         const entry = await index.pageEntry(page)
-        if (entry === null || entry.readUInt32BE(0) === 0) throw corruptPage(this.client.name, page)
-        return locate(page, entry)
+        if (entry !== null && entry.readUInt32BE(0) !== 0) return locate(page, entry)
+        throw new StorageError(
+          `The root of '${this.client.name}' has no position for page ${page} among its ${index.root.pages} pages`,
+          'STORAGE_CORRUPT',
+        )
       }),
     )
     const pageSize = index.root.pageSize

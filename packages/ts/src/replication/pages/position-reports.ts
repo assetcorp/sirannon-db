@@ -5,6 +5,19 @@ interface CommitHistory {
 }
 
 /**
+ * Returns whether this node's history includes the commit that the coordinator records as the durability point.
+ *
+ * @param history - This node's page history.
+ * @param state - The group state that holds the durability point.
+ * @returns True when the history includes the commit, or when the record holds none.
+ * @internal
+ */
+export async function holdsDurabilityCommit(history: CommitHistory, state: ReplicationGroupState): Promise<boolean> {
+  const { durabilityCommitId, durabilityPointSeq } = state
+  return durabilityCommitId === undefined || history.contains(durabilityCommitId, durabilityPointSeq)
+}
+
+/**
  * Returns whether this node's history is at least as new as the commit that another voter reports.
  *
  * The group's durability commit has to be in this node's history first. A report from below the durability point is
@@ -24,10 +37,7 @@ export async function includesReport(
   commitId: string,
   sequence: bigint,
 ): Promise<boolean> {
-  const { durabilityCommitId, durabilityPointSeq } = state
-  if (durabilityCommitId !== undefined) {
-    if (!(await history.contains(durabilityCommitId, durabilityPointSeq))) return false
-    if (sequence < durabilityPointSeq) return true
-  }
+  if (!(await holdsDurabilityCommit(history, state))) return false
+  if (state.durabilityCommitId !== undefined && sequence < state.durabilityPointSeq) return true
   return history.contains(commitId, sequence)
 }

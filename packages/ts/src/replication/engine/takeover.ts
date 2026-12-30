@@ -8,7 +8,7 @@ import {
   takeoverWitnesses,
 } from '../coordinator/takeover-rules.js'
 import type { ReplicationGroupState } from '../coordinator/types.js'
-import { includesReport } from '../pages/position-reports.js'
+import { holdsDurabilityCommit, includesReport } from '../pages/position-reports.js'
 import { pageGroups } from '../pages/registry.js'
 import { reportPositionForAdmission } from './admission-report.js'
 import { applyCoordinatorState } from './coordinator-authority.js'
@@ -39,6 +39,8 @@ async function holdsHistoryTail(
 }
 
 async function confirmedWitnesses(engine: ReplicationEngine, state: ReplicationGroupState): Promise<string[] | null> {
+  const pages = pageGroups.get(engine)
+  if (pages?.active() && !(await holdsDurabilityCommit(pages.history, state))) return null
   const { witnesses, required } = takeoverWitnesses(state, engine.nodeId)
   const confirmed: string[] = []
   for (const nodeId of witnesses) {

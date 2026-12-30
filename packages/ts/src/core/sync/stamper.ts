@@ -4,11 +4,10 @@ import { CHANGES_TABLE } from '../internal-tables.js'
 import { execute } from '../query-executor.js'
 import { randomHex } from '../random-hex.js'
 import {
-  ensureMetaTable,
+  ensureChangesTable,
   insertMetaValueIfAbsent,
   selectMaxChangeHlc,
   selectMetaValue,
-  selectTableExists,
   updateChangeStampsAboveMetaSeqSql,
   upsertMetaMaxChangeSeqSql,
   upsertMetaValueAndMaxChangeSeqSql,
@@ -46,7 +45,7 @@ export class SyncStamper {
   }
 
   static async init(conn: SQLiteConnection, changesTable: string = CHANGES_TABLE): Promise<SyncStamper> {
-    await ensureMetaTable(conn)
+    await ensureChangesTable(conn, changesTable)
 
     await insertMetaValueIfAbsent(conn, NODE_ID_META_KEY, randomHex(16))
     const nodeId = await selectMetaValue(conn, NODE_ID_META_KEY)
@@ -59,9 +58,7 @@ export class SyncStamper {
     if (persisted !== null) {
       hlc.receive(persisted)
     }
-    const persistedMax = (await selectTableExists(conn, changesTable))
-      ? await selectMaxChangeHlc(conn, changesTable)
-      : null
+    const persistedMax = await selectMaxChangeHlc(conn, changesTable)
     if (persistedMax !== null && isWellFormedHlc(persistedMax)) {
       hlc.receive(persistedMax)
     }

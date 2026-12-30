@@ -116,6 +116,7 @@ interface FormerPrimaryOptions {
   unconfirmed?: readonly string[]
   featureLevel?: FeatureLevel
   keyPrefix?: string
+  driver?: Cluster['drivers'][number]
   confirmsAfterLoss?: boolean
   beforeLoss?: (cluster: Cluster, groupId: string) => Promise<string[]>
 }
@@ -128,6 +129,7 @@ export async function stopFormerPrimaryWithUnconfirmedWrites(
     unconfirmed = UNCONFIRMED.slice(0, 1),
     featureLevel = 6,
     keyPrefix = randomUUID(),
+    driver,
     confirmsAfterLoss = true,
     beforeLoss = async () => [],
   }: FormerPrimaryOptions,
@@ -135,6 +137,7 @@ export async function stopFormerPrimaryWithUnconfirmedWrites(
   const groupId = groupPreferring(ids[0])
   const cluster = pageCluster(hosts, keyPrefix, groupId, directory)
   const { coordinators, engines, openNode, stop, until } = cluster
+  if (driver) cluster.drivers.fill(driver)
   const link = await proxiedNode(cluster, 0)
   try {
     await seedGroup(cluster, directory, groupId, featureLevel)

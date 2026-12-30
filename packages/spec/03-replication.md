@@ -239,7 +239,7 @@ if localChange.nodeId == primaryNodeId:  return keep_local
 return LWW(ctx)
 ```
 
-**FieldMerge.** Merges non-overlapping column changes; the per-column HLC resolves an overlap.
+**FieldMerge.** Merges non-overlapping column changes; the per-column HLC resolves an overlap. For a delete, FieldMerge must return LWW(ctx).
 
 ```text
 versions = columnVersions(table, rowId)
@@ -254,6 +254,8 @@ for col in overlap:
   else if equal and remoteChange.nodeId > versions[col].nodeId: merged[col] = remoteData[col]
 return merge(merged)
 ```
+
+After a `merge`, the batch applier must keep the version of each column that keeps its stored value, unless the update changes the column to that same value. For every other column, the batch applier must record the update's version when it is higher than the column's version.
 
 ---
 
@@ -285,6 +287,20 @@ return merge(merged)
 - The primary must enforce each write's [write concern](#write-concern) against the commit that contains it.
 - For `all`, the primary must also meet the `majority` requirement.
 - On promotion, the new primary must advance its [clock](#hybrid-logical-clock-hlc) past the latest timestamp in the installed history before it accepts writes.
+- Before a primary records its first change of a term, it must skip a range of change-log sequences in the same transaction, unless the database records that term for the same group and coordinator's store.
+- The primary must compute the range as follows, where `recordedTerm` is 1 when the database records no term:
+
+```text
+after   = highestAssignedSeq
+terms   = max(1, term - recordedTerm)
+through = max(after, previousDurabilityPointSeq) + terms * 2^32 + randomInteger(0, 2^28 - 1)
+```
+
+- The primary must raise the highest assigned sequence to `through`, so that the next change takes the sequence above it.
+- In term 1, a primary whose database records no term must record the term and skip no range.
+- The primary must record the term and its ranges in `_sirannon_meta` under `change_log_gaps`, in the transaction that skips the range.
+- The value must be a JSON object that holds `term` as a decimal string, `group` as the coordinator's store ID and the page snapshot ID joined by `/`, and `gaps` as an array of `{ after, through }` in ascending order, with both sequences as decimal strings.
+- The primary must keep each range until it deletes a change above that range.
 
 ## Batches (Normative Wire Format)
 

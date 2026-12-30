@@ -46,6 +46,44 @@ describe('a replica row that differs from the primary when a primary update arri
   it('merges column by column with a field-merge resolver, keeping large integers and blobs intact', async () => {
     const { scene } = handle
     const storage = replicaStorage()
+    const versions = columnVersionsOf(storage.dbPath)
+    const primary = await scene.primary(PRIMARY, { schema: [LEDGER_SCHEMA], watch: ['ledger'] })
+    const replica = await scene.replica(REPLICA, {
+      port: primary.port,
+      storage,
+      config: { defaultConflictResolver: new FieldMergeResolver(versions) },
+    })
+    await ready(replica)
+    await primary.engine.execute(INSERT_LEDGER, [1, 'opened on the primary', FIRST_AMOUNT, FIRST_PAYLOAD])
+    await caughtUp(replica, primary)
+    const inserted = await versions('ledger', '1')
+
+    writeOutsideReplication(storage.dbPath, 'UPDATE ledger SET label = ?, amount = ? WHERE id = 1', [
+      'relabelled on the replica',
+      SECOND_AMOUNT,
+    ])
+    await primary.engine.execute('UPDATE ledger SET amount = ?, payload = ? WHERE id = 1', [
+      SECOND_AMOUNT,
+      SECOND_PAYLOAD,
+    ])
+    await caughtUp(replica, primary)
+    const merged = await versions('ledger', '1')
+    for (const column of ['id', 'label']) expect(merged.get(column)).toEqual(inserted.get(column))
+    expect(merged.get('payload')?.hlc.localeCompare(String(inserted.get('payload')?.hlc))).toBe(1)
+    expect(merged.get('amount')).toEqual(merged.get('payload'))
+
+    expect(tableRows(primary.dbPath, 'ledger')).toEqual([
+      { id: 1, label: 'opened on the primary', amount: SECOND_AMOUNT, payload: SECOND_PAYLOAD },
+    ])
+    expect(tableRows(replica.dbPath, 'ledger')).toEqual([
+      { id: 1, label: 'relabelled on the replica', amount: SECOND_AMOUNT, payload: SECOND_PAYLOAD },
+    ])
+    expect(errorsOf(replica)).toEqual([])
+  })
+
+  it('deletes the row with a field-merge resolver when the primary deletes it after the replica row changes', async () => {
+    const { scene } = handle
+    const storage = replicaStorage()
     const primary = await scene.primary(PRIMARY, { schema: [LEDGER_SCHEMA], watch: ['ledger'] })
     const replica = await scene.replica(REPLICA, {
       port: primary.port,
@@ -57,18 +95,11 @@ describe('a replica row that differs from the primary when a primary update arri
     await caughtUp(replica, primary)
 
     writeOutsideReplication(storage.dbPath, 'UPDATE ledger SET label = ? WHERE id = 1', ['relabelled on the replica'])
-    await primary.engine.execute('UPDATE ledger SET amount = ?, payload = ? WHERE id = 1', [
-      SECOND_AMOUNT,
-      SECOND_PAYLOAD,
-    ])
+    await primary.engine.execute('DELETE FROM ledger WHERE id = 1')
     await caughtUp(replica, primary)
 
-    expect(tableRows(primary.dbPath, 'ledger')).toEqual([
-      { id: 1, label: 'opened on the primary', amount: SECOND_AMOUNT, payload: SECOND_PAYLOAD },
-    ])
-    expect(tableRows(replica.dbPath, 'ledger')).toEqual([
-      { id: 1, label: 'relabelled on the replica', amount: SECOND_AMOUNT, payload: SECOND_PAYLOAD },
-    ])
+    expect(tableRows(primary.dbPath, 'ledger')).toEqual([])
+    expect(tableRows(replica.dbPath, 'ledger')).toEqual([])
     expect(errorsOf(replica)).toEqual([])
   })
 

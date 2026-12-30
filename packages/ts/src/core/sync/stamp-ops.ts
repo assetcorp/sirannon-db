@@ -1,4 +1,4 @@
-import { decodeTaggedValues } from '../cdc/encoding.js'
+import { decodeLoggedRow, UnreadableChangeError } from '../cdc/logged-row.js'
 import type { SQLiteConnection } from '../driver/types.js'
 import { trustedStatement } from '../prepared-statements.js'
 import { selectChangePageSql } from '../system-catalog/changes-table.js'
@@ -8,6 +8,8 @@ import {
   selectChangeHlcBeforeSeq,
   selectNodeChangesAfterSeqSql,
   selectTableExists,
+  TABLE_XINFO_HIDDEN,
+  tableColumnsWithGenerated,
   updateChangeStampsAfterSeqSql,
   upsertMetaValue,
   type VersionedRow,
@@ -105,11 +107,16 @@ export async function recordLocalColumnVersions(
         deletes = []
       }
 
-      const oldData = row.old_data ? (decodeTaggedValues(JSON.parse(row.old_data)) as Record<string, unknown>) : {}
-      const newData = row.new_data ? (decodeTaggedValues(JSON.parse(row.new_data)) as Record<string, unknown>) : {}
       const { table_name: tableName, hlc, node_id: nodeId } = row
       const rowId = String(row.row_id)
       const version = { hlc, nodeId }
+      const images = decodeImages(row)
+      if (images === null) {
+        const every = await ordinaryColumnNames(tx, tableName)
+        await versions.recordWrite({ tableName, rowId, written: every, tableColumns: every, version }, 'newer')
+        continue
+      }
+      const { oldData, newData } = images
       const tableColumns = Object.keys(newData)
       let written = tableColumns
 
@@ -128,6 +135,23 @@ export async function recordLocalColumnVersions(
     await versions.flush()
     if (!bounded || passedEnd || (!rows.at(-1)?.lookahead && rows.length < limit)) break
   }
+}
+
+function decodeImages(row: ChangeRow): Record<'oldData' | 'newData', Record<string, unknown>> | null {
+  try {
+    return {
+      oldData: row.old_data ? decodeLoggedRow(row.old_data, row) : {},
+      newData: row.new_data ? decodeLoggedRow(row.new_data, row) : {},
+    }
+  } catch (error) {
+    if (error instanceof UnreadableChangeError) return null
+    throw error
+  }
+}
+
+async function ordinaryColumnNames(tx: SQLiteConnection, table: string): Promise<string[]> {
+  const columns = await tableColumnsWithGenerated(tx, table)
+  return columns.filter(({ hidden }) => hidden === TABLE_XINFO_HIDDEN.ordinary).map(({ name }) => name)
 }
 
 function sameValue(a: unknown, b: unknown): boolean {

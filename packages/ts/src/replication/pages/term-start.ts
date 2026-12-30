@@ -1,5 +1,8 @@
 import { randomBytes } from 'node:crypto'
+import { replaceEarlierTriggers, tablesWithEarlierTriggers } from '../../core/cdc/trigger-upgrade.js'
 import { replicationPages } from '../../core/driver/pages.js'
+import { CDC_TRIGGER_PREFIX } from '../../core/internal-tables.js'
+import { selectCaptureTriggers } from '../../core/system-catalog/capture-triggers.js'
 import { insertPageCommit } from '../../core/system-catalog/page-commits-table.js'
 import { lacksVersionFloor } from '../coordinator/page-record.js'
 import type { ReplicationGroupState } from '../coordinator/types.js'
@@ -20,7 +23,8 @@ import { owesVersionCommit, recordCommitVersion } from './position-reports.js'
  * sequence to the previous one before it confirms a write. The first primary of a group whose feature level includes
  * recorded versions also commits the version at once, so that its database holds one before any other voter copies it.
  * A primary that restores the version floor to the group's record commits a version above that floor at once, and so does
- * a primary whose recorded version the voters cannot rank, so that its database holds one that they compare.
+ * a primary whose recorded version the voters cannot rank, so that its database holds one that they compare. A primary
+ * whose database holds change-capture triggers from an earlier version replaces them in that commit.
  *
  * @param group - The primary's page group.
  * @param state - The group state in which this node is the primary.
@@ -41,9 +45,14 @@ export async function startPageTerm(group: PageGroup, state: ReplicationGroupSta
   if (group.replaced) await commitReplacement(group, state)
   const start = history.current
   await recoverHlcFromInstalledPages(engine)
+  let earlierTriggers: string[] = []
   if (engine.tracker) {
-    const tables = await engine.log.getTablesInFkOrder(engine.writerConn)
-    for (const table of tables) await engine.tracker.adoptTable(engine.writerConn, table)
+    const { tracker, writerConn } = engine
+    const tables = await engine.log.getTablesInFkOrder(writerConn)
+    for (const table of tables) await tracker.adoptTable(writerConn, table)
+    earlierTriggers = tablesWithEarlierTriggers(
+      await selectCaptureTriggers(writerConn, CDC_TRIGGER_PREFIX, tracker.changeLogTable),
+    )
   }
   let restoresVersionFloor = false
   const recorded = await updateInSyncSetFromCurrent(engine, {
@@ -79,13 +88,19 @@ export async function startPageTerm(group: PageGroup, state: ReplicationGroupSta
   engine.inSync.acknowledgedSeq = start.sequence
   history.bind(state.primaryTerm)
   group.storage.reconcile()
-  if (owesVersion || history.sequenceFloor > start.sequence) await commitTermStart(group, state.primaryTerm)
-  if (epoch === group.epoch && engine.history.termStartTerm === state.primaryTerm) engine.syncState.phase = 'ready'
+  if (owesVersion || history.sequenceFloor > start.sequence || earlierTriggers.length > 0)
+    await commitTermStart(group, state.primaryTerm, earlierTriggers)
+  if (epoch !== group.epoch || engine.history.termStartTerm !== state.primaryTerm) return
+  engine.syncState.phase = 'ready'
+  engine.database.noteReadsServed()
 }
 
-async function commitTermStart({ engine }: PageGroup, term: bigint): Promise<void> {
+async function commitTermStart({ engine }: PageGroup, term: bigint, earlierTriggers: string[]): Promise<void> {
   try {
-    await engine.writerConn.transaction(async () => {})
+    await engine.writerConn.transaction(async tx => {
+      if (engine.tracker && earlierTriggers.length > 0)
+        await replaceEarlierTriggers(tx, engine.tracker.changeLogTable, earlierTriggers)
+    })
   } catch (error) {
     if (engine.history.termStartTerm === term) engine.history.termStartTerm = null
     throw error

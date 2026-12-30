@@ -47,6 +47,11 @@ export class TransactionGrouper {
     return this.emit(held, true)
   }
 
+  /** Drops the event that the grouper holds back, so that no later call delivers it. */
+  discard(): void {
+    this.pending = undefined
+  }
+
   private emit(event: ChangeEvent, txEnd: boolean): boolean {
     const outgoing = txEnd && event.txEnd !== true ? transactionEndOf(event) : event
     if (this.deliver(outgoing)) return true

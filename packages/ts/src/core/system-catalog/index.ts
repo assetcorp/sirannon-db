@@ -9,6 +9,7 @@ export {
   selectMaxAppliedSourceSeqByNode,
 } from './applied-changes-table.js'
 export { readBusyTimeout, setBusyTimeout } from './busy-timeout.js'
+export { type CaptureTriggerRow, selectCapturedTableNames, selectCaptureTriggers } from './capture-triggers.js'
 export {
   deleteHistoryChangesAfterHlc,
   deleteStampedChangesUpToSeq,
@@ -209,7 +210,6 @@ export {
   primaryKeyColumns,
   referencedTables,
   type SchemaObjectRow,
-  selectCapturedTableNames,
   selectCountTableRows,
   selectIndexSql,
   selectTableExists,
@@ -226,6 +226,7 @@ export {
   tableIndexList,
   tableInfoRows,
   tablePkColumns,
+  textAffinityColumns,
 } from './sqlite-catalog.js'
 export {
   deleteAllStagedChanges,

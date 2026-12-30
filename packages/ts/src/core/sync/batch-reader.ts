@@ -1,3 +1,4 @@
+import { UnreadableChangeError } from '../cdc/logged-row.js'
 import type { SQLiteConnection } from '../driver/types.js'
 import { selectChangePageSql, selectMaxWideChangeSeq } from '../system-catalog/changes-table.js'
 import { selectOutboundChangesSql, selectOutboundHistoryChangesSql } from '../system-catalog/index.js'
@@ -7,6 +8,7 @@ import { HLC } from './hlc.js'
 import type { ChangeRow } from './internal-types.js'
 import { loggedChange } from './logged-change.js'
 import type { PkResolver } from './pk.js'
+import type { RowKey } from './row-identity.js'
 import type { ReplicationBatch, ReplicationChange } from './types.js'
 
 export class BatchReader {
@@ -16,8 +18,7 @@ export class BatchReader {
     private readonly localNodeId: string,
     private readonly changesTable: string,
     private readonly pkResolver: PkResolver,
-    private readonly excludeDdl = false,
-    private readonly describeTransactions = false,
+    private readonly outbox = false,
   ) {}
 
   async recoverReadBounds(): Promise<void> {
@@ -32,14 +33,15 @@ export class BatchReader {
     afterSeq: bigint,
     batchSize: number,
     origins?: readonly string[],
-    describeTransactions = this.describeTransactions,
+    describeTransactions = this.outbox,
     maxBytes?: number,
+    onUnreadable?: (error: UnreadableChangeError) => void,
   ): Promise<ReplicationBatch | null> {
     const count = maxBytes === undefined ? batchSize : Math.min(batchSize, Math.max(1, Math.ceil(maxBytes / 16)))
     const limit = describeTransactions ? count + 1 : count
     const sql = origins
       ? selectOutboundHistoryChangesSql(this.changesTable, origins.length)
-      : selectOutboundChangesSql(this.changesTable, this.excludeDdl)
+      : selectOutboundChangesSql(this.changesTable, this.outbox)
     const params: unknown[] = [afterSeq.toString(), ...(origins ?? [this.localNodeId]), limit]
     const bounded = maxBytes !== undefined && (afterSeq < this.wideThrough || count > 1024)
     if (bounded) params.push(maxBytes * 4)
@@ -54,12 +56,14 @@ export class BatchReader {
     let batchBytes = 0
     let exact = false
     const changes: ReplicationChange[] = []
-    let minHlc = rows[0].hlc
-    let maxHlc = rows[0].hlc
-
-    const keys = new Map<string, string[]>()
+    const kept: ChangeRow[] = []
+    const keys = new Map<string, RowKey>()
     for (const row of rows) {
-      const change = await loggedChange(row, this.pkResolver, keys)
+      const change = await this.readChange(row, keys)
+      if (change instanceof UnreadableChangeError) {
+        onUnreadable?.(change)
+        continue
+      }
       if (maxBytes !== undefined) {
         const bound = changeSizeBound(row) + 16
         if (!exact && batchBytes + bound > maxBytes) {
@@ -74,17 +78,19 @@ export class BatchReader {
         batchBytes += bytes
       }
       changes.push(change)
-
-      if (HLC.compare(row.hlc, minHlc) < 0) {
-        minHlc = row.hlc
-      }
-      if (HLC.compare(row.hlc, maxHlc) > 0) {
-        maxHlc = row.hlc
-      }
+      kept.push(row)
+    }
+    const lastRow = kept.at(-1)
+    if (lastRow === undefined) {
+      const skippedThrough = BigInt(rows[rows.length - 1].seq)
+      return this.readBatch(skippedThrough, batchSize, origins, describeTransactions, maxBytes, onUnreadable)
     }
 
-    const fromSeq = BigInt(rows[0].seq)
-    const toSeq = BigInt(rows[changes.length - 1].seq)
+    const clocks = kept.map(row => row.hlc)
+    const minHlc = clocks.reduce((least, hlc) => (HLC.compare(hlc, least) < 0 ? hlc : least))
+    const maxHlc = clocks.reduce((greatest, hlc) => (HLC.compare(hlc, greatest) > 0 ? hlc : greatest))
+    const fromSeq = BigInt(kept[0].seq)
+    const toSeq = BigInt(lastRow.seq)
     const checksum = computeChecksum(changes)
 
     const batch: ReplicationBatch = {
@@ -97,12 +103,29 @@ export class BatchReader {
       checksum,
     }
     if (describeTransactions) {
-      if (next !== undefined && next.tx_id !== '' && next.tx_id === rows[changes.length - 1].tx_id) {
+      if (
+        next !== undefined &&
+        next.tx_id !== '' &&
+        next.tx_id === lastRow.tx_id &&
+        (!this.outbox || !((await this.readChange(next, keys)) instanceof UnreadableChangeError))
+      ) {
         batch.txContinues = true
       }
-      if (this.describeTransactions || batch.txContinues || toSeq - fromSeq + 1n !== BigInt(changes.length))
-        batch.changeSeqs = rows.slice(0, changes.length).map(row => BigInt(row.seq))
+      if (this.outbox || batch.txContinues || toSeq - fromSeq + 1n !== BigInt(changes.length))
+        batch.changeSeqs = kept.map(row => BigInt(row.seq))
     }
     return batch
+  }
+
+  private async readChange(
+    row: ChangeRow,
+    keys: Map<string, RowKey>,
+  ): Promise<ReplicationChange | UnreadableChangeError> {
+    try {
+      return await loggedChange(row, this.pkResolver, keys)
+    } catch (error) {
+      if (this.outbox && error instanceof UnreadableChangeError) return error
+      throw error
+    }
   }
 }

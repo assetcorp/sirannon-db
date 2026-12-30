@@ -9,6 +9,7 @@ import { applyCoordinatorState, canWriteRowVersions, errorDetails } from './coor
 import type { ReplicationEngine } from './engine.js'
 import { acceptsGroupState, assertSupportedFeatureLevel } from './group-state-version.js'
 import { updateInSyncSetFromCurrent } from './in-sync-updates.js'
+import { noteReturnToReads } from './majority-reads.js'
 import { holdsPrimaryAuthorityFor } from './primary-duty.js'
 
 /**
@@ -50,9 +51,11 @@ export function isLocalNodeRemoved(engine: ReplicationEngine): boolean {
 export function keepCoordinatorState(engine: ReplicationEngine, state: ReplicationGroupState): void {
   const wroteVersions = canWriteRowVersions(engine)
   if (!acceptsGroupState(engine, state)) return
+  const previous = engine.coordinatorState
   engine.coordinatorState = state
   engine.coordinatorAuthority = holdsPrimaryAuthorityFor(engine, state)
   if (!wroteVersions && canWriteRowVersions(engine)) engine.database.noteRowVersionsAllowed()
+  noteReturnToReads(engine, previous)
 }
 
 /**

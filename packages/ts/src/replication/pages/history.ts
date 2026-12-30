@@ -20,6 +20,7 @@ import { commitHooks } from '../node/pooled-writer.js'
 import type { ReplicationAck } from '../types.js'
 import { type Commit, CopyLog, commitParts, type Follower, type Point } from './copy-log.js'
 import { receiveRestartReport, recordCommitVersion } from './position-reports.js'
+import { startTermSequences } from './term-sequences.js'
 
 function positionOf({ commitId, sequence, order, time }: Point): Point {
   return { commitId, sequence, order, time }
@@ -81,6 +82,7 @@ export class PageHistory {
       return this.current
     }
     let versionRecorded = false
+    let sequencesStarted = false
     commitHooks.set(engine.writerConn, async (conn, transaction) => {
       const previous = check()
       if (this.writer !== conn) {
@@ -94,15 +96,22 @@ export class PageHistory {
       let holdsVersion = versionRecorded
       this.writes = writes
       try {
-        const value = await transaction(async tx => {
-          check()
-          if (this.sequenceFloor > previous.sequence) await upsertMaxAssignedChangeSeq(tx, this.sequenceFloor)
-          if (!versionRecorded) holdsVersion = await recordCommitVersion(tx, engine.coordinatorState)
-          sequence = await insertPageCommit(tx, commitId)
-          if (sequence < previous.sequence) throw new ReplicationError('The page commit would lower the sequence')
-          check()
-        })
+        const value = await transaction(
+          async tx => {
+            check()
+            if (this.sequenceFloor > previous.sequence) await upsertMaxAssignedChangeSeq(tx, this.sequenceFloor)
+            if (!versionRecorded) holdsVersion = await recordCommitVersion(tx, engine.coordinatorState)
+            sequence = await insertPageCommit(tx, commitId)
+            if (sequence < previous.sequence) throw new ReplicationError('The page commit would lower the sequence')
+            check()
+          },
+          async tx => {
+            if (sequencesStarted || !engine.coordinatorState) return
+            await startTermSequences(tx, engine.coordinatorState, this.sequenceFloor)
+          },
+        )
         versionRecorded = holdsVersion
+        sequencesStarted = true
         const point = { commitId, sequence, order: previous.order + 1, time: Date.now() }
         try {
           const image = await replicationPages(conn, {

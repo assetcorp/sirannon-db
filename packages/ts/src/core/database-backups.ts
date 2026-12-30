@@ -62,22 +62,31 @@ export class DatabaseBackups extends DatabaseLifecycle {
       try {
         if (replace) await fileConnections.closeForReplacement(drainTimeoutMs)
         await writerLock.runWithoutChangeSignal(async () => {
-          const writer = pool.acquireWriter()
-          await install(writer)
-          if (replace) {
-            await pool.closeReaders(drainTimeoutMs, 'snapshot installation')
-            try {
-              if (!(await checkpointLog(writer)).emptied)
-                throw new SirannonError('The replica could not empty its write log', 'REPLICATION_ERROR')
-              await pool.closeWriter()
-              await replace()
-            } finally {
-              await pool.reopen()
-              cdc.resumeOnReopenedPool()
-            }
+          const followInstalledLog = async () => {
+            await cdc.rewindToInstalledLog(pool.acquireWriter())
+            cdc.resetEpoch()
           }
-          await cdc.rewindToInstalledLog(pool.acquireWriter())
-          cdc.resetEpoch()
+          const writer = pool.acquireWriter()
+          await cdc.keepReplacedEpoch(writer)
+          try {
+            await install(writer)
+            if (replace) {
+              await pool.closeReaders(drainTimeoutMs, 'snapshot installation')
+              try {
+                if (!(await checkpointLog(writer)).emptied)
+                  throw new SirannonError('The replica could not empty its write log', 'REPLICATION_ERROR')
+                await pool.closeWriter()
+                await replace()
+              } finally {
+                await pool.reopen()
+                cdc.resumeOnReopenedPool()
+              }
+            }
+          } catch (error) {
+            await followInstalledLog().catch(() => {})
+            throw error
+          }
+          await followInstalledLog()
         })
       } finally {
         if (replace) await fileConnections.reopenAfterReplacement()

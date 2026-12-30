@@ -164,6 +164,7 @@ export class PageCopies {
       engine.history.anchoredTerm = state.primaryTerm
       engine.syncState.sourcePeerId = peer
       engine.syncState.phase = 'ready'
+      engine.database.noteReadsServed()
       await markCoordinatorSyncReady(engine)
       if (this.request !== copy) return
       this.group.check(peer, state.primaryTerm)

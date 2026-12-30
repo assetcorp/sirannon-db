@@ -1,5 +1,6 @@
 import { randomUUID } from 'node:crypto'
 import { open, rm } from 'node:fs/promises'
+import { ensureCdcEpoch } from '../../core/cdc/epoch.js'
 import { replicationPages } from '../../core/driver/pages.js'
 import type { SQLiteConnection } from '../../core/driver/types.js'
 import { PAGE_FEATURE_LEVEL } from '../coordinator/group-rules.js'
@@ -47,7 +48,10 @@ async function prepareSnapshot(group: PageGroup, id: string) {
   const { database, writerConn } = group.engine
   const path = `${database.path}.upgrade-${randomUUID()}`
   try {
-    await withReplicationLease(writerConn, conn => clone(conn, path))
+    await withReplicationLease(writerConn, async conn => {
+      await ensureCdcEpoch(conn)
+      await clone(conn, path)
+    })
     const copy = await database.openReplicationSnapshot(path)
     try {
       await copy.transaction(tx => commitBase(tx, id, PAGE_FEATURE_LEVEL))

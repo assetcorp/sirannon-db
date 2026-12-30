@@ -1,13 +1,20 @@
 import { toError } from './caller-callbacks.js'
 import { CdcAwareTransaction } from './cdc/cdc-aware-transaction.js'
 import { type ChangeFeed, startChangeFeed } from './cdc/change-feed.js'
-import { type ChangeLogFollower, ChangeLogFollowers, rewindToInstalledLog } from './cdc/change-log-followers.js'
+import {
+  type ChangeLogFollower,
+  ChangeLogFollowers,
+  pollPageGroupLog,
+  rewindToInstalledLog,
+} from './cdc/change-log-followers.js'
 import type { ChangeLogRetention } from './cdc/change-log-retention.js'
 import type { DatabaseChangeSignal } from './cdc/change-signal.js'
 import { ChangeTracker } from './cdc/change-tracker.js'
-import { ensureCdcEpoch, readCdcEpoch } from './cdc/epoch.js'
+import { ensureCdcEpoch, findCdcEpoch, readCdcEpoch } from './cdc/epoch.js'
 import { LocalSchemaChanges } from './cdc/local-schema-changes.js'
+import { UnreadableChangeError } from './cdc/logged-row.js'
 import { readAtPosition } from './cdc/read-position.js'
+import { ResyncNotice } from './cdc/resync-notice.js'
 import { type ChangeDispatchObserver, SubscriptionBuilderImpl, SubscriptionManager } from './cdc/subscription.js'
 import type { SQLiteConnection } from './driver/types.js'
 import { CDCError, ForbiddenSqlError } from './errors.js'
@@ -16,13 +23,15 @@ import { isReservedIdentifier } from './internal-tables.js'
 import type { RegisteredReplicationEngines } from './replication-engines.js'
 import { selectOrdinaryTableName } from './system-catalog/schema-objects.js'
 import { callWithTransaction, type StatementMeter, Transaction } from './transaction.js'
-import type { SubscriptionBuilder } from './types.js'
+import type { ChangeEvent, SubscriptionBuilder } from './types.js'
 import { WriteStamps } from './write-stamps.js'
 import { runInSavepoint, runWriterTransaction, type WriterTransactionRunner } from './writer-transaction.js'
 
 type RunExclusive = <T>(op: () => Promise<T>) => Promise<T>
 
 const MAX_CONSECUTIVE_POLL_FAILURES = 10
+const RESYNC_MESSAGE =
+  'This subscription can hold changes that the replication group lacks, or miss changes that the group holds, so read the table again. The subscription is open and receives every later change'
 
 /**
  * The locks, connections, and settings that a {@link DatabaseCdcController} works through.
@@ -60,6 +69,8 @@ export class DatabaseCdcController {
   private readonly followers = new ChangeLogFollowers()
   private installsUnderway = 0
   private pollsAfterInstall = false
+  private replaced: { readonly epoch: string | null } | null = null
+  private readonly resyncNotice: ResyncNotice
   private readonly liveConnectionListeners = new Set<() => void>()
   private readonly runExclusive: RunExclusive
   private readonly acquireWriter: () => SQLiteConnection
@@ -71,6 +82,8 @@ export class DatabaseCdcController {
     this.openSnapshotConnection = deps.openSnapshotConnection
     this.stamps = new WriteStamps(deps.acquireWriter, () => deps.retention.recordsChanges())
     deps.retention.hold(() => this.unreadPosition())
+    const report = () => this.subscriptionManager?.reportError(new CDCError(RESYNC_MESSAGE))
+    this.resyncNotice = new ResyncNotice(deps.replicationEngines, deps.signal, () => this.feed !== null, report)
   }
 
   /** The signal that fires when this database may hold changes that a change poller has not read yet. */
@@ -86,6 +99,17 @@ export class DatabaseCdcController {
   /** Runs a read of the change log on a connection that leaves the writer free, as {@link DatabaseCdcDeps.readChangeLog} describes. */
   readChangeLog<T>(read: (conn: SQLiteConnection) => Promise<T>): Promise<T> {
     return this.deps.readChangeLog(read)
+  }
+
+  /** Polls a tracker, and calls `onMissed` when a page group deletes changes that the tracker has yet to read. */
+  pollChangeLog(tracker: ChangeTracker, onMissed: () => void): Promise<ChangeEvent[]> {
+    const pageGroup = this.deps.replicationEngines.writes?.maintenance !== undefined
+    return this.readChangeLog(conn => (pageGroup ? pollPageGroupLog(tracker, conn, onMissed) : tracker.poll(conn)))
+  }
+
+  /** Reports a waiting {@link ResyncNotice} to the subscriptions, because this node serves reads. */
+  noteReadsServed(): void {
+    this.resyncNotice.deliver()
   }
 
   resetEpoch() {
@@ -107,16 +131,31 @@ export class DatabaseCdcController {
     await this.followers.pause()
   }
 
-  /** Moves every cursor past the installed log back to its end, so that subscribers receive every later change. */
+  /**
+   * Keeps the epoch of the database that a full copy is about to replace, until
+   * {@link DatabaseCdcController.rewindToInstalledLog} compares it with the epoch of the installed database.
+   */
+  async keepReplacedEpoch(writer: SQLiteConnection): Promise<void> {
+    this.replaced ??= { epoch: await findCdcEpoch(writer).catch(() => null) }
+  }
+
+  /**
+   * Moves every cursor that the installed log cannot continue to its end, so that subscribers receive every later
+   * change. {@link DatabaseCdcController.resumeAfterInstall} then tells the subscribers that have to read again.
+   */
   async rewindToInstalledLog(writer: SQLiteConnection): Promise<void> {
-    if (this.tracker) await rewindToInstalledLog(this.tracker, writer)
-    await this.followers.rewindToInstalledLog(writer)
+    const epoch = this.replaced?.epoch ?? null
+    const resyncs = this.tracker !== null && (await rewindToInstalledLog(this.tracker, writer, epoch))
+    if (resyncs && this.subscriptionManager?.size) this.resyncNotice.require()
+    await this.followers.rewindToInstalledLog(writer, epoch)
+    this.replaced = null
   }
 
   /** Lets the change feeds read again once a full copy has installed its log or given up. */
   resumeAfterInstall(): void {
     this.installsUnderway--
     this.followers.resume()
+    this.resyncNotice.deliver()
     if (this.installsUnderway > 0 || !this.pollsAfterInstall) return
     this.pollsAfterInstall = false
     this.ensurePolling()
@@ -304,6 +343,7 @@ export class DatabaseCdcController {
   ensure(): { tracker: ChangeTracker; subscriptions: SubscriptionManager } {
     const tracker = this.tracker ?? new ChangeTracker()
     const subscriptions = this.subscriptionManager ?? new SubscriptionManager(this.deps.onDispatched)
+    if (this.subscriptionManager === null) subscriptions.onActivityChange(() => tracker.startSubscribersAfter(null))
     this.tracker = tracker
     this.subscriptionManager = subscriptions
     this.deps.retention.recordsChanges()
@@ -331,21 +371,27 @@ export class DatabaseCdcController {
     const manager = this.subscriptionManager
     if (!tracker || !manager) return
 
-    const { readChangeLog, retention } = this.deps
+    const { retention } = this.deps
+    const onMissed = (): void => {
+      this.resyncNotice.require()
+      this.replanLiveQueries()
+    }
     this.feed = startChangeFeed({
       tracker,
       manager,
       signal: this.deps.signal,
       intervalMs: this.deps.pollInterval,
-      readChanges: () => readChangeLog(conn => tracker.poll(conn)),
+      readChanges: () => this.pollChangeLog(tracker, onMissed).finally(() => this.resyncNotice.deliver()),
       onChangesRead: () => {
         retention.noteWrite()
         retention.noteProgress()
       },
       onFailure: (error, consecutiveFailures) => {
-        if (consecutiveFailures < MAX_CONSECUTIVE_POLL_FAILURES) return true
+        const skipped = error instanceof UnreadableChangeError
+        if (!skipped && consecutiveFailures < MAX_CONSECUTIVE_POLL_FAILURES) return true
         manager.reportError(toError(error))
-        return false
+        if (skipped) this.replanLiveQueries()
+        return skipped
       },
     })
   }

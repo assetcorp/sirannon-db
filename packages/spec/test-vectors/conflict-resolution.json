@@ -198,6 +198,78 @@
       },
       "expected": { "action": "accept_remote" },
       "reason": "Empty column versions triggers LWW fallback; remote HLC wins"
+    },
+    {
+      "name": "Remote delete with a higher HLC wins over a changed local row",
+      "input": {
+        "table": "users",
+        "rowId": "1",
+        "localHlc": "018bcfe56800-0001-node-a",
+        "remoteHlc": "018bcfe56800-0002-node-b",
+        "localChange": {
+          "nodeId": "node-a",
+          "newData": { "name": "Alice Local", "email": "alice@old.com" }
+        },
+        "remoteChange": {
+          "nodeId": "node-b",
+          "operation": "delete",
+          "oldData": { "name": "Alice", "email": "alice@old.com" }
+        },
+        "columnVersions": {
+          "name": { "hlc": "018bcfe56800-0001-node-a", "nodeId": "node-a" },
+          "email": { "hlc": "018bcfe56800-0000-node-a", "nodeId": "node-a" }
+        }
+      },
+      "expected": { "action": "accept_remote" },
+      "reason": "A delete takes LWW; remote HLC 0002 > local HLC 0001"
+    },
+    {
+      "name": "Remote delete with an equal HLC wins over a changed local row",
+      "input": {
+        "table": "users",
+        "rowId": "1",
+        "localHlc": "018bcfe56800-0001-node-b",
+        "remoteHlc": "018bcfe56800-0001-node-b",
+        "localChange": {
+          "nodeId": "node-b",
+          "newData": { "name": "Alice Local", "email": "alice@old.com" }
+        },
+        "remoteChange": {
+          "nodeId": "node-b",
+          "operation": "delete",
+          "oldData": { "name": "Alice", "email": "alice@old.com" }
+        },
+        "columnVersions": {
+          "name": { "hlc": "018bcfe56800-0001-node-b", "nodeId": "node-b" },
+          "email": { "hlc": "018bcfe56800-0000-node-b", "nodeId": "node-b" }
+        }
+      },
+      "expected": { "action": "accept_remote" },
+      "reason": "A delete takes LWW, in which a remote delete wins against an equal local HLC"
+    },
+    {
+      "name": "Remote delete with a lower HLC loses to a changed local row",
+      "input": {
+        "table": "users",
+        "rowId": "1",
+        "localHlc": "018bcfe56800-0003-node-a",
+        "remoteHlc": "018bcfe56800-0002-node-b",
+        "localChange": {
+          "nodeId": "node-a",
+          "newData": { "name": "Alice Local", "email": "alice@old.com" }
+        },
+        "remoteChange": {
+          "nodeId": "node-b",
+          "operation": "delete",
+          "oldData": { "name": "Alice", "email": "alice@old.com" }
+        },
+        "columnVersions": {
+          "name": { "hlc": "018bcfe56800-0003-node-a", "nodeId": "node-a" },
+          "email": { "hlc": "018bcfe56800-0000-node-a", "nodeId": "node-a" }
+        }
+      },
+      "expected": { "action": "keep_local" },
+      "reason": "A delete takes LWW; remote HLC 0002 < local HLC 0003"
     }
   ]
 }

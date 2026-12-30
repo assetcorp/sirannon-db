@@ -196,6 +196,13 @@ export interface SubscriptionOptions {
   /**
    * Sirannon calls this with the failure of a change callback, and with the
    * failure that stops the change-log poll after ten consecutive errors.
+   * On a replica, Sirannon also reports a `CDC_ERROR` when this subscription
+   * can hold changes that the replication group lacks, or can miss changes
+   * that the group holds. Read the table again after that error, because the
+   * subscription is open and delivers only later changes. Sirannon reports it
+   * once the replica serves reads. The replica can refuse a read again while the
+   * group changes its primary, so try a refused read until it succeeds. An app
+   * without this reporter gets no signal to read again.
    * Sirannon discards anything that this reporter throws.
    */
   onError?: (error: Error) => void

@@ -177,11 +177,17 @@ export class DatabaseMigrationController {
     step: 'up' | 'down',
     operation: (deadline: ExecutionDeadline | null) => Promise<T>,
   ): Promise<T> {
-    const { writerLock, writeGate } = this.deps
+    const { writerLock, writeGate, stamps } = this.deps
     const callsApplication =
       Array.isArray(migrations) && migrations.some(migration => typeof migration?.[step] === 'function')
+    const withUpgradedTriggers = async (deadline: ExecutionDeadline | null): Promise<T> => {
+      await stamps.upgradeTriggers()
+      return operation(deadline)
+    }
     return writeGate.confirm(() =>
-      callsApplication ? writerLock.runCallback(operation) : writerLock.run(() => operation(null)),
+      callsApplication
+        ? writerLock.runCallback(withUpgradedTriggers)
+        : writerLock.run(() => withUpgradedTriggers(null)),
     )
   }
 

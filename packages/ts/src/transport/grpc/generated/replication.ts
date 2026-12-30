@@ -99,6 +99,7 @@ export interface PagePart {
   last: boolean;
   data: Buffer;
   checksum: Buffer;
+  storageRoot?: StorageRoot | undefined;
 }
 
 export interface Hello {
@@ -1499,6 +1500,7 @@ function createBasePagePart(): PagePart {
     last: false,
     data: Buffer.alloc(0),
     checksum: Buffer.alloc(0),
+    storageRoot: undefined,
   };
 }
 
@@ -1548,6 +1550,9 @@ export const PagePart: MessageFns<PagePart> = {
     }
     if (message.checksum.length !== 0) {
       writer.uint32(98).bytes(message.checksum);
+    }
+    if (message.storageRoot !== undefined) {
+      StorageRoot.encode(message.storageRoot, writer.uint32(106).fork()).join();
     }
     return writer;
   },
@@ -1655,6 +1660,14 @@ export const PagePart: MessageFns<PagePart> = {
           message.checksum = Buffer.from(reader.bytes());
           continue;
         }
+        case 13: {
+          if (tag !== 106) {
+            break;
+          }
+
+          message.storageRoot = StorageRoot.decode(reader, reader.uint32());
+          continue;
+        }
       }
       if ((tag & 7) === 4 || tag === 0) {
         break;
@@ -1710,6 +1723,11 @@ export const PagePart: MessageFns<PagePart> = {
       last: isSet(object.last) ? globalThis.Boolean(object.last) : false,
       data: isSet(object.data) ? Buffer.from(bytesFromBase64(object.data)) : Buffer.alloc(0),
       checksum: isSet(object.checksum) ? Buffer.from(bytesFromBase64(object.checksum)) : Buffer.alloc(0),
+      storageRoot: isSet(object.storageRoot)
+        ? StorageRoot.fromJSON(object.storageRoot)
+        : isSet(object.storage_root)
+        ? StorageRoot.fromJSON(object.storage_root)
+        : undefined,
     };
   },
 
@@ -1751,6 +1769,9 @@ export const PagePart: MessageFns<PagePart> = {
     if (message.checksum.length !== 0) {
       obj.checksum = base64FromBytes(message.checksum);
     }
+    if (message.storageRoot !== undefined) {
+      obj.storageRoot = StorageRoot.toJSON(message.storageRoot);
+    }
     return obj;
   },
 
@@ -1771,6 +1792,9 @@ export const PagePart: MessageFns<PagePart> = {
     message.last = object.last ?? false;
     message.data = object.data ?? Buffer.alloc(0);
     message.checksum = object.checksum ?? Buffer.alloc(0);
+    message.storageRoot = (object.storageRoot !== undefined && object.storageRoot !== null)
+      ? StorageRoot.fromPartial(object.storageRoot)
+      : undefined;
     return message;
   },
 };

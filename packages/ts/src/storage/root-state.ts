@@ -61,6 +61,11 @@ export class RootState {
     return true
   }
 
+  /** Whether the uploads belong to a file that is yet to take the place of the database. */
+  get isReplacement(): boolean {
+    return false
+  }
+
   /** The index of the newest root. */
   get index(): PageIndex {
     return this.current

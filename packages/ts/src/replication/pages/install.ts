@@ -1,6 +1,8 @@
 import { lstat } from 'node:fs/promises'
 import { replicationPages } from '../../core/driver/pages.js'
 import type { SQLiteConnection } from '../../core/driver/types.js'
+import { StorageError } from '../../core/storage/errors.js'
+import { reportEngineError } from '../engine/report-error.js'
 import { ReplicationError } from '../errors.js'
 import { withReplicationLease } from '../node/pooled-writer.js'
 import type { FullCopy } from './full-copy.js'
@@ -46,6 +48,16 @@ async function markReplaced(group: PageGroup): Promise<void> {
   await group.installation.invalidate()
   group.replaced = true
   group.engine.history.copyRequestId = null
+}
+
+async function reportUnreadableChanges({ engine }: PageGroup, error: unknown): Promise<void> {
+  if (!(await engine.database.groupStorage.isSupersededAt(error))) throw error
+  const failure = new StorageError(
+    'This replica cannot read every change that it holds, because the object store holds only a newer state of the database. The replica takes a full copy, and a change that the group lacks can be absent from the rolled-back changes',
+    'STORAGE_PAGE_ABSENT',
+    error,
+  )
+  reportEngineError(engine, failure, 'keep-rolled-back-changes', true)
 }
 
 /**
@@ -100,24 +112,28 @@ export async function installFullCopy(
   check()
   if (!sharesHistory) {
     const incoming = { open: () => copy.open(), primaryNodeId: sender.peer, term: sender.term }
-    await withReplicationLease(engine.writerConn, live => keepRolledBackChanges(engine, live, incoming))
+    await withReplicationLease(engine.writerConn, live => keepRolledBackChanges(engine, live, incoming)).catch(error =>
+      reportUnreadableChanges(group, error),
+    )
     check()
   }
-  await engine.database.installReplicationSnapshot(
-    async conn => {
-      check()
-      await assertFits(conn, copy.databaseBytes)
-      check()
-      await markReplaced(group)
-      check()
-    },
-    async () => {
-      await assertUnused(path)
-      await copy.recheck()
-      check()
-      await copy.install()
-      await installation.record(requestId, copy.commitId)
-    },
+  await group.storage.whileInstalling(() =>
+    engine.database.installReplicationSnapshot(
+      async conn => {
+        check()
+        await assertFits(conn, copy.databaseBytes)
+        check()
+        await markReplaced(group)
+        check()
+      },
+      async () => {
+        await assertUnused(path)
+        await copy.recheck()
+        check()
+        await copy.install()
+        await installation.record(requestId, copy.commitId)
+      },
+    ),
   )
   check()
 }

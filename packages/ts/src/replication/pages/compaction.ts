@@ -5,10 +5,10 @@ import { selectPageCommit } from '../../core/system-catalog/page-commits-table.j
 import type { PagePart, ReplicationMessage } from '../../transport/grpc/generated/replication.js'
 import { ReplicationError } from '../errors.js'
 import { PAGE_BASE } from './base.js'
+import { installCompactedFile, StoredCompactCopy } from './compact-copy.js'
 import { COMPACT_WINDOW, PrimaryCompaction } from './compact-primary.js'
 import { checkFile, copyFromFile, verifySnapshot } from './full-copy.js'
 import type { PageGroup } from './group.js'
-import { installFullCopy } from './install.js'
 import { IncomingPages, type StagedImage } from './staging.js'
 
 type Data = StagedImage['data'] | Uint8Array
@@ -96,21 +96,15 @@ class PrivateCopy {
 
   async install(peer: string, part: PagePart, data: Data, epoch: Int32Array) {
     const { group } = this
-    const request = group.engine.history.copyRequestId
-    if (!request || group.history.current?.sequence !== part.sequence)
-      throw new ReplicationError('The replica cannot prove its live position')
     await this.apply(part, data, epoch, true)
     if (!this.verified || !this.image || epoch !== group.epoch) throw new ReplicationError('The private copy expired')
-    const copy = copyFromFile(group, this.image, this.verified)
-    await installFullCopy(group, copy, request, { peer, term: part.primaryTerm }, true)
-    group.replaced = false
-    group.engine.history.copyRequestId = request
+    await installCompactedFile(group, copyFromFile(group, this.image, this.verified), peer, part)
   }
 }
 
 export class LiveCompaction {
   private primary?: PrimaryCompaction
-  private copy?: PrivateCopy
+  private copy?: PrivateCopy | StoredCompactCopy
   private pending = 0
   private tail = Promise.resolve()
 
@@ -166,7 +160,8 @@ export class LiveCompaction {
     const { engine, transport } = this.group
     let success = false
     try {
-      this.copy ??= new PrivateCopy(this.group, part)
+      const { storageRoot: root } = part
+      this.copy ??= root ? new StoredCompactCopy(this.group, part.requestId, root) : new PrivateCopy(this.group, part)
       await this.copy.receive(part, epoch)
       success = true
     } catch {

@@ -201,13 +201,7 @@ export class DatabaseEncryptionController {
     pages?: PageCompaction,
   ): KeyChangeRun | StoredKeyChangeRun {
     if (!this.deps.storage.isStored) return new KeyChangeRun(this.deps, target, progress, replacement, pages)
-    if (pages !== undefined) {
-      throw new CompactionError(
-        'A replication group in object storage mode cannot compact its database',
-        'COMPACTION_UNSUPPORTED',
-      )
-    }
-    this.storedRun = new StoredKeyChangeRun(this.deps, target, progress, replacement)
+    this.storedRun = new StoredKeyChangeRun(this.deps, target, progress, replacement, pages)
     return this.storedRun
   }
 

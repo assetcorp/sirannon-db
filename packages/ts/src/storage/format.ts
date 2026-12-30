@@ -14,6 +14,8 @@ export const TRAILER_BYTES = 40
 
 const LOCK_BYTE_OFFSET = 0x40000000
 const FORMAT_VERSION = 1
+const COMPLETE = 1
+const REPLACEMENT = 2
 const ID_BYTES = 16
 const PROOF_BYTES = 32
 const PIECE_RECORD_BYTES = 12
@@ -49,7 +51,13 @@ export interface PieceHold {
  * @internal
  */
 export interface StoredRoot {
+  /** Whether a node without a file can start from the root. */
   complete: boolean
+  /**
+   * Whether the root describes the file of a key change or of a compaction before that file takes the place of the
+   * database. The replicas of a group start from such a root during a compaction, and every other node skips it.
+   */
+  replacement: boolean
   databaseId: string
   /**
    * The random identifier of the file whose pages the root describes. A key change and a compaction write a new file, so
@@ -241,7 +249,7 @@ export function rootLength(pieces: number, holds: number): number {
 export function encodeRoot(root: StoredRoot, proof: RootProof): Buffer {
   const fixed = Buffer.alloc(FIXED_ROOT_BYTES)
   let at = fixed.writeUInt32BE(FORMAT_VERSION, 0)
-  at = fixed.writeUInt32BE(root.complete ? 1 : 0, at)
+  at = fixed.writeUInt32BE((root.complete ? COMPLETE : 0) | (root.replacement ? REPLACEMENT : 0), at)
   at += fixed.write(root.databaseId, at, 'hex')
   at += fixed.write(root.lineage, at, 'hex')
   at = fixed.writeBigInt64BE(root.term, at)
@@ -321,8 +329,10 @@ export function decodeRoot(bytes: Uint8Array, proof: RootProof): StoredRoot {
   if (!timingSafeEqual(proof(body), buffer.subarray(body.length))) {
     throw corrupt('A root in the object store fails its check, so it is damaged or comes from another key')
   }
+  const flags = reader.uint32()
   const root: StoredRoot = {
-    complete: reader.uint32() === 1,
+    complete: (flags & COMPLETE) !== 0,
+    replacement: (flags & REPLACEMENT) !== 0,
     databaseId: reader.take(ID_BYTES).toString('hex'),
     lineage: reader.take(ID_BYTES).toString('hex'),
     term: reader.int64(),

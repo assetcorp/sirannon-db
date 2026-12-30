@@ -50,7 +50,7 @@ export async function assertSchemaUnchanged(writer: SQLiteConnection, expected: 
  * @internal
  */
 export async function checkpointTruncate(writer: SQLiteConnection): Promise<void> {
-  const row = (await (await writer.prepare('PRAGMA wal_checkpoint(TRUNCATE)')).get()) as
+  const row = (await (await writer.prepare('PRAGMA main.wal_checkpoint(TRUNCATE)')).get()) as
     | Record<string, unknown>
     | undefined
   const busy = row === undefined ? 0 : Number(Object.values(row)[0])

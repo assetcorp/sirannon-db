@@ -18,12 +18,12 @@ export class StoredWrites implements WriteAdmission {
     this.current()?.admitWrite()
   }
 
-  async confirmWrite(): Promise<void> {
+  async confirmWrite(onPrimary?: boolean): Promise<void> {
     for (;;) {
       while (this.replacing !== null) await this.replacing
       const current = this.current()
       try {
-        await current?.confirmWrite()
+        await current?.confirmWrite(onPrimary)
         return
       } catch (err) {
         if (this.current() === current && this.replacing === null) throw err

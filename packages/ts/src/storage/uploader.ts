@@ -65,6 +65,7 @@ export type UploadState = Pick<
   | 'databaseId'
   | 'proof'
   | 'writesRoots'
+  | 'isReplacement'
   | 'exclusively'
   | 'addWriter'
   | 'checkIndices'
@@ -164,15 +165,16 @@ export class Uploader {
     } finally {
       await commit.release()
     }
-    if (takesBacklog) await this.rewritePieces(draft)
-    const { writesRoots, proof } = this.state
-    const complete = takesBacklog && writesRoots
+    const { writesRoots, isReplacement, proof } = this.state
+    if (takesBacklog && !isReplacement) await this.rewritePieces(draft)
+    const complete = takesBacklog && writesRoots && !isReplacement
     const finished = await draft.index.finish(commit.pages, complete)
     await source.authorize(commit)
 
     const fields: Omit<StoredRoot, 'pieces'> = {
       ...finished,
       complete,
+      replacement: !complete && this.state.root.replacement,
       databaseId: this.state.databaseId,
       lineage: this.state.root.lineage,
       term: this.state.term,

@@ -1,7 +1,8 @@
 import type { AsyncLocalStorage } from 'node:async_hooks'
+import type { Database } from '../../core/database.js'
 import { SirannonError } from '../../core/errors.js'
 import type { ReplicationEngine } from '../engine/engine.js'
-import type { ReplicationPoolOptions } from '../replication-pool.js'
+import type { ReplicationPoolOptions } from '../pool-types.js'
 import { IdleGroup } from './idle-group.js'
 
 const MAX_TIMER_DELAY_MS = 2_147_483_647
@@ -35,8 +36,19 @@ export class PoolSchedule {
       idle: IdleGroup,
       claim?: () => boolean,
     ) => Promise<void>,
+    private readonly finishUploads: (database: Database) => Promise<void>,
     private readonly report: (error: unknown) => void,
   ) {}
+
+  /** Lets an unused group close without its idle time, after the pool opens it for an upload. */
+  retire(id: string): void {
+    const entry = this.entries.get(id)
+    if (!entry || entry.users) return
+    entry.idleAt = performance.now()
+    clearTimeout(entry.deadline)
+    entry.deadline = undefined
+    this.arm(id, entry)
+  }
 
   used(id: string, entry: PoolEntry): void {
     if (this.entries.get(id) !== entry) return
@@ -193,6 +205,8 @@ export class PoolSchedule {
         throw error
       }
     }
+    if (!unchanged()) return
+    await this.finishUploads(engine.database)
     if (!unchanged() || claim?.()) return
     entry.closing = true
     try {

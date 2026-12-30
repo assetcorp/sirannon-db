@@ -4,6 +4,7 @@ import type { SQLiteConnection } from '../driver/types.js'
 import { SirannonError } from '../errors.js'
 import type { FileReplacement } from '../file-replacement.js'
 import type { LoadedExtensions } from '../loaded-extensions.js'
+import type { PageCompaction } from '../replication-engines.js'
 import type { DatabaseStorageController } from '../storage/controller.js'
 import type { StoredReplacement } from '../storage/replacement.js'
 import { type EncryptionKeySource, resolveEncryptionKey, wipeEncryptionKey } from './key.js'
@@ -26,7 +27,7 @@ import {
 import { removeKeyChangeFiles } from './key-change-files.js'
 import type { KeyChangeDeps, KeyChangeProgress, KeyChangeReopenFailure } from './key-change-job.js'
 import { type KeyChangeCapture, keyChangeAborted, requireKeyChangePart } from './key-change-round.js'
-import { assertSchemaUnchanged, reopenPool, requireFiles } from './key-change-steps.js'
+import { assertSchemaUnchanged, checkpointTruncate, reopenPool, requireFiles } from './key-change-steps.js'
 import { copyLocalStoreUnderTargetKey } from './key-change-store.js'
 import { writeKeyChange } from './key-metadata.js'
 import { EncryptionKeyring } from './keyring.js'
@@ -72,12 +73,14 @@ export class StoredKeyChangeRun {
    * @param target - The key function of the target key, or `null` for a plaintext database.
    * @param progress - Receives the progress, and reports a close of the database.
    * @param replacement - `compaction` when the database keeps its key.
+   * @param pages - Gives the compacted file to the replicas of a group while the primary keeps writing.
    */
   constructor(
     private readonly deps: StoredKeyChangeDeps,
     private readonly target: EncryptionKeySource | null,
     private readonly progress: KeyChangeProgress,
     private readonly replacement: FileReplacement,
+    private readonly pages?: PageCompaction,
   ) {
     this.files = requireFiles(deps.driver, deps.path)
     this.targetRing = new EncryptionKeyring(target)
@@ -92,14 +95,19 @@ export class StoredKeyChangeRun {
    * unchanged after each of them.
    */
   async run(): Promise<KeyChangeReopenFailure | null> {
+    const { pages } = this
     try {
+      await pages?.verify()
       await this.copyDatabase()
       await this.openTarget()
+      await pages?.stage(this.requireTarget(), () => this.requireStored().openTarget(true), true)
       await this.catchUp()
       await this.replaceWithBackupsPaused()
+      await pages?.wait()
       return null
     } catch (err) {
       const cause = this.stored?.failure ?? err
+      pages?.cancel()
       await this.release()
       if (this.isInstalled) return { cause }
       throw this.failureOf(cause)
@@ -168,7 +176,7 @@ export class StoredKeyChangeRun {
       wipeEncryptionKey(key)
     }
     await source.exec('BEGIN')
-    await exportSnapshot(source, exportFunction)
+    await exportSnapshot(source, exportFunction, this.pages?.exportBytesPerSecond)
     await copyHeaderValues(source)
     await source.exec('COMMIT')
     await detachNewFile(source)
@@ -192,7 +200,7 @@ export class StoredKeyChangeRun {
 
   private async openTarget(): Promise<void> {
     const { storage, keyring } = this.deps
-    const target = await this.requireStored().openTarget()
+    const target = await this.requireStored().openTarget(this.pages !== undefined)
     this.targetConn = target
     await target.permitSchemaWrites?.()
     await target.exec('PRAGMA foreign_keys = OFF')
@@ -213,7 +221,16 @@ export class StoredKeyChangeRun {
       schemaVersion: this.schemaVersion,
       capture: this.requireCapture(),
       target: this.requireTarget(),
+      afterRound: async () => this.pages?.catchUp(this.requireTarget()),
     })
+  }
+
+  private async endUploads(): Promise<void> {
+    const stored = this.requireStored()
+    if (!this.pages?.needsRoot) return stored.stopUploads()
+    const target = this.requireTarget()
+    await checkpointTruncate(target)
+    await stored.uploadRest(target)
   }
 
   private async replaceWithBackupsPaused(): Promise<void> {
@@ -223,7 +240,7 @@ export class StoredKeyChangeRun {
       await backups.pauseCopies()
       await this.catchUp()
       this.progress.update({ state: 'swapping', rounds: this.rounds })
-      await this.requireStored().stopUploads()
+      await this.endUploads()
       if (pausesCycle) await backups.forgetPausedChain()
       await this.replaceFile()
     } finally {
@@ -243,7 +260,9 @@ export class StoredKeyChangeRun {
           try {
             await this.finishTarget()
             await this.closePool()
+            await this.pages?.verify()
             await this.requireStored().install()
+            await this.pages?.installed()
           } finally {
             await this.reopenDatabase()
           }
@@ -263,17 +282,23 @@ export class StoredKeyChangeRun {
     const capture = this.requireCapture()
     const writer = this.deps.pool.acquireWriter()
     await assertSchemaUnchanged(writer, this.schemaVersion)
+    const { pages } = this
     const last = await capture.drain(writer)
-    await last.apply(target)
+    if (!pages) await last.apply(target)
     this.rounds++
     this.progress.update({ rounds: this.rounds })
     await target.transaction(async conn => {
+      if (pages) await last.apply(conn)
       await capture.finish(conn)
       await copyUncapturedTables(conn)
       await createMainSchemaTriggers(conn, this.triggers)
+      await pages?.prepare(conn)
       if (this.replacement === 'key change') await writeKeyChange(conn, this.targetRing.keyId, Date.now())
     })
+    await pages?.capture(target)
     await detachOriginal(target)
+    if (pages) await checkpointTruncate(target)
+    if (pages?.needsRoot) await pages.shareRoot(await this.requireStored().storeRoot(target))
     await this.closeTarget()
     await this.stopCapture()
   }

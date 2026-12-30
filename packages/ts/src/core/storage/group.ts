@@ -65,11 +65,27 @@ export interface StorageLeader {
 }
 
 /**
+ * When the writes that wait on the disk of this node have to reach the store if the database closes.
+ *
+ * @internal
+ */
+export interface UploadPlan {
+  /** Whether to upload the writes before the database closes. */
+  beforeClose: boolean
+  /** The longest that a write waits for its upload, in milliseconds. */
+  delayMs: number
+  /** Whether another node uploads the same writes once it is the primary. */
+  onlyOnPrimary: boolean
+}
+
+/**
  * One stored database in a replication group. Its primary uploads, and the replicas follow the roots of the primary.
  *
  * @internal
  */
 export interface StorageMember {
+  /** The upload that the waiting writes need after a close, or `null` when this node has none to upload. */
+  readonly uploadPlan: UploadPlan | null
   /** The newest root that the pages on disk belong to. */
   readonly root: GroupRoot
   /** The piece with the oldest root that this node reads, for its pages or for a backup. */
@@ -207,6 +223,18 @@ export interface GroupStorage {
    * @param sourcePath - The path of the copy, which is an ordinary database file in the same directory.
    */
   replaceFile(sourcePath: string): Promise<void>
+  /**
+   * Returns whether a failure comes from a page that the store holds only in a newer state of the database. A replica
+   * that is away for longer than its primary keeps the older pieces reads only the pages on its disk.
+   *
+   * @param error - The failure.
+   */
+  isSupersededAt(error: unknown): Promise<boolean>
+  /**
+   * Deletes the local files of a stored database when it closes, so that the replica can open as an empty database and
+   * join the group again.
+   */
+  discardOnClose(): void
   /**
    * Registers a function that the database calls when its member or its name in the store changes.
    *

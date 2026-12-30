@@ -1,7 +1,9 @@
 import type { SQLiteConnection } from '../core/driver/types.js'
 import type { StorageError } from '../core/storage/errors.js'
+import type { GroupRoot } from '../core/storage/group.js'
 import type { ResolvedStorage } from '../core/storage/options.js'
 import type { StoredReplacement } from '../core/storage/replacement.js'
+import { readCommitPosition } from './commit-source.js'
 import { rootProof } from './format.js'
 import type { HostedDatabase } from './hosted-driver.js'
 import { writeLocalState } from './local-state.js'
@@ -15,7 +17,7 @@ import type { RootState } from './root-state.js'
 import type { SharedStorage } from './shared-storage.js'
 import { SideFile } from './side-file.js'
 import type { StoreClient } from './store-client.js'
-import { Uploader } from './uploader.js'
+import { type CommitPosition, Uploader, type UploadSource } from './uploader.js'
 import { ThreadSet } from './worker-threads.js'
 
 const SIDE_FILE_CACHE_SHARE = 0.25
@@ -52,6 +54,7 @@ export interface FileReplacementParts extends Pick<HostedDatabase, 'base' | 'sta
  */
 export class FileReplacement implements StoredReplacement {
   private uploads: ReplacementUploads | null = null
+  private uploader: Uploader | null = null
   private installed = false
 
   private constructor(
@@ -131,19 +134,48 @@ export class FileReplacement implements StoredReplacement {
     await removeSideFiles(source.path)
   }
 
-  openTarget(): Promise<SQLiteConnection> {
-    return this.target.driver.open(this.target.path, { walMode: false })
+  openTarget(walMode = false): Promise<SQLiteConnection> {
+    return this.target.driver.open(this.target.path, { walMode })
   }
 
   startUploads(): void {
     const { client, shared, options, authorize } = this.parts
     const { native, fetcher } = this.target
     const uploader = new Uploader(client, native, this.state, shared.blocks, fetcher, shared.writerId)
+    this.uploader = uploader
     this.uploads = new ReplacementUploads(this.target, uploader, shared, options, authorize)
   }
 
   async stopUploads(): Promise<void> {
     await this.uploads?.stop()
+  }
+
+  async uploadRest(target: SQLiteConnection): Promise<void> {
+    await this.stopUploads()
+    if (this.failure !== null) throw this.failure
+    const position = await readCommitPosition(target)
+    while (this.target.native.status().pending > 0) await this.upload(position)
+  }
+
+  async storeRoot(target: SQLiteConnection): Promise<GroupRoot> {
+    const { state } = this
+    state.writesRoots = true
+    await this.upload(await readCommitPosition(target))
+    if (state.position === null) throw new Error('The last upload of the replacement stores no root')
+    return state.position
+  }
+
+  private async upload(position: CommitPosition): Promise<void> {
+    const { target, parts } = this
+    const uploader = this.uploader
+    if (uploader === null) throw new Error('The uploads of the replacement are yet to start')
+    const { pending, pageSize } = target.native.status()
+    const source: UploadSource = {
+      authorize: parts.authorize,
+      fixCommit: async () => ({ ...position, release: async () => undefined }),
+    }
+    await parts.shared.withUploadMemory(pending * pageSize, () => uploader.upload(source, []))
+    target.noteCache()
   }
 
   async install(): Promise<void> {

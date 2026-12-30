@@ -2,7 +2,7 @@ import { randomBytes } from 'node:crypto'
 import { open, rm } from 'node:fs/promises'
 import type { SQLiteConnection } from '../core/driver/types.js'
 import { StorageError } from '../core/storage/errors.js'
-import { decodeRoot, type RootProof } from './format.js'
+import { decodeRoot, type RootProof, type StoredRoot } from './format.js'
 import { type LocalState, localStatePath, readLocalState, removeLocalState, writeLocalState } from './local-state.js'
 import { NATIVE_OPEN, type NativePages, type NativePagesConstructor, withNativeFailures } from './native-pages.js'
 import type { BlockCache } from './page-index.js'
@@ -208,6 +208,17 @@ async function openWithoutState(request: StoredFilesRequest, hasMap: boolean): P
 }
 
 /**
+ * Returns whether a database moves into the store or is in it, as the newest root of this node shows.
+ *
+ * @param root - The root, which describes every page of a database that is in the store.
+ * @returns The phase.
+ * @internal
+ */
+export function phaseFrom({ complete, replacement }: StoredRoot): 'active' | 'entering' {
+  return complete || replacement ? 'active' : 'entering'
+}
+
+/**
  * Returns the state of a node that starts from a root in the store.
  *
  * @param name - The name of the database in the store.
@@ -220,7 +231,7 @@ export function activeState(name: string, { piece, root, bytes }: FoundRoot, wri
   return {
     name,
     databaseId: root.databaseId,
-    phase: root.complete ? 'active' : 'entering',
+    phase: phaseFrom(root),
     term: root.term,
     writers: [writerId],
     nextPiece: piece + 1,

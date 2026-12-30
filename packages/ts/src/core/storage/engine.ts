@@ -86,8 +86,12 @@ export interface StoredDatabase {
    * @throws A `StorageError` with `STORAGE_PENDING_LIMIT` or `STORAGE_CONFLICT`.
    */
   admitWrite(): void
-  /** Resolves once the store holds every committed write, when the options ask for it, and at once otherwise. */
-  confirmWrite(): Promise<void>
+  /**
+   * Resolves once the store holds every committed write, when the options ask for it, and at once otherwise.
+   *
+   * @param onPrimary - Whether the call fails on a replica, which otherwise confirms every write at once.
+   */
+  confirmWrite(onPrimary?: boolean): Promise<void>
   /** Keeps the frames of the write-ahead log until the continuous backup captures them. */
   readonly keptLog: KeptLog
   /**
@@ -153,6 +157,13 @@ export interface StoredDatabase {
    * @param sourcePath - The path of the ordinary file, in the directory of the database.
    */
   replaceFile(sourcePath: string): Promise<void>
+  /**
+   * Returns whether the store lacks pieces of the state on disk while it holds a newer state of the same database, so
+   * that this node can read only the pages on its disk.
+   */
+  isSuperseded(): Promise<boolean>
+  /** Deletes the local files once the database closes. */
+  discardOnClose(): void
   /**
    * Ends the uploads while the connections are open.
    *

@@ -145,7 +145,11 @@ export class KeyChangeRun {
       await this.pages?.verify()
       await this.copySnapshot()
       await this.markNewFile()
-      await this.pages?.stage(this.newPath, this.requireTarget())
+      await this.pages?.stage(
+        this.requireTarget(),
+        () => this.deps.fileConnections.open({ readonly: true, walMode: false, synchronous: 'full' }, this.newPath),
+        false,
+      )
       await this.catchUp()
       await this.replaceFile()
       await this.pages?.wait()

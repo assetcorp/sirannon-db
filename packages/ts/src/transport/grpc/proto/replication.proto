@@ -81,6 +81,7 @@ message PagePart {
   bool last = 10;
   bytes data = 11;
   bytes checksum = 12;
+  optional StorageRoot storage_root = 13;
 }
 
 message Hello {

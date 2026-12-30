@@ -236,6 +236,18 @@ export class DatabaseStorageController implements StoredCopySource {
     if (options !== null) await this.replaceFiles(options, () => stored.replaceFile(sourcePath))
   }
 
+  /**
+   * Returns whether a failure comes from a page that the store holds only in a newer state of a replica's database.
+   *
+   * @param error - The failure.
+   */
+  async isSupersededAt(error: unknown): Promise<boolean> {
+    const { current, request } = this
+    if (current === null || !request.replicated) return false
+    if (!(error instanceof StorageError) || error.code !== 'STORAGE_UNAVAILABLE') return false
+    return current.isSuperseded().catch(() => false)
+  }
+
   private async replaceFiles(options: StorageOptions, replace: () => Promise<void>): Promise<void> {
     try {
       await replace()

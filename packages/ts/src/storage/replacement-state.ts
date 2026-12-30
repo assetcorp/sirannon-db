@@ -1,3 +1,4 @@
+import type { GroupRoot } from '../core/storage/group.js'
 import type { RootProof, StoredRoot } from './format.js'
 import type { LocalState } from './local-state.js'
 import { type BlockCache, PageIndex } from './page-index.js'
@@ -10,14 +11,17 @@ import type { UploadState } from './uploader.js'
 
 /**
  * The page index of a file that replaces a stored database. Its pieces take their indices from the database, and none
- * of them holds a root, so a node that opens the database during the replacement finds the database as it is.
+ * of them holds a complete root, so a node that opens the database during the replacement finds the database as it is.
  *
  * @internal
  */
 export class ReplacementState implements UploadState {
-  readonly writesRoots = false
+  readonly isReplacement = true
+  /** Whether the next upload stores a root, from which the replicas of a group can start. */
+  writesRoots = false
   private current: PageIndex
   private pieces = new PieceTable([])
+  private rootPiece: number | null = null
 
   /**
    * @param client - The client of the database.
@@ -31,7 +35,8 @@ export class ReplacementState implements UploadState {
     private readonly database: RootState,
     readonly proof: RootProof,
   ) {
-    this.current = new PageIndex(client, cache, emptyRoot(database.databaseId, database.term, false))
+    const empty = emptyRoot(database.databaseId, database.term, false)
+    this.current = new PageIndex(client, cache, { ...empty, replacement: true })
   }
 
   /** The index of the pages that the store holds for the replacement. */
@@ -86,11 +91,22 @@ export class ReplacementState implements UploadState {
   async advance(found: FoundRoot, table: PieceTable): Promise<void> {
     this.current = new PageIndex(this.client, this.cache, found.root)
     this.pieces = table
+    this.rootPiece = this.writesRoots ? found.piece : null
     this.database.reservePieces(table.records(), found.piece + 1)
+  }
+
+  /** The position of the root that the last upload stores, or `null` when that upload stores none. */
+  get position(): GroupRoot | null {
+    const { pieces, root } = this
+    const rootPiece = this.rootPiece
+    if (rootPiece === null) return null
+    return { piece: rootPiece, byteLength: pieces.lengthOf(rootPiece), order: root.order, commitId: root.commitId }
   }
 
   /** Returns the state that makes the replacement the database of this node. */
   localState(): LocalState {
-    return this.database.replacedBy({ ...this.root, pieces: this.pieces.records() }, this.proof)
+    const { database, pieces, root, proof, rootPiece } = this
+    const local = database.replacedBy({ ...root, pieces: pieces.records() }, proof)
+    return rootPiece === null ? local : { ...local, rootPiece }
   }
 }

@@ -13,14 +13,17 @@ import { FailureLog, unconfirmedWrite } from './failure-log.js'
 import { FileReplacement } from './file-replacement.js'
 import { removeLocalState } from './local-state.js'
 import type { NativePages } from './native-pages.js'
+import { phaseFrom } from './open-stored.js'
 import { PageFetcher } from './page-fetcher.js'
 import { fetchAbsentPages } from './page-return.js'
+import { removeStoredFiles } from './replacement-files.js'
 import { replaceWithOrdinaryFile } from './root-copy.js'
 import { RootSnapshots } from './root-snapshots.js'
 import type { RootState } from './root-state.js'
 import { StoredCache } from './stored-cache.js'
 import type { StoredFileParts, StoredFileUse } from './stored-file-parts.js'
 import { holdsBytes } from './stored-paths.js'
+import { isSuperseded } from './superseded.js'
 
 const MOST_PREFETCHED_BYTES = 8 * 1024 * 1024
 const PREFETCHED_CACHE_SHARE = 0.25
@@ -49,6 +52,7 @@ export class StoredFile implements StoredDatabase {
   private readonly failures = new FailureLog()
   private releasing: Promise<void> | null = null
   private startsEmpty: boolean
+  private discards = false
 
   constructor(private readonly parts: StoredFileParts) {
     const { native, state, client, shared, options } = parts
@@ -162,8 +166,8 @@ export class StoredFile implements StoredDatabase {
     this.uploads.admitWrite()
   }
 
-  async confirmWrite(): Promise<void> {
-    if (this.options.confirmWrites === 'disk' || this.uploads.isReplica) return
+  async confirmWrite(onPrimary = false): Promise<void> {
+    if (this.options.confirmWrites === 'disk' || (this.uploads.isReplica && !onPrimary)) return
     try {
       await this.uploads.run()
     } catch (err) {
@@ -208,7 +212,7 @@ export class StoredFile implements StoredDatabase {
         state,
         pinned,
         targetKey: encryptionKey,
-        authorize: this.uploads.authorize,
+        authorize: () => this.uploads.authorize(),
         replaceClosedFiles: replace => parts.inTurn(() => this.replaceClosedFiles(replace)),
         onEnded: () => {
           this.replacement = null
@@ -309,7 +313,7 @@ export class StoredFile implements StoredDatabase {
 
   async cancelLeaving(): Promise<void> {
     if (this.releasing !== null || !this.keepsEveryPage()) return
-    await this.state.record({ phase: this.state.root.complete ? 'active' : 'entering' })
+    await this.state.record({ phase: phaseFrom(this.state.root) })
     this.cache.note()
   }
 
@@ -333,8 +337,16 @@ export class StoredFile implements StoredDatabase {
     if (this.hosted === null) return
     this.hosted = null
     const holdsLog = await holdsBytes(`${this.parts.path}-wal`).catch(() => true)
-    if (!holdsLog && this.uploads.continueClosed()) return
+    if (!holdsLog && !this.discards && this.uploads.continueClosed()) return
     await this.release()
+  }
+
+  isSuperseded(): Promise<boolean> {
+    return isSuperseded(this.parts.client, this.state.proof, this.state)
+  }
+
+  discardOnClose(): void {
+    this.discards = true
   }
 
   /** Uploads what waits in a closed database when the store answers, and closes its files. */
@@ -375,6 +387,8 @@ export class StoredFile implements StoredDatabase {
         await this.native.close()
       }
       if (convert) bytesOnDisk = 0
+      if (this.discards) await removeStoredFiles(this.parts.path)
+      if (this.discards) bytesOnDisk = 0
     } finally {
       shared.cachedBytes.set(this, 0)
       onReleased(bytesOnDisk)

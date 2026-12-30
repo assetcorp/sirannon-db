@@ -10,6 +10,7 @@ import { encryptionRequired, refusePlaintextPeer, withholdsDataFrom } from './en
 import type { ReplicationEngine } from './engine.js'
 import type { ActiveSyncSession } from './internal-types.js'
 import { groupReplaysSchemaObjects } from './schema-statement.js'
+import { snapshotOpener } from './standalone-storage.js'
 import { SyncBatchAcks } from './sync-batch-acks.js'
 import { sendExpiryRules } from './sync-expiry-rules.js'
 import { copyPageChecksum, sendMigrationHistory } from './sync-migrations.js'
@@ -83,7 +84,8 @@ export class SyncServer {
       return
     }
 
-    if (!engine.snapshotConnectionFactory) {
+    const openConnection = snapshotOpener(engine)
+    if (!openConnection) {
       await this.rejectSyncRequest(fromPeerId, request, 'No snapshot connection factory configured')
       return
     }
@@ -100,7 +102,7 @@ export class SyncServer {
     let snapshot: Awaited<ReturnType<typeof openCopySnapshot>>
     engine.log.registerActiveSyncSeq(0n)
     try {
-      snapshot = await openCopySnapshot(engine, engine.snapshotConnectionFactory)
+      snapshot = await openCopySnapshot(engine, openConnection)
       engine.log.registerActiveSyncSeq(snapshot.snapshotSeq)
     } catch (err) {
       if (this.opening.get(request.requestId) !== reservation) return

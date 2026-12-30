@@ -17,7 +17,7 @@ import { selectHistoryPosition } from '../engine/shared-history.js'
 import { ensurePrimaryTermStart } from '../engine/term-history.js'
 import { pageGroups } from '../pages/registry.js'
 
-async function fileIdentity(path: string): Promise<string | undefined> {
+async function fileIdentity(path: string, losesCachedPages: boolean): Promise<string | undefined> {
   try {
     const file = await stat(path, { bigint: true })
     if (!file.isFile() || !file.size) return
@@ -27,7 +27,8 @@ async function fileIdentity(path: string): Promise<string | undefined> {
       })
       if (sidecar?.size) return
     }
-    return [file.dev, file.ino, file.size, file.ctimeNs, file.mtimeNs].join('/')
+    const identity = [file.dev, file.ino, file.size]
+    return (losesCachedPages ? identity : [...identity, file.ctimeNs, file.mtimeNs]).join('/')
   } catch {
     return
   }
@@ -41,6 +42,7 @@ export class IdleGroup {
   private readonly term: bigint
   private readonly primary: boolean
   private readonly path: string
+  private readonly isStored: boolean
   private readonly acknowledged: bigint
   private readonly assignedBeforeTerm: bigint
   private readonly proofs: Map<string, CopyProof> | undefined
@@ -56,6 +58,7 @@ export class IdleGroup {
     this.term = state.primaryTerm
     this.primary = state.currentPrimary?.nodeId === engine.nodeId
     this.path = engine.database.path
+    this.isStored = engine.database.groupStorage.member !== null
     this.acknowledged = engine.lastLocalSeq
     this.snapshotId = state.pageSnapshotId
     this.commitId = pageGroups.get(engine)?.history.current?.commitId
@@ -111,12 +114,13 @@ export class IdleGroup {
   }
 
   async remember(): Promise<boolean> {
-    this.identity = await fileIdentity(this.path)
+    this.identity = await fileIdentity(this.path, this.isStored)
     return this.identity !== undefined
   }
 
   async unchanged(path: string): Promise<boolean> {
-    return path === this.path && this.identity !== undefined && this.identity === (await fileIdentity(path))
+    if (path !== this.path || this.identity === undefined) return false
+    return this.identity === (await fileIdentity(path, this.isStored))
   }
 
   observe(state: ReplicationGroupState | undefined, node: string, lease: string | null): boolean {

@@ -89,6 +89,7 @@ export const WORKER_BEGIN_FAILED_CODE = 'WRITER_WORKER_BEGIN_FAILED'
 
 const KINDS_THAT_CARRY_BEGIN = new Set<WorkerRequestKinds['kind']>([
   'pageStatement',
+  'applyCapturedChanges',
   'exec',
   'run',
   'get',

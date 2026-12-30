@@ -14,7 +14,8 @@ import type { Point } from './copy-log.js'
 import type { PageGroup } from './group.js'
 import { GroupStorageLeader } from './storage-leader.js'
 
-const RETRY_DELAY_MS = 30_000
+const FIRST_RETRY_DELAY_MS = 1_000
+const LONGEST_RETRY_DELAY_MS = 30_000
 
 interface ReceivedRoot {
   term: bigint
@@ -38,6 +39,8 @@ export class StoredGroup {
   private removeListener?: () => void
   private busy = false
   private again = false
+  private installing = false
+  private failures = 0
   private retryAt = 0
 
   /**
@@ -140,7 +143,7 @@ export class StoredGroup {
     this.leader = undefined
     this.led = undefined
     this.replicaPieces.clear()
-    this.retryAt = 0
+    this.failures = this.retryAt = 0
   }
 
   /** Ends the uploads of this node, and ignores later changes of the storage options. */
@@ -151,19 +154,42 @@ export class StoredGroup {
     this.roots.clear()
   }
 
+  /**
+   * Installs a copy of the database, and gives this node its place in the uploads of the group once the connections are
+   * open again.
+   *
+   * @param install - Installs the copy.
+   */
+  async whileInstalling(install: () => Promise<void>): Promise<void> {
+    this.installing = true
+    try {
+      await install()
+    } finally {
+      this.installing = false
+      this.failures = this.retryAt = 0
+      this.reconcile()
+    }
+  }
+
   /** Gives this node its place in the uploads of the group, and moves an ordinary file into the store. */
   reconcile(): void {
-    if (this.storage.storeName === null) return
+    if (this.storage.storeName === null) {
+      this.leader = this.led = this.adopted = undefined
+      return
+    }
     this.assignRole()
     if (this.busy) {
       this.again = true
       return
     }
-    if (Date.now() < this.retryAt || !this.group.engine.running) return
+    if (this.installing || Date.now() < this.retryAt || !this.group.engine.running) return
     this.busy = true
     void this.advance()
+      .then(() => {
+        this.failures = 0
+      })
       .catch(error => {
-        this.retryAt = Date.now() + RETRY_DELAY_MS
+        this.retryAt = Date.now() + Math.min(FIRST_RETRY_DELAY_MS * 2 ** this.failures++, LONGEST_RETRY_DELAY_MS)
         reportEngineError(this.group.engine, error, 'object-storage', true)
       })
       .finally(() => {
@@ -258,7 +284,8 @@ export class StoredGroup {
   private async adopt(root: GroupRoot, primary: string): Promise<void> {
     const { group } = this
     const { member } = this.storage
-    if (member === null || (this.adopted?.member === member && this.adopted.piece === root.piece)) return
+    if (member === null || root.piece < member.root.piece) return
+    if (this.adopted?.member === member && this.adopted.piece === root.piece) return
     if ((await selectPageCommit(group.engine.writerConn, root.commitId)) === null) return
     if (!(await member.adopt(root))) return
     this.adopted = { member, piece: root.piece }

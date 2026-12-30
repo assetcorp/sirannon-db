@@ -99,6 +99,16 @@ export class DatabaseStorage extends DatabaseColumnQueries {
   }
 
   /**
+   * Waits until the object store holds the committed writes of a primary, when the storage options ask for it.
+   *
+   * @returns A promise that rejects when another node is the primary, or `undefined` for an ordinary database.
+   * @internal
+   */
+  confirmPrimaryWrite(): Promise<void> | undefined {
+    return this.runtime.storage.admission?.confirmWrite(true)
+  }
+
+  /**
    * Returns the object storage mode of this database for its replication group.
    *
    * @internal
@@ -115,6 +125,8 @@ export class DatabaseStorage extends DatabaseColumnQueries {
       enter: entry => storageMover.enterGroup(entry),
       openCopy: root => storage.openCopy(root),
       replaceFile: sourcePath => storage.replaceFile(sourcePath),
+      isSupersededAt: error => storage.isSupersededAt(error),
+      discardOnClose: () => storage.requireStored().discardOnClose(),
       onChange: storage.onChange,
     }
   }

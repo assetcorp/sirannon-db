@@ -1,7 +1,14 @@
 import type { KeptLog } from '../core/backup/kept-log.js'
 import type { StorageHost } from '../core/storage/engine.js'
 import { CommitUnavailable, StorageError } from '../core/storage/errors.js'
-import type { GroupRoot, PinnedGroupRoot, ReplicaStart, StorageLeader, StorageMember } from '../core/storage/group.js'
+import type {
+  GroupRoot,
+  PinnedGroupRoot,
+  ReplicaStart,
+  StorageLeader,
+  StorageMember,
+  UploadPlan,
+} from '../core/storage/group.js'
 import type { StorageHold } from '../core/storage/types.js'
 import { DatabaseCommits } from './database-commits.js'
 import type { PieceHold } from './format.js'
@@ -12,7 +19,7 @@ import { RootAdoption } from './root-adoption.js'
 import { type CommitListener, type PinnedRoot, RootPins } from './root-pins.js'
 import { UploadHolds } from './upload-holds.js'
 import type { UploadParts } from './upload-parts.js'
-import { assertUploads, type UploadRole } from './upload-role.js'
+import { assertUploads, planUpload, type UploadRole } from './upload-role.js'
 import { UploadSchedule } from './upload-schedule.js'
 import { type CommitPosition, Uploader } from './uploader.js'
 
@@ -345,17 +352,12 @@ export class DatabaseUploads implements StorageMember {
     this.isOpen = false
   }
 
+  get uploadPlan(): UploadPlan | null {
+    return this.conflict === null && this.uploader.hasChanges() ? planUpload(this.parts, this.role) : null
+  }
+
   private wantsLastUpload(): boolean {
-    const { state, shared, options } = this.parts
-    const { uploadOnClose, store, requestTimeoutMs } = options()
-    return (
-      uploadOnClose &&
-      this.leader === null &&
-      this.isOpen &&
-      this.hasWork &&
-      state.root.complete &&
-      !shared.failsRecently(store, requestTimeoutMs)
-    )
+    return this.leader === null && this.isOpen && this.hasWork && this.uploadPlan?.beforeClose === true
   }
 
   /**

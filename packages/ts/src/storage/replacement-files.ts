@@ -76,6 +76,7 @@ export async function removeStoredFiles(path: string): Promise<boolean> {
   if ((await sizeOf(pageMapPath(path))) === null && !(await hasReplacement(path))) return false
   await rm(localStatePath(replacementPath(path)), { force: true })
   await discardReplacement(path)
+  for (const suffix of LOG_SUFFIXES) await rm(`${path}${suffix}`, { force: true })
   for (const file of [path, localStatePath(path)]) await rm(file, { force: true })
   await removeSideFiles(path)
   await syncDirectory(path)

@@ -8,13 +8,22 @@ import { WriteOverloadError } from '../errors.js'
 export interface WriteAdmission {
   /** Throws when the database cannot take another write. */
   admitWrite(): void
-  /** Resolves once the write is as durable as the storage options ask. */
-  confirmWrite(): Promise<void>
+  /**
+   * Resolves once the write is as durable as the storage options ask.
+   *
+   * @param onPrimary - Whether only the primary of a replication group can confirm the write. A replica otherwise
+   * confirms every write at once.
+   */
+  confirmWrite(onPrimary?: boolean): Promise<void>
+}
+
+async function admitted<T>(admission: WriteAdmission, op: () => Promise<T>): Promise<T> {
+  admission.admitWrite()
+  return op()
 }
 
 async function confirmed<T>(admission: WriteAdmission, op: () => Promise<T>): Promise<T> {
-  admission.admitWrite()
-  const result = await op()
+  const result = await admitted(admission, op)
   await admission.confirmWrite()
   return result
 }
@@ -29,11 +38,26 @@ export class WriteGate {
   ) {}
 
   run<T>(op: () => Promise<T>): Promise<T> {
+    return this.count(() => this.confirm(op))
+  }
+
+  /**
+   * Admits a write of a replication engine. The engine waits for the object store after it meets the write concern.
+   *
+   * @param op - The write.
+   * @returns What `op` returns.
+   */
+  runReplicated<T>(op: () => Promise<T>): Promise<T> {
+    const admission = this.admission()
+    return this.count(admission === null ? op : () => admitted(admission, op))
+  }
+
+  private count<T>(op: () => Promise<T>): Promise<T> {
     if (this.limit > 0 && this.inFlight >= this.limit) {
       return Promise.reject(new WriteOverloadError(this.limit, this.retryAfterMs))
     }
     this.inFlight++
-    return this.confirm(op).finally(() => {
+    return op().finally(() => {
       this.inFlight--
     })
   }

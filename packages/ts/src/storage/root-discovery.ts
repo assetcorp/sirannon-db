@@ -202,6 +202,7 @@ export async function findNewestRoot(
 export function emptyRoot(databaseId: string, term: bigint, complete: boolean): StoredRoot {
   return {
     complete,
+    replacement: false,
     databaseId,
     lineage: randomBytes(16).toString('hex'),
     term,

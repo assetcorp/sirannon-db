@@ -1,5 +1,6 @@
 import type { SQLiteConnection } from '../driver/types.js'
 import type { StorageError } from './errors.js'
+import type { GroupRoot } from './group.js'
 
 /**
  * How a key change or a compaction starts to replace a stored database.
@@ -33,8 +34,13 @@ export interface StoredReplacement {
   openSource(): Promise<SQLiteConnection>
   /** Deletes the source after its connection closes. */
   closeSource(): Promise<void>
-  /** Opens a connection to the replacement. */
-  openTarget(): Promise<SQLiteConnection>
+  /**
+   * Opens a connection to the replacement.
+   *
+   * @param walMode - Whether the replacement uses the write-ahead log, which a replication group needs to copy each
+   * commit. The default is `false`.
+   */
+  openTarget(walMode?: boolean): Promise<SQLiteConnection>
   /**
    * Starts to upload the pages of the replacement. From this call on, a write to the replacement waits while too many
    * pages wait for their upload.
@@ -45,6 +51,22 @@ export interface StoredReplacement {
    * uploads what remains after {@link StoredReplacement.install}.
    */
   stopUploads(): Promise<void>
+  /**
+   * Ends the uploads as {@link StoredReplacement.stopUploads} does, and uploads every page that waits. The caller copies
+   * the write-ahead log of the replacement into its file first.
+   *
+   * @param target - The only connection to the replacement.
+   */
+  uploadRest(target: SQLiteConnection): Promise<void>
+  /**
+   * Uploads every page that waits, and stores a root of the replacement, from which the replicas of a group can start.
+   * A node that opens the database skips that root until this node installs the replacement and uploads again. The caller
+   * copies the write-ahead log of the replacement into its file first, and writes nothing to the replacement afterwards.
+   *
+   * @param target - The only connection to the replacement.
+   * @returns The position of the root.
+   */
+  storeRoot(target: SQLiteConnection): Promise<GroupRoot>
   /**
    * Puts the replacement in the place of the database file. The caller closes every connection to both files first, and
    * opens the database again afterwards.

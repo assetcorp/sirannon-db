@@ -60,8 +60,8 @@ export class RootCopy implements GroupCopy {
     const target = replacementPath(path)
     await removeSideFiles(target)
     const found = await readRoot(client, proof, { index: piece, byteLength })
-    const { complete, pageSize, pages } = found.root
-    if (!complete || pages === 0) {
+    const { complete, replacement, pageSize, pages } = found.root
+    if (!(complete || replacement) || pages === 0) {
       throw new StorageError(`Piece ${piece} of '${client.name}' describes an incomplete copy`, 'STORAGE_CONFLICT')
     }
     const index = new PageIndex(client, shared.blocks, found.root)

@@ -12,6 +12,7 @@ import { claimStaticLog } from './missed-history.js'
 import { keepsPageHistory } from './open-group.js'
 import { applyRegistryMigrations, databaseWrites } from './replicated-migrations.js'
 import { reportEngineError } from './report-error.js'
+import { uploadStandalone } from './standalone-storage.js'
 import { loadTermHistory } from './term-history.js'
 import { activeTransaction } from './transaction-context.js'
 import { abortTransactionStream } from './transaction-stream.js'
@@ -93,11 +94,18 @@ const databaseRegistrations = new WeakMap<ReplicationEngine, () => void>()
 export async function startEngine(engine: ReplicationEngine): Promise<void> {
   await stopping.get(engine)
   if (engine.running) return
+  await uploadStandalone(engine)
   databaseRegistrations.set(engine, engine.database.registerReplicationEngine(databaseWrites(engine), !!engine.host))
   engine.running = true
   engine.history.active = false
   await engine.database.settleChangeLogPruning()
-  await startEngineSteps(engine)
+  try {
+    await startEngineSteps(engine)
+  } catch (error) {
+    const { groupStorage } = engine.database
+    if (await groupStorage.isSupersededAt(error)) groupStorage.discardOnClose()
+    throw error
+  }
   engine.history.active = true
   if (pageGroups.get(engine)?.changed()) return
   if (engine.host) ensureAnchoredToCurrentTerm(engine)

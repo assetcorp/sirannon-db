@@ -115,6 +115,7 @@ export class PageCopy {
     const root = {
       ...finished,
       complete: false,
+      replacement: false,
       databaseId: state.databaseId,
       lineage: state.root.lineage,
       term: state.term,

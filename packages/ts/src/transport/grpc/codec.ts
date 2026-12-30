@@ -25,6 +25,7 @@ import type {
   SyncCompletePayload,
   SyncRequestPayload,
 } from './generated/replication.js'
+import { fromStorageRoot, toPieceIndex, toStorageRoot } from './storage-root-codec.js'
 
 const PROTO_UINT32_MAX = 4_294_967_295
 
@@ -170,10 +171,12 @@ export function toAckPayload(ack: ReplicationAck): AckPayload {
     copyRequestId: ack.copyRequestId ?? '',
     historyTerm: ack.historyTerm,
     commitId: ack.commitId,
+    storagePiece: ack.storagePiece === undefined ? undefined : BigInt(ack.storagePiece),
   }
 }
 
 export function fromAckPayload(payload: AckPayload): ReplicationAck {
+  const storagePiece = payload.storagePiece === undefined ? undefined : toPieceIndex(payload.storagePiece)
   return {
     batchId: payload.batchId,
     ackedSeq: payload.ackedSeq,
@@ -183,6 +186,7 @@ export function fromAckPayload(payload: AckPayload): ReplicationAck {
     copyRequestId: payload.copyRequestId || undefined,
     ...(payload.historyTerm === undefined ? {} : { historyTerm: payload.historyTerm }),
     ...(payload.commitId === undefined ? {} : { commitId: payload.commitId }),
+    ...(storagePiece === undefined ? {} : { storagePiece }),
   }
 }
 
@@ -197,6 +201,7 @@ export function toSyncRequestPayload(req: SyncRequest): SyncRequestPayload {
     historyTail: req.historyTail ? { hlc: req.historyTail.hlc, txId: req.historyTail.txId } : undefined,
     commitId: req.commitId,
     sequence: req.sequence,
+    storageName: req.storageName,
   }
 }
 
@@ -211,6 +216,7 @@ export function fromSyncRequestPayload(p: SyncRequestPayload): SyncRequest {
     historyTail: p.historyTail ? { hlc: p.historyTail.hlc, txId: p.historyTail.txId } : undefined,
     ...(p.commitId === undefined ? {} : { commitId: p.commitId }),
     ...(p.sequence === undefined ? {} : { sequence: p.sequence }),
+    ...(p.storageName === undefined ? {} : { storageName: p.storageName }),
   }
 }
 
@@ -261,6 +267,8 @@ export function toSyncCompletePayload(complete: SyncComplete): SyncCompletePaylo
       : undefined,
     resumed: complete.resumed === true,
     commitId: complete.commitId,
+    storageRoot:
+      complete.storageRoot && toStorageRoot(complete.storageRoot, complete.groupId ?? '', complete.primaryTerm ?? 0n),
   }
 }
 
@@ -281,6 +289,7 @@ export function fromSyncCompletePayload(p: SyncCompletePayload): SyncComplete {
     historyPoint: p.historyPoint ? { hlc: p.historyPoint.hlc, txId: p.historyPoint.txId } : undefined,
     resumed: p.resumed === true ? true : undefined,
     ...(p.commitId === undefined ? {} : { commitId: p.commitId }),
+    ...(p.storageRoot === undefined ? {} : { storageRoot: fromStorageRoot(p.storageRoot) }),
   }
 }
 

@@ -114,9 +114,9 @@ export class StorageMover {
   /**
    * Moves the ordinary file of a replication group into the store with the options that the database has for the move.
    *
-   * @param entry - The root to start from.
+   * @param entry - The root to start from, or nothing for a group whose nodes each store a separate copy.
    */
-  async enterGroup(entry: GroupEntry): Promise<void> {
+  async enterGroup(entry?: GroupEntry): Promise<void> {
     const options = this.deps.storage.awaitedOptions
     if (options === null) return
     await this.move(() => this.enter(options, entry))

@@ -38,6 +38,18 @@ export class StorageError extends SirannonError {
 }
 
 /**
+ * Reports that this node cannot give an upload the commit that it needs, while the object store can work without a
+ * fault.
+ *
+ * @internal
+ */
+export class CommitUnavailable extends StorageError {
+  constructor(message: string, cause?: unknown) {
+    super(message, 'STORAGE_UNAVAILABLE', cause)
+  }
+}
+
+/**
  * Thrown to a read that starts while the connections of its database close for a move into or out of the object store.
  * The read can start again once the move releases the writer.
  *

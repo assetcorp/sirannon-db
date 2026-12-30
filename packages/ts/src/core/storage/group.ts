@@ -76,14 +76,18 @@ export interface StorageMember {
    * @param leader - The group.
    */
   lead(leader: StorageLeader): void
-  /** Ends the uploads of this node, and resolves once none is under way. */
-  follow(): Promise<void>
+  /** Leaves the uploads to the primary, whose roots this replica adopts. */
+  follow(): void
+  /** Ends the uploads of this node until the group chooses its primary. */
+  wait(): void
   /**
    * Uploads under a name that no other node of the group uses.
    *
    * @param onReplica - Whether this node is a replica, whose uploads neither delay nor refuse a write of the primary.
+   * @param leader - The history of the group, which shows whether an earlier root under the name belongs to it. Omit it
+   * for a group that keeps no such history.
    */
-  uploadAlone(onReplica: boolean): void
+  uploadAlone(onReplica: boolean, leader?: StorageLeader): void
   /**
    * Makes a root of the primary the newest one of this replica, so that the pages in it can leave the disk.
    *
@@ -101,7 +105,9 @@ export interface StorageMember {
  *
  * @internal
  */
-export type GroupEntry = { leader: StorageLeader; commit: GroupCommit & { order: bigint } } | { root: GroupRoot }
+export type GroupEntry =
+  | { leader: Pick<StorageLeader, 'term' | 'contains'>; commit: GroupCommit & { order: bigint } }
+  | { root: GroupRoot }
 
 /**
  * The object storage mode of one open database, as its replication group uses it.
@@ -116,9 +122,10 @@ export interface GroupStorage {
   /**
    * Moves an ordinary database file into the store. Reads and writes wait only while the connections open again.
    *
-   * @param entry - The root to start from.
+   * @param entry - The root to start from. Omit it for a group without page replication, whose nodes each store a
+   * separate copy.
    */
-  enter(entry: GroupEntry): Promise<void>
+  enter(entry?: GroupEntry): Promise<void>
   /**
    * Registers a function that the database calls when its member or its name in the store changes.
    *

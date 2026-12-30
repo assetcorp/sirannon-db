@@ -1,9 +1,8 @@
 import type { KeptLog } from '../core/backup/kept-log.js'
 import type { StorageHost } from '../core/storage/engine.js'
-import { StorageError } from '../core/storage/errors.js'
+import { CommitUnavailable, StorageError } from '../core/storage/errors.js'
 import type { GroupRoot, StorageLeader, StorageMember } from '../core/storage/group.js'
 import type { StorageHold } from '../core/storage/types.js'
-import { CommitUnavailable } from './commit-source.js'
 import { DatabaseCommits } from './database-commits.js'
 import type { PieceHold } from './format.js'
 import { claimDatabase } from './leader-claim.js'
@@ -269,31 +268,34 @@ export class DatabaseUploads implements StorageMember {
     return this.parts.state.position
   }
 
-  lead(leader: StorageLeader): void {
-    this.role = 'primary'
+  private take(role: UploadRole, leader: StorageLeader | null): void {
+    if (this.role === role && this.leader === leader) return
+    this.role = role
     this.leader = leader
-    this.claimed = false
+    this.claimed = leader === null
     this.conflict = null
     this.failures = 0
+    if (role === 'alone' || role === 'separate replica') this.adoption.releasePages()
     this.noteWrites()
   }
 
-  async follow(): Promise<void> {
-    this.role = 'follower'
-    this.leader = null
-    this.conflict = null
-    this.noteWrites()
-    await this.schedule.settled()
+  lead(leader: StorageLeader): void {
+    if (this.leader === leader) return
+    this.take('primary', leader)
+    const { root, position } = this.parts.state
+    if (root.complete) leader.announce(position)
   }
 
-  uploadAlone(onReplica: boolean): void {
-    const role = onReplica ? 'separate replica' : 'alone'
-    if (this.role === role) return
-    this.role = role
-    this.leader = null
-    this.claimed = true
-    this.adoption.releasePages()
-    this.noteWrites()
+  follow(): void {
+    this.take('follower', null)
+  }
+
+  wait(): void {
+    this.take('waiting', null)
+  }
+
+  uploadAlone(onReplica: boolean, leader: StorageLeader | null = null): void {
+    this.take(onReplica ? 'separate replica' : 'alone', leader)
   }
 
   async adopt(root: GroupRoot): Promise<boolean> {
@@ -372,8 +374,7 @@ export class DatabaseUploads implements StorageMember {
     this.paused = true
     this.commits.prepareReopen()
     this.schedule.suspend()
-    this.role = waitsForGroup ? 'waiting' : 'alone'
-    this.leader = null
+    this.take(waitsForGroup ? 'waiting' : 'alone', null)
   }
 
   /** Resolves once no upload is under way, after which none starts. */

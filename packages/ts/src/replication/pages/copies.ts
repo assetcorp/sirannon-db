@@ -154,6 +154,7 @@ export class PageCopies {
       if (this.request !== copy) return
       this.group.check(peer, state.primaryTerm)
       this.group.joined = true
+      this.group.storage.reconcile()
       await this.group.report(peer)
     } catch (error) {
       if (this.request === copy) this.group.joined = false

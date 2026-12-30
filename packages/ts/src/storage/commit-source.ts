@@ -3,7 +3,7 @@ import { setTimeout as delay } from 'node:timers/promises'
 import type { SQLiteConnection } from '../core/driver/types.js'
 import { CHANGES_TABLE, PAGE_COMMITS_TABLE } from '../core/internal-tables.js'
 import type { StorageHost } from '../core/storage/engine.js'
-import { StorageError } from '../core/storage/errors.js'
+import { CommitUnavailable } from '../core/storage/errors.js'
 import { selectMaxAssignedChangeSeq, selectTableExists } from '../core/system-catalog/index.js'
 import { selectPageCommit, selectPageCommitRowids } from '../core/system-catalog/page-commits-table.js'
 import type { LogGuard } from './log-guard.js'
@@ -100,17 +100,6 @@ export class CheckpointHold {
   /** Resolves once SQLite can change the file. */
   async free(): Promise<void> {
     while (this.held !== null) await this.held.free
-  }
-}
-
-/**
- * Reports that this node cannot fix a commit for an upload, while the object store can work without a fault.
- *
- * @internal
- */
-export class CommitUnavailable extends StorageError {
-  constructor(message: string, cause?: unknown) {
-    super(message, 'STORAGE_UNAVAILABLE', cause)
   }
 }
 

@@ -1,5 +1,6 @@
 import { randomUUID } from 'node:crypto'
 import type { SirannonError } from '../../core/errors.js'
+import type { GroupRoot } from '../../core/storage/group.js'
 import { ReplicationError, TransportError } from '../../replication/errors.js'
 import type {
   ForwardedTransaction,
@@ -26,6 +27,7 @@ import type { GroupOpen, PagePart, ReplicationMessage } from './generated/replic
 import { checkGroupBatchSize, checkPageSize } from './group-message-size.js'
 import type { NodeTransport } from './node-transport.js'
 import { DEFAULT_FORWARD_DEADLINE_MS } from './options.js'
+import { fromStorageRoot, toStorageRoot } from './storage-root-codec.js'
 import { GrpcReplicationTransport } from './transport.js'
 
 export class GroupTransport extends GrpcReplicationTransport {
@@ -35,7 +37,11 @@ export class GroupTransport extends GrpcReplicationTransport {
     commit(peer: string, part: PagePart, compact: boolean): Promise<void>
     compaction: { receive(peer: string, message: ReplicationMessage): void }
     closed(peer: string, requestId: string, interrupted: boolean): void
+    storage: { receiveRoot(peer: string, term: bigint, root: GroupRoot): void }
   }
+  /** The name of the database in the object store on each peer that stores it. */
+  readonly storageNames = new Map<string, string>()
+  private storageName: string | null = null
   readonly compactPeers = new Set<string>()
   readonly remoteIds = new Map<string, string>()
   readonly offers = new Map<string, string>()
@@ -68,6 +74,12 @@ export class GroupTransport extends GrpcReplicationTransport {
   override setPeerEndpoints(): void {
     this.host.refreshGroup(this)
   }
+  offerStorageName(name: string | null): void {
+    if (this.storageName === name) return
+    this.storageName = name
+    const change = new ReplicationError('The database has another name in the object store')
+    for (const peer of [...this.offers.keys()]) void this.refusePeer(peer, change)
+  }
   offer(peer: string): void {
     const lease = this.host.lease()
     if (!this.connected || !lease || !this.member(peer) || this.offers.has(peer) || this.pending.get(peer)?.draining)
@@ -85,6 +97,7 @@ export class GroupTransport extends GrpcReplicationTransport {
           encrypted: this.localEncrypted,
           historyTermReports: true,
           liveCompaction: true,
+          storageName: this.storageName ?? undefined,
         },
       })
       .catch(() => {
@@ -125,6 +138,7 @@ export class GroupTransport extends GrpcReplicationTransport {
     if (offer) this.offer(peer)
     this.remoteIds.set(peer, frame.openId)
     if (frame.liveCompaction) this.compactPeers.add(peer)
+    if (frame.storageName) this.storageNames.set(peer, frame.storageName)
     const now = Date.now()
     const info = {
       id: peer,
@@ -147,6 +161,7 @@ export class GroupTransport extends GrpcReplicationTransport {
     if (clearOffer) this.offers.delete(peer)
     this.remoteIds.delete(peer)
     this.compactPeers.delete(peer)
+    this.storageNames.delete(peer)
     const pending = this.pending.get(peer)
     if (pending) pending.draining = false
     this.host.copies?.closeGroup(this.group, peer)
@@ -183,6 +198,15 @@ export class GroupTransport extends GrpcReplicationTransport {
     if (message.ack) {
       if (active !== (message.ack.commitId !== undefined)) return
       this.ackHandler?.(fromAckPayload(message.ack), peer)
+      return
+    }
+    if (message.storageRoot) {
+      if (!active) return
+      try {
+        this.pages?.storage.receiveRoot(peer, message.storageRoot.primaryTerm, fromStorageRoot(message.storageRoot))
+      } catch {
+        void this.refusePeer(peer, new ReplicationError('Invalid position of a root in the object store'))
+      }
       return
     }
     if (!message.batch || active) return
@@ -249,6 +273,9 @@ export class GroupTransport extends GrpcReplicationTransport {
     if (!this.compactPeers.has(peer))
       return Promise.reject(new TransportError('The peer cannot compact a live database'))
     return this.host.send(peer, this.group, message)
+  }
+  sendRoot(peer: string, term: bigint, root: GroupRoot): Promise<void> {
+    return this.host.send(peer, this.group, { storageRoot: toStorageRoot(root, this.group, term) })
   }
   sendPage(peer: string, part: PagePart): Promise<void> {
     return part.requestId

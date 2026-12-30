@@ -58,6 +58,8 @@ export interface ReplicationAck {
   historyTerm?: bigint
   /** Identifies the durable page commit at the reported sequence. */
   commitId?: string
+  /** The index of the piece whose root the sender reads absent pages from, when the primary uploads the database of the sender. */
+  storagePiece?: number
 }
 
 /**

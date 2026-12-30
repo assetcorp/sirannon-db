@@ -1,13 +1,8 @@
 import { setTimeout as delay } from 'node:timers/promises'
 import type { KeptLog } from '../core/backup/kept-log.js'
 import type { StorageHost } from '../core/storage/engine.js'
-import {
-  CheckpointHold,
-  CommitSource,
-  CommitUnavailable,
-  pauseBeforeRetry,
-  readCommitPosition,
-} from './commit-source.js'
+import { CommitUnavailable } from '../core/storage/errors.js'
+import { CheckpointHold, CommitSource, pauseBeforeRetry, readCommitPosition } from './commit-source.js'
 import { LogGuard } from './log-guard.js'
 import type { NativePages } from './native-pages.js'
 import type { CommitListener } from './root-pins.js'

@@ -364,7 +364,7 @@ export class PageHistory {
     return false
   }
 
-  private enough(state: ReplicationGroupState, point: Point, all: boolean) {
+  enough(state: ReplicationGroupState, point: Point, all: boolean) {
     const voters = state.votingDataBearingNodeIds
     const holders = new Set([this.engine.nodeId, ...state.inSyncNodeIds])
     if (voters.filter(id => holders.has(id)).length < majorityOf(voters.length)) return false

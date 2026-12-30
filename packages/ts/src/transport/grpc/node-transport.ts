@@ -278,7 +278,7 @@ export class NodeTransport {
   private receive(peer: string, msg: ReplicationMessage): Promise<void> | void {
     const compact = msg.compactPart ?? msg.compactCommit ?? msg.compactAck ?? msg.compactCancel
     const page = msg.pagePart ?? compact
-    const frame = msg.groupOpen ?? msg.groupClose ?? msg.batch ?? msg.ack ?? page
+    const frame = msg.groupOpen ?? msg.groupClose ?? msg.batch ?? msg.ack ?? msg.storageRoot ?? page
     if (!frame) return
     const group = this.groups.get(frame.groupId)
     if (!group) {
@@ -310,12 +310,13 @@ export class NodeTransport {
   send(peer: string, id: string, msg: ReplicationMessage): Promise<void> {
     const page = msg.pagePart ?? msg.compactPart ?? msg.compactCommit ?? msg.compactAck ?? msg.compactCancel
     if (this.legacyPeer(peer)) {
-      if (page || msg.ack?.commitId) return Promise.reject(new TransportError('Pages require a shared stream'))
+      if (page || msg.ack?.commitId || msg.storageRoot)
+        return Promise.reject(new TransportError('Pages require a shared stream'))
       return this.legacy.send(peer, id, msg)
     }
     const link = this.peers.get(peer)?.link
     if (!link) return Promise.reject(new TransportError('The peer stream is closed'))
-    if ((msg.batch || msg.ack || page) && !this.groups.get(id)?.admitted(peer))
+    if ((msg.batch || msg.ack || msg.storageRoot || page) && !this.groups.get(id)?.admitted(peer))
       return Promise.reject(new TransportError('The peer has not opened this group'))
     return link.send(id, msg)
   }

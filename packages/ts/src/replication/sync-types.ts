@@ -1,3 +1,4 @@
+import type { GroupRoot } from '../core/storage/group.js'
 import type { SyncTableManifest } from '../core/sync/types.js'
 
 /**
@@ -63,6 +64,8 @@ export interface SyncRequest {
   commitId?: string
   /** Holds the highest change-log sequence that the installed commit includes. */
   sequence?: bigint
+  /** The name of the joiner's database in the object store, when the joiner can open a root under that name as its copy. */
+  storageName?: string
   /** Identifies the joiner's replication group. */
   groupId?: string
   /** Holds the primary term that the joiner reports as current. */
@@ -115,6 +118,8 @@ export interface SyncComplete {
   resumed?: boolean
   /** Identifies the snapshot or the page commit at which replication resumes. */
   commitId?: string
+  /** Holds the position of the root that the joiner opens as its copy, when the source sends no page of the database. */
+  storageRoot?: GroupRoot
   /** Identifies the source's replication group. */
   groupId?: string
   /** Holds the source's primary term. */

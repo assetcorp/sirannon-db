@@ -5,6 +5,8 @@
  * @internal
  */
 export interface KeptLog {
+  /** Whether an object store holds the database, so uploads can copy the log into the file between two captures. */
+  readonly isStored: boolean
   /** Whether SQLite can empty the log, which needs a database file that no upload reads. */
   readonly isFree: boolean
   /** Resolves once SQLite can empty the log, or after a time limit. */
@@ -28,6 +30,9 @@ export interface KeptLog {
  */
 export function movingKeptLog(current: () => KeptLog | undefined): KeptLog {
   return {
+    get isStored() {
+      return current()?.isStored ?? false
+    },
     get isFree() {
       return current()?.isFree ?? true
     },

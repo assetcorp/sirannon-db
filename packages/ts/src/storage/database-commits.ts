@@ -55,6 +55,7 @@ export class DatabaseCommits {
   get keptLog(): KeptLog {
     const { checkpoints, guard } = this
     return {
+      isStored: true,
       isFree: checkpoints.isFree,
       untilFree: async () => {
         if (checkpoints.isFree) return

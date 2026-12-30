@@ -202,8 +202,10 @@ export async function captureAndCheckpointTurn(turn: CaptureTurnRequest): Promis
     },
     record: async checkpoint => {
       const cursor = captured?.cursor ?? state.cursor
-      const heldBefore = captured === undefined && cursor?.checkpointed === true
-      if (cursor) cursor.checkpointed = heldBefore || copiesWholeLog(checkpoint)
+      if (cursor && request.keptLog?.isStored) {
+        const heldBefore = captured === undefined && cursor.checkpointed
+        cursor.checkpointed = heldBefore || copiesWholeLog(checkpoint)
+      } else if (cursor) cursor.checkpointed = checkpoint.emptied
       state.closedCleanly = false
       await writeCycleState(stagingDir, state)
     },

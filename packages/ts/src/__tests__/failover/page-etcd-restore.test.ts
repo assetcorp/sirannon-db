@@ -3,6 +3,7 @@ import { join } from 'node:path'
 import { setTimeout as delay } from 'node:timers/promises'
 import { InterceptingCall } from '@grpc/grpc-js'
 import { expect, it } from 'vitest'
+import type { FaultProxy } from '../e2e/lib/fault-proxy.js'
 import { builtSirannonSqliteBindingPath } from '../helpers/sirannon-sqlite.js'
 import {
   type EtcdRestoreRun,
@@ -34,7 +35,7 @@ import {
 } from './takeover-scenarios.js'
 
 const cannotRestoreEtcd = !builtSirannonSqliteBindingPath() || !!process.env.SIRANNON_ETCD_ENDPOINT
-const FIVE_VOTERS = ['warehouse', 'store', 'depot', 'harbour', 'airport']
+const FIVE_VOTERS = ['store', 'harbour', 'warehouse', 'depot', 'airport']
 const FORMER_PRIMARY = 2
 const CONFIRMED = ['confirmed-1', 'confirmed-2', 'confirmed-3']
 const SLOW_WRITE_MS = 3000
@@ -119,21 +120,23 @@ async function backUpBeforeLaterTerm(
   } finally {
     await stopAll(cluster)
   }
-  expect(labelsIn(run.directory, FIVE_VOTERS[FORMER_PRIMARY])).toEqual(['shared', ...UNCONFIRMED])
+  for (const [i, nodeId] of FIVE_VOTERS.entries())
+    expect(labelsIn(run.directory, nodeId)).toEqual(i === FORMER_PRIMARY ? ['shared', ...UNCONFIRMED] : ['shared'])
   return backup
 }
 
 it.skipIf(cannotRestoreEtcd).each([
-  { writer: 'the primary in a restored etcd', movesDuty: false },
-  { writer: 'a voter that takes over from that primary', movesDuty: true },
+  { writer: 'the primary in a restored etcd', movesDuty: false, returns: 'before' },
+  { writer: 'a voter that takes over from that primary', movesDuty: true, returns: 'before' },
+  { writer: 'a voter that takes over from that primary', movesDuty: true, returns: 'after' },
 ])(
-  'keeps the writes that $writer confirms when a primary of a later term returns with unconfirmed writes',
-  ({ movesDuty }) =>
+  'keeps the writes that $writer confirms when a primary of a later term returns with unconfirmed writes $returns the other voters report',
+  ({ movesDuty, returns }) =>
     withRestorableEtcd(async run => {
       const backup = await backUpBeforeLaterTerm(run, 7)
       const { groupId, clusterOn } = groupOf(run, FIVE_VOTERS)
       const restored = clusterOn([await startEtcdFromBackup(run, backup)])
-      const { engines, openNode, stop, until } = restored
+      const { coordinators, engines, openNode, stop, until } = restored
       const confirmed = ['shared']
       await delay(LAPSED_SESSION_MS)
       try {
@@ -145,9 +148,23 @@ it.skipIf(cannotRestoreEtcd).each([
         const replicas = [1, 3, 4].filter(i => i !== writer)
         await stopWriterLast(restored, replicas, writer)
 
-        for (const i of [FORMER_PRIMARY, writer, ...(movesDuty ? [0] : []), ...replicas]) await openNode(i)
-        await everyVoterRefusesDuty(restored, [FORMER_PRIMARY])
-        await returnToServiceBeforeRepairOf(FIVE_VOTERS[FORMER_PRIMARY], restored, groupId)
+        const others = movesDuty ? [0, ...replicas] : replicas
+        if (returns === 'after') {
+          for (const i of [writer, ...others]) await openNode(i)
+          await until(() => engines[writer].status().health.canWrite)
+          await openNode(FORMER_PRIMARY)
+          await saveAtMajority(restored, 'after')
+          await everyCopyInSync(restored)
+        } else {
+          for (const i of [FORMER_PRIMARY, writer]) await openNode(i)
+          await until(async () => {
+            const state = await coordinators[writer].getReplicationGroupState(clusterId, groupId)
+            return state?.repairingNodeIds.includes(FIVE_VOTERS[writer]) === true
+          })
+          for (const i of others) await openNode(i)
+          await everyVoterRefusesDuty(restored, [FORMER_PRIMARY])
+          await returnToServiceBeforeRepairOf(FIVE_VOTERS[FORMER_PRIMARY], restored, groupId)
+        }
       } finally {
         await stopAll(restored)
       }
@@ -282,7 +299,8 @@ it.skipIf(cannotRestoreEtcd)(
       const { coordinators, engines, until } = cluster
       const drainFirst = (draining: boolean) =>
         coordinators[0].updateNodeMaintenance({ clusterId, groupId, nodeId: ids[0], draining })
-      const links = [await proxiedNode(cluster, 1), await proxiedNode(cluster, 2)]
+      const links: FaultProxy[] = []
+      for (const i of ids.keys()) links.push(await proxiedNode(cluster, i))
       const confirmed = ['shared']
       let backup = ''
       let former = 0
@@ -297,10 +315,13 @@ it.skipIf(cannotRestoreEtcd)(
         former = await writerAmong(cluster, [1, 2])
         successor = 3 - former
         await until(() => engines[former].status().coordinator?.inSyncNodeIds.includes(ids[successor]) === true)
-        links[former - 1].refuse(true)
-        links[former - 1].cut()
+        for (const link of links) {
+          link.refuse(true)
+          link.cut()
+        }
         for (const label of UNCONFIRMED) await engines[former].execute(INSERT_ITEM, [label], local)
         await cluster.stop(former)
+        for (const link of links) link.refuse(false)
         await drainFirst(false)
         await confirmWrites(cluster, await writerAmong(cluster, [0, successor]), confirmed)
       } finally {

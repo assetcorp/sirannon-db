@@ -7,6 +7,7 @@ import {
 } from '../../core/system-catalog/page-commit-version-meta.js'
 import { COMMIT_VERSION_FEATURE_LEVEL } from '../coordinator/group-rules.js'
 import type { ReplicationGroupState } from '../coordinator/types.js'
+import { FIRST_PRIMARY_TERM } from '../engine/constants.js'
 import { reportEngineError } from '../engine/report-error.js'
 import { noteRestartReport } from '../engine/restart-proof.js'
 import type { ReplicationAck } from '../types.js'
@@ -75,6 +76,27 @@ function ranks({ storeId, commitVersionFloor }: ReplicationGroupState, recorded:
 function precedesFloor({ storeId, commitVersionFloor }: ReplicationGroupState, recorded: PageCommitVersion | null) {
   if (!recorded) return true
   return recorded.storeId === storeId && commitVersionFloor !== undefined && recorded.version <= commitVersionFloor
+}
+
+/**
+ * Returns whether a primary has to commit its version before it serves writes. That is the case for the first primary of a
+ * group while its database records no version. It is also the case for a primary whose recorded version comes from another
+ * store, or is at or below the group's floor, because the voters cannot rank such a version.
+ *
+ * The answer depends only on the database and the group's record, so a primary that fails to make the commit, or that
+ * restarts before the commit, gets the same answer again. A later primary whose database records no version makes no such
+ * commit, because an operator can restore the coordinator to a level that compares commits alone, where two voters with
+ * different commits can keep the group without a primary.
+ *
+ * @param conn - The connection that holds the primary's database image.
+ * @param state - The group state in which this node is the primary.
+ * @returns False once the database records a version that ranks, and false for a group below feature level 7.
+ * @internal
+ */
+export async function owesVersionCommit(conn: SQLiteConnection, state: ReplicationGroupState): Promise<boolean> {
+  if (state.featureLevel < COMMIT_VERSION_FEATURE_LEVEL) return false
+  const recorded = await selectPageCommitVersion(conn)
+  return recorded === null ? state.primaryTerm === FIRST_PRIMARY_TERM : !ranks(state, recorded)
 }
 
 /**

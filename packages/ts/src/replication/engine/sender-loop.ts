@@ -213,8 +213,8 @@ export class SenderLoop {
       engine.peerTracker.recordInFlightBatch(peerId, inFlight)
     }
 
-    engine.config.transport
-      .send(peerId, batch)
+    const { transport } = engine.config
+    new Promise<void>(resolve => resolve(transport.send(peerId, batch)))
       .then(() => {
         inFlight.sentAt = Date.now()
         if (

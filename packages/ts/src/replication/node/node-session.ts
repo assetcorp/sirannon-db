@@ -115,16 +115,17 @@ export class NodeSession {
   async lowerFeatureLevel(featureLevel: number, confirm: () => Promise<boolean>): Promise<boolean> {
     const current = this.featureLevel
     this.levelBeforeLowering = current
-    let confirmed = false
     try {
       await this.supportFeatureLevel(featureLevel)
-      confirmed = await confirm()
+      if (await confirm()) return true
+    } catch (error) {
+      await this.supportFeatureLevel(current).catch(this.report)
+      throw error
     } finally {
-      if (!confirmed) this.registration = { ...this.registration, featureLevel: current }
       this.levelBeforeLowering = undefined
     }
-    if (!confirmed) await this.storeFeatureLevel()
-    return confirmed
+    await this.supportFeatureLevel(current)
+    return false
   }
 
   /**
@@ -133,7 +134,7 @@ export class NodeSession {
    * @param featureLevel - The level that the driver of the node's databases supports.
    * @returns A promise that settles once the coordinator stores the level. While the node holds no session, the promise
    * settles at once, and the node's next session registers the level.
-   * @throws CoordinatorError when the session changes on every attempt.
+   * @throws An error from the etcd client when etcd does not store the level.
    * @internal
    */
   async supportFeatureLevel(featureLevel: number): Promise<void> {

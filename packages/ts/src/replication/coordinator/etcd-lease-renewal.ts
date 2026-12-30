@@ -1,9 +1,7 @@
 import type { Namespace } from 'etcd3'
 import { CoordinatorError } from '../errors.js'
-import { type SerializedLease, serializeLease } from './etcd-codec.js'
-import type { EtcdLeaseRegistry } from './etcd-lease-registry.js'
+import { type EtcdLeaseRegistry, storeLeaseEntry } from './etcd-lease-registry.js'
 import { loadEtcd3Module } from './etcd-loader.js'
-import { cloneMetadata } from './group-rules.js'
 
 /**
  * Returns true once etcd extends a lease that this coordinator granted and its key still refers to that lease, and
@@ -39,40 +37,14 @@ export async function renewEtcdLease(
       cause: err instanceof Error ? err.message : String(err),
     })
   }
-  const renewedAtMs = Date.now()
-  const space = await namespace()
-  for (;;) {
-    const { nodeSession } = entry
-    const leaseValue: SerializedLease = {
-      id: leaseId,
-      kind: entry.kind,
-      clusterId: entry.clusterId,
-      holderId: entry.holderId,
-      ttlMs,
-      grantedAtMs: renewedAtMs,
-      expiresAtMs: renewedAtMs + ttlMs,
-      metadata: cloneMetadata(entry.metadata),
-    }
-    const value =
-      entry.kind === 'node-session' && nodeSession
-        ? JSON.stringify({ ...nodeSession, lease: leaseValue })
-        : serializeLease(leaseValue)
-    let refreshed: boolean
-    try {
-      const result = await space
-        .if(entry.key, 'Lease', '==', leaseId)
-        .then(space.put(entry.key).value(value).ignoreLease())
-        .commit()
-      refreshed = result.succeeded === true
-    } catch {
-      return true
-    }
-    if (!refreshed) {
-      leases.forget(leaseId)
-      return false
-    }
-    if (entry.nodeSession === nodeSession) break
-  }
+  entry.renewedAtMs = Date.now()
   entry.ttlMs = ttlMs
-  return true
+  const space = await namespace()
+  try {
+    if (await storeLeaseEntry(space, entry)) return true
+  } catch {
+    return true
+  }
+  leases.forget(leaseId)
+  return false
 }

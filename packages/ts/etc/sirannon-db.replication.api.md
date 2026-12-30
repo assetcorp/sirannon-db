@@ -457,6 +457,7 @@ export interface ReplicationAck {
     historyTerm?: bigint;
     nodeId: string;
     primaryTerm?: bigint;
+    storagePiece?: number;
 }
 
 // @public
@@ -786,6 +787,8 @@ export class ReplicationLog {
     // (undocumented)
     readBatch(afterSeq: bigint, batchSize: number, origins?: readonly string[], describeTransactions?: boolean): Promise<ReplicationBatch | null>;
     // (undocumented)
+    recoverInstalledHlc(): Promise<string | null>;
+    // (undocumented)
     recoverMaxObservedHlc(): Promise<string | null>;
     // (undocumented)
     recoverReadBounds(): Promise<void>;
@@ -1003,6 +1006,7 @@ export interface SyncComplete {
     requestId: string;
     resumed?: boolean;
     snapshotSeq: bigint;
+    storageRoot?: GroupRoot;
 }
 
 // @public
@@ -1031,6 +1035,7 @@ export interface SyncRequest {
     primaryTerm?: bigint;
     requestId: string;
     sequence?: bigint;
+    storageName?: string;
     supportsStreamVerification?: boolean;
 }
 

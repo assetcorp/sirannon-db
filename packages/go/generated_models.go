@@ -28,8 +28,8 @@ type BackupChainBase struct {
 	Name string `json:"name"`
 	// The identifier that Sirannon reports the progress of this copy under.
 	RunID string `json:"runId"`
-	// The moment, in epoch milliseconds, that the copy finished. A restore to any earlier moment needs an
-	// older chain.
+	// The moment, in epoch milliseconds, that the copy finished, or the moment of its newest commit when
+	// the copy comes from an object store. A restore to any earlier moment needs an older chain.
 	FinishedAt float64 `json:"finishedAt"`
 	// The number of pieces that Sirannon stores the copy in.
 	PieceCount float64 `json:"pieceCount"`
@@ -293,9 +293,13 @@ type BackupRunSummary struct {
 	StartedAt float64 `json:"startedAt"`
 	// The moment, in epoch milliseconds, that the backup finished.
 	FinishedAt float64 `json:"finishedAt"`
+	// The moment, in epoch milliseconds, of the newest commit in a full copy of a database in object
+	// storage mode. Sirannon copies the state that the store holds at that commit, so the copy has no
+	// later write. Every other backup leaves this field out.
+	CapturedAt *float64 `json:"capturedAt,omitempty"`
 	// The length of the whole backup, in milliseconds.
 	DurationMs float64 `json:"durationMs"`
-	// The time, in milliseconds, that SQLite spends copying pages.
+	// The time, in milliseconds, that the copy of the pages takes.
 	CopyMs float64 `json:"copyMs"`
 	// The time, in milliseconds, that Sirannon spends storing pieces at the destination.
 	TransferMs float64 `json:"transferMs"`

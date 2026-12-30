@@ -9,19 +9,40 @@ import {
   updateColumnVersionsTableName,
 } from '../system-catalog/index.js'
 import type { ChangeTracker } from './change-tracker.js'
-import { moveToNewNames, RenamedTables } from './renamed-tables.js'
+import { movesOf, moveToNewNames, RenamedTables, tableStepOf } from './renamed-tables.js'
 import { tableChangeOf } from './schema-statement.js'
 
-const renamesOfCapture = new WeakMap<ChangeTracker, RenamedTables>()
+interface MigrationTables {
+  readonly captured: RenamedTables<string>
+  readonly versioned: RenamedTables<string>
+}
+
+const tablesOfCapture = new WeakMap<ChangeTracker, MigrationTables>()
+
+function migrationTablesOf(capture: ChangeTracker, conn: SQLiteConnection): MigrationTables {
+  const known = tablesOfCapture.get(capture)
+  if (known !== undefined) return known
+  const covered = new Map([...capture.watchedTables].map(table => [table.toLowerCase(), table]))
+  const tables: MigrationTables = {
+    captured: new RenamedTables(async table => covered.get(table.toLowerCase()) ?? null),
+    versioned: new RenamedTables(async table => {
+      if (!(await selectTableExists(conn, COLUMN_VERSIONS_TABLE))) return null
+      const stored = covered.get(table.toLowerCase()) ?? table
+      return (await selectColumnVersionExists(conn, stored)) ? stored : null
+    }),
+  }
+  tablesOfCapture.set(capture, tables)
+  return tables
+}
 
 /**
- * Keeps change capture on a table that one statement of a migration renames, and moves the versions of a renamed
- * column to its new name.
+ * Keeps change capture on a table that one statement of a migration renames or rebuilds, and moves the versions of a
+ * renamed column to its new name.
  *
  * @param capture - The tracker that covers the captured tables for the length of the migration.
  * @param conn - The writer connection inside the migration's transaction.
  * @param sql - The statement, once SQLite executes it.
- * @returns A promise that settles once `capture` covers the renamed table.
+ * @returns A promise that settles once `capture` covers the tables that the statement leaves.
  * @internal
  */
 export async function followMigrationStatement(
@@ -31,24 +52,35 @@ export async function followMigrationStatement(
 ): Promise<void> {
   const change = tableChangeOf(sql)
   if (change === null) return
-  const renames = renamesOfCapture.get(capture) ?? new RenamedTables()
-  renamesOfCapture.set(capture, renames)
-  if (change.kind === 'rename-table') {
-    const covered = capture.watchedTableNamed(change.table)
-    const renamed = await renames.record(conn, { ...change, table: covered ?? change.table })
-    if (renamed === null || covered === undefined) return
-    if (covered.toLowerCase() === renamed.to.toLowerCase()) await capture.followRename(conn, covered, renamed.to)
-    else await capture.adoptTable(conn, renamed.to)
+  const tables = migrationTablesOf(capture, conn)
+  const step = await tableStepOf(conn, change)
+  if (step !== null) {
+    await tables.captured.record(step)
+    await tables.versioned.record(step)
+    await coverCapturedTables(capture, conn, tables.captured)
     return
   }
-  await renames.record(conn, change)
   if (change.kind !== 'rename-column' && change.kind !== 'drop-column') return
-  if (!(await selectTableExists(conn, COLUMN_VERSIONS_TABLE))) return
   const table = await selectOrdinaryTableName(conn, change.table)
-  if (table === null) return
-  const original = renames.originalOf(table)
-  if (change.kind === 'drop-column') await deleteColumnVersionsOfColumn(conn, original, change.column)
-  else await updateColumnVersionsColumnName(conn, original, change.column, change.to)
+  const stored = table === null ? null : await tables.versioned.recordsAt(table)
+  if (stored === null) return
+  if (change.kind === 'drop-column') await deleteColumnVersionsOfColumn(conn, stored, change.column)
+  else await updateColumnVersionsColumnName(conn, stored, change.column, change.to)
+}
+
+async function coverCapturedTables(
+  capture: ChangeTracker,
+  conn: SQLiteConnection,
+  tables: RenamedTables<string>,
+): Promise<void> {
+  const captured = tables.tablesWithRecords().map(table => table.name)
+  const present = new Set(captured.map(table => table.toLowerCase()))
+  for (const table of [...capture.watchedTables]) {
+    if (tables.covers(table) && !present.has(table.toLowerCase())) await capture.stopCapturing(conn, table)
+  }
+  for (const table of captured) {
+    if (capture.watchedTableNamed(table) === undefined) await capture.adoptTable(conn, table)
+  }
 }
 
 /**
@@ -67,15 +99,12 @@ export async function settleMigrationRenames(
   conn: SQLiteConnection,
   tracker: ChangeTracker | null,
 ): Promise<(() => void) | null> {
-  const renames = renamesOfCapture.get(capture)
-  if (renames === undefined) return null
-  renamesOfCapture.delete(capture)
-  if (await selectTableExists(conn, COLUMN_VERSIONS_TABLE)) {
-    const versioned = await renames.moves(conn, table => selectColumnVersionExists(conn, table))
-    await moveToNewNames(versioned, (from, to) => updateColumnVersionsTableName(conn, from, to))
-  }
+  const tables = tablesOfCapture.get(capture)
+  if (tables === undefined) return null
+  tablesOfCapture.delete(capture)
+  await moveToNewNames(movesOf(tables.versioned), (from, to) => updateColumnVersionsTableName(conn, from, to))
   if (tracker === null) return null
-  const watched = await renames.moves(conn, async table => tracker.watchedTableNamed(table) !== undefined)
+  const watched = movesOf(tables.captured).filter(({ from }) => tracker.watchedTableNamed(from) !== undefined)
   if (watched.length === 0) return null
   const restore = tracker.restorePoint()
   for (const { from } of watched) await tracker.forgetDroppedTable(conn, from)

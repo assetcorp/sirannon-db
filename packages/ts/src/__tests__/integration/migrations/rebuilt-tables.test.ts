@@ -1,0 +1,167 @@
+import { afterEach, beforeEach, describe, expect, it } from 'vitest'
+import type { Database } from '../../../core/database.js'
+import type { Migration } from '../../../core/migrations/types.js'
+import { Sirannon } from '../../../core/sirannon.js'
+import { betterSqlite3 } from '../../../drivers/better-sqlite3/index.js'
+import { rowExpiry } from '../../../row-expiry/index.js'
+import { createWorkspace, readRaw, type Workspace, waitFor, writeRaw } from '../change-capture/harness.js'
+
+const SESSIONS: Migration = {
+  version: 1,
+  name: 'sessions',
+  up: `CREATE TABLE sessions (id INTEGER PRIMARY KEY, owner TEXT, expires_at INTEGER);
+CREATE TABLE owners (id INTEGER PRIMARY KEY, owner TEXT);
+CREATE INDEX sessions_expiry ON sessions (expires_at);
+PRAGMA sirannon_expire_rows = 'sessions(expires_at, milliseconds)';`,
+}
+const COPY_THEN_REPLACE = [
+  'CREATE TABLE sessions_new (id INTEGER PRIMARY KEY, owner TEXT NOT NULL, expires_at INTEGER)',
+  'INSERT INTO sessions_new SELECT id, owner, expires_at FROM sessions',
+  'DROP TABLE sessions',
+  'ALTER TABLE sessions_new RENAME TO sessions',
+  'CREATE INDEX sessions_expiry ON sessions (expires_at)',
+]
+const RENAME_THEN_COPY = [
+  'ALTER TABLE sessions RENAME TO sessions_old',
+  'CREATE TABLE sessions (id INTEGER PRIMARY KEY, owner TEXT NOT NULL, expires_at INTEGER)',
+  'INSERT INTO sessions SELECT id, owner, expires_at FROM sessions_old',
+  'DROP TABLE sessions_old',
+  'CREATE INDEX sessions_expiry ON sessions (expires_at)',
+]
+const RENAME_EXPIRY_COLUMN = 'ALTER TABLE sessions RENAME COLUMN expires_at TO ends_at'
+
+let workspace: Workspace
+let registries: Sirannon[]
+
+beforeEach(() => {
+  workspace = createWorkspace('rebuilt-tables')
+  registries = []
+})
+
+afterEach(async () => {
+  for (const registry of registries) await registry.shutdown().catch(() => {})
+  await workspace.dispose()
+})
+
+async function openWithExpiry(name: string): Promise<Database> {
+  const registry = new Sirannon({ driver: betterSqlite3(), rowExpiry: rowExpiry() })
+  registries.push(registry)
+  return registry.open(name, workspace.path(name))
+}
+
+function rulesOf(name: string): string[] {
+  return readRaw<{ rule: string }>(
+    workspace.path(name),
+    "SELECT table_name || '(' || column_name || ', ' || unit || ')' AS rule FROM _sirannon_expiry_rules ORDER BY 1",
+  ).map(row => row.rule)
+}
+
+function loggedTables(name: string): string[] {
+  return readRaw<{ entry: string }>(
+    workspace.path(name),
+    "SELECT table_name || ' ' || row_id AS entry FROM _sirannon_changes ORDER BY seq",
+  ).map(row => row.entry)
+}
+
+const forms: [string, (statements: string[]) => Migration['up']][] = [
+  ['a string', statements => statements.join(';\n')],
+  [
+    'a function',
+    statements => async tx => {
+      for (const statement of statements) await tx.execute(statement)
+    },
+  ],
+]
+
+describe.each(forms)('a table with an expiry rule that %s migration rebuilds', (_form, migrationOf) => {
+  it.each([
+    ['copies the rows first', COPY_THEN_REPLACE],
+    ['renames the table first', RENAME_THEN_COPY],
+  ])('keeps its rule under the new name of the expiry column when the migration %s', async (_order, rebuild) => {
+    const first = await openWithExpiry('sessions')
+    await first.migrate([SESSIONS])
+    const rebuilt = { version: 2, name: 'rebuild', up: migrationOf([...rebuild, RENAME_EXPIRY_COLUMN]) }
+    await first.migrate([SESSIONS, rebuilt])
+    expect(rulesOf('sessions')).toEqual(['sessions(ends_at, milliseconds)'])
+    await registries.pop()?.shutdown()
+
+    const expired = Date.now() - 1_000
+    writeRaw(workspace.path('sessions'), "INSERT INTO sessions VALUES (1, 'ada', ?), (2, 'ada', NULL)", [expired])
+    const reopened = await openWithExpiry('sessions')
+    await reopened.migrate([SESSIONS, rebuilt, { version: 3, name: 'later', up: 'CREATE TABLE later (id INTEGER)' }])
+    const remaining = () => readRaw<{ id: bigint }>(workspace.path('sessions'), 'SELECT id FROM sessions')
+    await waitFor(() => remaining().length === 1, 'the sweep to delete the expired session')
+    expect(remaining()).toEqual([{ id: 2n }])
+  })
+
+  it('leaves no rule behind when the migration drops the table or rebuilds it without the expiry column', async () => {
+    const db = await openWithExpiry('dropped')
+    await db.migrate([
+      SESSIONS,
+      { version: 2, name: 'drop', up: migrationOf(['ALTER TABLE sessions RENAME TO old', 'DROP TABLE old']) },
+    ])
+    expect(rulesOf('dropped')).toEqual([])
+
+    const other = await openWithExpiry('without-column')
+    await other.migrate([
+      SESSIONS,
+      {
+        version: 2,
+        name: 'permanent_sessions',
+        up: migrationOf([
+          'CREATE TABLE sessions_new (id INTEGER PRIMARY KEY)',
+          'DROP TABLE sessions',
+          'ALTER TABLE sessions_new RENAME TO sessions',
+        ]),
+      },
+    ])
+    expect(rulesOf('without-column')).toEqual([])
+  })
+})
+
+describe('the records of two tables in one migration', () => {
+  it('follow a pragma in the middle of a rebuild', async () => {
+    const db = await openWithExpiry('pragma')
+    await db.migrate([
+      SESSIONS,
+      {
+        version: 2,
+        name: 'rebuild_around_pragmas',
+        up: `DROP TABLE sessions;
+CREATE TABLE tokens (id INTEGER PRIMARY KEY, until INTEGER);
+CREATE INDEX tokens_until ON tokens (until);
+PRAGMA sirannon_expire_rows = 'tokens(until, seconds)';
+CREATE TABLE sessions (id INTEGER PRIMARY KEY, expires_at INTEGER);
+CREATE INDEX sessions_expiry ON sessions (expires_at);
+ALTER TABLE tokens RENAME TO grants;`,
+      },
+    ])
+    expect(rulesOf('pragma')).toEqual(['grants(until, seconds)', 'sessions(expires_at, milliseconds)'])
+  })
+
+  it('capture the writes of the table that keeps its identity, and leave out those of an unwatched replacement or an archive', async () => {
+    const steps = {
+      replaced: ['ALTER TABLE sessions RENAME TO archive', 'ALTER TABLE owners RENAME TO sessions'],
+      archived: [
+        'ALTER TABLE sessions RENAME TO archive',
+        'CREATE TABLE sessions (id INTEGER PRIMARY KEY, owner TEXT)',
+        'INSERT INTO sessions SELECT id, owner FROM archive',
+      ],
+    }
+    for (const [name, statements] of Object.entries(steps)) {
+      const db = await openWithExpiry(name)
+      await db.migrate([{ ...SESSIONS, up: `${SESSIONS.up}`.replace(/PRAGMA.*;/, '') }])
+      await db.watch('sessions')
+      await db.execute("INSERT INTO sessions (id, owner) VALUES (1, 'ada')")
+      await db.execute("INSERT INTO owners (id, owner) VALUES (1, 'grace')")
+      await db.migrate([SESSIONS, { version: 2, name, up: statements.join('; ') }].slice(1))
+      await db.execute('UPDATE archive SET id = 2')
+      await db.execute('UPDATE sessions SET id = 3')
+      await db.execute('ALTER TABLE sessions ADD COLUMN note TEXT')
+      await db.execute('UPDATE archive SET id = 4')
+      await db.execute('UPDATE sessions SET id = 5')
+    }
+    expect(loggedTables('replaced')).toEqual(['sessions 1', 'archive 2', 'archive 4'])
+    expect(loggedTables('archived')).toEqual(['sessions 1', 'sessions 3', 'sessions 5'])
+  })
+})

@@ -4,7 +4,8 @@ import type { SchemaChange } from '../sync/schema-change.js'
 import { selectOrdinaryTableName } from '../system-catalog/schema-objects.js'
 
 /**
- * Holds one table that a migration renames: the name before the migration, and the name after it.
+ * Holds the two names of one table whose records in Sirannon have to move: the name under which Sirannon stores them,
+ * and the table's present name.
  *
  * @internal
  */
@@ -14,86 +15,169 @@ export interface RenamedTable {
 }
 
 /**
- * Records which name each table of the `main` schema has after the renames of one migration, so that the rows that
- * Sirannon stores under a table's name can follow the table once the migration ends.
+ * Holds one change to the set of tables in the `main` schema.
  *
  * @internal
  */
-export class RenamedTables {
-  private readonly byOriginal = new Map<string, { original: string; current: string | null }>()
+export type TableStep =
+  | { readonly kind: 'create'; readonly table: string }
+  | { readonly kind: 'drop'; readonly table: string }
+  | { readonly kind: 'rename'; readonly from: string; readonly to: string }
 
-  /**
-   * Records one schema change once SQLite executes it.
-   *
-   * @param conn - The connection inside the migration's transaction.
-   * @param change - The change.
-   * @returns The rename when the change renames a table of the `main` schema, or `null` for every other change.
-   */
-  async record(conn: SQLiteConnection, change: SchemaChange): Promise<RenamedTable | null> {
-    if (change.kind === 'drop-table') {
-      const dropped = this.entryAt(change.table)
-      if (dropped !== undefined) dropped.current = null
-      return null
-    }
-    if (change.kind !== 'rename-table') return null
-    const to = await selectOrdinaryTableName(conn, change.to)
+interface TrackedTable<R> {
+  name: string
+  records: R | null
+  readonly created: boolean
+  dropped: boolean
+}
+
+/**
+ * Returns the table that a schema change creates, drops, or renames in the `main` schema.
+ *
+ * @param conn - The connection on which SQLite executes the change, after it executes the change.
+ * @param change - The change.
+ * @returns The step, or `null` for a change to a temporary table and for every other kind of change.
+ * @internal
+ */
+export async function tableStepOf(conn: SQLiteConnection, change: SchemaChange): Promise<TableStep | null> {
+  if (change.kind === 'create-table') {
+    const table = await selectOrdinaryTableName(conn, change.table)
+    return table === null ? null : { kind: 'create', table }
+  }
+  if (change.kind === 'drop-table') {
     const remaining = await selectOrdinaryTableName(conn, change.table)
-    if (to === null || (remaining !== null && remaining !== to)) return null
-    const entry = this.entryAt(change.table)
-    const original = change.table.toLowerCase()
-    if (entry !== undefined) entry.current = to
-    else if (!this.byOriginal.has(original)) this.byOriginal.set(original, { original: change.table, current: to })
-    return { from: change.table, to }
+    return remaining === null ? { kind: 'drop', table: change.table } : null
+  }
+  if (change.kind !== 'rename-table') return null
+  const to = await selectOrdinaryTableName(conn, change.to)
+  const remaining = await selectOrdinaryTableName(conn, change.table)
+  if (to === null || (remaining !== null && remaining !== to)) return null
+  return { kind: 'rename', from: change.table, to }
+}
+
+/**
+ * Tracks which records of Sirannon belong to which table while one migration creates, drops, and renames tables.
+ *
+ * Records follow their table through each rename. A table that the migration puts under the name of a dropped table
+ * takes over that table's records, and so does a table that the migration creates and puts under the name of a table
+ * that it renames away, so that a rebuilt table keeps its records in either order of the rebuild.
+ *
+ * @internal
+ */
+export class RenamedTables<R extends NonNullable<unknown>> {
+  private readonly present = new Map<string, TrackedTable<R>>()
+  private readonly departed = new Map<string, TrackedTable<R>>()
+
+  /**
+   * @param find - Returns the records that Sirannon holds for a table from before the migration, or `null` without any.
+   */
+  constructor(private readonly find: (table: string) => Promise<R | null>) {}
+
+  /**
+   * Records one step once SQLite executes it.
+   *
+   * @param step - The step from {@link tableStepOf}.
+   * @returns A promise that settles once the tracker holds the step.
+   */
+  async record(step: TableStep): Promise<void> {
+    if (step.kind === 'create') return this.create(step.table)
+    const from = step.kind === 'rename' ? step.from : step.table
+    const table = await this.tableAt(from)
+    if (table === undefined) return
+    this.present.delete(from.toLowerCase())
+    this.departed.set(from.toLowerCase(), table)
+    if (step.kind !== 'rename') {
+      table.dropped = true
+      return
+    }
+    table.name = step.to
+    table.records ??= this.takeOver(step.to, table.created)
+    this.present.set(step.to.toLowerCase(), table)
   }
 
   /**
-   * Returns the name before the migration of the table that has a given name at present.
+   * Returns the records of the table that has a given name at present.
    *
-   * @param table - The present name, in any letter case.
-   * @returns The name before the migration, or `table` when the migration leaves the table's name unchanged.
+   * @param name - The present name, in any letter case.
+   * @returns The records, or `null` without any.
    */
-  originalOf(table: string): string {
-    return this.entryAt(table)?.original ?? table
+  async recordsAt(name: string): Promise<R | null> {
+    return (await this.tableAt(name))?.records ?? null
   }
 
   /**
-   * Returns each table whose records in Sirannon have to follow it to a new name. When a migration rebuilds a table
-   * under the same name and leaves the renamed copy in the file, the records stay with the rebuilt table.
+   * Gives a table different records in place of the ones that it has.
    *
-   * @param conn - The connection inside the migration's transaction, after the migration's last statement.
-   * @param hasRecords - Returns whether Sirannon has records under a table's name from before the migration.
-   * @returns The tables, each with both names.
+   * @param name - The table's present name.
+   * @param records - The records, or `null` for a table without any.
    */
-  async moves(conn: SQLiteConnection, hasRecords: (table: string) => Promise<boolean>): Promise<RenamedTable[]> {
-    const renamed: RenamedTable[] = []
-    for (const { original, current } of this.byOriginal.values()) {
-      if (current !== null && current !== original && (await hasRecords(original))) {
-        renamed.push({ from: original, to: current })
-      }
-    }
-    const targets = new Set(renamed.map(table => table.to.toLowerCase()))
-    const moves: RenamedTable[] = []
-    for (const table of renamed) {
-      const replaced = targets.has(table.from.toLowerCase())
-      if (replaced || (await selectOrdinaryTableName(conn, table.from)) === null) moves.push(table)
-    }
-    return moves
+  assign(name: string, records: R | null): void {
+    this.present.set(name.toLowerCase(), { name, records, created: false, dropped: false })
   }
 
-  private entryAt(table: string): { original: string; current: string | null } | undefined {
-    const present = table.toLowerCase()
-    for (const entry of this.byOriginal.values()) {
-      if (entry.current?.toLowerCase() === present) return entry
-    }
-    return undefined
+  /**
+   * Returns every table that has records at present, out of the tables that the migration changes.
+   *
+   * @returns The present name and the records of each table.
+   */
+  tablesWithRecords(): { name: string; records: R }[] {
+    return [...this.present.values()].flatMap(({ name, records }) => (records === null ? [] : [{ name, records }]))
   }
+
+  /**
+   * Returns whether the migration can change which table has a given name.
+   *
+   * @param name - The name, in any letter case.
+   * @returns `true` when a step of the migration refers to the name.
+   */
+  covers(name: string): boolean {
+    return this.present.has(name.toLowerCase()) || this.departed.has(name.toLowerCase())
+  }
+
+  private async create(name: string): Promise<void> {
+    const key = name.toLowerCase()
+    if (this.present.has(key)) return
+    const vacated = this.departed.has(key)
+    const records = vacated ? this.takeOver(name, true) : await this.find(name)
+    this.present.set(key, { name, records, created: vacated || records === null, dropped: false })
+  }
+
+  private takeOver(name: string, created: boolean): R | null {
+    const previous = this.departed.get(name.toLowerCase())
+    if (previous === undefined || !(created || previous.dropped)) return null
+    const { records } = previous
+    previous.records = null
+    return records
+  }
+
+  private async tableAt(name: string): Promise<TrackedTable<R> | undefined> {
+    const key = name.toLowerCase()
+    if (this.present.has(key) || this.departed.has(key)) return this.present.get(key)
+    const table = { name, records: await this.find(name), created: false, dropped: false }
+    this.present.set(key, table)
+    return table
+  }
+}
+
+/**
+ * Returns the tables whose records Sirannon has to store under a new name.
+ *
+ * @param tables - The tracker, whose records are the name under which Sirannon stores them.
+ * @returns The tables, each with both names.
+ * @internal
+ */
+export function movesOf(tables: RenamedTables<string>): RenamedTable[] {
+  return tables
+    .tablesWithRecords()
+    .filter(({ name, records }) => records !== name)
+    .map(({ name, records }) => ({ from: records, to: name }))
 }
 
 /**
  * Calls `move` for every renamed table, through temporary names when there are several, so that two tables can
  * exchange their names.
  *
- * @param moves - The tables from {@link RenamedTables.moves}.
+ * @param moves - The tables from {@link movesOf}.
  * @param move - Moves the rows that Sirannon stores under one name to another name.
  * @returns A promise that settles once every row has its new name.
  * @internal

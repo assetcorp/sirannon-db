@@ -1,6 +1,10 @@
 import { withoutLeadingComments } from '../sql-statement-start.js'
 
-const DDL_PREFIX_RE = /^(CREATE\s+TABLE|ALTER\s+TABLE|DROP\s+TABLE|CREATE\s+(?:UNIQUE\s+)?INDEX|DROP\s+INDEX)\b/i
+const COMMENT_PATTERN = String.raw`(?:\s|--[^\n]*(?:\n|$)|\/\*(?:[^*]|\*(?!\/))*\*\/)`
+const DDL_PREFIX_RE = new RegExp(
+  `^(?:(?:CREATE|ALTER|DROP)${COMMENT_PATTERN}+TABLE|(?:CREATE|DROP)${COMMENT_PATTERN}+(?:UNIQUE${COMMENT_PATTERN}+)?INDEX)\\b`,
+  'i',
+)
 
 /**
  * Returns whether a statement can change the columns or unique keys of a watched table or remove it, so that the change-capture triggers have to be checked after it.

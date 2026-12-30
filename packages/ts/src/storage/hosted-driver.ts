@@ -4,6 +4,7 @@ import { SirannonError } from '../core/errors.js'
 import { StorageError } from '../core/storage/errors.js'
 import type { WorkerHostOptions } from '../core/worker/host.js'
 import { watchNodeWriteAheadLog } from '../drivers/node-file-watch.js'
+import { describeFailure } from './failure-log.js'
 import { PAGE_ABSENT_CODE, STORE_UNAVAILABLE_CODE, STORED_PAGE_CORRUPT_CODE } from './native-pages.js'
 import { RoamingReader } from './roaming-reader.js'
 import type { StorageThread, ThreadSet } from './worker-threads.js'
@@ -26,7 +27,7 @@ export interface HostedDatabase {
   /** Whether a writer uses the journal mode in its options. A writer uses the write-ahead log by default. */
   keepsJournalMode?: boolean
   /** Returns the last failure of a fetch, or `null` when the last fetch succeeds. */
-  lastFailure: () => string | null
+  lastFailure: () => unknown
   /** The files that another process can replace, or `undefined` when this process writes to them. */
   replaceable?: ReplaceableFiles
 }
@@ -71,16 +72,17 @@ function storageFailures({ path, lastFailure, replaceable }: HostedDatabase): Er
       )
     }
     const reason = lastFailure()
-    const detail = reason === null ? '' : `: ${reason}`
+    const detail = reason === null ? '' : `: ${describeFailure(reason).message}`
+    const cause = (reason as { cause?: unknown } | null)?.cause ?? reason ?? failure
     if (code === STORE_UNAVAILABLE_CODE) {
       return new StorageError(
         `Sirannon cannot fetch a page of ${path} that the statement needs${detail}`,
         'STORAGE_UNAVAILABLE',
-        failure,
+        cause,
       )
     }
     if (code === STORED_PAGE_CORRUPT_CODE) {
-      return new StorageError(`A stored page of ${path} fails its check${detail}`, 'STORAGE_CORRUPT', failure)
+      return new StorageError(`A stored page of ${path} fails its check${detail}`, 'STORAGE_CORRUPT', cause)
     }
     return null
   }

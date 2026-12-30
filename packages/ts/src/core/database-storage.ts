@@ -26,15 +26,16 @@ export class DatabaseStorage extends DatabaseColumnQueries {
   /**
    * Moves the database into object storage mode or out of it, while the database stays open for reads and writes.
    *
-   * For a move into the mode, the call resolves once the store holds every page. For a move out of it, the call
-   * resolves once the local disk holds the database as one ordinary SQLite file, and the store keeps its pieces until
-   * you delete them. For a database in the mode, pass the same store and the same name to change the limits and the
-   * upload schedule.
+   * For a move into the mode, the call resolves once the store holds every page. When the store fails during that move,
+   * Sirannon keeps trying in the background, and you can repeat the call to wait for the end of the move. For a move out
+   * of the mode, the call resolves once the local disk holds the database as one ordinary SQLite file, and the store
+   * keeps its pieces until you delete them. For a database in the mode, pass the same store and the same name to change
+   * the limits and the upload schedule.
    *
    * @param storage - The storage options, or `null` to move the database to the local disk alone.
    * @returns The status after the change, or `null` after a move out of the mode.
-   * @throws A `StorageError` with `STORAGE_CONFLICT` during another move, or when the store holds another database under
-   * the name, with `INVALID_STORAGE` for an invalid option, with `STORAGE_UNSUPPORTED` when the driver has no object
+   * @throws A `StorageError` with `STORAGE_CONFLICT` during another move, when the store holds another database under the
+   * name, or when a database in the mode receives another store or another name, with `INVALID_STORAGE` for an invalid option, with `STORAGE_UNSUPPORTED` when the driver has no object
    * storage mode, and with `STORAGE_UNAVAILABLE` when the store fails.
    */
   async changeStorage(storage: StorageOptions | null): Promise<StorageStatus | null> {

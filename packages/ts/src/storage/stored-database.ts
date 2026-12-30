@@ -97,7 +97,7 @@ export class StoredFile implements StoredDatabase {
   }
 
   /** Returns the last failure of a fetch, or `null` when the last fetch succeeds. */
-  readonly lastFetchFailure = (): string | null => this.failures.lastFetch
+  readonly lastFetchFailure = (): unknown => this.failures.lastFetch
 
   /** Whether connections use the database. */
   get isOpen(): boolean {
@@ -266,7 +266,7 @@ export class StoredFile implements StoredDatabase {
     if (next.store !== this.options.store || next.name !== this.options.name) {
       throw new StorageError(
         'An open database keeps its store and its name, so give the same storage.store and storage.name with the new limits',
-        'INVALID_STORAGE',
+        'STORAGE_CONFLICT',
       )
     }
     this.apply(next)

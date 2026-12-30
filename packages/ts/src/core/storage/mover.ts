@@ -87,13 +87,19 @@ export class StorageMover {
     if (storage.isStored) {
       storage.change(options)
       this.deps.onChanged?.(options)
-      return storage.status()
+      const status = storage.status()
+      return status?.state === 'entering' && !storage.isReplicated ? this.uploadEveryPage() : status
     }
     if (storage.waitsForGroup) {
       this.awaitGroup(options)
       return null
     }
     await this.move(() => this.enter(options))
+    return this.uploadEveryPage()
+  }
+
+  private async uploadEveryPage(): Promise<StorageStatus> {
+    const { storage } = this.deps
     await storage.requireStored().upload()
     const status = storage.status()
     if (this.closing) throw this.closedDuringMove()

@@ -1,6 +1,5 @@
 import type { SQLiteDriver } from '../core/driver/types.js'
 import { CacheTrimmer } from './cache-limits.js'
-import { describeFailure } from './failure-log.js'
 import { type HostedDatabase, hostedDriver } from './hosted-driver.js'
 import { type NativePages, type NativePagesConstructor, withNativeFailures } from './native-pages.js'
 import { PageFetcher, writerBasis } from './page-fetcher.js'
@@ -41,7 +40,7 @@ export class SideFile {
   readonly driver: SQLiteDriver
   readonly fetcher: PageFetcher
   private readonly trimmer: CacheTrimmer
-  private failure: string | null = null
+  private failure: unknown = null
   private closing: Promise<void> | null = null
 
   private constructor(
@@ -98,7 +97,7 @@ export class SideFile {
    * @param failure - The failure, or `null` after a success.
    */
   noteFailure(failure: unknown): void {
-    this.failure = failure === null ? null : describeFailure(failure).message
+    this.failure = failure
   }
 
   /** Counts the uploaded pages on disk, and removes some of them above the limit. */

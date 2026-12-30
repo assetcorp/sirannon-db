@@ -41,6 +41,8 @@ export function unconfirmedWrite(err: unknown): StorageError {
  * @internal
  */
 export class FailureLog {
+  /** The last failure of a fetch, or `null` when the last fetch succeeds. */
+  lastFetch: unknown = null
   private fetch: Failure | null = null
   private upload: Failure | null = null
 
@@ -50,24 +52,21 @@ export class FailureLog {
    * @param failure - The failure, or `null` after a success.
    */
   noteFetch(failure: unknown): void {
+    this.lastFetch = failure
     this.fetch = failure === null ? null : describeFailure(failure)
   }
 
   /**
-   * Records how an upload ends.
+   * Records how an upload ends. A success also clears the last failure of a fetch, because the store answers again.
    *
    * @param failure - The failure, or `null` after a success.
    */
   noteUpload(failure: unknown): void {
     this.upload = failure === null ? null : describeFailure(failure)
+    if (failure === null) this.fetch = null
   }
 
-  /** The message of the last failure of a fetch, or `null` when the last fetch succeeds. */
-  get lastFetch(): string | null {
-    return this.fetch?.message ?? null
-  }
-
-  /** The newest failure, or `undefined` when the last fetch and the last upload succeed. */
+  /** The newest failure, or `undefined` when a later request succeeds. */
   get latest(): Failure | undefined {
     if (this.fetch === null || this.upload === null) return this.fetch ?? this.upload ?? undefined
     return this.fetch.at > this.upload.at ? this.fetch : this.upload

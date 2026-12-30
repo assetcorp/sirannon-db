@@ -8,6 +8,7 @@ export class UploadSchedule {
   private running: Promise<void> | null = null
   private next: Promise<void> | null = null
   private suspended = false
+  private waitsSince: number | null = null
 
   /**
    * @param work - Uploads what waits on disk.
@@ -18,13 +19,18 @@ export class UploadSchedule {
     private readonly intervalMs: () => number,
   ) {}
 
-  /** Starts an upload once the interval passes, unless one is due before then. */
+  /**
+   * Starts an upload once the interval passes, unless one is due before then. The interval counts from the first call
+   * after the last upload, so a suspension or a change of the interval leaves the earlier wait in the count.
+   */
   startLater(): void {
     if (this.suspended || this.timer !== null) return
+    this.waitsSince ??= performance.now()
+    const remainingMs = Math.max(0, this.intervalMs() - (performance.now() - this.waitsSince))
     this.timer = setTimeout(() => {
       this.timer = null
       this.startNow()
-    }, this.intervalMs())
+    }, remainingMs)
     this.timer.unref?.()
   }
 
@@ -52,6 +58,7 @@ export class UploadSchedule {
 
   private start(): Promise<void> {
     this.clearTimer()
+    this.waitsSince = null
     const running = this.work().finally(() => {
       this.running = null
     })

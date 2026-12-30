@@ -58,9 +58,14 @@ export class DatabaseStorageController implements StoredCopySource {
     return this.awaited
   }
 
+  /** Whether the database opens for a replication group, which chooses the node that uploads it. */
+  get isReplicated(): boolean {
+    return this.request.replicated
+  }
+
   /** Whether an ordinary file of this database moves into the store only through its replication group. */
   get waitsForGroup(): boolean {
-    return this.request.replicated && this.current === null
+    return this.isReplicated && this.current === null
   }
 
   /** The name of the database in the store, or `null` for a database without the storage option. */

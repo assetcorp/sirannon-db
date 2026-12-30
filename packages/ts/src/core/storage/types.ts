@@ -127,6 +127,9 @@ export interface StorageStatus {
   pendingBytes: number
   /** The bytes of uploaded pages on disk. */
   cachedBytes: number
-  /** The last failure of an upload or a fetch, which the next success clears. */
+  /**
+   * The last failure of an upload or a fetch. The next successful upload clears it, and a successful fetch clears the
+   * failure of a fetch.
+   */
   lastError?: { code: string; message: string; at: number }
 }

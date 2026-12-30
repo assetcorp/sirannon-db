@@ -80,6 +80,8 @@ You can close that gap in two ways. In a [replication group](#replication-groups
 
 `await orders.uploadToStorage()` uploads the waiting writes at once and resolves when the store holds all of them.
 
+Outside a replication group, let one server at a time write to a database. When a second server with an empty disk opens the same name, it takes over the database, and the next upload of the first server fails with `STORAGE_CONFLICT`. With `confirmWrites: 'disk'`, the first server can confirm writes until that upload, and the store will never hold them. Close the database on the first server before you open it on another one.
+
 ### During an outage of the store
 
 With `confirmWrites: 'disk'`, reads of pages on disk and writes work while the store is out of reach. A read that needs another page fails with `STORAGE_UNAVAILABLE`. A write can also need a page that is only in the store, in which case it fails with the same code.
@@ -139,7 +141,7 @@ status?.state         // 'entering', 'active', or 'leaving'
 status?.pendingBytes  // the bytes that wait for an upload
 status?.cachedBytes   // the uploaded bytes on disk
 status?.uploadedPiece // the newest piece that describes a complete database
-status?.lastError     // the last failure of an upload or a fetch, until the next success
+status?.lastError     // the last failure of an upload or a fetch, until the store answers again
 ```
 
 Alert on `pendingBytes` and `lastError`, because a store that refuses writes shows there before a write fails.
@@ -156,6 +158,8 @@ await orders.changeStorage(null)
 ```
 
 A move into the mode uploads every page before it removes any page from the disk. A move out of the mode fetches every page and leaves an ordinary SQLite file, so make sure that the disk has space for the whole database. The pieces remain in the store after that move, and you can delete them once you have no use for them.
+
+When the store fails during a move into the mode, `changeStorage` fails with `STORAGE_UNAVAILABLE` and the database keeps working from the disk. Sirannon tries the upload again in the background, and a repeated call with the same options resolves once the move ends.
 
 After the move, pass the matching `storage` option at the next `open`, or leave it out for a database that is out of the mode. When a restart interrupts a move, open the database with the same `storage` option and Sirannon will finish the move.
 

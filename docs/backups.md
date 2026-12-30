@@ -87,6 +87,8 @@ Each store offers a conditional write in a different form: S3 and R2 take `IfNon
 
 Sirannon allows every call to your destination ten minutes to return, and after that it stops the backup with `BACKUP_DESTINATION_ERROR`, so a storage client that hangs cannot stall a backup indefinitely. Pass `destinationTimeoutMs` to set a different deadline, or zero to remove it. When you set it in the `backups` option, the server's restore route uses the same deadline.
 
+A database in [object storage mode](object-storage.md) takes the same functions with two more, so one client can store both your databases and their backups. Keep the backups in a separate bucket or account, because a backup protects the database only while the two copies are apart.
+
 ## How the bytes travel
 
 Sirannon sends a full copy by one of two routes, and `backupCapabilities()` reports which route this process can use:
@@ -220,7 +222,7 @@ Sirannon calls `onSkip` once for each turn that this node skips. The report's `r
 
 When you give the cycle a `replicationGroup` and a destination without `writePieceIfAbsent`, Sirannon reports a `BACKUP_DESTINATION_ERROR` through `onError` as the cycle starts, because two nodes that start a chain at the same moment could lose one of the two chains. Add the function, or give each node a separate `chainName`.
 
-A database that you open without `replicationGroup` takes every turn, which suits a single-node deployment. In a group, set it on every node, because otherwise two nodes can back up at once and write two chains to the same destination, and a restore then takes whichever chain has the newest full copy before your moment.
+A database that you open without `replicationGroup` takes every turn, which suits a single-node deployment. In a group, set it on every node, because otherwise two nodes can back up at once and write two chains to the same destination, and a restore then takes whichever chain has the newest file before your moment.
 
 ## Restoring to a moment
 
@@ -259,7 +261,7 @@ const report = await restoreBackup({
 
 When the key function returns an identifier, each chain records it as `base.keyId`. Retain the key for every chain that you keep, because a restore needs that chain's key. After a key change, the backup cycle starts its next chain with a full copy under the new key. The [encryption guide](encryption.md#backups-and-restores) covers encrypted backups, key identifiers, and restores.
 
-Sirannon reads the chain records at your destination and takes the newest full copy that finished at or before that moment. It then replays every change file captured after that copy up to the same moment, and it applies each piece before it fetches the next. A restore therefore holds one piece in memory at a time, whatever the size of the database.
+Sirannon reads the chain records at your destination and takes the chain with the newest file at or before that moment, or in a group, the chain from the latest primary. It starts from the full copy of that chain and replays every change file captured after that copy up to the same moment, and it applies each piece before it fetches the next. A restore therefore holds one piece in memory at a time, whatever the size of the database.
 
 Leave out `moment` to restore to the newest backup at your destination. The call needs no registry and no open database, so you can call it on a machine that has never opened this database.
 

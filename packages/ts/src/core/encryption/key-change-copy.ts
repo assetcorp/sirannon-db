@@ -190,11 +190,21 @@ export async function finishSnapshotCopy(snapshot: SQLiteConnection): Promise<nu
   for (const { name } of tables) {
     rowsCopied += await readInteger(snapshot, `SELECT count(*) FROM ${KEY_CHANGE_SCHEMA}."${escId(name)}"`)
   }
+  await copyHeaderValues(snapshot)
+  return Number(rowsCopied)
+}
+
+/**
+ * Copies the user version and the application identifier into the attached new file, because a copy leaves them out.
+ *
+ * @param snapshot - The snapshot connection, inside the read transaction that pins the snapshot.
+ * @internal
+ */
+export async function copyHeaderValues(snapshot: SQLiteConnection): Promise<void> {
   const userVersion = await readInteger(snapshot, 'PRAGMA main.user_version')
   const applicationId = await readInteger(snapshot, 'PRAGMA main.application_id')
   await snapshot.exec(`PRAGMA ${KEY_CHANGE_SCHEMA}.user_version = ${userVersion}`)
   await snapshot.exec(`PRAGMA ${KEY_CHANGE_SCHEMA}.application_id = ${applicationId}`)
-  return Number(rowsCopied)
 }
 
 /**

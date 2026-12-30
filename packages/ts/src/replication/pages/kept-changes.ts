@@ -1,11 +1,16 @@
 import type { SQLiteConnection } from '../../core/driver/types.js'
-import { CHANGES_TABLE, ROLLED_BACK_CHANGES_TABLE } from '../../core/internal-tables.js'
+import { CHANGES_TABLE, PAGE_COMMITS_TABLE, ROLLED_BACK_CHANGES_TABLE } from '../../core/internal-tables.js'
 import { selectChangeTxIds, selectHistoryChangesBeforeSeq } from '../../core/system-catalog/changes-history.js'
-import { selectMinChangeSeqSql, seqFromColumn } from '../../core/system-catalog/changes-table.js'
+import {
+  selectMaxAssignedChangeSeq,
+  selectMinChangeSeqSql,
+  seqFromColumn,
+} from '../../core/system-catalog/changes-table.js'
 import {
   localRolledBackChangesPath,
   prepareUpsertLocalRolledBackChange,
 } from '../../core/system-catalog/local-rolled-back-changes-table.js'
+import { selectPageCommit } from '../../core/system-catalog/page-commits-table.js'
 import {
   type RolledBackChangeRow,
   selectRolledBackChangeRows,
@@ -27,20 +32,20 @@ const KEPT_CHANGES_PER_READ = 64
  * @internal
  */
 export interface IncomingCopy {
-  path: string
+  /** Opens a connection for reads, which the caller closes. */
+  open(): Promise<SQLiteConnection>
   primaryNodeId: string
   term: bigint
 }
 
 async function sharedPointHlc(
-  engine: ReplicationEngine,
   live: SQLiteConnection,
-  copyPath: string,
+  incoming: IncomingCopy,
   origins: readonly string[],
 ): Promise<string | null> {
   let page = await selectHistoryChangesBeforeSeq(live, CHANGES_TABLE, origins, null, KEPT_CHANGES_PER_READ)
   if (!page.length) return null
-  const copy = await engine.database.openReplicationSnapshot(copyPath, true)
+  const copy = await incoming.open()
   try {
     if (!(await selectTableExists(copy, CHANGES_TABLE))) return null
     const oldest = await (await copy.prepare(selectMinChangeSeqSql(CHANGES_TABLE))).get<{ seq: unknown }>()
@@ -84,7 +89,7 @@ async function* unsharedChanges(
 ): AsyncGenerator<RolledBackChangeRow[]> {
   if (!(await selectTableExists(live, CHANGES_TABLE))) return
   const origins = historyOrigins(engine)
-  const cut = await sharedPointHlc(engine, live, copy.path, origins)
+  const cut = await sharedPointHlc(live, copy, origins)
   const unshared: UnsharedChanges = cut === null ? { notFromPrimary: copy.primaryNodeId } : { afterHlc: cut }
   const stamp = { term: copy.term, nowSeconds: Date.now() / 1000 }
   let after = 0n
@@ -114,12 +119,25 @@ async function* changesToKeep(
   if (copy) yield* unsharedChanges(engine, live, copy)
 }
 
+async function endsInHistoryOf(copy: IncomingCopy, live: SQLiteConnection): Promise<boolean> {
+  if (!(await selectTableExists(live, PAGE_COMMITS_TABLE))) return false
+  const latest = await selectPageCommit(live)
+  if (latest === null || (await selectMaxAssignedChangeSeq(live)) !== latest.sequence) return false
+  const conn = await copy.open()
+  try {
+    return (await selectPageCommit(conn, latest.commitId))?.sequence === latest.sequence
+  } finally {
+    await conn.close()
+  }
+}
+
 /**
  * Keeps this node's rolled-back changes in the store outside the replicated database before a level 6 database
  * replaces the current one: the changes that the database's table of rolled-back changes holds and, for a full copy,
  * every history change that the copy's primary can lack, by the rules that a full copy follows below level 6. The
  * store commits them and flushes its directory before this function returns, so a crash after the replacement loses
- * none of them, and a repeated call keeps each change once.
+ * none of them, and a repeated call keeps each change once. When the history of the full copy includes the newest commit
+ * of the current database, the copy has every change, so the function reads no other page of the current database.
  *
  * @param engine - The engine of the node whose database the copy replaces.
  * @param live - The writer of the current database, which the caller holds so that no write lands meanwhile.
@@ -133,6 +151,7 @@ export async function keepRolledBackChanges(
   live: SQLiteConnection,
   copy?: IncomingCopy,
 ): Promise<void> {
+  if (copy && (await endsInHistoryOf(copy, live))) return
   const pages = changesToKeep(engine, live, copy)
   try {
     const first = await pages.next()

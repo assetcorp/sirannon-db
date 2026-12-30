@@ -1,5 +1,6 @@
 import type { EncryptionKeySource } from './encryption/key.js'
 import { SirannonError } from './errors.js'
+import type { StorageOptions } from './storage/types.js'
 import type { DatabaseOptions, SirannonOptions } from './types.js'
 
 /**
@@ -17,6 +18,23 @@ export function rememberEncryptionKey(
   if (opened === undefined) return
   const { encryption: _replaced, ...rest } = opened.options ?? {}
   opened.options = key === null ? rest : { ...rest, encryption: { key } }
+}
+
+/**
+ * Records the storage options that a finished move leaves a database under, so that a reopen after a restore uses the
+ * same mode.
+ *
+ * @param opened - The path and options that the registry reopens the database with.
+ * @param storage - The storage options, or `null` for a database on the local disk alone.
+ * @internal
+ */
+export function rememberStorage(
+  opened: { path: string; options?: DatabaseOptions } | undefined,
+  storage: StorageOptions | null,
+): void {
+  if (opened === undefined) return
+  const { storage: _replaced, ...rest } = opened.options ?? {}
+  opened.options = storage === null ? rest : { ...rest, storage }
 }
 
 /**

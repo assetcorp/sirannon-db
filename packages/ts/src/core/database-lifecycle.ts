@@ -1,4 +1,5 @@
-import { closeDatabaseRuntime, type DatabaseRuntime } from './database-create.js'
+import { closeDatabaseRuntime } from './database-close.js'
+import type { DatabaseRuntime } from './database-create.js'
 import { ReadOnlyError, SirannonError } from './errors.js'
 import type { DatabaseOptions } from './types.js'
 

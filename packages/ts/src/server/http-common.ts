@@ -200,12 +200,14 @@ export function httpStatusForError(err: SirannonError): number {
     case 'ENCRYPTION_CHANGE_IN_PROGRESS':
     case 'COMPACTION_IN_PROGRESS':
     case 'ENCRYPTION_REQUIRED':
+    case 'STORAGE_CONFLICT':
       return 409
     case 'BACKUP_UNSUPPORTED':
     case 'ENCRYPTION_UNSUPPORTED':
     case 'COMPACTION_UNSUPPORTED':
     case 'COLUMN_DETAILS_UNSUPPORTED':
     case 'EXECUTION_TIMEOUT_UNSUPPORTED':
+    case 'STORAGE_UNSUPPORTED':
       return 501
     case 'BACKUP_DESTINATION_ERROR':
       return 502
@@ -220,6 +222,8 @@ export function httpStatusForError(err: SirannonError): number {
     case 'UNSAFE_RECOVERY_REQUIRED':
     case 'WRITE_OVERLOADED':
     case 'ENCRYPTION_KEY_UNAVAILABLE':
+    case 'STORAGE_UNAVAILABLE':
+    case 'STORAGE_PENDING_LIMIT':
       return 503
     default:
       return 500

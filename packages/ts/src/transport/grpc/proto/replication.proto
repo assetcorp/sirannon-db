@@ -67,6 +67,7 @@ message AckPayload {
   optional string commit_id = 8;
   optional int64 commit_version = 9;
   optional string commit_store_id = 10;
+  optional int64 storage_piece = 11;
 }
 
 message PagePart {
@@ -82,6 +83,7 @@ message PagePart {
   bool last = 10;
   bytes data = 11;
   bytes checksum = 12;
+  optional StorageRoot storage_root = 13;
 }
 
 message Hello {
@@ -104,6 +106,16 @@ message GroupOpen {
   string open_id = 6;
   optional bool history_term_reports = 7;
   optional bool live_compaction = 8;
+  optional string storage_name = 9;
+}
+
+message StorageRoot {
+  string group_id = 1;
+  int64 primary_term = 2;
+  int64 piece = 3;
+  int64 byte_length = 4;
+  int64 order = 5;
+  string commit_id = 6;
 }
 
 message CompactionCancel {
@@ -131,6 +143,7 @@ message ReplicationMessage {
     SyncAckPayload compact_ack = 8;
     PagePart compact_commit = 9;
     CompactionCancel compact_cancel = 10;
+    StorageRoot storage_root = 11;
   }
 }
 
@@ -144,6 +157,7 @@ message SyncRequestPayload {
   HistoryPointPayload history_tail = 7;
   optional string commit_id = 8;
   optional int64 sequence = 9;
+  optional string storage_name = 10;
 }
 
 message HistoryPointPayload {
@@ -173,6 +187,7 @@ message SyncCompletePayload {
   HistoryPointPayload history_point = 6;
   bool resumed = 7;
   optional string commit_id = 8;
+  StorageRoot storage_root = 9;
 }
 
 message SyncTableManifest {

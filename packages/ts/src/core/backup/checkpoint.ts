@@ -33,6 +33,18 @@ export interface CheckpointResult {
   emptied: boolean
 }
 
+/**
+ * Returns whether the database file holds every frame of the log after a checkpoint, in which case SQLite can write
+ * over the log at any later write. SQLite leaves such a log in place while a reader uses it.
+ *
+ * @param result - The result of the checkpoint.
+ * @returns `true` when the file holds every frame.
+ * @internal
+ */
+export function copiesWholeLog({ emptied, framesInLog, framesCheckpointed }: CheckpointResult): boolean {
+  return emptied || (framesInLog > 0 && framesCheckpointed === framesInLog)
+}
+
 function delay(ms: number): Promise<void> {
   return new Promise(resolve => setTimeout(resolve, ms))
 }

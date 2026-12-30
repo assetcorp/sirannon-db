@@ -19,6 +19,7 @@ interface DirectoryWatch {
 const JOURNAL_SUFFIXES = ['-wal', '-journal'] as const
 const WRITTEN_FILE_SUFFIXES = ['', ...JOURNAL_SUFFIXES] as const
 const SWEPT_FILE_SUFFIXES = ['', '-wal'] as const
+const LOG_SUFFIXES = ['-wal'] as const
 const MISSED_EVENT_SWEEP_MS = 30_000
 const ABSENT_FILE_SIGNATURE = '-'
 const EMPTY_JOURNAL_SIGNATURE = ABSENT_FILE_SIGNATURE
@@ -203,6 +204,30 @@ function removeEntry(path: string, directory: DirectoryWatch, keys: readonly str
  * @internal
  */
 export function watchNodeDatabaseFile(path: string, onChange: () => void, onLost: () => void): (() => void) | null {
+  return watchFilesOf(path, WRITTEN_FILE_SUFFIXES, SWEPT_FILE_SUFFIXES, onChange, onLost)
+}
+
+/**
+ * Watches only the write-ahead log of a database, as {@link watchNodeDatabaseFile} watches all of its files. A database
+ * in object storage mode needs it, because a fetched page changes the database file and commits nothing.
+ *
+ * @param path - The database file.
+ * @param onChange - Called after each write to the log, and must return at once.
+ * @param onLost - Called once when the watch fails, after which `onChange` receives no more calls.
+ * @returns The function that stops the watch, or `null` when the runtime cannot watch the directory.
+ * @internal
+ */
+export function watchNodeWriteAheadLog(path: string, onChange: () => void, onLost: () => void): (() => void) | null {
+  return watchFilesOf(path, LOG_SUFFIXES, LOG_SUFFIXES, onChange, onLost)
+}
+
+function watchFilesOf(
+  path: string,
+  watched: readonly string[],
+  swept: readonly string[],
+  onChange: () => void,
+  onLost: () => void,
+): (() => void) | null {
   const databasePath = resolvedDatabasePath(path)
   if (databasePath === null) return null
   const directoryPath = dirname(databasePath)
@@ -213,10 +238,10 @@ export function watchNodeDatabaseFile(path: string, onChange: () => void, onLost
   const entry: FileWatchEntry = {
     onChange,
     onLost,
-    filePaths: SWEPT_FILE_SUFFIXES.map(suffix => `${databasePath}${suffix}`),
+    filePaths: swept.map(suffix => `${databasePath}${suffix}`),
     signature: null,
   }
-  const keys = WRITTEN_FILE_SUFFIXES.map(suffix => fileNameKey(`${fileName}${suffix}`))
+  const keys = watched.map(suffix => fileNameKey(`${fileName}${suffix}`))
   directory.entries.add(entry)
   for (const key of keys) {
     let entries = directory.entriesByFileName.get(key)

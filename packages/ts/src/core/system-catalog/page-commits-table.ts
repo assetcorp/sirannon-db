@@ -59,6 +59,21 @@ export async function selectPageCommit(conn: SQLiteConnection, id?: string): Pro
 }
 
 /**
+ * Counts the commits in the installed history through the index of their IDs, so that SQLite reads each page of that
+ * index. A new commit has a random ID, so its entry can belong on any of those pages.
+ * @param conn - The connection that holds the database image.
+ * @returns The number of commits.
+ * @internal
+ */
+export async function selectCountPageCommitIds(conn: SQLiteConnection): Promise<number> {
+  const statement = await trustedStatement(
+    conn,
+    `SELECT count(*) AS commits FROM "${PAGE_COMMITS_TABLE}" WHERE id >= x''`,
+  )
+  return Number((await statement.get<{ commits: number | bigint }>())?.commits ?? 0)
+}
+
+/**
  * Finds where each listed commit is in the installed history, so that a trim can keep the commits around it.
  * @param conn - The primary's transaction.
  * @param ids - The commit IDs in hexadecimal.

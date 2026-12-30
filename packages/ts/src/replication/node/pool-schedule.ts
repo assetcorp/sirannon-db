@@ -1,7 +1,8 @@
 import type { AsyncLocalStorage } from 'node:async_hooks'
+import type { Database } from '../../core/database.js'
 import { SirannonError } from '../../core/errors.js'
 import type { ReplicationEngine } from '../engine/engine.js'
-import type { ReplicationPoolOptions } from '../replication-pool.js'
+import type { ReplicationPoolOptions } from '../pool-types.js'
 import { IdleGroup } from './idle-group.js'
 
 const MAX_TIMER_DELAY_MS = 2_147_483_647
@@ -11,6 +12,8 @@ export interface PoolEntry {
   opening: Promise<ReplicationEngine>
   engine?: ReplicationEngine
   users: number
+  callers: number
+  opensForUpload: boolean
   idleAt: number
   lastUse: number
   maintenance?: Promise<void>
@@ -35,8 +38,20 @@ export class PoolSchedule {
       idle: IdleGroup,
       claim?: () => boolean,
     ) => Promise<void>,
+    private readonly finishUploads: (database: Database) => Promise<void>,
     private readonly report: (error: unknown) => void,
   ) {}
+
+  /** Lets an unused group close without its idle time, after the pool opens it for an upload. */
+  retire(id: string): void {
+    const entry = this.entries.get(id)
+    if (!entry || entry.users) return
+    entry.opensForUpload = true
+    entry.idleAt = performance.now()
+    clearTimeout(entry.deadline)
+    entry.deadline = undefined
+    this.arm(id, entry)
+  }
 
   used(id: string, entry: PoolEntry): void {
     if (this.entries.get(id) !== entry) return
@@ -55,11 +70,22 @@ export class PoolSchedule {
     for (const [id, entry] of this.entries) {
       if (this.stopped || entry.lastUse > started) break
       const engine = entry.engine
-      if (!this.available(entry) || !engine || !IdleGroup.settled(engine)) continue
+      if (!this.available(entry) || !engine || !this.releasable(entry, engine)) continue
       await this.maintain(id, entry, engine, claim)
       if (claim()) return
     }
     throw this.overloaded()
+  }
+
+  private releasable(entry: PoolEntry, engine: ReplicationEngine): boolean {
+    return (
+      IdleGroup.settled(engine, this.servesOnlyUpload(entry)) ||
+      (performance.now() >= entry.idleAt && IdleGroup.awaitsPrimary(engine))
+    )
+  }
+
+  private servesOnlyUpload(entry: PoolEntry): boolean {
+    return entry.opensForUpload && entry.callers === 1
   }
 
   private available(entry: PoolEntry): boolean {
@@ -130,7 +156,7 @@ export class PoolSchedule {
   private check(id: string, entry: PoolEntry, engine: ReplicationEngine): void {
     const idle = this.available(entry) && !engine.database.rowExpiryEnabled
     const due = idle && performance.now() >= entry.idleAt
-    const settled = due && IdleGroup.settled(engine)
+    const settled = due && this.releasable(entry, engine)
     if (due && !settled && engine.running && engine.host?.liveLease) {
       const state = engine.coordinatorState
       const primary = state?.currentPrimary?.nodeId
@@ -176,7 +202,7 @@ export class PoolSchedule {
       state.storeId === engine.coordinatorState?.storeId &&
       state.primaryTerm === engine.coordinatorState.primaryTerm &&
       state.currentPrimary?.nodeId === engine.coordinatorState.currentPrimary?.nodeId &&
-      IdleGroup.settled(engine)
+      this.releasable(entry, engine)
     if (entry.backups) {
       try {
         if (!(await engine.database.backupSettled())) {
@@ -193,6 +219,8 @@ export class PoolSchedule {
         throw error
       }
     }
+    if (!unchanged()) return
+    if (!this.servesOnlyUpload(entry)) await this.finishUploads(engine.database)
     if (!unchanged() || claim?.()) return
     entry.closing = true
     try {

@@ -229,6 +229,7 @@ export interface BackupRestorePlan {
 // @public
 export interface BackupRunReport {
     bytesWritten: number;
+    capturedAt?: number;
     chainId: string;
     copyMs: number;
     databaseId: string;
@@ -639,7 +640,7 @@ export function createTenantResolver(options: TenantResolverOptions): (id: strin
 } | undefined;
 
 // @public
-export class Database extends DatabaseColumnQueries {
+export class Database extends DatabaseStorage {
     appliedMigrations(): Promise<AppliedMigrationRow[]>;
     // @internal (undocumented)
     applyChanges(batch: ReplicationBatch, resolver?: ConflictResolver | ((table: string) => ConflictResolver)): Promise<ApplyResult>;
@@ -854,9 +855,26 @@ export interface DatabaseOptions {
     readOnly?: boolean;
     readPoolSize?: number;
     replicated?: boolean;
+    storage?: StorageOptions;
     synchronous?: SynchronousLevel;
     walMode?: boolean;
     writerWorker?: boolean | WriterWorkerOptions;
+}
+
+// @public
+export class DatabaseStorage extends DatabaseColumnQueries {
+    changeStorage(storage: StorageOptions | null): Promise<StorageStatus | null>;
+    clearStorageCache(): Promise<number>;
+    // @internal
+    confirmPrimaryWrite(): Promise<void> | undefined;
+    // @internal
+    get groupStorage(): GroupStorage;
+    holdStorage(options: {
+        expiresInMs: number;
+    }): Promise<StorageHold>;
+    releaseStorageHold(holdId: string): Promise<void>;
+    storageStatus(): StorageStatus | null;
+    uploadToStorage(): Promise<void>;
 }
 
 // @public
@@ -1241,6 +1259,8 @@ export interface OpenOptions {
     encryption?: {
         key: Uint8Array;
     };
+    // @internal
+    localPagesOnly?: boolean;
     readonly?: boolean;
     synchronous?: SynchronousLevel;
     walAutoCheckpoint?: number;
@@ -1272,6 +1292,13 @@ export type OperationRegistry<Identity = unknown> = Readonly<Record<string, Data
 export interface OperationStatement {
     params?: Params;
     sql: string;
+}
+
+// @public
+export interface PageStore extends BackupDestination {
+    deletePiece(name: string, index: number): Promise<void>;
+    readPieceRange(name: string, index: number, offset: number, length: number): Promise<Uint8Array>;
+    writePieceIfAbsent(name: string, index: number, bytes: Uint8Array): Promise<boolean>;
 }
 
 // @public
@@ -1331,6 +1358,7 @@ export function queryOne<T = Record<string, unknown>>(conn: SQLiteConnection, sq
 
 // @public
 export interface QueryOptions extends ExecutionTimeoutOptions {
+    localPagesOnly?: boolean;
     readConcern?: ReadConcern;
     writeConcern?: WriteConcern;
 }
@@ -1529,8 +1557,9 @@ export interface ServerOptions<Identity = unknown> {
 }
 
 // @public
-export class Sirannon {
+export class Sirannon extends SirannonHooks {
     constructor(options: SirannonOptions);
+    clearStorageCache(path: string): Promise<number>;
     close(id: string): Promise<void>;
     databases(): Map<string, Database>;
     // @internal (undocumented)
@@ -1538,14 +1567,7 @@ export class Sirannon {
     get(id: string): Database | undefined;
     has(id: string): boolean;
     // @internal (undocumented)
-    get hookRegistry(): HookRegistry;
-    // @internal (undocumented)
     get metrics(): MetricsCollector | null;
-    onAfterQuery(hook: AfterQueryHook): HookDispose;
-    onBeforeConnect(hook: BeforeConnectHook): HookDispose;
-    onBeforeQuery(hook: BeforeQueryHook): HookDispose;
-    onDatabaseClose(hook: DatabaseCloseHook): HookDispose;
-    onDatabaseOpen(hook: DatabaseOpenHook): HookDispose;
     open(id: string, path: string, options?: DatabaseOptions): Promise<Database>;
     readonly options: SirannonOptions;
     registryMigrations(): Promise<Migration[]>;
@@ -1554,7 +1576,7 @@ export class Sirannon {
     readonly serverRetention: ServerChangeRetention;
     shutdown(): Promise<void>;
     // @internal
-    withDatabaseOffline<T>(id: string, action: (path: string, encryption?: EncryptionOptions) => Promise<T>): Promise<OfflineOutcome<T>>;
+    withDatabaseOffline<T>(id: string, action: (path: string, encryption?: EncryptionOptions, storage?: StorageOptions) => Promise<T>): Promise<OfflineOutcome<T>>;
 }
 
 // @public
@@ -1562,6 +1584,18 @@ export class SirannonError extends Error {
     constructor(message: string,
     code: string);
     readonly code: string;
+}
+
+// @public
+export class SirannonHooks {
+    protected constructor(hooks: HookConfig | undefined);
+    // @internal (undocumented)
+    get hookRegistry(): HookRegistry;
+    onAfterQuery(hook: AfterQueryHook): HookDispose;
+    onBeforeConnect(hook: BeforeConnectHook): HookDispose;
+    onBeforeQuery(hook: BeforeQueryHook): HookDispose;
+    onDatabaseClose(hook: DatabaseCloseHook): HookDispose;
+    onDatabaseOpen(hook: DatabaseOpenHook): HookDispose;
 }
 
 // @public
@@ -1575,6 +1609,7 @@ export interface SirannonOptions {
     metrics?: MetricsConfig;
     migrations?: MigrationSource;
     rowExpiry?: RowExpiry;
+    storageLimits?: StorageLimits;
     writerPoolSize?: number;
     writerWorker?: boolean | WriterWorkerOptions;
 }
@@ -1608,6 +1643,8 @@ export interface SQLiteConnection {
 export interface SQLiteDriver {
     readonly capabilities: DriverCapabilities;
     createBackupEngine?(driver: SQLiteDriver): BackupEngine;
+    // @internal
+    createStorageEngine?: StorageEngineFactory;
     createWriterContext?(): WriterContext;
     readonly files?: DatabaseFileSystem;
     open(path: string, options?: OpenOptions): Promise<SQLiteConnection>;
@@ -1628,6 +1665,59 @@ export interface SQLiteStatement {
     getCounted?<T = unknown>(...params: unknown[]): Promise<Counted<T | undefined>>;
     run(...params: unknown[]): Promise<RunResult>;
     withTimeLimit?(timeLimitMs: number): SQLiteStatement;
+}
+
+// @public
+export class StorageError extends SirannonError {
+    constructor(message: string, code: StorageErrorCode, cause?: unknown);
+}
+
+// @public
+export type StorageErrorCode = 'INVALID_STORAGE' | 'STORAGE_REQUIRED' | 'STORAGE_UNSUPPORTED' | 'STORAGE_UNAVAILABLE' | 'STORAGE_CORRUPT' | 'STORAGE_PENDING_LIMIT' | 'STORAGE_CONFLICT' | 'STORAGE_PAGE_ABSENT';
+
+// @public
+export interface StorageHold {
+    expiresAt: number;
+    id: string;
+    pieces: {
+        index: number;
+        byteLength: number;
+    }[];
+    rootPiece: number;
+}
+
+// @public
+export interface StorageLimits {
+    cacheBytes?: number;
+    maxPendingBytes?: number;
+    parallelRequests?: number;
+    readThreads?: number;
+}
+
+// @public
+export interface StorageOptions {
+    cacheBytes?: number;
+    confirmWrites?: 'disk' | 'store';
+    maxPendingBytes?: number;
+    name?: string;
+    requestTimeoutMs?: number;
+    store: PageStore;
+    uploadIntervalMs?: number;
+    uploadOnClose?: boolean;
+    uploadPendingBytes?: number;
+}
+
+// @public
+export interface StorageStatus {
+    cachedBytes: number;
+    lastError?: {
+        code: string;
+        message: string;
+        at: number;
+    };
+    pendingBytes: number;
+    state: 'entering' | 'active' | 'leaving';
+    uploadedPiece: number | null;
 }
 
 // @internal

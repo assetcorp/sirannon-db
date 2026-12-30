@@ -15,6 +15,7 @@ This page lists every option that the registry, the databases that it opens, the
 | `cdcRetention` | `number` | No | Default change-log retention in ms for every database this registry opens |
 | `deviceCursorRetention` | `number` | No | Default device-cursor retention in ms for every database this registry opens |
 | `maxChangesHeldForDevice` | `number` | No | Default limit on the changes that one device's cursor holds back, for every database this registry opens |
+| `storageLimits` | `StorageLimits` | No | Limits that all the databases in object storage mode share; see [`StorageLimits`](#storagelimits) |
 
 ## `LifecycleConfig`
 
@@ -42,8 +43,34 @@ This page lists every option that the registry, the databases that it opens, the
 | `writerWorker` | `boolean \| WriterWorkerOptions` | `false` | Run writes on a dedicated worker thread so that a disk flush never blocks the serving thread |
 | `backups` | `BackupCycleOptions` | - | Captures full copies and later write-ahead log changes to a destination; see the [backups guide](backups.md) |
 | `encryption` | `EncryptionOptions` | - | `{ key }`, where `key` returns the 32-byte key under which Sirannon keeps the file, its log, and its backups as ciphertext; see the [encryption guide](encryption.md) |
+| `storage` | `StorageOptions` | - | Keeps the whole database in object storage and the pages in use on disk; see [`StorageOptions`](#storageoptions) and the [object storage guide](object-storage.md) |
 
 `WriterWorkerOptions` accepts `maxPendingWrites` (in-flight writes before the server sheds load), `writeTimeoutMs` (per-operation deadline), and `maxRestarts` (respawns allowed after the worker crashes).
+
+## `StorageOptions`
+
+Pass these options as `storage` to `open`, `changeStorage`, or `restoreBackup`. An option outside its range fails with `INVALID_STORAGE`.
+
+| Option | Type | Default | Description |
+| --- | --- | --- | --- |
+| `store` | `PageStore` | required | Your functions that write, read, list, and delete the pieces of the database in the store |
+| `name` | `string` | the database ID | Name of the database in the store; `restoreBackup` requires it |
+| `confirmWrites` | `'disk' \| 'store'` | `'disk'` | Whether a write returns once the local disk holds it or once the store holds it |
+| `cacheBytes` | `number` | `268_435_456` | Most bytes of uploaded pages that Sirannon keeps on disk for this database |
+| `maxPendingBytes` | `number` | `1_073_741_824` | Most bytes that can wait on disk for an upload before a write fails with `STORAGE_PENDING_LIMIT` |
+| `uploadPendingBytes` | `number` | half of `maxPendingBytes` | Waiting bytes at which Sirannon starts an upload before the interval passes; at most `maxPendingBytes` |
+| `uploadIntervalMs` | `number` | `10_000` | Longest that a write waits, in ms, before Sirannon starts its upload |
+| `uploadOnClose` | `boolean` | `true` | Whether a close uploads the waiting writes before it returns; with `false`, the registry uploads them once `uploadIntervalMs` passes |
+| `requestTimeoutMs` | `number` | `30_000` | Longest that one request to the store can take, in ms |
+
+## `StorageLimits`
+
+| Option | Type | Default | Description |
+| --- | --- | --- | --- |
+| `cacheBytes` | `number` | `10_737_418_240` | Most bytes of uploaded pages on disk for all databases, including closed ones |
+| `maxPendingBytes` | `number` | `10_737_418_240` | Most bytes that can wait on disk for an upload across all databases |
+| `parallelRequests` | `number` | `256` | Most requests to the store at one time |
+| `readThreads` | `number` | `16` | Threads that execute reads, each of which waits while Sirannon fetches a page; at most `1024` |
 
 ## Driver options
 
@@ -56,6 +83,7 @@ This page lists every option that the registry, the databases that it opens, the
 | `rowCounts` | `boolean` | `false` | Opens through `@delali/sirannon-sqlite` and reports rows read and written through query metrics |
 | `sqliteBindingPath` | `string` | Platform package, when installed | Path to a native binding built against Sirannon's SQLite; the driver reads it when `rowCounts` or `encryption` is on |
 | `encryption` | `boolean` | `false` | Opens through Sirannon's encrypting SQLite build, so a database can take an encryption key |
+| `objectStorage` | `boolean` | `false` | Opens through `@delali/sirannon-sqlite`, so a database can take the `storage` option |
 
 ### `NodeSqliteOptions`
 
@@ -111,6 +139,7 @@ You pass these options per call to `query`, `execute`, `executeBatch`, and a reg
 | --- | --- | --- | --- |
 | `readConcern` | `{ level: 'local' \| 'majority' \| 'linearizable' }` | - | How current the read must be; the replication engine enforces it in coordinator mode and ignores it in static mode |
 | `writeConcern` | `{ level, timeoutMs? }` | local commit in static mode, `'majority'` in coordinator mode | How many nodes must acknowledge the write; `timeoutMs` defaults to `5_000` |
+| `localPagesOnly` | `boolean` | `false` | Whether a read of a database in object storage mode uses only the pages on disk; it fails with `STORAGE_PAGE_ABSENT` when it needs another page |
 
 ## `BulkLoadOptions`
 

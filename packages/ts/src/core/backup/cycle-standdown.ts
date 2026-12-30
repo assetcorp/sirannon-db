@@ -1,5 +1,6 @@
 import type { SirannonError } from '../errors.js'
-import { chainLostFromList, checkpointWithoutCapturing, logGrownPastLimit } from './cycle-guard.js'
+import { checkpointInTurn } from './cycle-checkpoint.js'
+import { chainLostFromList, logGrownPastLimit } from './cycle-guard.js'
 import type { BackupCycleRequest } from './cycle-options.js'
 import type { BackupCycleState } from './cycle-state.js'
 
@@ -36,7 +37,7 @@ async function sendBeforeStandDown(cycle: StandDownRequest): Promise<boolean> {
 
 async function letGoOfChain(cycle: StandDownRequest): Promise<void> {
   if (cycle.holdsChain()) await cycle.forgetChain()
-  await checkpointWithoutCapturing(cycle.request)
+  await checkpointInTurn(cycle.request)
 }
 
 /**

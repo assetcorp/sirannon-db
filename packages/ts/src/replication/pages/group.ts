@@ -28,14 +28,16 @@ import { countBufferMemoryInGlobalHeapLimit } from './buffer-memory-accounting.j
 import { CommitRetention } from './commit-retention.js'
 import { LiveCompaction } from './compaction.js'
 import { PageCopies } from './copies.js'
+import type { FullCopy } from './full-copy.js'
 import { PageHistory } from './history.js'
-import { installSnapshot } from './install.js'
+import { type CopySender, installFullCopy, installUpgrade } from './install.js'
 import { removePageLeftovers } from './leftovers.js'
 import { groupPageSnapshot } from './lost-snapshot.js'
 import { PageInstalls } from './page-installs.js'
 import { commitVersionFields } from './position-reports.js'
 import { pageGroups } from './registry.js'
-import { IncomingPages, Installation, PageFile, type StagedImage } from './staging.js'
+import { IncomingPages, Installation, PageFile } from './staging.js'
+import { StoredGroup } from './stored-group.js'
 import { startPageTerm } from './term-start.js'
 import { PageUpgrade } from './upgrade.js'
 
@@ -57,6 +59,7 @@ export class PageGroup {
   private scheduled = false
   private readonly installs = new PageInstalls(this)
   readonly installation: Installation
+  readonly storage: StoredGroup
   replaced = false
   private ready = false
   private swept = false
@@ -72,6 +75,7 @@ export class PageGroup {
     countBufferMemoryInGlobalHeapLimit()
     this.installation = new Installation(engine.database.path, engine.nodeId, transport.group)
     this.history = new PageHistory(engine, transport)
+    this.storage = new StoredGroup(this)
     pageGroups.set(engine, this)
   }
 
@@ -81,6 +85,10 @@ export class PageGroup {
 
   active() {
     return (this.engine.coordinatorState?.featureLevel ?? 0) >= PAGE_FEATURE_LEVEL
+  }
+
+  get activated() {
+    return this.ready && !this.busy
   }
 
   check(peer: string, term?: bigint, primary = false) {
@@ -104,8 +112,10 @@ export class PageGroup {
 
   changed() {
     const state = this.engine.coordinatorState
+    this.storage.start()
     if (!state?.pageUpgrade && !this.active() && !this.pending && this.term === undefined) {
       if (state && !this.swept && this.engine.history.active) this.tick()
+      this.storage.reconcile()
       return false
     }
     this.transport.pages = this
@@ -135,6 +145,7 @@ export class PageGroup {
     Atomics.store(this.epoch, 0, 1)
     this.epoch = new Int32Array(new SharedArrayBuffer(4))
     this.compaction.close()
+    this.storage.cancel()
     this.retention.clear()
     this.joined = false
     this.history.copies.clear()
@@ -147,26 +158,9 @@ export class PageGroup {
 
   stop() {
     this.cancel()
+    this.storage.stop()
     this.transport.pages = undefined
     this.term = this.store = this.base = this.observed = undefined
-  }
-
-  async holdsCopy(state: ReplicationGroupState) {
-    return !!state.pageSnapshotId && (await this.restartImage(state.pageSnapshotId)) !== null
-  }
-
-  async holdsDurabilityPoint(state: ReplicationGroupState) {
-    const { pageSnapshotId, durabilityCommitId, durabilityPointSeq } = state
-    if (!pageSnapshotId || !durabilityCommitId) return false
-    const image = await this.restartImage(pageSnapshotId)
-    if (image !== 'installed') return image?.commitId === durabilityCommitId && image.sequence === durabilityPointSeq
-    return (await selectPageCommit(this.engine.writerConn, durabilityCommitId))?.sequence === durabilityPointSeq
-  }
-
-  private async restartImage(id: string): Promise<'installed' | StagedImage | null> {
-    if ((await selectMetaValue(this.engine.writerConn, PAGE_BASE)) === id) return 'installed'
-    const saved = await new PageFile(this.engine.database.path, id).recover()
-    return saved?.commitId === id ? saved : null
   }
 
   disconnected(peer: string) {
@@ -248,6 +242,7 @@ export class PageGroup {
         await transport.refusePeer(peer, new ReplicationError('The repairing replica needs a full copy'))
       else await admitRejoinedNodeIfReady(engine)
     }
+    this.storage.reconcile()
   }
 
   private owesRepairCopy(state: ReplicationGroupState) {
@@ -270,7 +265,8 @@ export class PageGroup {
     const base = await selectMetaValue(engine.writerConn, PAGE_BASE)
     if (saved && base !== id) {
       if (saved.commitId !== id) throw new ReplicationError('The staged file belongs to another upgrade')
-      await this.replace(saved, id)
+      await installUpgrade(this, saved, id)
+      this.startAt(saved, id)
     } else if (base === id) {
       const current = await withReplicationLease(engine.writerConn, async conn => {
         const { serial } = await replicationPages(conn, { kind: 'enable' })
@@ -294,10 +290,14 @@ export class PageGroup {
     if (id && id !== engine.nodeId) engine.appliedSeqByPeer.set(id, position.sequence)
   }
 
-  async replace(image: StagedImage, requestId: string, peer?: string, term?: bigint) {
-    await installSnapshot(this, image, requestId, peer, term)
+  async replace(copy: FullCopy, requestId: string, sender: CopySender) {
+    await installFullCopy(this, copy, requestId, sender)
+    this.startAt(copy, requestId)
+  }
+
+  private startAt(position: PagePosition, requestId: string) {
     this.replaced = false
-    this.installed(image)
+    this.installed(position)
     this.engine.history.copyRequestId = requestId
   }
 
@@ -348,11 +348,13 @@ export class PageGroup {
       commitId: current?.commitId ?? '',
       ackedSeq: current?.sequence ?? 0n,
       copyRequestId: this.engine.history.copyRequestId ?? undefined,
+      storagePiece: this.storage.pieceInUse(peer),
       ...recorded,
     })
   }
 
   ack(peer: string, ack: ReplicationAck) {
+    this.storage.noteAck(peer, ack)
     if (this.ready) this.history.receiveAck(peer, ack)
   }
 }

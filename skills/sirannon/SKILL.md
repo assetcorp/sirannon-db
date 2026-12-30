@@ -54,6 +54,7 @@ Read the reference file for each capability that the task needs:
 | Memory or state for an agent built with Mastra or LangGraph.js | [references/agent-frameworks.md](references/agent-frameworks.md) |
 | Change subscriptions, live queries, React hooks, or query hooks | [references/changes.md](references/changes.md) |
 | Encryption, key changes, or an encrypted restore | [references/encryption.md](references/encryption.md) |
+| Databases in S3 or another object store, or more data than the disk holds | [references/object-storage.md](references/object-storage.md) |
 | Backups or a restore to a moment | [references/backups.md](references/backups.md) |
 | A browser or phone database, or offline device sync | [references/devices.md](references/devices.md) |
 | Read replicas or failover across nodes | [references/replication.md](references/replication.md) |

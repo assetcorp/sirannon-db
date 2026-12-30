@@ -79,7 +79,7 @@ export async function startChain(
     chainId,
     name: report.destinationName,
     runId: report.runId,
-    finishedAt: report.finishedAt,
+    finishedAt: report.capturedAt ?? report.finishedAt,
     pieceCount: report.pieceCount,
     pieceBytes: report.pieceBytes,
     bytesWritten: report.bytesWritten,

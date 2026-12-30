@@ -85,6 +85,7 @@ export interface AckPayload {
   commitId?: string | undefined;
   commitVersion?: bigint | undefined;
   commitStoreId?: string | undefined;
+  storagePiece?: bigint | undefined;
 }
 
 export interface PagePart {
@@ -100,6 +101,7 @@ export interface PagePart {
   last: boolean;
   data: Buffer;
   checksum: Buffer;
+  storageRoot?: StorageRoot | undefined;
 }
 
 export interface Hello {
@@ -122,6 +124,16 @@ export interface GroupOpen {
   openId: string;
   historyTermReports?: boolean | undefined;
   liveCompaction?: boolean | undefined;
+  storageName?: string | undefined;
+}
+
+export interface StorageRoot {
+  groupId: string;
+  primaryTerm: bigint;
+  piece: bigint;
+  byteLength: bigint;
+  order: bigint;
+  commitId: string;
 }
 
 export interface CompactionCancel {
@@ -148,6 +160,7 @@ export interface ReplicationMessage {
   compactAck?: SyncAckPayload | undefined;
   compactCommit?: PagePart | undefined;
   compactCancel?: CompactionCancel | undefined;
+  storageRoot?: StorageRoot | undefined;
 }
 
 export interface SyncRequestPayload {
@@ -160,6 +173,7 @@ export interface SyncRequestPayload {
   historyTail: HistoryPointPayload | undefined;
   commitId?: string | undefined;
   sequence?: bigint | undefined;
+  storageName?: string | undefined;
 }
 
 export interface HistoryPointPayload {
@@ -189,6 +203,7 @@ export interface SyncCompletePayload {
   historyPoint: HistoryPointPayload | undefined;
   resumed: boolean;
   commitId?: string | undefined;
+  storageRoot: StorageRoot | undefined;
 }
 
 export interface SyncTableManifest {
@@ -1239,6 +1254,7 @@ function createBaseAckPayload(): AckPayload {
     commitId: undefined,
     commitVersion: undefined,
     commitStoreId: undefined,
+    storagePiece: undefined,
   };
 }
 
@@ -1285,6 +1301,12 @@ export const AckPayload: MessageFns<AckPayload> = {
     }
     if (message.commitStoreId !== undefined) {
       writer.uint32(82).string(message.commitStoreId);
+    }
+    if (message.storagePiece !== undefined) {
+      if (BigInt.asIntN(64, message.storagePiece) !== message.storagePiece) {
+        throw new globalThis.Error("value provided for field message.storagePiece of type int64 too large");
+      }
+      writer.uint32(88).int64(message.storagePiece);
     }
     return writer;
   },
@@ -1376,6 +1398,14 @@ export const AckPayload: MessageFns<AckPayload> = {
           message.commitStoreId = reader.string();
           continue;
         }
+        case 11: {
+          if (tag !== 88) {
+            break;
+          }
+
+          message.storagePiece = reader.int64() as bigint;
+          continue;
+        }
       }
       if ((tag & 7) === 4 || tag === 0) {
         break;
@@ -1437,6 +1467,11 @@ export const AckPayload: MessageFns<AckPayload> = {
         : isSet(object.commit_store_id)
         ? globalThis.String(object.commit_store_id)
         : undefined,
+      storagePiece: isSet(object.storagePiece)
+        ? BigInt(object.storagePiece)
+        : isSet(object.storage_piece)
+        ? BigInt(object.storage_piece)
+        : undefined,
     };
   },
 
@@ -1472,6 +1507,9 @@ export const AckPayload: MessageFns<AckPayload> = {
     if (message.commitStoreId !== undefined) {
       obj.commitStoreId = message.commitStoreId;
     }
+    if (message.storagePiece !== undefined) {
+      obj.storagePiece = message.storagePiece.toString();
+    }
     return obj;
   },
 
@@ -1490,6 +1528,7 @@ export const AckPayload: MessageFns<AckPayload> = {
     message.commitId = object.commitId ?? undefined;
     message.commitVersion = object.commitVersion ?? undefined;
     message.commitStoreId = object.commitStoreId ?? undefined;
+    message.storagePiece = object.storagePiece ?? undefined;
     return message;
   },
 };
@@ -1508,6 +1547,7 @@ function createBasePagePart(): PagePart {
     last: false,
     data: Buffer.alloc(0),
     checksum: Buffer.alloc(0),
+    storageRoot: undefined,
   };
 }
 
@@ -1557,6 +1597,9 @@ export const PagePart: MessageFns<PagePart> = {
     }
     if (message.checksum.length !== 0) {
       writer.uint32(98).bytes(message.checksum);
+    }
+    if (message.storageRoot !== undefined) {
+      StorageRoot.encode(message.storageRoot, writer.uint32(106).fork()).join();
     }
     return writer;
   },
@@ -1664,6 +1707,14 @@ export const PagePart: MessageFns<PagePart> = {
           message.checksum = Buffer.from(reader.bytes());
           continue;
         }
+        case 13: {
+          if (tag !== 106) {
+            break;
+          }
+
+          message.storageRoot = StorageRoot.decode(reader, reader.uint32());
+          continue;
+        }
       }
       if ((tag & 7) === 4 || tag === 0) {
         break;
@@ -1719,6 +1770,11 @@ export const PagePart: MessageFns<PagePart> = {
       last: isSet(object.last) ? globalThis.Boolean(object.last) : false,
       data: isSet(object.data) ? Buffer.from(bytesFromBase64(object.data)) : Buffer.alloc(0),
       checksum: isSet(object.checksum) ? Buffer.from(bytesFromBase64(object.checksum)) : Buffer.alloc(0),
+      storageRoot: isSet(object.storageRoot)
+        ? StorageRoot.fromJSON(object.storageRoot)
+        : isSet(object.storage_root)
+        ? StorageRoot.fromJSON(object.storage_root)
+        : undefined,
     };
   },
 
@@ -1760,6 +1816,9 @@ export const PagePart: MessageFns<PagePart> = {
     if (message.checksum.length !== 0) {
       obj.checksum = base64FromBytes(message.checksum);
     }
+    if (message.storageRoot !== undefined) {
+      obj.storageRoot = StorageRoot.toJSON(message.storageRoot);
+    }
     return obj;
   },
 
@@ -1780,6 +1839,9 @@ export const PagePart: MessageFns<PagePart> = {
     message.last = object.last ?? false;
     message.data = object.data ?? Buffer.alloc(0);
     message.checksum = object.checksum ?? Buffer.alloc(0);
+    message.storageRoot = (object.storageRoot !== undefined && object.storageRoot !== null)
+      ? StorageRoot.fromPartial(object.storageRoot)
+      : undefined;
     return message;
   },
 };
@@ -1998,6 +2060,7 @@ function createBaseGroupOpen(): GroupOpen {
     openId: "",
     historyTermReports: undefined,
     liveCompaction: undefined,
+    storageName: undefined,
   };
 }
 
@@ -2029,6 +2092,9 @@ export const GroupOpen: MessageFns<GroupOpen> = {
     }
     if (message.liveCompaction !== undefined) {
       writer.uint32(64).bool(message.liveCompaction);
+    }
+    if (message.storageName !== undefined) {
+      writer.uint32(74).string(message.storageName);
     }
     return writer;
   },
@@ -2104,6 +2170,14 @@ export const GroupOpen: MessageFns<GroupOpen> = {
           message.liveCompaction = reader.bool();
           continue;
         }
+        case 9: {
+          if (tag !== 74) {
+            break;
+          }
+
+          message.storageName = reader.string();
+          continue;
+        }
       }
       if ((tag & 7) === 4 || tag === 0) {
         break;
@@ -2147,6 +2221,11 @@ export const GroupOpen: MessageFns<GroupOpen> = {
         : isSet(object.live_compaction)
         ? globalThis.Boolean(object.live_compaction)
         : undefined,
+      storageName: isSet(object.storageName)
+        ? globalThis.String(object.storageName)
+        : isSet(object.storage_name)
+        ? globalThis.String(object.storage_name)
+        : undefined,
     };
   },
 
@@ -2176,6 +2255,9 @@ export const GroupOpen: MessageFns<GroupOpen> = {
     if (message.liveCompaction !== undefined) {
       obj.liveCompaction = message.liveCompaction;
     }
+    if (message.storageName !== undefined) {
+      obj.storageName = message.storageName;
+    }
     return obj;
   },
 
@@ -2192,6 +2274,175 @@ export const GroupOpen: MessageFns<GroupOpen> = {
     message.openId = object.openId ?? "";
     message.historyTermReports = object.historyTermReports ?? undefined;
     message.liveCompaction = object.liveCompaction ?? undefined;
+    message.storageName = object.storageName ?? undefined;
+    return message;
+  },
+};
+
+function createBaseStorageRoot(): StorageRoot {
+  return { groupId: "", primaryTerm: 0n, piece: 0n, byteLength: 0n, order: 0n, commitId: "" };
+}
+
+export const StorageRoot: MessageFns<StorageRoot> = {
+  encode(message: StorageRoot, writer: BinaryWriter = new BinaryWriter()): BinaryWriter {
+    if (message.groupId !== "") {
+      writer.uint32(10).string(message.groupId);
+    }
+    if (message.primaryTerm !== 0n) {
+      if (BigInt.asIntN(64, message.primaryTerm) !== message.primaryTerm) {
+        throw new globalThis.Error("value provided for field message.primaryTerm of type int64 too large");
+      }
+      writer.uint32(16).int64(message.primaryTerm);
+    }
+    if (message.piece !== 0n) {
+      if (BigInt.asIntN(64, message.piece) !== message.piece) {
+        throw new globalThis.Error("value provided for field message.piece of type int64 too large");
+      }
+      writer.uint32(24).int64(message.piece);
+    }
+    if (message.byteLength !== 0n) {
+      if (BigInt.asIntN(64, message.byteLength) !== message.byteLength) {
+        throw new globalThis.Error("value provided for field message.byteLength of type int64 too large");
+      }
+      writer.uint32(32).int64(message.byteLength);
+    }
+    if (message.order !== 0n) {
+      if (BigInt.asIntN(64, message.order) !== message.order) {
+        throw new globalThis.Error("value provided for field message.order of type int64 too large");
+      }
+      writer.uint32(40).int64(message.order);
+    }
+    if (message.commitId !== "") {
+      writer.uint32(50).string(message.commitId);
+    }
+    return writer;
+  },
+
+  decode(input: BinaryReader | Uint8Array, length?: number): StorageRoot {
+    const reader = input instanceof BinaryReader ? input : new BinaryReader(input);
+    const end = length === undefined ? reader.len : reader.pos + length;
+    const message = createBaseStorageRoot();
+    while (reader.pos < end) {
+      const tag = reader.uint32();
+      switch (tag >>> 3) {
+        case 1: {
+          if (tag !== 10) {
+            break;
+          }
+
+          message.groupId = reader.string();
+          continue;
+        }
+        case 2: {
+          if (tag !== 16) {
+            break;
+          }
+
+          message.primaryTerm = reader.int64() as bigint;
+          continue;
+        }
+        case 3: {
+          if (tag !== 24) {
+            break;
+          }
+
+          message.piece = reader.int64() as bigint;
+          continue;
+        }
+        case 4: {
+          if (tag !== 32) {
+            break;
+          }
+
+          message.byteLength = reader.int64() as bigint;
+          continue;
+        }
+        case 5: {
+          if (tag !== 40) {
+            break;
+          }
+
+          message.order = reader.int64() as bigint;
+          continue;
+        }
+        case 6: {
+          if (tag !== 50) {
+            break;
+          }
+
+          message.commitId = reader.string();
+          continue;
+        }
+      }
+      if ((tag & 7) === 4 || tag === 0) {
+        break;
+      }
+      reader.skip(tag & 7);
+    }
+    return message;
+  },
+
+  fromJSON(object: any): StorageRoot {
+    return {
+      groupId: isSet(object.groupId)
+        ? globalThis.String(object.groupId)
+        : isSet(object.group_id)
+        ? globalThis.String(object.group_id)
+        : "",
+      primaryTerm: isSet(object.primaryTerm)
+        ? BigInt(object.primaryTerm)
+        : isSet(object.primary_term)
+        ? BigInt(object.primary_term)
+        : 0n,
+      piece: isSet(object.piece) ? BigInt(object.piece) : 0n,
+      byteLength: isSet(object.byteLength)
+        ? BigInt(object.byteLength)
+        : isSet(object.byte_length)
+        ? BigInt(object.byte_length)
+        : 0n,
+      order: isSet(object.order) ? BigInt(object.order) : 0n,
+      commitId: isSet(object.commitId)
+        ? globalThis.String(object.commitId)
+        : isSet(object.commit_id)
+        ? globalThis.String(object.commit_id)
+        : "",
+    };
+  },
+
+  toJSON(message: StorageRoot): unknown {
+    const obj: any = {};
+    if (message.groupId !== "") {
+      obj.groupId = message.groupId;
+    }
+    if (message.primaryTerm !== 0n) {
+      obj.primaryTerm = message.primaryTerm.toString();
+    }
+    if (message.piece !== 0n) {
+      obj.piece = message.piece.toString();
+    }
+    if (message.byteLength !== 0n) {
+      obj.byteLength = message.byteLength.toString();
+    }
+    if (message.order !== 0n) {
+      obj.order = message.order.toString();
+    }
+    if (message.commitId !== "") {
+      obj.commitId = message.commitId;
+    }
+    return obj;
+  },
+
+  create<I extends Exact<DeepPartial<StorageRoot>, I>>(base?: I): StorageRoot {
+    return StorageRoot.fromPartial(base ?? ({} as any));
+  },
+  fromPartial<I extends Exact<DeepPartial<StorageRoot>, I>>(object: I): StorageRoot {
+    const message = createBaseStorageRoot();
+    message.groupId = object.groupId ?? "";
+    message.primaryTerm = object.primaryTerm ?? 0n;
+    message.piece = object.piece ?? 0n;
+    message.byteLength = object.byteLength ?? 0n;
+    message.order = object.order ?? 0n;
+    message.commitId = object.commitId ?? "";
     return message;
   },
 };
@@ -2435,6 +2686,7 @@ function createBaseReplicationMessage(): ReplicationMessage {
     compactAck: undefined,
     compactCommit: undefined,
     compactCancel: undefined,
+    storageRoot: undefined,
   };
 }
 
@@ -2469,6 +2721,9 @@ export const ReplicationMessage: MessageFns<ReplicationMessage> = {
     }
     if (message.compactCancel !== undefined) {
       CompactionCancel.encode(message.compactCancel, writer.uint32(82).fork()).join();
+    }
+    if (message.storageRoot !== undefined) {
+      StorageRoot.encode(message.storageRoot, writer.uint32(90).fork()).join();
     }
     return writer;
   },
@@ -2560,6 +2815,14 @@ export const ReplicationMessage: MessageFns<ReplicationMessage> = {
           message.compactCancel = CompactionCancel.decode(reader, reader.uint32());
           continue;
         }
+        case 11: {
+          if (tag !== 90) {
+            break;
+          }
+
+          message.storageRoot = StorageRoot.decode(reader, reader.uint32());
+          continue;
+        }
       }
       if ((tag & 7) === 4 || tag === 0) {
         break;
@@ -2609,6 +2872,11 @@ export const ReplicationMessage: MessageFns<ReplicationMessage> = {
         : isSet(object.compact_cancel)
         ? CompactionCancel.fromJSON(object.compact_cancel)
         : undefined,
+      storageRoot: isSet(object.storageRoot)
+        ? StorageRoot.fromJSON(object.storageRoot)
+        : isSet(object.storage_root)
+        ? StorageRoot.fromJSON(object.storage_root)
+        : undefined,
     };
   },
 
@@ -2644,6 +2912,9 @@ export const ReplicationMessage: MessageFns<ReplicationMessage> = {
     if (message.compactCancel !== undefined) {
       obj.compactCancel = CompactionCancel.toJSON(message.compactCancel);
     }
+    if (message.storageRoot !== undefined) {
+      obj.storageRoot = StorageRoot.toJSON(message.storageRoot);
+    }
     return obj;
   },
 
@@ -2678,6 +2949,9 @@ export const ReplicationMessage: MessageFns<ReplicationMessage> = {
     message.compactCancel = (object.compactCancel !== undefined && object.compactCancel !== null)
       ? CompactionCancel.fromPartial(object.compactCancel)
       : undefined;
+    message.storageRoot = (object.storageRoot !== undefined && object.storageRoot !== null)
+      ? StorageRoot.fromPartial(object.storageRoot)
+      : undefined;
     return message;
   },
 };
@@ -2693,6 +2967,7 @@ function createBaseSyncRequestPayload(): SyncRequestPayload {
     historyTail: undefined,
     commitId: undefined,
     sequence: undefined,
+    storageName: undefined,
   };
 }
 
@@ -2730,6 +3005,9 @@ export const SyncRequestPayload: MessageFns<SyncRequestPayload> = {
         throw new globalThis.Error("value provided for field message.sequence of type int64 too large");
       }
       writer.uint32(72).int64(message.sequence);
+    }
+    if (message.storageName !== undefined) {
+      writer.uint32(82).string(message.storageName);
     }
     return writer;
   },
@@ -2813,6 +3091,14 @@ export const SyncRequestPayload: MessageFns<SyncRequestPayload> = {
           message.sequence = reader.int64() as bigint;
           continue;
         }
+        case 10: {
+          if (tag !== 82) {
+            break;
+          }
+
+          message.storageName = reader.string();
+          continue;
+        }
       }
       if ((tag & 7) === 4 || tag === 0) {
         break;
@@ -2865,6 +3151,11 @@ export const SyncRequestPayload: MessageFns<SyncRequestPayload> = {
         ? globalThis.String(object.commit_id)
         : undefined,
       sequence: isSet(object.sequence) ? BigInt(object.sequence) : undefined,
+      storageName: isSet(object.storageName)
+        ? globalThis.String(object.storageName)
+        : isSet(object.storage_name)
+        ? globalThis.String(object.storage_name)
+        : undefined,
     };
   },
 
@@ -2897,6 +3188,9 @@ export const SyncRequestPayload: MessageFns<SyncRequestPayload> = {
     if (message.sequence !== undefined) {
       obj.sequence = message.sequence.toString();
     }
+    if (message.storageName !== undefined) {
+      obj.storageName = message.storageName;
+    }
     return obj;
   },
 
@@ -2916,6 +3210,7 @@ export const SyncRequestPayload: MessageFns<SyncRequestPayload> = {
       : undefined;
     message.commitId = object.commitId ?? undefined;
     message.sequence = object.sequence ?? undefined;
+    message.storageName = object.storageName ?? undefined;
     return message;
   },
 };
@@ -3252,6 +3547,7 @@ function createBaseSyncCompletePayload(): SyncCompletePayload {
     historyPoint: undefined,
     resumed: false,
     commitId: undefined,
+    storageRoot: undefined,
   };
 }
 
@@ -3286,6 +3582,9 @@ export const SyncCompletePayload: MessageFns<SyncCompletePayload> = {
     }
     if (message.commitId !== undefined) {
       writer.uint32(66).string(message.commitId);
+    }
+    if (message.storageRoot !== undefined) {
+      StorageRoot.encode(message.storageRoot, writer.uint32(74).fork()).join();
     }
     return writer;
   },
@@ -3361,6 +3660,14 @@ export const SyncCompletePayload: MessageFns<SyncCompletePayload> = {
           message.commitId = reader.string();
           continue;
         }
+        case 9: {
+          if (tag !== 74) {
+            break;
+          }
+
+          message.storageRoot = StorageRoot.decode(reader, reader.uint32());
+          continue;
+        }
       }
       if ((tag & 7) === 4 || tag === 0) {
         break;
@@ -3406,6 +3713,11 @@ export const SyncCompletePayload: MessageFns<SyncCompletePayload> = {
         : isSet(object.commit_id)
         ? globalThis.String(object.commit_id)
         : undefined,
+      storageRoot: isSet(object.storageRoot)
+        ? StorageRoot.fromJSON(object.storageRoot)
+        : isSet(object.storage_root)
+        ? StorageRoot.fromJSON(object.storage_root)
+        : undefined,
     };
   },
 
@@ -3435,6 +3747,9 @@ export const SyncCompletePayload: MessageFns<SyncCompletePayload> = {
     if (message.commitId !== undefined) {
       obj.commitId = message.commitId;
     }
+    if (message.storageRoot !== undefined) {
+      obj.storageRoot = StorageRoot.toJSON(message.storageRoot);
+    }
     return obj;
   },
 
@@ -3453,6 +3768,9 @@ export const SyncCompletePayload: MessageFns<SyncCompletePayload> = {
       : undefined;
     message.resumed = object.resumed ?? false;
     message.commitId = object.commitId ?? undefined;
+    message.storageRoot = (object.storageRoot !== undefined && object.storageRoot !== null)
+      ? StorageRoot.fromPartial(object.storageRoot)
+      : undefined;
     return message;
   },
 };

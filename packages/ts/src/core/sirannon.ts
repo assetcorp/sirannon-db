@@ -3,24 +3,22 @@ import { Database } from './database.js'
 import type { SQLiteDriver } from './driver/types.js'
 import type { EncryptionOptions } from './encryption/types.js'
 import { DatabaseAlreadyExistsError, DatabaseNotFoundError, ReadOnlyError, SirannonError } from './errors.js'
-import { HookRegistry } from './hooks/registry.js'
-import type { HookDispose } from './hooks/types.js'
 import { LifecycleManager } from './lifecycle/manager.js'
 import { MetricsCollector } from './metrics/collector.js'
 import { RegistryMigrationSet } from './migrations/registry-set.js'
 import type { Migration } from './migrations/types.js'
-import { registryWriterPool, rememberEncryptionKey, withRegistryDefaults } from './registry-defaults.js'
+import {
+  registryWriterPool,
+  rememberEncryptionKey,
+  rememberStorage,
+  withRegistryDefaults,
+} from './registry-defaults.js'
+import { SirannonHooks } from './sirannon-hooks.js'
 import { type OfflineOutcome, takeDatabaseOffline } from './sirannon-offline.js'
 import { closeEveryDatabase } from './sirannon-shutdown.js'
-import type {
-  AfterQueryHook,
-  BeforeConnectHook,
-  BeforeQueryHook,
-  DatabaseCloseHook,
-  DatabaseOpenHook,
-  DatabaseOptions,
-  SirannonOptions,
-} from './types.js'
+import { StorageRegistry } from './storage/registry.js'
+import type { StorageOptions } from './storage/types.js'
+import type { DatabaseOptions, SirannonOptions } from './types.js'
 
 /**
  * A registry of open SQLite databases, keyed by identifier.
@@ -29,7 +27,7 @@ import type {
  *
  * @public
  */
-export class Sirannon {
+export class Sirannon extends SirannonHooks {
   private readonly dbs = new Map<string, Database>()
   private readonly openedWith = new Map<string, { path: string; options?: DatabaseOptions }>()
   private readonly offline = new Set<string>()
@@ -40,7 +38,7 @@ export class Sirannon {
   private readonly writerPool: { size: number } | undefined
 
   private readonly _driver: SQLiteDriver
-  private readonly _hookRegistry: HookRegistry
+  private readonly storage: StorageRegistry
   private readonly metricsCollector: MetricsCollector | null
   private readonly lifecycleManager: LifecycleManager | null
   private readonly migrations: RegistryMigrationSet
@@ -56,10 +54,11 @@ export class Sirannon {
    * @param options - The driver, hooks, metrics, lifecycle, migrations, and the defaults for every database that the registry opens.
    */
   constructor(options: SirannonOptions) {
+    super(options.hooks)
     this.writerPool = registryWriterPool(options.writerPoolSize)
     this.options = options
     this._driver = options.driver
-    this._hookRegistry = new HookRegistry(options.hooks)
+    this.storage = new StorageRegistry(options.driver, options.storageLimits, options.writerPoolSize)
     this.migrations = new RegistryMigrationSet(options.migrations)
     this.metricsCollector = options.metrics ? new MetricsCollector(options.metrics) : null
     this.lifecycleManager = options.lifecycle
@@ -76,11 +75,6 @@ export class Sirannon {
   /** @internal */
   get driver(): SQLiteDriver {
     return this._driver
-  }
-
-  /** @internal */
-  get hookRegistry(): HookRegistry {
-    return this._hookRegistry
   }
 
   /** @internal */
@@ -109,15 +103,17 @@ export class Sirannon {
     let db: Database
     try {
       resolvedOptions = withRegistryDefaults(this.options, options)
-      if (this._hookRegistry.has('beforeConnect')) {
-        this._hookRegistry.invokeSync('beforeConnect', { databaseId: id, path })
+      if (this.hookRegistry.has('beforeConnect')) {
+        this.hookRegistry.invokeSync('beforeConnect', { databaseId: id, path })
       }
 
       db = await Database.create(id, path, this._driver, resolvedOptions, {
         writerPool: this.writerPool,
-        parentHooks: this._hookRegistry,
+        parentHooks: this.hookRegistry,
         metrics: this.metricsCollector ?? undefined,
         onEncryptionChanged: key => rememberEncryptionKey(this.openedWith.get(id), key),
+        storage: this.storage,
+        onStorageChanged: storage => rememberStorage(this.openedWith.get(id), storage),
         rowExpiry: this.options.rowExpiry,
         serverRetention: this.serverRetention,
       })
@@ -153,8 +149,8 @@ export class Sirannon {
       this.openedWith.delete(id)
       this.lifecycleManager?.untrack(id)
 
-      if (this._hookRegistry.has('databaseClose')) {
-        this._hookRegistry.invokeSyncIgnoringFailures('databaseClose', { databaseId: id, path })
+      if (this.hookRegistry.has('databaseClose')) {
+        this.hookRegistry.invokeSyncIgnoringFailures('databaseClose', { databaseId: id, path })
       }
 
       this.metricsCollector?.trackConnection({
@@ -169,8 +165,8 @@ export class Sirannon {
     this.openedWith.set(id, resolvedOptions === undefined ? { path } : { path, options: resolvedOptions })
     this.lifecycleManager?.markActive(id)
 
-    if (this._hookRegistry.has('databaseOpen')) {
-      this._hookRegistry.invokeSyncIgnoringFailures('databaseOpen', { databaseId: id, path })
+    if (this.hookRegistry.has('databaseOpen')) {
+      this.hookRegistry.invokeSyncIgnoringFailures('databaseOpen', { databaseId: id, path })
     }
 
     this.metricsCollector?.trackConnection({
@@ -205,7 +201,7 @@ export class Sirannon {
    * Sirannon reopens the database even after a failed action.
    *
    * @param id - The identifier of the database to take offline.
-   * @param action - The function that Sirannon calls with the database file path and its key once the database is closed.
+   * @param action - The function that Sirannon calls once the database is closed, with the path of its file, its key, and its storage options with a name in the store.
    * @returns Whether the action returned, the value that it returned or the error that it threw, and any error that the reopen threw.
    * @throws A `DatabaseNotFoundError` when no database is open under the identifier, a `ReadOnlyError` when the database is read-only, a `ReplicationError` with `REPLICATION_ACTIVE` while a replication engine writes to the database, or the close error when the close fails.
    *
@@ -213,7 +209,7 @@ export class Sirannon {
    */
   async withDatabaseOffline<T>(
     id: string,
-    action: (path: string, encryption?: EncryptionOptions) => Promise<T>,
+    action: (path: string, encryption?: EncryptionOptions, storage?: StorageOptions) => Promise<T>,
   ): Promise<OfflineOutcome<T>> {
     this.ensureRunning()
     const db = this.dbs.get(id)
@@ -229,7 +225,12 @@ export class Sirannon {
     const work = takeDatabaseOffline({
       database: db,
       path: opened.path,
-      action: path => action(path, opened.options?.encryption),
+      action: async path => {
+        const { encryption, storage } = opened.options ?? {}
+        if (storage === undefined) return action(path, encryption)
+        await this.storage.releaseFiles(path)
+        return action(path, encryption, { ...storage, name: storage.name ?? id })
+      },
       reopen: async () => {
         this.opening.delete(id)
         try {
@@ -334,57 +335,20 @@ export class Sirannon {
 
     this.lifecycleManager?.dispose()
 
-    await closeEveryDatabase(this.dbs)
+    await closeEveryDatabase(this.dbs, this.storage)
   }
 
   /**
-   * Registers a hook that Sirannon calls before each statement on every database in this registry; throw from the hook to reject the statement.
+   * Removes the uploaded pages of one database in object storage mode from disk, whether the database is open or
+   * closed. A later read fetches the pages that it needs again.
    *
-   * @param hook - The hook, which Sirannon calls with the statement, its parameters, and its read or write concern.
-   * @returns A function that removes the hook.
+   * @param path - The path of the database file.
+   * @returns The number of bytes that the removal frees.
+   * @throws A `StorageError` with `STORAGE_UNSUPPORTED` when the driver has no object storage mode.
    */
-  onBeforeQuery(hook: BeforeQueryHook): HookDispose {
-    return this._hookRegistry.register('beforeQuery', hook)
-  }
-
-  /**
-   * Registers a hook that Sirannon calls after each statement on every database in this registry.
-   *
-   * @param hook - The hook, which Sirannon calls with the statement and its duration.
-   * @returns A function that removes the hook.
-   */
-  onAfterQuery(hook: AfterQueryHook): HookDispose {
-    return this._hookRegistry.register('afterQuery', hook)
-  }
-
-  /**
-   * Registers a hook that Sirannon calls before it opens a database.
-   *
-   * @param hook - The hook, which Sirannon calls with the database identifier and file path.
-   * @returns A function that removes the hook.
-   */
-  onBeforeConnect(hook: BeforeConnectHook): HookDispose {
-    return this._hookRegistry.register('beforeConnect', hook)
-  }
-
-  /**
-   * Registers a hook that Sirannon calls once a database is open.
-   *
-   * @param hook - The hook, which Sirannon calls with the database identifier and file path.
-   * @returns A function that removes the hook.
-   */
-  onDatabaseOpen(hook: DatabaseOpenHook): HookDispose {
-    return this._hookRegistry.register('databaseOpen', hook)
-  }
-
-  /**
-   * Registers a hook that Sirannon calls once a database is closed.
-   *
-   * @param hook - The hook, which Sirannon calls with the database identifier and file path.
-   * @returns A function that removes the hook.
-   */
-  onDatabaseClose(hook: DatabaseCloseHook): HookDispose {
-    return this._hookRegistry.register('databaseClose', hook)
+  async clearStorageCache(path: string): Promise<number> {
+    this.ensureRunning()
+    return this.storage.clearCache(path)
   }
 
   private ensureRunning(): void {

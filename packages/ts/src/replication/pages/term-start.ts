@@ -7,7 +7,7 @@ import { insertPageCommit } from '../../core/system-catalog/page-commits-table.j
 import { lacksVersionFloor } from '../coordinator/page-record.js'
 import type { ReplicationGroupState } from '../coordinator/types.js'
 import { updateInSyncSetFromCurrent } from '../engine/in-sync-updates.js'
-import { recoverHlcFromDurableState } from '../engine/startup.js'
+import { recoverHlcFromInstalledPages } from '../engine/startup.js'
 import { ReplicationError } from '../errors.js'
 import { withReplicationLease } from '../node/pooled-writer.js'
 import type { PageGroup } from './group.js'
@@ -44,7 +44,7 @@ export async function startPageTerm(group: PageGroup, state: ReplicationGroupSta
     throw new ReplicationError('The primary lacks a verified page position')
   if (group.replaced) await commitReplacement(group, state)
   const start = history.current
-  await recoverHlcFromDurableState(engine)
+  await recoverHlcFromInstalledPages(engine)
   let earlierTriggers: string[] = []
   if (engine.tracker) {
     const { tracker, writerConn } = engine
@@ -87,6 +87,7 @@ export async function startPageTerm(group: PageGroup, state: ReplicationGroupSta
   engine.history.termStartSeq = engine.history.assignedBeforeTerm = start.sequence
   engine.inSync.acknowledgedSeq = start.sequence
   history.bind(state.primaryTerm)
+  group.storage.reconcile()
   if (owesVersion || history.sequenceFloor > start.sequence || earlierTriggers.length > 0)
     await commitTermStart(group, state.primaryTerm, earlierTriggers)
   if (epoch !== group.epoch || engine.history.termStartTerm !== state.primaryTerm) return

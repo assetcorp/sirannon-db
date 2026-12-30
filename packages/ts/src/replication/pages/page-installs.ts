@@ -116,5 +116,6 @@ export class PageInstalls {
     group.engine.lastSentSeq = group.engine.lastLocalSeq = last.sequence
     group.engine.appliedSeqByPeer.set(peer, last.sequence)
     await group.report(peer, true)
+    group.storage.reconcile()
   }
 }

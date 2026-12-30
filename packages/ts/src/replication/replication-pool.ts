@@ -2,7 +2,6 @@ import { AsyncLocalStorage } from 'node:async_hooks'
 import type { Database } from '../core/database.js'
 import { DatabaseNotFoundError, SirannonError } from '../core/errors.js'
 import type { Sirannon } from '../core/sirannon.js'
-import type { DatabaseOptions } from '../core/types.js'
 import { isGroupMember } from './coordinator/group-rules.js'
 import type { ReplicationGroupState } from './coordinator/types.js'
 import type { ReplicationEngine } from './engine/engine.js'
@@ -10,39 +9,11 @@ import { TopologyError } from './errors.js'
 import { GroupRecovery } from './node/group-recovery.js'
 import type { IdleGroup } from './node/idle-group.js'
 import { IdlePromotions, type OpenGroup } from './node/idle-promotions.js'
+import { IdleUploads } from './node/idle-uploads.js'
 import type { NodeSession } from './node/node-session.js'
 import { type PoolEntry as Entry, PoolSchedule } from './node/pool-schedule.js'
-import type { ReplicationGroupConfig, ReplicationNode } from './node.js'
-
-/** Describes the local file and replication settings for one registered group.
- * @public
- */
-export interface PooledGroup {
-  /** The path of the file that this voter holds for the group. */
-  path: string
-  /** The settings that the registry applies each time it opens the file. */
-  options?: DatabaseOptions
-  /** The role and membership to request when the group first opens. */
-  replication: Omit<ReplicationGroupConfig, 'groupId'>
-}
-
-/** Sets the limit on active groups and supplies their local configuration.
- * @public
- */
-export interface ReplicationPoolOptions {
-  /** The node that hosts the pool. */
-  node: ReplicationNode
-  /** The registry that opens the files for this pool. */
-  registry: Sirannon
-  /** The most groups that may open, serve requests, or close at once. */
-  maxOpen: number
-  /** The idle time in milliseconds before the pool closes a group. A full pool can close an idle group earlier. */
-  idleTimeoutMs: number
-  /** Returns a registered group's settings or undefined for an unknown identifier. Accept only identifiers in your catalogue. */
-  resolve: (groupId: string) => PooledGroup | undefined | Promise<PooledGroup | undefined>
-  /** Limits how many places a returning voter may use to recover groups before their next request. Defaults to zero. */
-  maxRecovering?: number
-}
+import type { ReplicationNode } from './node.js'
+import type { ReplicationPoolOptions } from './pool-types.js'
 
 /**
  * Keeps a bounded set of replicated files open on a node. Start a pool on each voter with the same group IDs.
@@ -55,6 +26,7 @@ export class ReplicationPool {
   private readonly waiting = new Map<string, Entry>()
   private readonly idle = new Map<string, IdleGroup>()
   private promotions?: IdlePromotions
+  private uploads?: IdleUploads
   private session?: NodeSession
   private readonly recovery = new GroupRecovery()
   private readonly context = new AsyncLocalStorage<string>()
@@ -78,6 +50,7 @@ export class ReplicationPool {
       this.entries,
       this.context,
       (id, engine, idle, claim) => this.close(id, engine, idle, claim),
+      async database => this.uploads?.finish(database),
       error => this.report(error),
     )
   }
@@ -96,6 +69,13 @@ export class ReplicationPool {
         const { session, disconnect } = await this.node.acceptGroups(id => this.activate(id), driver)
         this.session = session
         void session.clearStopping().catch(error => this.report(error))
+        this.uploads = new IdleUploads(
+          this.options,
+          session,
+          this.context,
+          (id, work) => this.withIdleGroup(id, work),
+          error => this.report(error),
+        )
         this.promotions = new IdlePromotions(
           this.options,
           session,
@@ -103,6 +83,7 @@ export class ReplicationPool {
           this.context,
           this.entries,
           this.waiting,
+          this.uploads,
           (id, opened) => this.activate(id, false, opened),
           error => this.report(error),
         )
@@ -199,6 +180,7 @@ export class ReplicationPool {
         continue
       }
       entry.users++
+      entry.callers++
       let held = true
       const release = () => {
         if (!held) return
@@ -219,6 +201,15 @@ export class ReplicationPool {
         release()
         throw error
       }
+    }
+  }
+
+  private async withIdleGroup(id: string, work: (database: Database) => Promise<void>): Promise<void> {
+    const opens = !this.entries.has(id)
+    try {
+      await this.withDatabase(id, (_, database) => work(database))
+    } finally {
+      if (opens) this.schedule.retire(id)
     }
   }
 
@@ -248,6 +239,8 @@ export class ReplicationPool {
       throw new TopologyError('The group ID must contain between 1 and 1024 bytes')
     const entry: Entry = {
       users: 0,
+      callers: 0,
+      opensForUpload: false,
       idleAt: Infinity,
       lastUse: 0,
       closing: false,
@@ -295,10 +288,11 @@ export class ReplicationPool {
         idle.resume(db)
       }
       const engine = await this.node.attach(db, { ...group.replication, groupId: id })
+      this.uploads?.noteOpen(id)
       db.addCloseListener(() => {
-        if (!entry.closing && this.entries.get(id) === entry) {
-          this.remove(id, entry)
-        }
+        if (this.entries.get(id) !== entry) return
+        this.uploads?.noteClose(id, db)
+        if (!entry.closing) this.remove(id, entry)
       })
       return engine
     } catch (error) {
@@ -350,14 +344,16 @@ export class ReplicationPool {
     if (this.context.getStore() !== undefined)
       return Promise.reject(new TopologyError('Stop the pool outside its callbacks'))
     if (this.stopping) return this.stopping
-    for (const entry of [...this.entries.values(), ...this.waiting.values()])
-      if (entry.users) return Promise.reject(new TopologyError('Stop the pool after its callers finish'))
+    for (const [id, entry] of [...this.entries, ...this.waiting])
+      if (entry.users > (this.uploads?.callersOf(id) ?? 0))
+        return Promise.reject(new TopologyError('Stop the pool after its callers finish'))
     this.stopping = this.shutdown()
     return this.stopping
   }
 
   private async shutdown(): Promise<void> {
     await this.starting
+    await this.uploads?.stop()
     if (this.session) {
       this.session.peerLost = undefined
       this.session.poolChanged = undefined
@@ -370,7 +366,11 @@ export class ReplicationPool {
       Array.from(this.entries, async ([id, entry]) => {
         await entry.maintenance
         const engine = await entry.opening
-        if (this.entries.has(id)) await this.context.run(id, () => this.close(id, engine))
+        if (!this.entries.has(id)) return
+        await this.context.run(id, async () => {
+          await this.uploads?.finish(engine.database)
+          await this.close(id, engine)
+        })
       }),
     )
     await this.session?.markStopping(true).catch(error => this.report(error))

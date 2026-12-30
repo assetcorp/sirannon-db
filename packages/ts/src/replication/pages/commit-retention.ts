@@ -123,9 +123,12 @@ export class CommitRetention {
     if (!origin) return 0
     const holds = [...updated.values()]
     const base = await selectMetaValue(tx, PAGE_BASE)
-    const singles = [base, state.durabilityCommitId, ...holds.map(hold => hold.installId)].filter(
-      (id): id is string => !!id,
-    )
+    const singles = [
+      base,
+      state.durabilityCommitId,
+      ...this.group.storage.commitsInUse,
+      ...holds.map(hold => hold.installId),
+    ].filter((id): id is string => !!id)
     const ids = [origin.commitId, ...singles, ...holds.flatMap(hold => [hold.lowId ?? '', hold.highId ?? ''])]
     const rowids = await selectPageCommitRowids(tx, [...new Set(ids.filter(id => id))])
     const floor = rowids.get(origin.commitId)

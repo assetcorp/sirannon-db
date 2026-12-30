@@ -197,7 +197,7 @@ export class DatabaseEncryption extends DatabaseChangeFeeds {
     operation: (lease: <R>(work: (conn: SQLiteConnection) => Promise<R>) => Promise<R>) => Promise<T>,
   ): Promise<T> {
     const { writeGate, writerLock, pool } = this.runtime
-    return writeGate.run(() => operation(work => writerLock.run(() => work(pool.acquireWriter()))))
+    return writeGate.runReplicated(() => operation(work => writerLock.run(() => work(pool.acquireWriter()))))
   }
 
   /**

@@ -17,7 +17,7 @@ import { selectHistoryPosition } from '../engine/shared-history.js'
 import { ensurePrimaryTermStart } from '../engine/term-history.js'
 import { pageGroups } from '../pages/registry.js'
 
-async function fileIdentity(path: string): Promise<string | undefined> {
+async function fileIdentity(path: string, losesCachedPages: boolean): Promise<string | undefined> {
   try {
     const file = await stat(path, { bigint: true })
     if (!file.isFile() || !file.size) return
@@ -27,7 +27,8 @@ async function fileIdentity(path: string): Promise<string | undefined> {
       })
       if (sidecar?.size) return
     }
-    return [file.dev, file.ino, file.size, file.ctimeNs, file.mtimeNs].join('/')
+    const identity = [file.dev, file.ino, file.size]
+    return (losesCachedPages ? identity : [...identity, file.ctimeNs, file.mtimeNs]).join('/')
   } catch {
     return
   }
@@ -41,6 +42,7 @@ export class IdleGroup {
   private readonly term: bigint
   private readonly primary: boolean
   private readonly path: string
+  private readonly isStored: boolean
   private readonly acknowledged: bigint
   private readonly assignedBeforeTerm: bigint
   private readonly proofs: Map<string, CopyProof> | undefined
@@ -56,6 +58,7 @@ export class IdleGroup {
     this.term = state.primaryTerm
     this.primary = state.currentPrimary?.nodeId === engine.nodeId
     this.path = engine.database.path
+    this.isStored = engine.database.groupStorage.member !== null
     this.acknowledged = engine.lastLocalSeq
     this.snapshotId = state.pageSnapshotId
     this.commitId = pageGroups.get(engine)?.history.current?.commitId
@@ -63,7 +66,14 @@ export class IdleGroup {
     if (engine.inSync.copyProofs.size) this.proofs = new Map(engine.inSync.copyProofs)
   }
 
-  static settled(engine: ReplicationEngine): boolean {
+  /**
+   * Returns whether a node can close a group without the loss of a write that another member lacks.
+   *
+   * @param engine - The engine of the group.
+   * @param leavesOutAbsent - Whether a primary can close the group while a member outside the in-sync set is away. The
+   * pool allows that for a group that it opens only for an upload, because it finds the group closed in that state.
+   */
+  static settled(engine: ReplicationEngine, leavesOutAbsent = false): boolean {
     const state = engine.coordinatorState
     const primary = state?.currentPrimary?.nodeId
     if (
@@ -88,20 +98,24 @@ export class IdleGroup {
       if (primary !== engine.nodeId || !state.inSyncNodeIds.includes(id)) return false
       if (!lease || lease !== engine.host.peerLease(engine, id)) return false
     }
+    const peers = engine.config.transport.peers()
+    const members = groupMemberIds(state).filter(
+      id => !leavesOutAbsent || state.inSyncNodeIds.includes(id) || peers.has(id),
+    )
     if (replicatesPages(state)) {
       const pages = pageGroups.get(engine)
       const point = pages?.history.current
       if (!pages || pages.replaced || !point || point.sequence !== engine.lastLocalSeq) return false
-      if (primary !== engine.nodeId) return !engine.config.transport.peers().has(primary)
+      if (primary !== engine.nodeId) return !peers.has(primary)
       return (
         engine.coordinatorAuthority &&
-        groupMemberIds(state).every(id => state.inSyncNodeIds.includes(id) && pages.history.holds(id, point.order))
+        members.every(id => state.inSyncNodeIds.includes(id) && pages.history.holds(id, point.order))
       )
     }
-    if (primary !== engine.nodeId) return !engine.config.transport.peers().has(primary)
+    if (primary !== engine.nodeId) return !peers.has(primary)
     return (
       engine.coordinatorAuthority &&
-      groupMemberIds(state).every(
+      members.every(
         id =>
           id === primary ||
           (state.inSyncNodeIds.includes(id) &&
@@ -110,13 +124,45 @@ export class IdleGroup {
     )
   }
 
+  static awaitsPrimary(engine: ReplicationEngine): boolean {
+    const state = engine.coordinatorState
+    const primary = state?.currentPrimary?.nodeId
+    const lease = engine.host?.liveLease
+    const pages = pageGroups.get(engine)
+    const point = pages?.history.current
+    return (
+      !!state &&
+      replicatesPages(state) &&
+      !state.pageUpgrade &&
+      !!primary &&
+      primary !== engine.nodeId &&
+      !engine.config.transport.peers().has(primary) &&
+      engine.running &&
+      engine.syncState.phase === 'pending' &&
+      !!lease &&
+      state.inSyncSessionLeases?.[engine.nodeId] === lease &&
+      state.inSyncNodeIds.includes(engine.nodeId) &&
+      !state.repairingNodeIds.includes(engine.nodeId) &&
+      !state.faultedNodeIds.includes(engine.nodeId) &&
+      !engine.database.rowExpiryEnabled &&
+      !engine.backgroundWrites &&
+      !engine.history.reconciling &&
+      !engine.inSync.restartProof &&
+      !engine.host?.owesRestartProof(engine) &&
+      !!pages?.activated &&
+      !pages.replaced &&
+      point?.sequence === engine.lastLocalSeq
+    )
+  }
+
   async remember(): Promise<boolean> {
-    this.identity = await fileIdentity(this.path)
+    this.identity = await fileIdentity(this.path, this.isStored)
     return this.identity !== undefined
   }
 
   async unchanged(path: string): Promise<boolean> {
-    return path === this.path && this.identity !== undefined && this.identity === (await fileIdentity(path))
+    if (path !== this.path || this.identity === undefined) return false
+    return this.identity === (await fileIdentity(path, this.isStored))
   }
 
   observe(state: ReplicationGroupState | undefined, node: string, lease: string | null): boolean {

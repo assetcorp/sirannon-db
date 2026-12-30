@@ -49,6 +49,7 @@ function expoSqlcipherEngine(version) {
     addonDefines: [],
     sqlitePatchDirectory: null,
     betterSqlitePatchDirectory: null,
+    storeDirectory: null,
     appleFrameworks: APPLE_CRYPTO_FRAMEWORKS,
     outputDirectoryName: name => `expo-sqlcipher-${version}-${name}`,
     supports: target => target.importMachine === undefined,

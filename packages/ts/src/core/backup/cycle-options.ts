@@ -1,6 +1,7 @@
 import type { SQLiteConnection } from '../driver/types.js'
 import type { CheckpointResult } from './checkpoint.js'
 import type { BackupDestination } from './destination.js'
+import type { KeptLog } from './kept-log.js'
 import type { BackupGroupSource, BackupNodePreference, BackupSkip } from './preferred-node.js'
 import type { BackupProgress, BackupRunReport, BackupToDestinationOptions } from './report.js'
 
@@ -153,4 +154,6 @@ export interface BackupCycleRequest extends BackupCycleOptions {
   keyId?: () => string | undefined
   /** Called with the result of every checkpoint that a turn runs, whether the turn captured the log first or stood down from its chain. */
   onCheckpoint?: (result: CheckpointResult) => void
+  /** The log of a database whose uploads to an object store copy the log into the database file between two turns. */
+  keptLog?: KeptLog
 }

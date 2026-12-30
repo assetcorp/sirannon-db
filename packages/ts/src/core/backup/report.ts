@@ -143,9 +143,15 @@ export interface BackupRunReport {
   startedAt: number
   /** The moment, in epoch milliseconds, that the backup finished. */
   finishedAt: number
+  /**
+   * The moment, in epoch milliseconds, of the newest commit in a full copy of a database in object storage mode.
+   * Sirannon copies the state that the store holds at that commit, so the copy has no later write. Every other backup
+   * leaves this field out.
+   */
+  capturedAt?: number
   /** The length of the whole backup, in milliseconds. */
   durationMs: number
-  /** The time, in milliseconds, that SQLite spends copying pages. */
+  /** The time, in milliseconds, that the copy of the pages takes. */
   copyMs: number
   /** The time, in milliseconds, that Sirannon spends storing pieces at the destination. */
   transferMs: number

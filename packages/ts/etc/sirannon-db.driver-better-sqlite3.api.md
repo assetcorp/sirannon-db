@@ -12,6 +12,7 @@ export interface BetterSqlite3Options {
     busyTimeout?: number;
     encryption?: boolean;
     executionTimeouts?: boolean;
+    objectStorage?: boolean;
     rowCounts?: boolean;
     sqliteBindingPath?: string;
     vfsExtensionPath?: string;

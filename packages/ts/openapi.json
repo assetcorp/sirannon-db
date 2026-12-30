@@ -1088,7 +1088,7 @@
           },
           "finishedAt": {
             "type": "number",
-            "description": "The moment, in epoch milliseconds, that the copy finished. A restore to any earlier moment needs an older chain."
+            "description": "The moment, in epoch milliseconds, that the copy finished, or the moment of its newest commit when the copy comes from an object store. A restore to any earlier moment needs an older chain."
           },
           "pieceCount": {
             "type": "number",
@@ -1611,13 +1611,17 @@
             "type": "number",
             "description": "The moment, in epoch milliseconds, that the backup finished."
           },
+          "capturedAt": {
+            "type": "number",
+            "description": "The moment, in epoch milliseconds, of the newest commit in a full copy of a database in object storage mode. Sirannon copies the state that the store holds at that commit, so the copy has no later write. Every other backup leaves this field out."
+          },
           "durationMs": {
             "type": "number",
             "description": "The length of the whole backup, in milliseconds."
           },
           "copyMs": {
             "type": "number",
-            "description": "The time, in milliseconds, that SQLite spends copying pages."
+            "description": "The time, in milliseconds, that the copy of the pages takes."
           },
           "transferMs": {
             "type": "number",

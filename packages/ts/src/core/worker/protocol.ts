@@ -74,6 +74,8 @@ type WorkerRequestKinds =
   | { id: number; kind: 'pageStatement'; statement: PageStatement }
   | { id: number; kind: 'takeCapturedChanges' }
   | { id: number; kind: 'stopChangeCapture' }
+  | { id: number; kind: 'applyCapturedChanges'; changes: Uint8Array }
+  | { id: number; kind: 'permitSchemaWrites' }
   | { id: number; kind: 'close' }
   | { id: number; kind: 'setBusyTimeout'; milliseconds: number }
 
@@ -87,6 +89,7 @@ export const WORKER_BEGIN_FAILED_CODE = 'WRITER_WORKER_BEGIN_FAILED'
 
 const KINDS_THAT_CARRY_BEGIN = new Set<WorkerRequestKinds['kind']>([
   'pageStatement',
+  'applyCapturedChanges',
   'exec',
   'run',
   'get',

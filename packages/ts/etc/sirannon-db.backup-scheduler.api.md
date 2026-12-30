@@ -39,6 +39,7 @@ export class BackupScheduler {
 // @public
 export interface BackupScheduleRequest extends BackupScheduleOptions {
     admitCopy?: <T>(work: () => Promise<T>) => Promise<T>;
+    copyToFile?: (destPath: string) => Promise<BackupFileCopy>;
     databaseId?: string;
     runExclusive?: RunExclusive;
     sourcePath?: string;

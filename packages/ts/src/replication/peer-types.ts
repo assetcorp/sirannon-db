@@ -62,6 +62,8 @@ export interface ReplicationAck {
   commitVersion?: bigint
   /** Identifies the coordinator's store that assigns `commitVersion`. A sender sets both fields or neither of them. */
   commitStoreId?: string
+  /** The index of the piece whose root the sender reads absent pages from, when the primary uploads the database of the sender. */
+  storagePiece?: number
 }
 
 /**

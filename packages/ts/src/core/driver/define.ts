@@ -43,5 +43,6 @@ export function defineDriver(config: SQLiteDriver): SQLiteDriver {
     ...(config.resolveExtensionPath ? { resolveExtensionPath: config.resolveExtensionPath.bind(config) } : {}),
     ...(config.files ? { files: boundFileSystem(config.files) } : {}),
     ...(config.watchDatabaseFile ? { watchDatabaseFile: config.watchDatabaseFile.bind(config) } : {}),
+    ...(config.createStorageEngine ? { createStorageEngine: config.createStorageEngine.bind(config) } : {}),
   })
 }

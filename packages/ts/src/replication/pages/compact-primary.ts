@@ -4,10 +4,12 @@ import { CompactionError } from '../../core/compaction/errors.js'
 import { type PageImage, type PagePosition, replicationPages } from '../../core/driver/pages.js'
 import type { SQLiteConnection } from '../../core/driver/types.js'
 import type { PageCompaction } from '../../core/replication-engines.js'
+import type { GroupRoot } from '../../core/storage/group.js'
 import { selectUserTriggers } from '../../core/system-catalog/index.js'
 import { insertPageCommit, selectPageCommit } from '../../core/system-catalog/page-commits-table.js'
-import type { SyncAckPayload } from '../../transport/grpc/generated/replication.js'
+import type { PagePart, SyncAckPayload } from '../../transport/grpc/generated/replication.js'
 import { PageEncoder } from '../../transport/grpc/page-transfer.js'
+import { toStorageRoot } from '../../transport/grpc/storage-root-codec.js'
 import { verifyPrimaryAuthority } from '../engine/coordinator-authority.js'
 import { assertReadyPhase } from '../engine/data-api.js'
 import { ReplicationError } from '../errors.js'
@@ -19,6 +21,7 @@ import { readSnapshot, SNAPSHOT_FLUSH_BYTES, type StagedImage } from './staging.
 
 export const COMPACT_WINDOW = 8
 const EXPORT_FLUSH_INTERVAL_MS = 50
+const NO_BYTES = Buffer.alloc(0)
 
 function abort(message: string): never {
   throw new CompactionError(message, 'COMPACTION_ABORTED')
@@ -27,6 +30,8 @@ function abort(message: string): never {
 export class PrimaryCompaction implements PageCompaction {
   private readonly id = randomBytes(16).toString('hex')
   private readonly peers = new Map<string, string>()
+  private sharing: readonly string[] = []
+  private streaming: readonly string[] = []
   private readonly windows = new Map<string, SnapshotWindow>()
   private readonly epoch: Int32Array
   private readonly term: bigint
@@ -122,32 +127,30 @@ export class PrimaryCompaction implements PageCompaction {
   }
 
   private transfer(requestId: string, previousId: string) {
-    const { engine, transport } = this.group
+    const { transport } = this.group
     let encoder: PageEncoder | undefined
     return async (position: Omit<StagedImage, 'data'>, data: Uint8Array, last: boolean) => {
       this.check()
       if (!encoder) {
         const header = { ...position, requestId, previousId, primaryTerm: this.term, groupId: transport.group }
         encoder = new PageEncoder(header, transport.sizeLimit)
-        for (const peer of this.peers.keys())
-          this.windows.set(
-            peer,
-            new SnapshotWindow(
-              requestId || position.commitId,
-              peer,
-              this.group,
-              Math.min(engine.maxPendingBatches, COMPACT_WINDOW),
-              true,
-              engine.copyRates.compaction,
-            ),
-          )
+        this.openWindows(this.streaming, requestId || position.commitId)
       }
-      for (const part of encoder.parts(data, last)) {
-        this.check()
-        await Promise.all([...this.windows.values()].map(window => window.send(part)))
-      }
+      for (const part of encoder.parts(data, last)) await this.sendToWindows(part)
       if (last) this.windows.clear()
     }
+  }
+
+  private openWindows(peers: readonly string[], id: string) {
+    const { group } = this
+    const limit = Math.min(group.engine.maxPendingBatches, COMPACT_WINDOW)
+    for (const peer of peers)
+      this.windows.set(peer, new SnapshotWindow(id, peer, group, limit, true, group.engine.copyRates.compaction))
+  }
+
+  private async sendToWindows(part: PagePart) {
+    this.check()
+    await Promise.all([...this.windows.values()].map(window => window.send(part)))
   }
 
   async beginExport(path: string) {
@@ -186,14 +189,24 @@ export class PrimaryCompaction implements PageCompaction {
     await close?.()
   }
 
-  async stage(path: string, target: SQLiteConnection) {
+  get needsRoot() {
+    return this.sharing.length > 0
+  }
+
+  private sharesName(peer: string) {
+    return this.group.storage.nameSharedWith(peer) !== undefined
+  }
+
+  async stage(target: SQLiteConnection, openReader: () => Promise<SQLiteConnection>, isStored: boolean) {
     this.check()
+    this.sharing = isStored ? [...this.peers.keys()].filter(peer => this.sharesName(peer)) : []
+    this.streaming = [...this.peers.keys()].filter(peer => !this.sharing.includes(peer))
     this.serial = (await replicationPages(target, { kind: 'enable' })).serial
-    if (!this.peers.size) {
+    if (!this.streaming.length) {
       this.position = (await selectPageCommit(target)) ?? abort('The compacted file has no page history')
       return
     }
-    const reader = await this.group.engine.database.openReplicationSnapshot(path, true)
+    const reader = await openReader()
     try {
       this.position = await reader.transaction(tx => readSnapshot(tx, this.transfer(this.id, '')))
     } finally {
@@ -215,7 +228,7 @@ export class PrimaryCompaction implements PageCompaction {
     if (!position || !this.position) abort('The compacted file has no page history')
     if (position.commitId === this.position.commitId) return
     const { pageSize, databasePages, data } = await this.delta(target)
-    if (!this.peers.size) {
+    if (!this.streaming.length) {
       this.position = position
       return
     }
@@ -239,6 +252,31 @@ export class PrimaryCompaction implements PageCompaction {
 
   async capture(target: SQLiteConnection) {
     this.final = await this.delta(target)
+  }
+
+  async shareRoot(root: GroupRoot) {
+    const { previous, final, group, term, id } = this
+    if (!previous || !final || root.commitId !== id)
+      abort('The object store holds another commit of the compacted file')
+    if (!this.sharing.every(peer => this.sharesName(peer))) abort('A replica leaves the object store during compaction')
+    const { transport } = group
+    this.openWindows(this.sharing, id)
+    await this.sendToWindows({
+      groupId: transport.group,
+      primaryTerm: term,
+      commitId: id,
+      previousId: '',
+      sequence: previous.sequence,
+      pageSize: final.pageSize,
+      databasePages: final.databasePages,
+      requestId: id,
+      partIndex: 0n,
+      last: true,
+      data: NO_BYTES,
+      checksum: NO_BYTES,
+      storageRoot: toStorageRoot(root, transport.group, term),
+    })
+    this.windows.clear()
   }
 
   async installed() {

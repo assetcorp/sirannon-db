@@ -1,7 +1,7 @@
 import type { SQLiteConnection } from '../../core/driver/types.js'
 import { openColumnVersions } from '../../core/sync/column-versions/open.js'
 import { HLC } from '../../core/sync/hlc.js'
-import { isWellFormedHlc } from '../../core/sync/hlc-store.js'
+import { HLC_CLOCK_META_KEY, isWellFormedHlc, persistHlcClock } from '../../core/sync/hlc-store.js'
 import {
   selectCompletedSyncTableNames,
   selectHistoryBase,
@@ -10,6 +10,7 @@ import {
   selectMaxChangeHlc,
   selectMaxChangeSeq,
   selectMaxNodeChangeSeq,
+  selectMetaValue,
   selectPeerAckedSeq,
   selectSyncMetaRow,
   upsertPeerAckedSeq,
@@ -24,13 +25,41 @@ export class StateOps {
   constructor(private readonly conn: SQLiteConnection) {}
 
   async recoverMaxObservedHlc(changesTable: string): Promise<string | null> {
-    let best: string | null = null
+    const versions = (await (await openColumnVersions(this.conn))?.latestHlc()) ?? null
+    return mergeCandidate(await this.recoverMaxHistoryHlc(changesTable), versions)
+  }
 
-    best = mergeCandidate(best, await selectMaxChangeHlc(this.conn, changesTable))
-    best = mergeCandidate(best, (await (await openColumnVersions(this.conn))?.latestHlc()) ?? null)
-    best = mergeCandidate(best, (await selectHistoryBase(this.conn))?.hlc ?? null)
+  /**
+   * Stores the latest timestamp of the file as its clock, unless the stored clock is at or past it.
+   *
+   * @param changesTable - The change log table.
+   * @returns A promise that settles after the write.
+   */
+  async persistLatestHlc(changesTable: string): Promise<void> {
+    const clock = mergeCandidate(null, await selectMetaValue(this.conn, HLC_CLOCK_META_KEY))
+    const latest = mergeCandidate(clock, await this.recoverMaxObservedHlc(changesTable))
+    if (latest !== null && latest !== clock) await persistHlcClock(this.conn, latest)
+  }
 
-    return best
+  /**
+   * Returns the latest timestamp of a database in a group with page replication.
+   *
+   * The first page commit of a group stores a clock at or past every timestamp in the file, and each later write of a
+   * primary stores the clock again. The function can therefore read a few pages in place of the version of every row,
+   * which it needs only when the file holds no clock.
+   *
+   * @param changesTable - The change log table.
+   * @returns The timestamp, or `null` when the database holds none.
+   */
+  async recoverInstalledHlc(changesTable: string): Promise<string | null> {
+    const clock = mergeCandidate(null, await selectMetaValue(this.conn, HLC_CLOCK_META_KEY))
+    if (clock === null) return this.recoverMaxObservedHlc(changesTable)
+    return mergeCandidate(clock, await this.recoverMaxHistoryHlc(changesTable))
+  }
+
+  private async recoverMaxHistoryHlc(changesTable: string): Promise<string | null> {
+    const logged = mergeCandidate(null, await selectMaxChangeHlc(this.conn, changesTable))
+    return mergeCandidate(logged, (await selectHistoryBase(this.conn))?.hlc ?? null)
   }
 
   getLastAppliedSeq(fromNodeId: string): Promise<bigint> {

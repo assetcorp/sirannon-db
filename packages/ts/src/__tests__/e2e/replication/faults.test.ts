@@ -505,7 +505,7 @@ describe('replication through network faults and restarts', () => {
     await expect(engine.start()).rejects.toThrow()
     expect(engine.status().replicating).toBe(false)
     await free()
-    await engine.start()
+    await Promise.all([engine.start(), engine.start()])
     const replica = await scene.replica(REPLICA, { port })
     await ready(replica)
     await engine.execute(INSERT_ORDER, [1, 'after-a-failed-start', 1])

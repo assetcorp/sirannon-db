@@ -3,8 +3,10 @@ import { dirname, join, resolve } from 'node:path'
 import type { SQLiteConnection } from '../driver/types.js'
 import { BackupError, SirannonError } from '../errors.js'
 import { randomHex } from '../random-hex.js'
+import type { DatabaseSnapshot } from './database-snapshot.js'
 import { DEFAULT_DESTINATION_TIMEOUT_MS, destinationWithDeadline } from './destination-deadline.js'
 import { type BackupFileCopy, type BackupRunReport, type BackupRunRequest, readPageSize } from './report.js'
+import { copySnapshotToDestination, writeSnapshotFile } from './snapshot-copy.js'
 import { copyToDestinationStaged } from './staged-copy.js'
 import { copyDatabaseStepwise, type SteppedCopyResult } from './stepped-copy.js'
 import { type BackupStreamingSupport, copyToDestinationStreamed } from './streamed-copy.js'
@@ -44,6 +46,45 @@ function hasControlCharacters(s: string): boolean {
   return false
 }
 
+function prepareNewFile(destPath: string): string {
+  if (hasControlCharacters(destPath)) {
+    throw new BackupError('Backup path contains invalid characters')
+  }
+
+  const segments = destPath.split(/[/\\]/)
+  if (segments.includes('..')) {
+    throw new BackupError('Backup path must not contain directory traversal segments')
+  }
+
+  const resolved = resolve(destPath)
+  const dir = dirname(resolved)
+
+  if (!existsSync(dir)) {
+    try {
+      mkdirSync(dir, { recursive: true })
+    } catch (err) {
+      throw new BackupError(
+        `Failed to create backup directory '${dir}': ${err instanceof Error ? err.message : String(err)}`,
+      )
+    }
+  }
+
+  if (existsSync(resolved)) {
+    throw new BackupError(`Backup destination '${destPath}' already exists`)
+  }
+  return resolved
+}
+
+function withDestinationDeadline(request: BackupRunRequest): BackupRunRequest {
+  return {
+    ...request,
+    destination: destinationWithDeadline(
+      request.destination,
+      request.destinationTimeoutMs ?? DEFAULT_DESTINATION_TIMEOUT_MS,
+    ),
+  }
+}
+
 export class BackupManager {
   constructor(private readonly streaming?: BackupStreamingSupport) {}
 
@@ -57,32 +98,7 @@ export class BackupManager {
    * @returns The pages that SQLite copies, the time that the copy takes, and the number of times that SQLite restarts it from page one.
    */
   async backup(conn: SQLiteConnection, destPath: string, onFirstStep?: () => void): Promise<BackupFileCopy> {
-    if (hasControlCharacters(destPath)) {
-      throw new BackupError('Backup path contains invalid characters')
-    }
-
-    const segments = destPath.split(/[/\\]/)
-    if (segments.includes('..')) {
-      throw new BackupError('Backup path must not contain directory traversal segments')
-    }
-
-    const resolved = resolve(destPath)
-    const dir = dirname(resolved)
-
-    if (!existsSync(dir)) {
-      try {
-        mkdirSync(dir, { recursive: true })
-      } catch (err) {
-        throw new BackupError(
-          `Failed to create backup directory '${dir}': ${err instanceof Error ? err.message : String(err)}`,
-        )
-      }
-    }
-
-    if (existsSync(resolved)) {
-      throw new BackupError(`Backup destination '${destPath}' already exists`)
-    }
-
+    const resolved = prepareNewFile(destPath)
     let pageSize: number
     try {
       pageSize = await readPageSize(conn)
@@ -157,16 +173,50 @@ export class BackupManager {
   }
 
   async copyToDestination(conn: SQLiteConnection, request: BackupRunRequest): Promise<BackupRunReport> {
-    const bounded = {
-      ...request,
-      destination: destinationWithDeadline(
-        request.destination,
-        request.destinationTimeoutMs ?? DEFAULT_DESTINATION_TIMEOUT_MS,
-      ),
-    }
+    const bounded = withDestinationDeadline(request)
     return this.streaming
       ? copyToDestinationStreamed(conn, bounded, this.streaming)
       : copyToDestinationStaged(conn, bounded)
+  }
+
+  /**
+   * Copies a database from its snapshot to a file, while other callers go on reading from and writing to that database.
+   *
+   * @param snapshot - The whole database at one commit.
+   * @param destPath - The path to write the copy to. Sirannon refuses a path where a file already exists.
+   * @returns The number of pages, the size of the file, and the time that the copy takes.
+   */
+  async backupSnapshot(snapshot: DatabaseSnapshot, destPath: string): Promise<BackupFileCopy> {
+    const resolved = prepareNewFile(destPath)
+    const startedAt = Date.now()
+    try {
+      const byteLength = await writeSnapshotFile(snapshot, resolved)
+      const finishedAt = Date.now()
+      return {
+        runId: randomHex(8),
+        destPath: resolved,
+        startedAt,
+        finishedAt,
+        durationMs: finishedAt - startedAt,
+        pageCount: snapshot.pageCount,
+        pageSize: snapshot.pageSize,
+        byteLength,
+        restarts: 0,
+      }
+    } catch (err) {
+      throw backupFailure(destPath, err)
+    }
+  }
+
+  /**
+   * Copies a database from its snapshot to a destination without a local file.
+   *
+   * @param snapshot - The whole database at one commit.
+   * @param request - The destination, the name, the piece size, and the progress callback of the backup.
+   * @returns The report of the backup.
+   */
+  async copySnapshotToDestination(snapshot: DatabaseSnapshot, request: BackupRunRequest): Promise<BackupRunReport> {
+    return copySnapshotToDestination(snapshot, withDestinationDeadline(request))
   }
 
   streamsToDestination(): boolean {

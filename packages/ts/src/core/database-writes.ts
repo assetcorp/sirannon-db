@@ -30,7 +30,8 @@ export interface DatabaseWriteDeps {
   groupCommitter: GroupCommitter
   cdc: DatabaseCdcController
   observer: DatabaseObserver
-  synchronous: SynchronousLevel
+  synchronous: () => SynchronousLevel
+  keepsLoadsDurable: () => boolean
   walMode: boolean
   capturesChangeLog: boolean
   executionTimeouts: boolean
@@ -154,7 +155,8 @@ export class DatabaseWriteController {
           const writer = pool.acquireWriter()
           const summary = await runBulkLoad({
             writer,
-            configuredSynchronous: synchronous,
+            configuredSynchronous: synchronous(),
+            keepsConfiguredLevel: this.deps.keepsLoadsDurable(),
             walMode,
             durability: options?.durability,
             checkpoint: options?.checkpoint ?? true,

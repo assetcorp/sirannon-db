@@ -1,8 +1,6 @@
 import { stat } from 'node:fs/promises'
-import type { SQLiteConnection } from '../driver/types.js'
 import { SirannonError } from '../errors.js'
 import { readChainHeadAt, readChainHeads } from './chain.js'
-import { type CheckpointResult, checkpointLog } from './checkpoint.js'
 import type { BackupDestination } from './destination.js'
 import {
   type BackupGroupSource,
@@ -140,29 +138,6 @@ function decide(nodeId: string, preferredNodeId: string | null): BackupTurnDecis
       preferredNodeId,
     },
   }
-}
-
-/**
- * Checkpoints the write-ahead log into the database file on a node that takes
- * none of the backups of its group.
- *
- * Sirannon turns off the automatic checkpoints of SQLite in every database that
- * it backs up, so a node that captures nothing must still empty its log, or the
- * log would grow for as long as the process runs.
- *
- * @param request - The function that holds the writer lock, and the function that returns the writer connection.
- *
- * @internal
- */
-export async function checkpointWithoutCapturing(request: {
-  runExclusive: (op: () => Promise<void>) => Promise<void>
-  acquireWriter: () => SQLiteConnection
-  onCheckpoint?: (result: CheckpointResult) => void
-}): Promise<void> {
-  await request.runExclusive(async () => {
-    const result = await checkpointLog(request.acquireWriter())
-    request.onCheckpoint?.(result)
-  })
 }
 
 /**

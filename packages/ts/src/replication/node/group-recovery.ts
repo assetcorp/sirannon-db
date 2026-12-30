@@ -1,5 +1,5 @@
 import { isGroupMember } from '../coordinator/group-rules.js'
-import type { ReplicationPoolOptions } from '../replication-pool.js'
+import type { ReplicationPoolOptions } from '../pool-types.js'
 import type { NodeSession } from './node-session.js'
 
 const GROUPS_PER_SWEEP = 512

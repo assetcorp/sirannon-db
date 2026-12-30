@@ -145,6 +145,7 @@ export class LocalExecutor {
     if (writeConcern) {
       await waitForWriteConcern(this.engine, seq, writeConcern, write)
     }
+    await this.engine.database.confirmPrimaryWrite()
   }
 
   private async executeInOneTransaction(
@@ -273,10 +274,7 @@ export class LocalExecutor {
     noteAssignedSeq(engine, newSeq)
     await this.afterSchemaChanges(write)
 
-    const writeConcern = resolveWriteConcern(engine, options?.writeConcern)
-    if (writeConcern) {
-      await waitForWriteConcern(engine, newSeq, writeConcern, write)
-    }
+    await this.waitForWriteConcernOf(newSeq, options?.writeConcern, write)
 
     return userResult
   }

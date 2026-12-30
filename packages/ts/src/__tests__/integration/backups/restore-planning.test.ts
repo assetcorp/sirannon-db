@@ -1,5 +1,5 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
-import { restoreBackup } from '../../../backup/index.js'
+import { backupPiecesSafeToDelete, planBackupRestore, restoreBackup } from '../../../backup/index.js'
 import { betterSqlite3 } from '../../../drivers/better-sqlite3/index.js'
 import { addOrders, type CycleNode, changeRecords, createOrders, openCycleNode } from './cycle-harness.js'
 import {
@@ -161,6 +161,42 @@ describe('planning a restore', () => {
     expect(codeOf(broken)).toBe('BACKUP_CHAIN_BROKEN')
     expect(broken.message).toContain(`Chain '${chainId}' is missing change piece 2`)
     expect(names(beforeGap.changes)).toEqual([newerChanges[0]?.name])
+  })
+
+  it('passes over a broken chain only for a whole one whose full copy is newer, and keeps that one', async () => {
+    const { node, older, newer } = await twoChains()
+    const olderBase = older[0]
+    const newerBase = newer[0]
+    const lateCapture = Date.now() + 1000
+    if (!olderBase || newerBase?.finishedAt === undefined) throw new Error('a chain holds no full copy')
+    const restorableFrom = newerBase.finishedAt
+    const latestMoment = lateCapture + 1000
+    const chains = await node.db.backupChain()
+    const withTerm = (term: number | undefined, brokenChainId: string) =>
+      chains.map(chain => {
+        const base = chain.base && { ...chain.base, term }
+        if (chain.chainId !== brokenChainId) return { ...chain, base }
+        const [first] = chain.changes
+        if (!first) throw new Error('the broken chain holds no change piece')
+        const second = { ...first, name: `${first.name}-second`, sequence: 2, capturedAt: lateCapture }
+        const afterGap = { ...first, name: `${first.name}-after-gap`, sequence: 4, capturedAt: latestMoment }
+        return { ...chain, base, changes: [first, second, afterGap] }
+      })
+
+    for (const term of [undefined, 4]) {
+      const newerIsBroken = withTerm(term, newerBase.chainId)
+      const failure = await failureOf(Promise.resolve().then(() => planBackupRestore(newerIsBroken, latestMoment)))
+      expect(codeOf(failure)).toBe('BACKUP_CHAIN_BROKEN')
+      expect(failure.message).toContain(newerBase.chainId)
+
+      const olderIsBroken = withTerm(term, olderBase.chainId)
+      expect(planBackupRestore(olderIsBroken, latestMoment).chainId).toBe(newerBase.chainId)
+      expect(planBackupRestore(olderIsBroken, lateCapture).chainId).toBe(olderBase.chainId)
+      for (const moment of [restorableFrom, lateCapture, latestMoment]) {
+        const deletable = names(backupPiecesSafeToDelete(olderIsBroken, { restorableFrom: moment }))
+        expect(deletable.filter(name => names(newer).includes(name))).toEqual([])
+      }
+    }
   })
 })
 

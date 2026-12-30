@@ -12,6 +12,7 @@ import { claimStaticLog } from './missed-history.js'
 import { keepsPageHistory } from './open-group.js'
 import { applyRegistryMigrations, databaseWrites } from './replicated-migrations.js'
 import { reportEngineError } from './report-error.js'
+import { stopStandaloneUploads, uploadStandalone } from './standalone-storage.js'
 import { loadTermHistory } from './term-history.js'
 import { activeTransaction } from './transaction-context.js'
 import { abortTransactionStream } from './transaction-stream.js'
@@ -42,6 +43,21 @@ export async function recoverHlcFromDurableState(engine: ReplicationEngine): Pro
   const maxObserved = await engine.log.recoverMaxObservedHlc()
   if (maxObserved === null) return
   engine.hlc.receive(maxObserved)
+}
+
+/**
+ * Advances the engine's in-memory HLC past the latest timestamp in a file from page replication, before the node's first
+ * write as primary. For a database in an object store, the function starts from the clock in the file, because a read of
+ * every version can fetch many pages.
+ *
+ * @param engine - The engine of the new primary.
+ * @returns A promise that settles once the clock is past every timestamp in the file.
+ * @internal
+ */
+export async function recoverHlcFromInstalledPages(engine: ReplicationEngine): Promise<void> {
+  if (engine.database.groupStorage.member === null) return recoverHlcFromDurableState(engine)
+  const latest = await engine.log.recoverInstalledHlc()
+  if (latest !== null) engine.hlc.receive(latest)
 }
 
 function isLocalPrimary(engine: ReplicationEngine): boolean {
@@ -93,11 +109,19 @@ const databaseRegistrations = new WeakMap<ReplicationEngine, () => void>()
 export async function startEngine(engine: ReplicationEngine): Promise<void> {
   await stopping.get(engine)
   if (engine.running) return
+  const uploads = uploadStandalone(engine)
+  if (uploads !== null && (!(await uploads) || engine.running)) return
   databaseRegistrations.set(engine, engine.database.registerReplicationEngine(databaseWrites(engine), !!engine.host))
   engine.running = true
   engine.history.active = false
   await engine.database.settleChangeLogPruning()
-  await startEngineSteps(engine)
+  try {
+    await startEngineSteps(engine)
+  } catch (error) {
+    const { groupStorage } = engine.database
+    if (await groupStorage.isSupersededAt(error)) groupStorage.discardOnClose()
+    throw error
+  }
   engine.history.active = true
   if (pageGroups.get(engine)?.changed()) return
   if (engine.host) ensureAnchoredToCurrentTerm(engine)
@@ -190,7 +214,7 @@ export function stopEngine(engine: ReplicationEngine): Promise<void> {
     )
   const pending = stopping.get(engine)
   if (pending) return pending
-  if (!engine.running) return Promise.resolve()
+  if (!engine.running) return stopStandaloneUploads(engine)
   const done = stopRegisteredEngine(engine).finally(() => stopping.delete(engine))
   stopping.set(engine, done)
   return done

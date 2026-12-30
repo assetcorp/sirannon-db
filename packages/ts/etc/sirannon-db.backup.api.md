@@ -228,6 +228,7 @@ export interface BackupRestoreOptions {
     moment?: number;
     onProgress?: (progress: BackupRestoreProgress) => void;
     replaceExisting?: boolean;
+    storage?: StorageOptions;
 }
 
 // @public
@@ -266,6 +267,7 @@ export interface BackupRestoreReport {
 // @public
 export interface BackupRunReport {
     bytesWritten: number;
+    capturedAt?: number;
     chainId: string;
     copyMs: number;
     databaseId: string;

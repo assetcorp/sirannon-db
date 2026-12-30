@@ -4,6 +4,7 @@ import type { SQLiteConnection } from './driver/types.js'
 import type { SirannonError } from './errors.js'
 import type { ExecutionDeadline } from './execution-deadline.js'
 import type { ExecuteResult } from './query-types.js'
+import type { GroupRoot } from './storage/group.js'
 import { ReplicationError } from './sync/errors.js'
 import type { HLC } from './sync/hlc.js'
 
@@ -13,13 +14,30 @@ export type PageMaintenance = <T>(
 
 export interface PageCompaction {
   readonly exportBytesPerSecond?: number
+  /** Whether a replica starts from a root of the compacted file in the object store. */
+  readonly needsRoot: boolean
   verify(): Promise<void>
   beginExport(path: string): Promise<void>
   endExport(): Promise<void>
-  stage(path: string, target: SQLiteConnection): Promise<void>
+  /**
+   * Sends the compacted file to the replicas.
+   *
+   * @param target - The writer of the file.
+   * @param openReader - Opens a second connection to the file.
+   * @param isStored - Whether the object store holds the file, so that each replica that shares the name of the
+   * database in the store takes the file from there.
+   */
+  stage(target: SQLiteConnection, openReader: () => Promise<SQLiteConnection>, isStored: boolean): Promise<void>
   catchUp(target: SQLiteConnection): Promise<void>
   prepare(target: SQLiteConnection): Promise<void>
   capture(target: SQLiteConnection): Promise<void>
+  /**
+   * Makes each replica that shares the name in the object store open the compacted file from there, before the file
+   * takes the place of the database.
+   *
+   * @param root - The root of the file at its last commit.
+   */
+  shareRoot(root: GroupRoot): Promise<void>
   installed(): Promise<void>
   wait(): Promise<void>
   cancel(): void
@@ -147,14 +165,15 @@ export class RegisteredReplicationEngines {
    * @param refuseEngine - The error for an engine that starts during replacement.
    * @returns The primary's copy operation, if any, and the call that releases the file.
    */
-  beginReplacement(operation: 'compaction' | 'key change', refuseEngine: () => SirannonError) {
+  beginReplacement(operation: 'compaction' | 'key change' | 'storage move', refuseEngine: () => SirannonError) {
     const pages = operation === 'compaction' && this.pooled && this.count === 1 ? this.writes?.compaction : undefined
     if (!pages && operation === 'compaction' && this.pooled && this.count > 0)
       throw new ReplicationError(
         'Only a primary at feature level 6 or higher can compact a live group',
         'REPLICATION_ACTIVE',
       )
-    if (!pages) this.assertNone(operation)
+    const movesUnderGroup = operation === 'storage move' && this.pooled && this.count === 1
+    if (!pages && !movesUnderGroup) this.assertNone(operation)
     const refusal = () => refuseEngine()
     this.replacements.add(refusal)
     return {

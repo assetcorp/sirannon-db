@@ -139,6 +139,7 @@ message GroupOpen {
   string open_id          = 6;
   optional bool history_term_reports = 7;
   optional bool live_compaction = 8;
+  optional string storage_name = 9;
 }
 
 message CompactionCancel {
@@ -166,6 +167,7 @@ message ReplicationMessage {
     SyncAckPayload compact_ack = 8;
     PagePart compact_commit = 9;
     CompactionCancel compact_cancel = 10;
+    StorageRoot storage_root = 11;
   }
 }
 
@@ -263,6 +265,8 @@ message ForwardResponse {
 ```
 
 ### Page Transfers
+
+[Object storage](10-object-storage.md#messages) defines `StorageRoot`, `GroupOpen.storage_name`, and the fields that a storage group adds to the messages in this section.
 
 For [page replication](03-replication.md#page-replication), the primary must send live commits in `ReplicationMessage.page_part` and full sync snapshots in `SyncMessage` field 6.
 

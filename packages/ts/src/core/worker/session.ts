@@ -147,9 +147,9 @@ export function serveWriter(port: MessagePort): void {
     }
   }
 
-  function captureCall<K extends 'startChangeCapture' | 'takeCapturedChanges' | 'stopChangeCapture'>(
-    call: K,
-  ): NonNullable<SQLiteConnection[K]> {
+  function captureCall<
+    K extends 'startChangeCapture' | 'takeCapturedChanges' | 'stopChangeCapture' | 'applyCapturedChanges',
+  >(call: K): NonNullable<SQLiteConnection[K]> {
     const conn = requireConnection()
     const member = conn[call]
     if (!member) {
@@ -283,6 +283,12 @@ export function serveWriter(port: MessagePort): void {
         return captureCall('takeCapturedChanges')()
       case 'stopChangeCapture':
         await captureCall('stopChangeCapture')()
+        return undefined
+      case 'applyCapturedChanges':
+        await captureCall('applyCapturedChanges')(req.changes)
+        return undefined
+      case 'permitSchemaWrites':
+        await requireConnection().permitSchemaWrites?.()
         return undefined
       case 'close':
         return closeConnection()

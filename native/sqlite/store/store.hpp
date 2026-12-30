@@ -1,0 +1,37 @@
+#pragma once
+
+#include <algorithm>
+#include <atomic>
+#include <bit>
+#include <chrono>
+#include <condition_variable>
+#include <cstdint>
+#include <cstdlib>
+#include <cstring>
+#include <functional>
+#include <map>
+#include <memory>
+#include <mutex>
+#include <new>
+#include <string>
+#include <thread>
+#include <unordered_map>
+#include <utility>
+#include <vector>
+
+#include "sirannon-store.h"
+#include "page-map.hpp"
+#include "stored-file.hpp"
+#include "fetched-pages.hpp"
+#include "read-only-file.hpp"
+#include "thread-interrupts.hpp"
+#include "thread-interrupts.cpp"
+#include "page-map.cpp"
+#include "stored-file.cpp"
+#include "stored-pages.cpp"
+#include "free-units.cpp"
+#include "fetched-pages.cpp"
+#include "read-only-file.cpp"
+#include "stored-vfs.cpp"
+#include "stored-file-task.hpp"
+#include "stored-pages-binding.cpp"

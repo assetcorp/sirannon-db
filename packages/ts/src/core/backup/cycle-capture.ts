@@ -2,7 +2,8 @@ import { readdir, rm } from 'node:fs/promises'
 import { join } from 'node:path'
 import { SirannonError } from '../errors.js'
 import { randomHex } from '../random-hex.js'
-import { checkpointLog } from './checkpoint.js'
+import { copiesWholeLog } from './checkpoint.js'
+import { checkpointInTurn } from './cycle-checkpoint.js'
 import type { BackupCycleRequest } from './cycle-options.js'
 import { type BackupCycleState, type PendingCapture, removeCycleState, writeCycleState } from './cycle-state.js'
 import { logFrameOffset } from './wal-format.js'
@@ -181,30 +182,33 @@ export interface CaptureTurnRequest {
  */
 export async function captureAndCheckpointTurn(turn: CaptureTurnRequest): Promise<void> {
   const { request, state, stagingDir } = turn
-  await request.runExclusive(async () => {
-    const captured = await captureLogFrames({
-      sourcePath: request.sourcePath,
-      logPath: turn.logPath,
-      stagingDir,
-      chainId: state.chainId,
-      namePrefix: turn.namePrefix,
-      sequence: state.records,
-      cursor: state.cursor,
-      expectNewLog: state.closedCleanly,
-    })
-
-    if (captured) {
+  let captured: PendingCapture | undefined
+  await checkpointInTurn(request, {
+    capture: async () => {
+      await request.keptLog?.confirm()
+      captured = await captureLogFrames({
+        sourcePath: request.sourcePath,
+        logPath: turn.logPath,
+        stagingDir,
+        chainId: state.chainId,
+        namePrefix: turn.namePrefix,
+        sequence: state.records,
+        cursor: state.cursor,
+        expectNewLog: state.closedCleanly,
+      })
+      if (!captured) return
       state.pending = captured
       await writeCycleState(stagingDir, state)
-    }
-
-    const checkpoint = await checkpointLog(request.acquireWriter())
-    const checkpointed = checkpoint.emptied
-    const cursor = captured?.cursor ?? state.cursor
-    if (cursor) cursor.checkpointed = checkpointed
-    state.closedCleanly = false
-    await writeCycleState(stagingDir, state)
-    request.onCheckpoint?.(checkpoint)
+    },
+    record: async checkpoint => {
+      const cursor = captured?.cursor ?? state.cursor
+      if (cursor && request.keptLog?.isStored) {
+        const heldBefore = captured === undefined && cursor.checkpointed
+        cursor.checkpointed = heldBefore || copiesWholeLog(checkpoint)
+      } else if (cursor) cursor.checkpointed = checkpoint.emptied
+      state.closedCleanly = false
+      await writeCycleState(stagingDir, state)
+    },
   })
 }
 

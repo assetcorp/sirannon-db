@@ -15,6 +15,7 @@ import { MigrationRunner } from './migrations/runner.js'
 import type { Migration, MigrationResult, RollbackResult } from './migrations/types.js'
 import { SyncStamper } from './sync/stamper.js'
 import { type AppliedMigrationRow, selectAppliedMigrations, selectTableExists } from './system-catalog/index.js'
+import type { WriteGate } from './worker/gate.js'
 import type { WriteStamps } from './write-stamps.js'
 import type { WriterLock } from './writer-lock.js'
 
@@ -149,6 +150,7 @@ export async function readAppliedMigrations(conn: SQLiteConnection): Promise<App
 
 export interface DatabaseMigrationDeps extends MigratedDatabase {
   pool: ConnectionPool
+  writeGate: WriteGate
   writerLock: WriterLock
   rowExpiry: boolean
 }
@@ -175,16 +177,18 @@ export class DatabaseMigrationController {
     step: 'up' | 'down',
     operation: (deadline: ExecutionDeadline | null) => Promise<T>,
   ): Promise<T> {
-    const { writerLock, stamps } = this.deps
+    const { writerLock, writeGate, stamps } = this.deps
     const callsApplication =
       Array.isArray(migrations) && migrations.some(migration => typeof migration?.[step] === 'function')
     const withUpgradedTriggers = async (deadline: ExecutionDeadline | null): Promise<T> => {
       await stamps.upgradeTriggers()
       return operation(deadline)
     }
-    return callsApplication
-      ? writerLock.runCallback(withUpgradedTriggers)
-      : writerLock.run(() => withUpgradedTriggers(null))
+    return writeGate.confirm(() =>
+      callsApplication
+        ? writerLock.runCallback(withUpgradedTriggers)
+        : writerLock.run(() => withUpgradedTriggers(null)),
+    )
   }
 
   applied(): Promise<AppliedMigrationRow[]> {

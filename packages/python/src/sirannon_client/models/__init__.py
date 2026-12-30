@@ -23,8 +23,9 @@ class BackupChainBase(ApiModel):
     run_id: str = Field(alias="runId")
     """The identifier that Sirannon reports the progress of this copy under."""
     finished_at: int | float = Field(alias="finishedAt")
-    """The moment, in epoch milliseconds, that the copy finished. A restore to any earlier moment
-    needs an older chain.
+    """The moment, in epoch milliseconds, that the copy finished, or the moment of its newest
+    commit when the copy comes from an object store. A restore to any earlier moment needs an
+    older chain.
     """
     piece_count: int | float = Field(alias="pieceCount")
     """The number of pieces that Sirannon stores the copy in."""
@@ -353,10 +354,15 @@ class BackupRunSummary(ApiModel):
     """The moment, in epoch milliseconds, that the backup started."""
     finished_at: int | float = Field(alias="finishedAt")
     """The moment, in epoch milliseconds, that the backup finished."""
+    captured_at: int | float | None = Field(default=None, alias="capturedAt")
+    """The moment, in epoch milliseconds, of the newest commit in a full copy of a database in
+    object storage mode. Sirannon copies the state that the store holds at that commit, so the
+    copy has no later write. Every other backup leaves this field out.
+    """
     duration_ms: int | float = Field(alias="durationMs")
     """The length of the whole backup, in milliseconds."""
     copy_ms: int | float = Field(alias="copyMs")
-    """The time, in milliseconds, that SQLite spends copying pages."""
+    """The time, in milliseconds, that the copy of the pages takes."""
     transfer_ms: int | float = Field(alias="transferMs")
     """The time, in milliseconds, that Sirannon spends storing pieces at the destination."""
     page_count: int | float = Field(alias="pageCount")

@@ -7,6 +7,7 @@ import {
   insertMetaValueIfAbsent,
   selectMetaValue,
   selectTableExists,
+  upsertMetaValue,
 } from '../system-catalog/index.js'
 
 const EPOCH_KEY = 'cdc_epoch'
@@ -27,6 +28,17 @@ export async function ensureCdcEpoch(conn: SQLiteConnection): Promise<string> {
  */
 export async function findCdcEpoch(conn: SQLiteConnection): Promise<string | null> {
   return (await selectTableExists(conn, META_TABLE)) ? selectMetaValue(conn, EPOCH_KEY) : null
+}
+
+/**
+ * Replaces the epoch of a database that has one, so that every cursor from the earlier change log leads to a resync.
+ *
+ * @param conn - The writer connection.
+ * @returns A promise that settles after the commit of the new epoch.
+ * @internal
+ */
+export async function renewCdcEpoch(conn: SQLiteConnection): Promise<void> {
+  if ((await findCdcEpoch(conn)) !== null) await upsertMetaValue(conn, EPOCH_KEY, randomHex(16))
 }
 
 /**

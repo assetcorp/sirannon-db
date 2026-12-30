@@ -1,8 +1,9 @@
 import type { AsyncLocalStorage } from 'node:async_hooks'
 import { setTimeout as delay } from 'node:timers/promises'
 import type { Database } from '../../core/database.js'
-import type { PooledGroup, ReplicationPoolOptions } from '../replication-pool.js'
+import type { PooledGroup, ReplicationPoolOptions } from '../pool-types.js'
 import type { IdleGroup } from './idle-group.js'
+import type { IdleUploads } from './idle-uploads.js'
 import type { NodeSession } from './node-session.js'
 
 export interface OpenGroup {
@@ -31,6 +32,7 @@ export class IdlePromotions {
     private readonly context: AsyncLocalStorage<string>,
     private readonly entries: ReadonlyMap<string, unknown>,
     private readonly waiting: ReadonlyMap<string, unknown>,
+    private readonly uploads: IdleUploads,
     private readonly attach: (id: string, opened: OpenGroup) => boolean,
     private readonly report: (error: unknown) => void,
   ) {
@@ -124,6 +126,7 @@ export class IdlePromotions {
     } finally {
       if (!attached) {
         await db.close()
+        this.uploads.noteClose(id, db)
         if (!(await idle.remember())) this.idle.delete(id)
       }
     }

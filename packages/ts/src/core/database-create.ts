@@ -186,7 +186,7 @@ export async function createDatabaseRuntime(
   }
   try {
     if (keyring.encrypted && !readOnly) await writeKeyId(pool.acquireWriter(), keyring.keyId)
-    if (storage.isStored && !storage.isReplicated)
+    if (storage.isStored && !storage.isReplicated && !readOnly)
       await storage.requireStored().renewEpoch(() => renewCdcEpoch(pool.acquireWriter()))
 
     const writeGate = new WriteGate(

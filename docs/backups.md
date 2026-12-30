@@ -87,6 +87,8 @@ Each store offers a conditional write in a different form: S3 and R2 take `IfNon
 
 Sirannon allows every call to your destination ten minutes to return, and after that it stops the backup with `BACKUP_DESTINATION_ERROR`, so a storage client that hangs cannot stall a backup indefinitely. Pass `destinationTimeoutMs` to set a different deadline, or zero to remove it. When you set it in the `backups` option, the server's restore route uses the same deadline.
 
+A database in [object storage mode](object-storage.md) takes the same functions with two more, so one client can store both your databases and their backups. Keep the backups in a separate bucket or account, because a backup protects the database only while the two copies are apart.
+
 ## How the bytes travel
 
 Sirannon sends a full copy by one of two routes, and `backupCapabilities()` reports which route this process can use:

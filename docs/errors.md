@@ -20,7 +20,7 @@ Over the network, an HTTP response and a WebSocket error message use the same sh
 { "error": { "code": "ERROR_CODE", "message": "Human-readable description", "details": {} } }
 ```
 
-The server leaves its file paths out of every reply. For `DATABASE_OPEN_FAILED`, `EXTENSION_ERROR`, `ROW_COUNTS_UNSUPPORTED`, `EXECUTION_TIMEOUT_UNSUPPORTED`, the `*_DEPENDENCY_MISSING` codes, and every code in the encryption table below, a client receives a fixed message for the code and no `details`, while the error that Sirannon raises on the server contains the full message, including the path of the database file, the extension, or the SQLite build. A client also receives a fixed message and no `details` for `EXECUTION_TIMEOUT`, because SQLite words that error differently depending on where it stopped the statement.
+The server leaves its file paths out of every reply. For `DATABASE_OPEN_FAILED`, `EXTENSION_ERROR`, `ROW_COUNTS_UNSUPPORTED`, `EXECUTION_TIMEOUT_UNSUPPORTED`, the `*_DEPENDENCY_MISSING` codes, and every code in the encryption and object storage tables below, a client receives a fixed message for the code and no `details`, while the error that Sirannon raises on the server contains the full message, including the path of the database file, the extension, or the SQLite build. A client also receives a fixed message and no `details` for `EXECUTION_TIMEOUT`, because SQLite words that error differently depending on where it stopped the statement.
 
 ## Core engine
 
@@ -90,6 +90,21 @@ Sirannon raises each of these codes as an `EncryptionError`. The key and the key
 | `ENCRYPTION_REQUIRED` | A peer with a plaintext database asks an encrypted node for batches or a snapshot |
 | `ENCRYPTION_CHANGE_IN_PROGRESS` | A caller starts a key change, a compaction, or a replication engine while a key change on that database has not finished |
 | `ENCRYPTION_CHANGE_ABORTED` | A key change meets a schema change or a write that it cannot apply exactly, so Sirannon keeps the database under its current key |
+
+## Object storage
+
+Sirannon raises each of these codes as a `StorageError`, and the `cause` contains the error from your store when there is one. The [object storage guide](object-storage.md) explains the mode.
+
+| Code | When | What to do |
+| --- | --- | --- |
+| `INVALID_STORAGE` | An option is out of range, the store lacks a function that the mode needs, or the database is outside WAL mode | Correct the options |
+| `STORAGE_UNSUPPORTED` | The driver lacks `objectStorage: true`, the database is in memory or opens by URI, the file system cannot free the space of single pages, or a replica receives a call that only the primary can perform | Change the setup, or make the call on the primary |
+| `STORAGE_REQUIRED` | A caller opens the local file of a database in the mode without the `storage` option | Pass the `storage` option with the store and the name of that database |
+| `STORAGE_UNAVAILABLE` | A call needs the store, and the store fails or passes `requestTimeoutMs` | Try again; read the row first when you repeat a write under `confirmWrites: 'store'`, because the local disk can hold it |
+| `STORAGE_PENDING_LIMIT` | The waiting writes reach `maxPendingBytes`, so the write changes nothing | Send the write again once the store answers and `pendingBytes` falls |
+| `STORAGE_PAGE_ABSENT` | A read with `localPagesOnly` needs a page that the disk lacks, or a replica holds changes that it cannot read | Send the read without `localPagesOnly`; a replica joins its group again without any action |
+| `STORAGE_CORRUPT` | A page or a record from the store fails its check, or a piece is missing | Restore the database from a backup, and check that only Sirannon deletes its pieces |
+| `STORAGE_CONFLICT` | The store holds another database under the name, another server uploads to it, or another move or process uses the file | Give each database a separate name, and let one server or one group use each name |
 
 ## Writer worker
 
@@ -240,13 +255,13 @@ The client raises `UNAUTHORIZED` and `FORBIDDEN` for a refused WebSocket upgrade
 | 401 | `IDENTITY_REQUIRED` |
 | 403 | `READ_ONLY`, `FORBIDDEN_SQL`, `HOOK_DENIED`, `SQL_NOT_ACCEPTED`, `BACKUP_RESTORE_NOT_ACCEPTED`, `DEVICE_SYNC_NOT_ACCEPTED`, `ENCRYPTION_CHANGE_NOT_ACCEPTED` |
 | 404 | `DATABASE_NOT_FOUND`, `NOT_FOUND`, `UNKNOWN_QUERY` |
-| 409 | `STALE_PRIMARY`, `PROTOCOL_VERSION_MISMATCH`, `MIGRATION_REQUIRED`, `SCHEMA_AHEAD`, `REGISTRY_MISMATCH`, `BACKUP_CHAIN_BROKEN`, `BACKUP_RESTORE_IN_PROGRESS`, `ENCRYPTION_CHANGE_IN_PROGRESS`, `ENCRYPTION_REQUIRED`, `REPLICATION_ACTIVE`, `EXPIRY_RULE_ERROR` |
+| 409 | `STALE_PRIMARY`, `PROTOCOL_VERSION_MISMATCH`, `MIGRATION_REQUIRED`, `SCHEMA_AHEAD`, `REGISTRY_MISMATCH`, `BACKUP_CHAIN_BROKEN`, `BACKUP_RESTORE_IN_PROGRESS`, `ENCRYPTION_CHANGE_IN_PROGRESS`, `ENCRYPTION_REQUIRED`, `REPLICATION_ACTIVE`, `EXPIRY_RULE_ERROR`, `STORAGE_CONFLICT` |
 | 413 | `PAYLOAD_TOO_LARGE` |
 | 422 | `EXECUTION_TIMEOUT` |
-| 500 | `INTERNAL_ERROR`, `HOOK_ERROR`, `WRITER_WORKER_TIMEOUT`, `INVALID_ENCRYPTION_KEY`, `ENCRYPTION_KEY_MISSING`, `ENCRYPTION_KEY_REJECTED`, `DATABASE_NOT_ENCRYPTED`, `ENCRYPTED_PAGE_CORRUPT`, `ENCRYPTION_CHANGE_ABORTED` |
-| 501 | `BULK_LOAD_UNSUPPORTED`, `SYNC_UNSUPPORTED`, `BACKUP_UNSUPPORTED`, `ENCRYPTION_UNSUPPORTED`, `COLUMN_DETAILS_UNSUPPORTED`, `EXECUTION_TIMEOUT_UNSUPPORTED` |
+| 500 | `INTERNAL_ERROR`, `HOOK_ERROR`, `WRITER_WORKER_TIMEOUT`, `INVALID_ENCRYPTION_KEY`, `ENCRYPTION_KEY_MISSING`, `ENCRYPTION_KEY_REJECTED`, `DATABASE_NOT_ENCRYPTED`, `ENCRYPTED_PAGE_CORRUPT`, `ENCRYPTION_CHANGE_ABORTED`, `INVALID_STORAGE`, `STORAGE_REQUIRED`, `STORAGE_CORRUPT`, `STORAGE_PAGE_ABSENT` |
+| 501 | `BULK_LOAD_UNSUPPORTED`, `SYNC_UNSUPPORTED`, `BACKUP_UNSUPPORTED`, `ENCRYPTION_UNSUPPORTED`, `COLUMN_DETAILS_UNSUPPORTED`, `EXECUTION_TIMEOUT_UNSUPPORTED`, `STORAGE_UNSUPPORTED` |
 | 502 | `BACKUP_DESTINATION_ERROR` |
-| 503 | `DATABASE_CLOSED`, `SHUTDOWN`, `READ_CONCERN_ERROR`, `COORDINATOR_UNAVAILABLE`, `AUTHORITY_LOST`, `NO_SAFE_PRIMARY`, `NODE_NOT_IN_SYNC`, `NODE_DRAINING`, `UNSAFE_RECOVERY_REQUIRED`, `WRITE_OVERLOADED`, `ENCRYPTION_KEY_UNAVAILABLE` |
+| 503 | `DATABASE_CLOSED`, `SHUTDOWN`, `READ_CONCERN_ERROR`, `COORDINATOR_UNAVAILABLE`, `AUTHORITY_LOST`, `NO_SAFE_PRIMARY`, `NODE_NOT_IN_SYNC`, `NODE_DRAINING`, `UNSAFE_RECOVERY_REQUIRED`, `WRITE_OVERLOADED`, `ENCRYPTION_KEY_UNAVAILABLE`, `STORAGE_UNAVAILABLE`, `STORAGE_PENDING_LIMIT` |
 
 The server answers a code outside the table with 500, and it answers a `RequestDeniedError` with the status that you give it.
 

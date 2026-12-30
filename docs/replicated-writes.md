@@ -42,6 +42,8 @@ The pool counts groups that it opens or closes towards `maxOpen`. When the pool 
 
 The primary waits for every other member to acknowledge its latest write. A replica waits for its connection to the primary to close. Each voter needs a live lease and must finish any pending backup capture. Groups with row expiry stay open so that the primary can delete expired rows. If the pool cannot safely close any group, the request fails with `WRITE_OVERLOADED`.
 
+A group can also keep its whole database in object storage, in which case each voter needs disk only for the pages in use. The [object storage guide](object-storage.md#replication-groups) shows how to set the store for a group.
+
 Close the server and finish any background work before you call `await pool.stop()`. Then close the node and the registry.
 
 ## Measure when writes resume after a crash

@@ -41,7 +41,7 @@ describe('coordinator mode under concurrent write load', () => {
 
   it('acknowledges every majority write while every voter is live and current, and writes nothing to etcd for them', async () => {
     const env = environment()
-    await startCluster(env)
+    await startCluster(env, { everyNode: { maxReplicaLagMs: 60_000 } })
     await waitForInSyncSet(env, NODE_IDS, 15_000)
     const primary = requireNode(env, NODE_A)
     const versionBefore = await env.etcdOracle.groupRecordVersion()

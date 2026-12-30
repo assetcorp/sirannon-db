@@ -156,7 +156,7 @@ export interface UpdateInSyncSetInput {
   groupId: string
   /** Lists the nodes to record as in sync. */
   inSyncNodeIds: string[]
-  /** Sets the change-log position up to which a majority stores the data durably, and the coordinator keeps the higher of this value and the current one. */
+  /** Sets the change-log position up to which a majority stores the data durably. The coordinator keeps the higher of this value and the current one, unless the update also contains `durabilityCommitId`. */
   durabilityPointSeq?: bigint
   /** Identifies the page commit that the primary recorded at the start of its term. */
   durabilityCommitId?: string

@@ -120,6 +120,8 @@ describe('loading a snapshot onto a device', () => {
     await port.applySnapshotSchema([FILES_DDL, 'CREATE INDEX files_label ON files (label)'])
     await port.applySnapshotSchema([FILES_DDL, 'CREATE INDEX files_label ON files (label)'])
     const nodeId = (await port.identity()).nodeId
+    const schema = () => readRaw(file, 'SELECT type, name, sql FROM sqlite_master ORDER BY type, name')
+    const schemaBefore = schema()
 
     const unsafeSchemas = [
       'DROP TABLE files; DROP TABLE sqlite_master',
@@ -147,11 +149,9 @@ describe('loading a snapshot onto a device', () => {
       await expect(port.loadSnapshotPage(table, rows), `${table} ${JSON.stringify(rows)}`).rejects.toThrow()
     }
 
-    expect(readRaw(file, "SELECT name FROM sqlite_master WHERE type = 'table' ORDER BY name")).toEqual([
-      { name: '_sirannon_meta' },
-      { name: 'files' },
-    ])
+    expect(schema()).toEqual(schemaBefore)
     expect(readRaw(file, 'SELECT id FROM files')).toEqual([])
+    expect(readRaw(file, 'SELECT * FROM sqlite_sequence')).toEqual([])
     expect([metaValue(file, 'node_id'), metaValue(file, 'device_sync_pushed_seq')]).toEqual([nodeId, null])
   })
 })

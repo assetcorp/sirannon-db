@@ -317,7 +317,7 @@ Each node publishes two addresses in its coordinator session: `endpoint`, which 
 
 To move one copy of a group, mark its node as draining with `updateNodeMaintenance` and wait until the coordinator records another node as primary and lists this node outside the in-sync set. Then stop the node and start it on the new disk under the same `nodeId`. Because its file contains no record of a completed sync, the node marks itself repairing before it registers its session, and it copies the data from the primary. Once the copy finishes and you clear the drain, the node asks to rejoin the in-sync set, and the coordinator admits it only when the node has applied every write up to the group's durability point.
 
-Every restart repeats that proof, because a restarted replica leaves the in-sync set and the primary counts only the acknowledgements that arrive over the replica's current connection. A primary that restarts keeps its duty only when its file records the start of the current term and reaches the durability point. Otherwise it marks itself repairing, and the controller promotes an in-sync replica. When every voter has restarted, no replica is in sync, so each voter records the newest write in its file with the coordinator. A voter whose file holds the newest write of enough other voters then joins the in-sync set, and the controller promotes it, so the group returns to service with every `majority` write that it acknowledged.
+Every restart repeats that proof, because a restarted replica leaves the in-sync set and the primary counts only the acknowledgements that arrive over the replica's current connection. A primary that restarts keeps its duty only when its file records the start of the current term and reaches the durability point. Otherwise it marks itself repairing, and the controller promotes an in-sync replica. When every voter has restarted, no replica is in sync, so each voter records the newest write in its file with the coordinator. A voter whose file holds the newest write of enough other voters then joins the in-sync set, and the controller promotes it, so the group returns to service with every write that it confirms at `majority`. In a group at feature level 6, every voter can be back while none of them can prove that it holds all of those writes. The group then has no primary, and each voter reports `NO_SAFE_PRIMARY` in a `replication-error` event.
 
 ### Starting a group from a backup
 
@@ -353,7 +353,7 @@ How each node uses the same coordinator to work out which node takes the group's
 
 ## Host many databases on one node
 
-When a machine serves many databases, such as one database for each tenant, each `ReplicationEngine` that you create registers a separate coordinator session and opens a separate gRPC listener. `ReplicationNode` gives the whole machine one session and one listener. Every database that you attach to it becomes a replication group, which shares that session and one stream to each other machine. Run this `shop-node-a.ts` on the first of three machines. On `shop-node-b` and `shop-node-c`, change the `nodeId`, the certificate, and the addresses, and set `role: 'replica'`:
+When a machine serves many databases, such as one database for each tenant, each `ReplicationEngine` that you create registers a separate coordinator session and opens a separate gRPC listener. `ReplicationNode` gives the whole machine one session and one listener. Every database that you attach to it becomes a replication group, which shares that session and one stream to each other machine. Install `@delali/sirannon-sqlite` on every machine, because the node needs that build of SQLite to replicate database pages. Run this `shop-node-a.ts` on the first of three machines. On `shop-node-b` and `shop-node-c`, change the `nodeId`, the certificate, and the addresses, and set `role: 'replica'`:
 
 ```ts
 import { createHash, timingSafeEqual } from 'node:crypto'
@@ -380,11 +380,13 @@ const coordinator = createEtcdCoordinator({
   },
 })
 
-const sirannon = new Sirannon({ driver: betterSqlite3(), migrations })
+const driver = betterSqlite3({ rowCounts: true })
+const sirannon = new Sirannon({ driver, migrations })
 const node = new ReplicationNode({
   nodeId: 'shop-node-a',
   clusterId: 'shop-production',
   coordinator,
+  driver,
   transport: {
     host: '0.0.0.0',
     port: 4300,
@@ -429,7 +431,21 @@ await server.listen()
 
 The server answers only a caller that sends the operator token in its `Authorization` header, and `authorizeClusterStatus` lets that caller read `GET /db/{id}/cluster`, which returns the address of every node. `endpoint` is the address that clients use to reach this server, such as a TLS proxy in front of port 9876.
 
-`node.attach(db, config)` takes `groupId`, `role`, `votingDataBearingNodeIds`, `maxReplicaLagMs`, and the settings of `ReplicationConfig` apart from `nodeId`, `coordinator`, `topology`, `transport`, `transportConfig`, and `maxConcurrentSyncs`, which come from the node. It returns the group's engine, and `node.database(id)` returns the same engine later, so send each write through it, as in `node.database('tenant-lagos')?.execute(sql, params)`. A node creates every new group at feature level 5. A node joins groups at feature level 6 only when you pass the registry's driver as `driver` and that driver loads Sirannon SQLite, because only that build reads and installs database pages. Without such a driver, the node registers level 5, so the coordinator refuses to raise any of the node's groups to level 6. A node that registers level 6 refuses to attach a database whose driver lacks Sirannon SQLite with `REPLICATION_ERROR`. From level 4, each node watches every table that the group creates, including the tables of a migration, and from level 5, the primary replicates the [expiry rules](core.md#row-expiry) that a migration declares. For a group that an earlier release created at level 4, start every node on 0.4.22 or later, then call `raiseFeatureLevel({ clusterId, groupId, featureLevel: 5 })` on the coordinator, because until then the primary refuses a migration that contains a Sirannon pragma with `REPLICATION_ERROR`. With `replicated: true`, Sirannon applies the registry's migrations only on the group's primary, once in each primary term, while the replicas receive the result through replication.
+`node.attach(db, config)` takes `groupId`, `role`, `votingDataBearingNodeIds`, `maxReplicaLagMs`, and the settings of `ReplicationConfig` apart from `nodeId`, `coordinator`, `topology`, `transport`, `transportConfig`, and `maxConcurrentSyncs`, which come from the node. It returns the group's engine, and `node.database(id)` returns the same engine later, so send each write through it, as in `node.database('tenant-lagos')?.execute(sql, params)`.
+
+A new group replicates database pages, which is feature level 6. The node needs Sirannon SQLite for this, because only that build reads and installs database pages. The better-sqlite3 driver loads it from `@delali/sirannon-sqlite` when you set `rowCounts: true` or `encryption: true`. A node without Sirannon SQLite registers level 5, so it refuses to attach a database to a group at level 6 with `PROTOCOL_VERSION_MISMATCH`. A node that registers level 6 refuses a database whose driver lacks Sirannon SQLite with `REPLICATION_ERROR`.
+
+Set `driver` in the node's options, as the example does, so that the node can check it when it starts. When you leave it out, the node checks the driver of the first database that you attach, or the driver of its pool's registry. Until that check, the node registers level 5. A primary that creates a group in the same cluster waits up to 3 seconds for the check, and it creates the group at level 5 if the node has yet to attach a database by then. When you attach a database whose driver lacks Sirannon SQLite to a node without the option, that node lowers its level to 5, unless it registers level 6 and hosts a group at that level. If your databases use different drivers, set the option, because without it the node's level after a restart depends on the driver of the first database that you attach.
+
+At level 6, every copy needs a file on disk and the same encryption key, or no key on any of them, because each replica installs the primary's pages. Set `featureLevel: 5` in the group's settings when your copies use different keys or when a replica is in memory.
+
+The primary creates the group at level 5, which replicates rows, while any shared node in the cluster registers a level below 6. That can happen during a rolling upgrade, when a node on an earlier release holds a live session. The primary also creates a group at level 5 for a database without a file on disk. Whenever Sirannon chooses level 5, it emits a warning with the code `SIRANNON_ROW_REPLICATION` through `process.emitWarning`. The warning states the reason, with the ID of each node that keeps the group at level 5. Set `featureLevel: 6` in the group's settings if you want the creation to fail in those two cases, or set `featureLevel: 5` to choose row replication without a warning.
+
+A database that belongs to a group at level 6 holds that group's page history. When you attach such a database as the primary and the coordinator has no record of the group, `node.attach` fails with `REPLICATION_ERROR`, because the group ID, the cluster ID, or the coordinator's key prefix may be wrong. If you want to create the group again from that database, set `featureLevel: 6` in the group's settings.
+
+An existing group keeps its level when you upgrade Sirannon. Once every node supports level 6, call `raiseFeatureLevel({ clusterId, groupId, featureLevel: 6 })` on the coordinator. A raise is permanent, because the coordinator refuses to lower a group's level.
+
+From level 4, each node watches every table that the group creates, including the tables of a migration, and from level 5, the primary replicates the [expiry rules](core.md#row-expiry) that a migration declares. For a group that an earlier release created at level 4, start every node on 0.4.22 or later, then call `raiseFeatureLevel({ clusterId, groupId, featureLevel: 5 })` on the coordinator, because until then the primary refuses a migration that contains a Sirannon pragma with `REPLICATION_ERROR`. With `replicated: true`, Sirannon applies the registry's migrations only on the group's primary, once in each primary term, while the replicas receive the result through replication.
 
 A new group starts only once one copy requests `role: 'primary'`, which is why only `shop-node-a` requests it. After that, the controller gives each group a preferred voter, which a hash of the group ID selects. While the primary is fit and every voter is eligible, the controller moves primary duty to that voter, so the primaries of the groups spread across the machines. The controller acts only on a group with at least three voters, so a group with fewer voters gets no placement, no failover, and no move off a draining machine. `attach` refuses a read-only database, and a group ID or a database ID that is in use on the node, with `TOPOLOGY_ERROR`. A group's `maxChangeBytes` can be at most the node's, which is 64 MiB by default. The node performs at most `maxConcurrentSyncs` first copies and `maxConcurrentBackups` backup copies at once across all of its groups, and both default to 2.
 
@@ -504,6 +520,12 @@ In coordinator mode, Sirannon counts the configured voting data-bearing nodes in
 Yes. Sirannon replicates `CREATE TABLE`, `DROP TABLE`, `ALTER TABLE` with `ADD COLUMN`, `RENAME TO`, `RENAME COLUMN`, or `DROP COLUMN`, `CREATE INDEX`, `CREATE UNIQUE INDEX`, `DROP INDEX`, `CREATE TRIGGER`, `DROP TRIGGER`, `CREATE VIEW`, and `DROP VIEW`. Before it executes the statement, the primary refuses a string that contains a second statement, `CREATE TABLE ... AS SELECT`, extension loading, and the file and blob functions with `REPLICATION_ERROR`. It refuses a temporary object or a reserved `_sirannon` or `sqlite_` name with `FORBIDDEN_SQL`, so that every replica keeps the same schema as the primary. Change capture follows a renamed table, a renamed column, and a dropped column, so the writes after the change keep replicating.
 
 In a coordinator group, the primary accepts triggers, views, renames, and column drops only once an operator raises the group's feature level to 3, and the coordinator raises it only when every member is on a release that replays them. A static-mode group has no feature level, so upgrade the replicas before the primary: a replica on an older release refuses the batch that contains such a change and applies nothing more from that primary until you upgrade it.
+
+### In which order do I upgrade a static-mode group?
+
+Upgrade every replica before the primary. When a transaction makes more changes than `batchSize`, the primary divides it between consecutive batches, and each replica commits all of those batches together. A replica on 0.5.8 or an earlier release refuses such a batch with `BATCH_VALIDATION_ERROR` and applies nothing from it. That replica therefore stays at an earlier transaction until you upgrade it, after which it catches up.
+
+On 0.5.8 and earlier releases, a static-mode replica can keep an old value when one transaction changes the same row in two different batches. The upgrade leaves that value in place. Once the primary has the new release, start each replica with an empty file under the same `nodeId`, so that it takes a full copy of the correct rows.
 
 ### Does a trigger run twice when its rows replicate?
 

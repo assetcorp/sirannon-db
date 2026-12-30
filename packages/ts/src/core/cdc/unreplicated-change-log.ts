@@ -1,13 +1,15 @@
 import type { SQLiteConnection } from '../driver/types.js'
 import { APPLIED_CHANGES_TABLE, CHANGES_TABLE, PAGE_COMMITS_TABLE, PEER_STATE_TABLE } from '../internal-tables.js'
 import { recordDeletedHistory, recordDeletedStaticHistory } from '../sync/history-base.js'
+import { NODE_ID_META_KEY } from '../sync/stamper.js'
 import {
   selectAppliedSourceExists,
   selectFormerSourceReplicas,
   selectHoldsGroupHistory,
+  selectMetaValue,
+  selectOtherNodeChangeExists,
   selectPeerAckedSeqs,
   selectSeqBeforeOldestChange,
-  selectStampedChangeExists,
   selectStaticLogRecord,
   selectTableExists,
 } from '../system-catalog/index.js'
@@ -35,7 +37,8 @@ export function unreplicatedChangeLog(openedAt: number): ChangeLogGuard {
       if (belongsToGroup) return newestExpired.changedAt < openedAt ? 0n : null
       const confirmed = await selectLowestConfirmedSeq(tx)
       if (confirmed === null || (await selectSeqBeforeOldestChange(tx, CHANGES_TABLE)) < confirmed) return confirmed
-      return (await selectStampedChangeExists(tx, CHANGES_TABLE)) ? confirmed : null
+      const databaseNodeId = (await selectMetaValue(tx, NODE_ID_META_KEY)) ?? ''
+      return (await selectOtherNodeChangeExists(tx, CHANGES_TABLE, databaseNodeId)) ? confirmed : null
     },
     beforeDelete: async (tx, through) => {
       if (await selectHoldsGroupHistory(tx)) return recordDeletedHistory(tx, through, null)

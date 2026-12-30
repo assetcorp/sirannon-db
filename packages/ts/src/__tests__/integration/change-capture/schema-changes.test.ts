@@ -262,10 +262,15 @@ describe('a schema change that rolls back', () => {
       ]),
     ).rejects.toThrow(/no such table/)
     await db.execute("INSERT INTO notes VALUES (1, 'still captured')")
-    await waitForCount(seen, 1)
-
     expect(columnsOf(workspace.path('rolled-back'), 'notes')).toEqual(['id', 'body'])
-    expect(seen.events.map(event => [event.table, event.row])).toEqual([['notes', { id: 1, body: 'still captured' }]])
+    await db.execute('ALTER TABLE notes ADD COLUMN mood TEXT')
+    await db.execute("INSERT INTO notes VALUES (2, 'captured with the new column', 'calm')")
+    await waitForCount(seen, 2)
+
+    expect(seen.events.map(event => [event.table, event.row])).toEqual([
+      ['notes', { id: 1, body: 'still captured' }],
+      ['notes', { id: 2, body: 'captured with the new column', mood: 'calm' }],
+    ])
   })
 })
 
@@ -326,27 +331,61 @@ describe('a renamed column', () => {
 })
 
 describe('a renamed watched table', () => {
-  it('stops being captured under its old name and is captured under its new name once that is watched', async () => {
+  it('keeps its change events under its new name, while a new table with the old name has none', async () => {
     const db = await openNotes('renamed-table')
     const before = collect(db.on('notes'))
     const after = collect(db.on('journal'))
 
     await db.execute("INSERT INTO notes VALUES (1, 'before the rename')")
-    await db.execute('ALTER TABLE notes RENAME TO journal')
-    await db.execute("INSERT INTO journal VALUES (2, 'renamed but unwatched')")
+    await db.execute('ALTER /* the notes */ -- become\n TABLE notes RENAME TO journal')
+    await db.execute("INSERT INTO journal VALUES (2, 'after the rename')")
     await db.watch('journal')
-    await db.execute("INSERT INTO journal VALUES (3, 'watched under the new name')")
+    await db.execute("INSERT INTO journal VALUES (3, 'watched again under the new name')")
     await db.execute('CREATE TABLE notes (id INTEGER PRIMARY KEY, body TEXT NOT NULL)')
     await db.execute("INSERT INTO notes VALUES (4, 'a new table with the old name')")
     await waitForCount(before, 1)
-    await waitForCount(after, 1)
+    await waitForCount(after, 2)
 
     expect(before.events.map(event => [event.table, event.row])).toEqual([
       ['notes', { id: 1, body: 'before the rename' }],
     ])
     expect(after.events.map(event => [event.table, event.row])).toEqual([
-      ['journal', { id: 3, body: 'watched under the new name' }],
+      ['journal', { id: 2, body: 'after the rename' }],
+      ['journal', { id: 3, body: 'watched again under the new name' }],
     ])
+  })
+
+  it('records later writes under the new names when the rename comes after a restart and before a watch', async () => {
+    for (const { label, driver, writerWorker } of PLACEMENTS) {
+      const name = `restarted-${label.replaceAll(/[^a-z0-9]+/g, '-')}`
+      const path = workspace.path(name)
+      const registry = workspace.registry(driver())
+      const first = await registry.open(name, path)
+      await first.execute('CREATE TABLE notes (id INTEGER PRIMARY KEY, body TEXT NOT NULL)')
+      await first.watch('notes')
+      await registry.close(name)
+
+      const db = await registry.open(name, path, { writerWorker })
+      await db.execute('ALTER TABLE notes RENAME COLUMN body TO content')
+      await db.execute("INSERT INTO notes VALUES (1, 'new column')")
+      await db.transaction(async tx => {
+        await tx.execute('ALTER TABLE notes RENAME TO journal')
+        await tx.execute("UPDATE journal SET content = 'new table' WHERE id = 1")
+      })
+      await registry.close(name)
+
+      const logged = readRaw<{ table_name: string; new_data: string }>(
+        path,
+        'SELECT table_name, new_data FROM _sirannon_changes ORDER BY seq',
+      )
+      expect(
+        logged.map(row => [row.table_name, JSON.parse(row.new_data)]),
+        label,
+      ).toEqual([
+        ['notes', { id: 1, content: 'new column' }],
+        ['journal', { id: 1, content: 'new table' }],
+      ])
+    }
   })
 })
 

@@ -78,13 +78,14 @@ export class BatchApplier {
     await assertTablesExist(this.conn, batch.changes)
 
     const lastApplied = await this.getLastAppliedSeq(batch.sourceNodeId)
-    if (this.options.triggerGuards === 'received' && (batch.afterSeq ?? 0n) > lastApplied)
+    const fromDevice = this.options.triggerGuards !== 'received'
+    if (!fromDevice && (batch.afterSeq ?? 0n) > lastApplied)
       throw new BatchValidationError('The replica does not hold the preceding batch')
     if (batch.toSeq <= lastApplied) {
       return { applied: 0, skipped: batch.changes.length, conflicts: 0, droppedTables: [] }
     }
 
-    const plan = await planBatch(this.conn, batch, seqs, lastApplied)
+    const plan = await planBatch(this.conn, batch, seqs, lastApplied, fromDevice)
     if (recordProgress && !plan.skipped && plan.groups.length === 1 && plan.groups[0].kind === 'apply') {
       const finish = async (tx: SQLiteConnection) => {
         await this.mergeHlc(batch.hlcRange.max, tx)
@@ -252,14 +253,9 @@ export class BatchApplier {
   ): Promise<void> {
     if (!ddl.ddlStatement) throw new BatchValidationError('Unsafe or missing DDL statement: none')
     const planned = receivedSchemaChange(ddl.ddlStatement)
-    await runSchemaChange(
-      tx,
-      planned,
-      this.options.tracker ?? null,
-      effects,
-      statement => tx.exec(statement),
-      this.options.watchCreated?.(),
-    )
+    await runSchemaChange(tx, planned, this.options.tracker ?? null, effects, statement => tx.exec(statement), {
+      watchCreated: this.options.watchCreated?.(),
+    })
     if (this.options.appliedSchemaChanges === 'logged') {
       await insertDdlChange(tx, this.changesTable, {
         ddlStatement: ddl.ddlStatement,

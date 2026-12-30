@@ -125,14 +125,13 @@ export class ChangeTracker {
    * @param conn - The writer connection, inside the transaction that renamed the table.
    * @param from - The table's name before the rename, in any letter case.
    * @param to - The table's name after the rename.
-   * @returns The call that restores the tracker's record of the old name, which the caller makes when the transaction
-   * rolls back, or `null` when the tracker watched no table of the old name.
+   * @returns A promise that settles once the new triggers exist. The method leaves a table that the tracker does not
+   * watch as it is.
    * @internal
    */
-  async followRename(conn: SQLiteConnection, from: string, to: string): Promise<(() => void) | null> {
+  async followRename(conn: SQLiteConnection, from: string, to: string): Promise<void> {
     const watched = this.watchedTableNamed(from)
-    const previous = watched === undefined ? undefined : this.watched.get(watched)
-    if (watched === undefined || previous === undefined) return null
+    if (watched === undefined) return
     await dropCdcTriggers(conn, watched)
     await deleteReplacedRowsOfTable(conn, watched)
     const stored = (await selectOrdinaryTableName(conn, to)) ?? to
@@ -141,10 +140,6 @@ export class ChangeTracker {
     await installCdcTriggers(conn, this.changesTable, stored, shape)
     this.watched.remove(watched)
     this.watched.add(stored, shape)
-    return () => {
-      this.watched.remove(stored)
-      this.watched.add(watched, previous.shape)
-    }
   }
 
   /**
@@ -153,17 +148,25 @@ export class ChangeTracker {
    *
    * @param conn - The writer connection, inside the transaction that dropped the table.
    * @param table - The dropped table's name, in any letter case.
-   * @returns The call that restores the tracker's record of the table, which the caller makes when the transaction
-   * rolls back, or `null` when the tracker watched no table of that name.
+   * @returns A promise that settles once the tracker holds no record of the table.
    * @internal
    */
-  async forgetDroppedTable(conn: SQLiteConnection, table: string): Promise<(() => void) | null> {
+  async forgetDroppedTable(conn: SQLiteConnection, table: string): Promise<void> {
     const watched = this.watchedTableNamed(table)
-    const previous = watched === undefined ? undefined : this.watched.get(watched)
-    if (watched === undefined || previous === undefined) return null
+    if (watched === undefined) return
     await deleteReplacedRowsOfTable(conn, watched)
     this.watched.remove(watched)
-    return () => this.watched.add(watched, previous.shape)
+  }
+
+  /**
+   * Returns a function that restores the watched tables and their capture shapes to what the tracker holds at this
+   * call, for a caller whose transaction can roll back.
+   *
+   * @returns The function.
+   * @internal
+   */
+  restorePoint(): () => void {
+    return this.watched.restorePoint()
   }
 
   /**

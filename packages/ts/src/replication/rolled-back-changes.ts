@@ -42,9 +42,11 @@ function withDatabaseChanges<T>(
  */
 export function rolledBackChanges(engine: ReplicationEngine): Promise<RolledBackChange[]> {
   return engine.history.exclusive(async () => {
-    const kept = await withDatabaseChanges(engine, selectRolledBackChanges)
-    if (kept) return kept.value
-    return (await withLocalRolledBackChanges(engine.database, false, selectLocalRolledBackChanges)) ?? []
+    const inDatabase = await withDatabaseChanges(engine, selectRolledBackChanges)
+    const inStore = (await withLocalRolledBackChanges(engine.database, false, selectLocalRolledBackChanges)) ?? []
+    if (!inDatabase) return inStore
+    const stored = new Set(inStore.map(change => `${change.seq} ${change.txId}`))
+    return [...inStore, ...inDatabase.value.filter(change => !stored.has(`${change.seq} ${change.txId}`))]
   })
 }
 

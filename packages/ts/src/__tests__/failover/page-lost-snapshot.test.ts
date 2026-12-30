@@ -1,12 +1,12 @@
 import { randomUUID } from 'node:crypto'
 import { join } from 'node:path'
-import { DatabaseSync } from 'node:sqlite'
 import { setTimeout as delay } from 'node:timers/promises'
 import { expect, it } from 'vitest'
 import { createEtcdCoordinator } from '../../replication/coordinator/etcd.js'
 import { builtSirannonSqliteBindingPath } from '../helpers/sirannon-sqlite.js'
 import { EtcdOracle } from './etcd-oracle.js'
 import { clusterId, ids, onEtcd, pageCluster, preferredVoter } from './page-cluster.js'
+import { readRowsInSeparateProcess } from './read-rows.js'
 
 const binding = builtSirannonSqliteBindingPath()
 const groupId = 'orders'
@@ -27,12 +27,7 @@ const CONFIRMED_AFTER_THE_OPERATOR_OVERWRITE = [{ id: 3, item: 'jute basket' }]
 const STRANDED_HOLD_MS = 5000
 
 function readOrders(path: string) {
-  const connection = new DatabaseSync(path, { readOnly: true })
-  try {
-    return connection.prepare('SELECT id, item FROM orders ORDER BY id').all()
-  } finally {
-    connection.close()
-  }
+  return readRowsInSeparateProcess(path, 'SELECT id, item FROM orders ORDER BY id')
 }
 
 function stringsIn(value: unknown): string[] {

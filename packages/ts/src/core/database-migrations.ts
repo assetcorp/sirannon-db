@@ -1,10 +1,12 @@
 import type { ChangeTracker } from './cdc/change-tracker.js'
+import type { LocalSchemaChanges } from './cdc/local-schema-changes.js'
 import {
   captureKeepingConnection,
   migrationCaptureTracker,
   migrationSchemaConnection,
   restoreMigrationCapture,
 } from './cdc/migration-capture.js'
+import { settleMigrationRenames } from './cdc/migration-renames.js'
 import type { ConnectionPool } from './connection-pool.js'
 import type { SQLiteConnection } from './driver/types.js'
 import type { ExecutionDeadline } from './execution-deadline.js'
@@ -13,14 +15,31 @@ import { MigrationRunner } from './migrations/runner.js'
 import type { Migration, MigrationResult, RollbackResult } from './migrations/types.js'
 import { SyncStamper } from './sync/stamper.js'
 import { type AppliedMigrationRow, selectAppliedMigrations, selectTableExists } from './system-catalog/index.js'
+import type { WriteStamps } from './write-stamps.js'
 import type { WriterLock } from './writer-lock.js'
+
+/**
+ * Gives a migration the change capture of the database that it changes.
+ *
+ * @internal
+ */
+export interface MigratedDatabase {
+  changeTracker: () => ChangeTracker | null
+  schemaChanges: LocalSchemaChanges
+  stamps: WriteStamps
+}
 
 async function refreshTriggersAfterSchemaChange(
   tracker: ChangeTracker | null,
   capture: ChangeTracker | null,
   conn: SQLiteConnection,
+  schemaChanges: LocalSchemaChanges,
 ): Promise<void> {
-  if (capture) await restoreMigrationCapture(capture, conn)
+  if (capture) {
+    await restoreMigrationCapture(capture, conn)
+    const restore = await settleMigrationRenames(capture, migrationSchemaConnection(conn), tracker)
+    if (restore !== null) schemaChanges.onRollback(restore)
+  }
   if (!tracker || tracker.watchedTables.size === 0) return
   await tracker.refreshAllTriggersUsingConnection(migrationSchemaConnection(conn))
 }
@@ -39,9 +58,8 @@ async function refreshTriggersAfterSchemaChange(
  * registry's migrations itself.
  *
  * @param conn - The writer connection.
- * @param tracker - The change tracker, or `null` when the database watches nothing.
+ * @param database - The change capture of the database.
  * @param migrations - The registry's migrations.
- * @param stamper - The stamper, or `null` when the database stamps nothing.
  * @param deadline - The deadline of the hold that runs the migrations' functions, which a write that a function makes
  * through the database can end, or `null` when no migration is a function.
  * @param rowExpiry - Whether the registry has row expiry, which stores the rules that Sirannon pragmas declare.
@@ -50,40 +68,40 @@ async function refreshTriggersAfterSchemaChange(
  */
 export async function migrateWithTriggerRefresh(
   conn: SQLiteConnection,
-  tracker: ChangeTracker | null,
+  database: MigratedDatabase,
   migrations: Migration[],
-  stamper: SyncStamper | null = null,
   deadline: ExecutionDeadline | null = null,
   rowExpiry = false,
 ): Promise<MigrationResult> {
-  const migration = migrationConnection(conn, tracker, stamper)
+  const migration = migrationConnection(conn, database)
   return MigrationRunner.run(migration.conn, migrations, { recorded: migration.refresh, rowExpiry }, deadline)
 }
 
 function migrationConnection(
   conn: SQLiteConnection,
-  tracker: ChangeTracker | null,
-  stamper: SyncStamper | null,
+  { changeTracker, schemaChanges, stamps }: MigratedDatabase,
 ): { conn: SQLiteConnection; refresh: (txConn: SQLiteConnection) => Promise<void> } {
   const refreshers = new WeakMap<SQLiteConnection, () => Promise<void>>()
+  const migrateIn = async <T>(txConn: SQLiteConnection, fn: (aware: SQLiteConnection) => Promise<T>): Promise<T> => {
+    const tracker = changeTracker()
+    const capture = await migrationCaptureTracker(txConn, tracker)
+    const stamping =
+      stamps.stamper ?? (capture === null ? null : await SyncStamper.init(txConn, capture.changeLogTable))
+    const aware = capture === null ? txConn : captureKeepingConnection(capture, txConn)
+    refreshers.set(aware, () => refreshTriggersAfterSchemaChange(tracker, capture, txConn, schemaChanges))
+    try {
+      await stamping?.openStamps(txConn)
+      const value = await fn(aware)
+      await stamping?.claimWithoutStamping(txConn)
+      return value
+    } finally {
+      refreshers.delete(aware)
+    }
+  }
   return {
     conn: {
       ...conn,
-      transaction: fn =>
-        conn.transaction(async txConn => {
-          const capture = await migrationCaptureTracker(txConn, tracker)
-          const stamping = stamper ?? (capture === null ? null : await SyncStamper.init(txConn, capture.changeLogTable))
-          const aware = capture === null ? txConn : captureKeepingConnection(capture, txConn)
-          refreshers.set(aware, () => refreshTriggersAfterSchemaChange(tracker, capture, txConn))
-          try {
-            await stamping?.openStamps(txConn)
-            const value = await fn(aware)
-            await stamping?.claimWithoutStamping(txConn)
-            return value
-          } finally {
-            refreshers.delete(aware)
-          }
-        }),
+      transaction: fn => schemaChanges.within(false, () => conn.transaction(txConn => migrateIn(txConn, fn))),
     },
     refresh: async txConn => {
       await refreshers.get(txConn)?.()
@@ -97,10 +115,9 @@ function migrationConnection(
  * migration's.
  *
  * @param conn - The writer connection.
- * @param tracker - The change tracker, or `null` when the database watches nothing.
+ * @param database - The change capture of the database.
  * @param migrations - The registry's migrations.
  * @param version - The version to roll back to, or `undefined` for the newest migration alone.
- * @param stamper - The stamper, or `null` when the database stamps nothing.
  * @param deadline - The deadline of the hold that runs the migrations' functions, which a write that a function makes
  * through the database can end, or `null` when no migration is a function.
  * @param rowExpiry - Whether the registry has row expiry, which stores the rules that Sirannon pragmas declare.
@@ -109,14 +126,13 @@ function migrationConnection(
  */
 export async function rollbackWithTriggerRefresh(
   conn: SQLiteConnection,
-  tracker: ChangeTracker | null,
+  database: MigratedDatabase,
   migrations: Migration[],
   version?: number,
-  stamper: SyncStamper | null = null,
   deadline: ExecutionDeadline | null = null,
   rowExpiry = false,
 ): Promise<RollbackResult> {
-  const migration = migrationConnection(conn, tracker, stamper)
+  const migration = migrationConnection(conn, database)
   return MigrationRunner.rollback(
     migration.conn,
     migrations,
@@ -131,11 +147,9 @@ export async function readAppliedMigrations(conn: SQLiteConnection): Promise<App
   return selectAppliedMigrations(conn)
 }
 
-export interface DatabaseMigrationDeps {
+export interface DatabaseMigrationDeps extends MigratedDatabase {
   pool: ConnectionPool
   writerLock: WriterLock
-  changeTracker: () => ChangeTracker | null
-  stamper: () => SyncStamper | null
   rowExpiry: boolean
 }
 
@@ -143,24 +157,16 @@ export class DatabaseMigrationController {
   constructor(private readonly deps: DatabaseMigrationDeps) {}
 
   migrate(migrations: Migration[]): Promise<MigrationResult> {
-    const { pool, changeTracker, stamper, rowExpiry } = this.deps
+    const { pool, rowExpiry } = this.deps
     return this.holdWriter(migrations, 'up', deadline =>
-      migrateWithTriggerRefresh(pool.acquireWriter(), changeTracker(), migrations, stamper(), deadline, rowExpiry),
+      migrateWithTriggerRefresh(pool.acquireWriter(), this.deps, migrations, deadline, rowExpiry),
     )
   }
 
   rollback(migrations: Migration[], version?: number): Promise<RollbackResult> {
-    const { pool, changeTracker, stamper, rowExpiry } = this.deps
+    const { pool, rowExpiry } = this.deps
     return this.holdWriter(migrations, 'down', deadline =>
-      rollbackWithTriggerRefresh(
-        pool.acquireWriter(),
-        changeTracker(),
-        migrations,
-        version,
-        stamper(),
-        deadline,
-        rowExpiry,
-      ),
+      rollbackWithTriggerRefresh(pool.acquireWriter(), this.deps, migrations, version, deadline, rowExpiry),
     )
   }
 

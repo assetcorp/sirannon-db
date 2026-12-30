@@ -353,6 +353,7 @@ export class PeerTracker {
     restartProgress(sentSeq: bigint): void;
     // (undocumented)
     resumeFrom(nodeId: string, appliedSeq: bigint): void;
+    sentBatch(nodeId: string, batchId: string): InFlightBatch | undefined;
     // (undocumented)
     waitForAll(seq: bigint, timeoutMs: number): Promise<void>;
     // (undocumented)
@@ -813,10 +814,10 @@ export class ReplicationLog {
 export class ReplicationNode {
     constructor(options: ReplicationNodeOptions);
     // @internal
-    acceptGroups(activate: (id: string) => void): {
+    acceptGroups(activate: (id: string) => void, driver: SQLiteDriver): Promise<{
         session: NodeSession;
         disconnect: () => void;
-    };
+    }>;
     attach(db: Database, config: ReplicationGroupConfig): Promise<ReplicationEngine>;
     // @internal
     connectGroup(id: string): void;

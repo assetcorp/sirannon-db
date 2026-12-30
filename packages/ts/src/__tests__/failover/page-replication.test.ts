@@ -2,9 +2,9 @@ import { spawnSync } from 'node:child_process'
 import { randomBytes, randomUUID } from 'node:crypto'
 import { copyFile, readdir, rm, stat } from 'node:fs/promises'
 import { join } from 'node:path'
-import { backup, DatabaseSync } from 'node:sqlite'
 import { setTimeout as delay } from 'node:timers/promises'
 import { fileURLToPath } from 'node:url'
+import BetterSqlite3 from 'better-sqlite3'
 import { expect, it } from 'vitest'
 import { Sirannon } from '../../core/sirannon.js'
 import { betterSqlite3 } from '../../drivers/better-sqlite3/index.js'
@@ -17,6 +17,7 @@ import { readWithIndependentAegis } from '../helpers/independent-aegis.js'
 import { builtSirannonSqliteBindingPath } from '../helpers/sirannon-sqlite.js'
 import { AuthorityReadHold } from './authority-read-hold.js'
 import { clusterId, ids, onEtcd, pageCluster, preferredVoter } from './page-cluster.js'
+import { readRowsInSeparateProcess } from './read-rows.js'
 
 const binding = builtSirannonSqliteBindingPath()
 const all = { writeConcern: { level: 'all', timeoutMs: 8000 } } as const
@@ -30,10 +31,12 @@ it.skipIf(!binding)('continues to replicate rows when a different key prevents t
   onEtcd((directory, hosts) => replicate(directory, hosts, true)),
 )
 
-it.skipIf(!binding)('reopens idle databases at the last confirmed page after a promotion', () => onEtcd(reopen))
+it.skipIf(!binding)('reopens idle databases at the last confirmed page after a promotion', () =>
+  onEtcd((directory, hosts) => reopen(directory, hosts, 5)),
+)
 
-it.skipIf(!binding)('promotes a replica that opened before the pool created its group at level 6', () =>
-  onEtcd((directory, hosts) => reopen(directory, hosts, 6)),
+it.skipIf(!binding)('promotes a replica that opened before the pool created its group with page replication', () =>
+  onEtcd(reopen),
 )
 
 it.skipIf(!binding)('copies an uploaded database by page after the first primary restarts', () => onEtcd(upload))
@@ -105,8 +108,8 @@ async function reconnectBeforeProof(directory: string, hosts: string[], losesWri
     await engines[home].execute('CREATE TABLE deliveries (id INTEGER PRIMARY KEY)', undefined, all)
     await engines[home].execute('INSERT INTO deliveries VALUES (1)', undefined, all)
     if (losesWrite) {
-      const source = new DatabaseSync(homeFile, { readOnly: true })
-      await backup(source, olderFile).finally(() => source.close())
+      const source = new BetterSqlite3(homeFile, { readonly: true, nativeBinding: binding ?? undefined })
+      await source.backup(olderFile).finally(() => source.close())
     }
     await engines[home].execute('INSERT INTO deliveries VALUES (2)', undefined, all)
 
@@ -139,12 +142,8 @@ async function reconnectBeforeProof(directory: string, hosts: string[], losesWri
     await until(() => inSync() && homeWrites())
     await engines[home].execute('INSERT INTO deliveries VALUES (3)', undefined, all)
     for (const id of ids) {
-      const file = new DatabaseSync(join(directory, `${id}.db`), { readOnly: true })
-      try {
-        expect(file.prepare('SELECT id FROM deliveries ORDER BY id').all()).toEqual([{ id: 1 }, { id: 2 }, { id: 3 }])
-      } finally {
-        file.close()
-      }
+      const deliveries = readRowsInSeparateProcess(join(directory, `${id}.db`), 'SELECT id FROM deliveries ORDER BY id')
+      expect(deliveries).toEqual([{ id: 1 }, { id: 2 }, { id: 3 }])
     }
   } finally {
     await reads.configure('release')
@@ -166,7 +165,7 @@ async function restartEngine(directory: string, hosts: string[]) {
     engines[0].status().health.canWrite &&
     engines.every(e => e.status().health.canRead && e.status().coordinator?.inSyncNodeIds.length === 3)
   try {
-    for (let i = 0; i < ids.length; i++) await openNode(i)
+    for (let i = 0; i < ids.length; i++) await openNode(i, 5)
     await until(settled)
     await engines[0].execute('CREATE TABLE inventory (id INTEGER PRIMARY KEY, stock INTEGER)', undefined, all)
     await engines[0].execute('INSERT INTO inventory VALUES (1, 21)', undefined, all)
@@ -245,16 +244,10 @@ async function unpatchedMember(directory: string, hosts: string[]) {
     directory,
   )
   drivers[2] = betterSqlite3()
-  const readStock = (id: string) => {
-    const file = new DatabaseSync(join(directory, `${id}.db`), { readOnly: true })
-    try {
-      return file.prepare('SELECT stock FROM inventory WHERE id = 1').all()
-    } finally {
-      file.close()
-    }
-  }
+  const readStock = (id: string) =>
+    readRowsInSeparateProcess(join(directory, `${id}.db`), 'SELECT stock FROM inventory WHERE id = 1')
   try {
-    for (let i = 0; i < ids.length; i++) await openNode(i)
+    for (let i = 0; i < ids.length; i++) await openNode(i, 5)
     await until(
       () =>
         engines[0].status().health.canWrite && engines.every(e => e.status().coordinator?.inSyncNodeIds.length === 3),
@@ -545,7 +538,7 @@ async function upload(directory: string, hosts: string[]) {
   }
 }
 
-async function reopen(directory: string, hosts: string[], featureLevel?: 6) {
+async function reopen(directory: string, hosts: string[], featureLevel?: 5) {
   const key = randomBytes(32)
   const { startNode, stop, nodes, coordinators, until } = pageCluster(hosts, randomUUID(), groupId, directory, key)
   const pools: ReplicationPool[] = []
@@ -572,11 +565,11 @@ async function reopen(directory: string, hosts: string[], featureLevel?: 6) {
       pools.push(pool)
       await pool.start()
     }
-    if (featureLevel === 6) await pools[1].withDatabase(groupId, async () => {})
+    if (!featureLevel) await pools[1].withDatabase(groupId, async () => {})
     await pools[0].withDatabase(groupId, async engine => {
       await until(() => engine.status().health.canWrite && engine.status().coordinator?.inSyncNodeIds.length === 3)
       await engine.execute('CREATE TABLE inventory (id INTEGER PRIMARY KEY, stock INTEGER)', undefined, all)
-      if (!featureLevel) await coordinators[0].raiseFeatureLevel({ clusterId, groupId, featureLevel: 6 })
+      if (featureLevel) await coordinators[0].raiseFeatureLevel({ clusterId, groupId, featureLevel: 6 })
       await until(() => pools[0].groupState(groupId)?.featureLevel === 6 && engine.status().health.canWrite)
       expect(await engine.database.query('PRAGMA secure_delete')).toEqual([{ secure_delete: 2 }])
       await engine.execute('INSERT INTO inventory VALUES (1, 21)', undefined, all)
@@ -630,7 +623,7 @@ async function replicate(directory: string, hosts: string[], differentKey = fals
     }
   }
   try {
-    await openNode(0)
+    await openNode(0, 5)
     await openNode(1, 6)
     await openNode(2)
     expect((await coordinators[0].getReplicationGroupState(clusterId, groupId))?.featureLevel).toBe(5)

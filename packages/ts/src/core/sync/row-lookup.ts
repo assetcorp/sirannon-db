@@ -1,5 +1,5 @@
 import type { SQLiteConnection } from '../driver/types.js'
-import { type RowKey, rowKeyMatch } from './row-identity.js'
+import { keyBinding, type RowKey, rowKeyMatch } from './row-identity.js'
 import { validateIdentifier } from './validators.js'
 
 /**
@@ -24,7 +24,7 @@ export async function findRowByPk(
   for (const col of match.columns) {
     if (!validateIdentifier(col)) return undefined
     if (!(col in sourceData)) return undefined
-    values.push(sourceData[col])
+    values.push(keyBinding(sourceData[col]))
   }
 
   if (values.length === 0) return undefined

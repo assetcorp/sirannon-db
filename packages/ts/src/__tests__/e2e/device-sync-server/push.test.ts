@@ -1,13 +1,27 @@
 import { createHash } from 'node:crypto'
+import { join } from 'node:path'
+import { setTimeout as delay } from 'node:timers/promises'
 import { afterEach, describe, expect, it } from 'vitest'
 import { HookDeniedError } from '../../../core/errors.js'
 import type { PushHookContext } from '../../../core/hooks/types.js'
 import { decodeHlc, encodeHlc, oracleDisagreementsWithSpecVectors, specChecksum } from '../lib/device-sync-oracle.js'
-import { errorCodeOf, readSqlite, releaseServedRegistries, sendRaw, within } from '../lib/served-registry.js'
 import {
+  errorCodeOf,
+  readSqlite,
+  releaseServedRegistries,
+  scratchDirectory,
+  sendRaw,
+  serveRegistry,
+  trackedRegistry,
+  within,
+} from '../lib/served-registry.js'
+import {
+  authenticateSession,
+  DATABASE_ID,
   DEVICE,
   deviceChange,
   OTHER_DEVICE,
+  openNotesDatabase,
   push,
   pushBody,
   SESSION_TOKEN,
@@ -361,6 +375,214 @@ describe('pushing a device batch', () => {
       { id: 1, body: 'newer device edit' },
       { id: 3, body: 'edit of a deleted row' },
     ])
+  })
+
+  it('keeps a server row that is newer than a device change when the server writes it straight after a restart', async () => {
+    for (const writerWorker of [false, true]) {
+      const directory = scratchDirectory('device-sync-restart')
+      const path = join(directory, `${DATABASE_ID}.db`)
+      const first = trackedRegistry()
+      const before = await openNotesDatabase(first, path)
+      await before.executeBatch('INSERT INTO notes (id, body) VALUES (?, ?)', [
+        [1, 'original'],
+        [2, 'original'],
+      ])
+      await first.shutdown()
+      const deviceEdit = encodeHlc(Date.now(), 0, DEVICE)
+
+      const sirannon = trackedRegistry()
+      const db = await sirannon.open(DATABASE_ID, path, { writerWorker })
+      await delay(2)
+      await db.execute("UPDATE notes SET body = 'newer server value' WHERE id = 1")
+      await db.execute('DELETE FROM notes WHERE id = 2')
+      await db.watch('notes')
+      const server = await serveRegistry(sirannon, { acceptDeviceSync: true, authenticate: authenticateSession })
+      const answer = await push(
+        server.base,
+        wireBatch([
+          deviceChange({ operation: 'update', id: 1, hlc: deviceEdit, newData: { id: 1, body: 'older edit' } }),
+          deviceChange({ operation: 'update', id: 2, hlc: deviceEdit, newData: { id: 2, body: 'older edit' } }),
+        ]),
+      )
+
+      expect([answer.status, answer.body]).toEqual([200, { applied: 0, skipped: 2, conflicts: 1 }])
+      expect(storedNotes(path)).toEqual([{ id: 1, body: 'newer server value' }])
+    }
+  })
+
+  it('deletes a row by its primary key when the device sends no old row, and refuses a delete without the whole key', async () => {
+    const server = await startDeviceServer()
+    await server.db.execute('CREATE TABLE stock (shop TEXT, sku TEXT, held INTEGER, PRIMARY KEY (shop, sku))')
+    await server.db.watch('stock')
+    await server.db.executeBatch('INSERT INTO stock VALUES (?, ?, 5)', [
+      ['accra', 'tea'],
+      ['kumasi', 'tea'],
+    ])
+    await server.db.execute("INSERT INTO notes (id, body) VALUES (1, 'kept until the delete')")
+    const deletion = (table: string, rowId: string, primaryKey: Record<string, unknown>) => ({
+      ...deviceChange({ operation: 'delete', id: 1, table, hlc: encodeHlc(Date.now() + 1_000, 0, DEVICE) }),
+      rowId,
+      primaryKey,
+    })
+    const heldIn = () => readSqlite(server.path, 'SELECT shop FROM stock ORDER BY shop').map(row => row.shop)
+
+    for (const primaryKey of [
+      {},
+      { shop: 'accra' },
+      { SHOP: 'accra', sku: 'tea' },
+      { shop: 'accra', sku: null },
+      { shop: 'accra', sku: { tea: 1 } },
+      { shop: ['accra'], sku: 'tea' },
+      { shop: 'accra', sku: true },
+    ]) {
+      const refused = await push(server.base, wireBatch([deletion('stock', 'accra-tea', primaryKey)]))
+      expect([refused.status, errorCodeOf(refused.body)]).toEqual([400, 'BATCH_VALIDATION_ERROR'])
+    }
+    expect(heldIn()).toEqual(['accra', 'kumasi'])
+
+    const deleted = await push(
+      server.base,
+      wireBatch([deletion('stock', 'accra-tea', { shop: 'accra', sku: 'tea' }), deletion('notes', '1', { id: 1 })]),
+    )
+    expect([deleted.status, deleted.body]).toEqual([200, { applied: 2, skipped: 0, conflicts: 2 }])
+    expect(heldIn()).toEqual(['kumasi'])
+    expect(storedNotes(server.path)).toEqual([])
+  })
+
+  it('keeps a newer row when an older delete carries the row ID of another row or spells the key in another letter case', async () => {
+    const server = await startDeviceServer()
+    await server.db.execute('CREATE TABLE codes (code TEXT COLLATE NOCASE PRIMARY KEY, held INTEGER)')
+    await server.db.watch('codes')
+    await server.db.execute("INSERT INTO notes (id, body) VALUES (1, 'newer than the delete')")
+    await server.db.execute("INSERT INTO codes VALUES ('Tea', 5)")
+    const weekOld = encodeHlc(Date.now() - WEEK_MS, 0, DEVICE)
+    const fresh = encodeHlc(Date.now() + 1_000, 0, DEVICE)
+    const deletion = (table: string, rowId: string, primaryKey: Record<string, unknown>, hlc: string) => ({
+      ...deviceChange({ operation: 'delete', id: 1, table, hlc }),
+      rowId,
+      primaryKey,
+    })
+    const insertion = (code: string) => ({
+      ...deviceChange({ id: 1, table: 'codes', hlc: weekOld, newData: { code, held: 1 } }),
+      rowId: code,
+      primaryKey: { code },
+    })
+    const codes = () => readSqlite(server.path, 'SELECT code FROM codes').map(row => row.code)
+
+    const stale = await push(
+      server.base,
+      wireBatch([
+        deletion('notes', '777', { id: 1 }, weekOld),
+        deletion('codes', 'TEA', { code: 'TEA' }, weekOld),
+        deletion('codes', 'coffee', { code: 'TEA' }, weekOld),
+      ]),
+    )
+    expect([stale.status, stale.body]).toEqual([200, { applied: 0, skipped: 3, conflicts: 3 }])
+    expect(storedNotes(server.path)).toEqual([{ id: 1, body: 'newer than the delete' }])
+    expect(codes()).toEqual(['Tea'])
+
+    const deleted = await push(
+      server.base,
+      wireBatch([deletion('codes', 'TEA', { code: 'TEA' }, fresh)], { fromSeq: '4' }),
+    )
+    expect([deleted.status, deleted.body]).toEqual([200, { applied: 1, skipped: 0, conflicts: 1 }])
+    const revived = await push(server.base, wireBatch([insertion('Tea'), insertion('TEA')], { fromSeq: '5' }))
+    expect([revived.status, revived.body]).toEqual([200, { applied: 0, skipped: 2, conflicts: 0 }])
+    expect(codes()).toEqual([])
+  })
+
+  it('deletes a row whatever type or spelling its key has on the device, and skips an older insert of that row', async () => {
+    const server = await startDeviceServer()
+    const schemas = {
+      labels: 'CREATE TABLE labels (code TEXT PRIMARY KEY, held INTEGER)',
+      counters: 'CREATE TABLE counters (id INTEGER PRIMARY KEY, held INTEGER)',
+      codes: 'CREATE TABLE codes (code TEXT COLLATE NOCASE PRIMARY KEY, held INTEGER)',
+      stock: 'CREATE TABLE stock (shop TEXT, sku TEXT, held INTEGER, PRIMARY KEY (shop, sku))',
+      parts: 'CREATE TABLE parts (code ANY PRIMARY KEY, held INTEGER)',
+      tokens: 'CREATE TABLE tokens (code ANY PRIMARY KEY, held INTEGER) STRICT',
+      readings: 'CREATE TABLE readings (at REAL PRIMARY KEY, held INTEGER)',
+    }
+    for (const [table, sql] of Object.entries(schemas)) {
+      await server.db.execute(sql)
+      await server.db.watch(table)
+    }
+    await server.db.execute("INSERT INTO labels VALUES ('7', 5), ('07', 5)")
+    await server.db.execute('INSERT INTO counters VALUES (1, 5), (2, 5)')
+    await server.db.execute("INSERT INTO stock VALUES ('accra', 'tea', 5), ('kumasi', 'tea', 5)")
+    await server.db.execute("INSERT INTO parts VALUES (5, 5), ('box', 5)")
+    await server.db.execute("INSERT INTO tokens VALUES (5, 5), ('5.0', 5)")
+    await server.db.execute('INSERT INTO readings VALUES (0.5, 5), (9007199254740992, 5)')
+    const weekOld = encodeHlc(Date.now() - WEEK_MS, 0, DEVICE)
+    const fresh = encodeHlc(Date.now() + 1_000, 0, DEVICE)
+    const changeOf = (
+      operation: 'insert' | 'delete',
+      table: string,
+      primaryKey: Record<string, unknown>,
+      rest: Record<string, unknown> = {},
+    ) => ({
+      ...deviceChange({ operation, id: 1, table, hlc: operation === 'insert' ? weekOld : fresh, txId: 'tx-keys' }),
+      rowId: Object.values(primaryKey).join('-'),
+      primaryKey,
+      ...(operation === 'insert' ? { newData: { ...primaryKey, held: 1 } } : {}),
+      ...rest,
+    })
+    const rows = () =>
+      Object.keys(schemas).map(table =>
+        readSqlite(server.path, `SELECT * FROM ${table} ORDER BY 1`).map(row => Object.values(row).join(' ')),
+      )
+
+    const deleted = await push(
+      server.base,
+      wireBatch([
+        changeOf('delete', 'labels', { code: 7 }),
+        changeOf('delete', 'counters', { id: '1.0' }),
+        changeOf('insert', 'codes', { code: 'Milk' }, { hlc: fresh }),
+        changeOf('delete', 'codes', { code: 'MILK' }),
+        changeOf('delete', 'stock', { shop: 'accra', sku: 'tea' }, { oldData: { shop: 'accra', held: 5 } }),
+        changeOf('delete', 'parts', { code: '5.0' }),
+        changeOf('delete', 'tokens', { code: '5.0' }),
+        changeOf('delete', 'readings', { at: '5e-1' }),
+        changeOf('delete', 'readings', { at: '9007199254740993' }),
+        changeOf('insert', 'labels', { code: 8 }, { hlc: fresh }),
+      ]),
+    )
+    expect(deleted.status, JSON.stringify(deleted.body)).toBe(200)
+    const remaining = [['07 5', '8 1'], ['2 5'], [], ['kumasi tea 5'], ['box 5'], ['5 5'], ['9007199254740992 5']]
+    expect(rows()).toEqual(remaining)
+
+    const revived = await push(
+      server.base,
+      wireBatch(
+        [
+          changeOf('insert', 'labels', { code: '7' }),
+          changeOf('insert', 'counters', { id: 1 }),
+          changeOf('insert', 'codes', { code: 'Milk' }),
+          changeOf('insert', 'codes', { code: 'MILK' }),
+          changeOf('insert', 'stock', { shop: 'accra', sku: 'tea' }),
+          changeOf('insert', 'parts', { code: 5 }),
+          changeOf('insert', 'tokens', { code: '5.0' }),
+          changeOf('insert', 'readings', { at: 0.5 }),
+        ],
+        { fromSeq: '11' },
+      ),
+    )
+    expect([revived.status, revived.body]).toEqual([200, { applied: 0, skipped: 8, conflicts: 0 }])
+    expect(rows()).toEqual(remaining)
+  })
+
+  it('refuses a delete from a table without a primary key when its row ID is no integer that SQLite can store', async () => {
+    const server = await startDeviceServer()
+    await server.db.execute('CREATE TABLE events (body TEXT)')
+    await server.db.watch('events')
+    await server.db.execute("INSERT INTO events (rowid, body) VALUES (0, 'zero')")
+    for (const rowId of ['-0', '00', '0x0', ' 0', '9223372036854775808']) {
+      const refused = await push(
+        server.base,
+        wireBatch([{ ...deviceChange({ operation: 'delete', id: 1, table: 'events' }), rowId, primaryKey: {} }]),
+      )
+      expect([refused.status, errorCodeOf(refused.body)], rowId).toEqual([400, 'BATCH_VALIDATION_ERROR'])
+    }
+    expect(readSqlite(server.path, 'SELECT body FROM events')).toEqual([{ body: 'zero' }])
   })
 
   it('refuses a device whose schema version differs from the server with the version the server holds', async () => {

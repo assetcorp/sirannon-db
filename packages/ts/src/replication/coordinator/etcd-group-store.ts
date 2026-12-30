@@ -5,7 +5,7 @@ import { nodeSessionKey, replicationGroupKey } from './etcd-connection.js'
 import {
   assertActiveGroup,
   compareMemberSessions,
-  firstPagePosition,
+  createGroupRecord,
   overwriteGroupRecord,
   readGroupRecord,
 } from './etcd-group-record.js'
@@ -18,7 +18,6 @@ import {
   assertNonNegativeSeq,
   assertNonNegativeTerm,
   assertPrimaryInGroup,
-  buildReplicationGroupState,
   cloneReplicationGroupState,
   groupMemberIds,
   isEligiblePromotionSession,
@@ -85,20 +84,7 @@ export class EtcdGroupStore {
   }
 
   async createReplicationGroupState(input: SetReplicationGroupStateInput): Promise<CreateReplicationGroupStateResult> {
-    const key = replicationGroupKey(input.clusterId, input.groupId)
-    const tx = this.namespace.if(key, 'Create', '==', 0)
-    const fences: ICompare[] = []
-    const base = await firstPagePosition(this.namespace, input, tx, fences)
-    const candidate = buildReplicationGroupState(input, Date.now(), base)
-    const state = await proveInSyncMajority(this.namespace, tx, candidate, input.inSyncMajorityTerm ?? 0n)
-    const result = await commitGroupPut(this.namespace, tx, key, serializeGroupState(state), fences)
-    if (result) {
-      return { created: true, state: storedAt(state, result) }
-    }
-    const existing = await this.getReplicationGroupState(input.clusterId, input.groupId)
-    if (!existing && fences.length)
-      throw new CoordinatorError(`A node session registered while the coordinator created group '${input.groupId}'`)
-    return { created: false, state: existing }
+    return createGroupRecord(this.namespace, input)
   }
 
   async addVoter(input: AddVoterInput): Promise<VoterChangeResult> {

@@ -32,10 +32,14 @@ export interface ReplicationNodeOptions
    */
   transport: GrpcReplicationOptions
   /**
-   * Sets the driver that opens the databases you attach, so that the node can join groups at feature level 6. The
-   * node opens one in-memory database with it when it starts, and registers level 6 only when the driver loads
-   * Sirannon SQLite, which reads and installs database pages. Without a driver, or with one that lacks Sirannon
-   * SQLite, the node registers level 5, so the coordinator never raises one of its groups to page replication.
+   * Sets the driver that opens the databases that you attach. The node opens one in-memory database with it when it
+   * starts, to find out whether the driver loads Sirannon SQLite, which reads and installs database pages. A node with
+   * Sirannon SQLite registers feature level 6 and creates its groups with page replication, while a node without it
+   * registers level 5 and creates them with row replication.
+   *
+   * When you leave this out, the node checks the driver of the first database that you attach, or the driver of its
+   * pool's registry. Until then the coordinator refuses to raise the node's groups to level 6. If you later attach a
+   * database whose driver lacks Sirannon SQLite, the node registers level 5, unless it hosts a group at level 6.
    *
    * @public
    */
@@ -90,8 +94,16 @@ export interface ReplicationGroupConfig
    */
   role: TopologyRole
   /**
-   * Selects the feature level when the primary creates the group. Level 5 copies rows by default.
-   * Set this to 6 to copy pages from the first snapshot with Sirannon SQLite. Existing groups keep their level.
+   * Selects the feature level at which the primary creates the group. Level 6 replicates database pages, and level 5
+   * replicates rows. An existing group keeps its level until you raise it with `raiseFeatureLevel`.
+   *
+   * When you leave this out, the primary creates the group at level 6. If its driver lacks Sirannon SQLite, if its
+   * database has no file on disk, or if a shared node with a live session in the cluster registers a lower level, the
+   * primary creates the group at level 5 and emits a `SirannonWarning` with the code `SIRANNON_ROW_REPLICATION`
+   * through `process.emitWarning`. When you set 6, creation fails in those cases.
+   *
+   * At level 6, every copy needs a file on disk and the same encryption key, or no key on any of them, because each
+   * replica installs the primary's pages. Set 5 when your copies use different keys or when a replica is in memory.
    *
    * @public
    */

@@ -22,10 +22,10 @@ export interface ReplicationGroupConfig extends Omit<ReplicationConfig, 'nodeId'
 export class ReplicationNode {
     constructor(options: ReplicationNodeOptions);
     // @internal
-    acceptGroups(activate: (id: string) => void): {
+    acceptGroups(activate: (id: string) => void, driver: SQLiteDriver): Promise<{
         session: NodeSession;
         disconnect: () => void;
-    };
+    }>;
     attach(db: Database, config: ReplicationGroupConfig): Promise<ReplicationEngine>;
     // @internal
     connectGroup(id: string): void;

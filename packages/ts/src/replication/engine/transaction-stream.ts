@@ -93,7 +93,7 @@ function start(engine: ReplicationEngine, batch: ReplicationBatch, txId: string,
       resolver: table => resolverFor(engine, table),
       withinTx: async () => {
         source.assertOpen()
-        if (!engine.running || engine.coordinatorState?.primaryTerm !== source.term)
+        if (!engine.running || (engine.isCoordinatorMode() && engine.coordinatorState?.primaryTerm !== source.term))
           throw new BatchValidationError('The primary term changed before the replica committed')
       },
     }),
@@ -117,9 +117,8 @@ export async function applyReceivedBatch(engine: ReplicationEngine, batch: Repli
   if (
     pending &&
     (pending.source.peer !== peer ||
-      pending.source.term !== batch.primaryTerm ||
-      batch.afterSeq !== cursor ||
-      batch.changes[0]?.txId !== pending.source.txId)
+      (engine.isCoordinatorMode() && pending.source.term !== batch.primaryTerm) ||
+      (batch.afterSeq ?? 0n) > cursor)
   ) {
     await abortTransactionStream(engine)
     throw new BatchValidationError('The batch does not continue the open transaction')
@@ -149,7 +148,7 @@ export async function applyReceivedBatch(engine: ReplicationEngine, batch: Repli
     )
   }
   if (
-    (engine.coordinatorState?.featureLevel ?? 0) < 4 ||
+    (engine.isCoordinatorMode() && (engine.coordinatorState?.featureLevel ?? 0) < 4) ||
     batch.changes.length === 0 ||
     computeChecksum(batch.changes) !== batch.checksum
   )
@@ -160,7 +159,12 @@ export async function applyReceivedBatch(engine: ReplicationEngine, batch: Repli
   let committed = applied
   let ddl = false
   const droppedTables: string[] = []
-  for (let offset = 0; offset < batch.changes.length; ) {
+  const firstMissing = pending ? seqs.findIndex(([seq]) => seq > cursor) : 0
+  if (firstMissing === -1) return { committed, staged: true, droppedTables, ddl }
+  const unconnected = firstMissing === 0 && batch.afterSeq !== cursor
+  if (pending && (unconnected || batch.changes[firstMissing].txId !== pending.source.txId))
+    throw new BatchValidationError('The batch does not continue the open transaction')
+  for (let offset = firstMissing; offset < batch.changes.length; ) {
     const first = offset
     const txId = batch.changes[first].txId
     while (offset < batch.changes.length && batch.changes[offset].txId === txId) offset++

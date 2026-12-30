@@ -15,7 +15,7 @@ import { EtcdGroupStore } from './etcd-group-store.js'
 import { EtcdLeaseRegistry, revokeLeaseQuietly } from './etcd-lease-registry.js'
 import { renewEtcdLease } from './etcd-lease-renewal.js'
 import { loadEtcd3Module } from './etcd-loader.js'
-import { registerEtcdNodeSession } from './etcd-session-registration.js'
+import { registerEtcdNodeSession, updateEtcdSessionFeatureLevel } from './etcd-session-registration.js'
 import { watchEtcdNodeSessions } from './etcd-session-watch.js'
 import { admitEtcdTakeoverCandidate, recordEtcdHistoryTail } from './etcd-takeover.js'
 import { EtcdWatchers } from './etcd-watches.js'
@@ -134,6 +134,19 @@ export class EtcdClusterCoordinator implements ClusterCoordinator {
 
     const { namespace } = await this.connect()
     return registerEtcdNodeSession(namespace, this.leases, input)
+  }
+
+  /**
+   * Changes the feature level that a live session registers, and keeps the session's lease.
+   *
+   * @param leaseId - The lease of a session that this coordinator registered.
+   * @param featureLevel - The highest feature level that the node supports.
+   * @returns True once etcd stores the level, and false when the lease no longer holds the node's session.
+   * @internal
+   */
+  async updateSessionFeatureLevel(leaseId: string, featureLevel: number): Promise<boolean> {
+    const { namespace } = await this.connect()
+    return updateEtcdSessionFeatureLevel(namespace, this.leases, leaseId, featureLevel)
   }
 
   /** Returns one node's session, or null once its lease expires. */

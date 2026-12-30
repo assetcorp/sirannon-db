@@ -411,9 +411,9 @@ export class ChangeTracker {
     // @internal
     get cursor(): bigint;
     // @internal
-    followRename(conn: SQLiteConnection, from: string, to: string): Promise<(() => void) | null>;
+    followRename(conn: SQLiteConnection, from: string, to: string): Promise<void>;
     // @internal
-    forgetDroppedTable(conn: SQLiteConnection, table: string): Promise<(() => void) | null>;
+    forgetDroppedTable(conn: SQLiteConnection, table: string): Promise<void>;
     // @internal
     getMinSeq(conn: SQLiteConnection): Promise<bigint | null>;
     // @internal (undocumented)
@@ -426,6 +426,8 @@ export class ChangeTracker {
     readSinceTables(conn: SQLiteConnection, tables: readonly string[], afterSeq: bigint, upToSeq: bigint, limit: number): Promise<ChangeEvent[]>;
     // @internal
     refreshAllTriggersUsingConnection(conn: SQLiteConnection, rebuilt?: ReadonlySet<string>): Promise<void>;
+    // @internal
+    restorePoint(): () => void;
     // @internal (undocumented)
     seekToLatest(conn: SQLiteConnection): Promise<void>;
     // @internal
@@ -1659,6 +1661,8 @@ export class Transaction {
     // @internal
     abandon(): void;
     // @internal
+    protected aroundBatch<T>(_sql: string, apply: () => Promise<T>): Promise<T>;
+    // @internal
     protected aroundStatement<T>(_sql: string, apply: () => Promise<T>): Promise<T>;
     // @internal
     protected assertOpen(): void;
@@ -1679,6 +1683,8 @@ export class Transaction {
     withDeadline(deadline: ExecutionDeadline | null): this;
     // @internal
     withMeter(meter: StatementMeter | null): this;
+    // @internal
+    withMigrationRules(rules: MigrationExpiryRules | null): this;
 }
 
 // @public

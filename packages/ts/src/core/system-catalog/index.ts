@@ -29,8 +29,8 @@ export {
   selectMinNodeChangeSeqAfter,
   selectNewestChangeBefore,
   selectOldestChangesEnd,
+  selectOtherNodeChangeExists,
   selectSeqBeforeOldestChange,
-  selectStampedChangeExists,
 } from './changes-retention.js'
 export {
   ensureChangesTable,
@@ -60,6 +60,7 @@ export {
   prepareDeleteRowColumnVersionsUpToHlc,
   prepareUpsertColumnVersions,
   prepareUpsertNewerColumnVersion,
+  selectColumnVersionExists,
   selectMaxColumnVersionHlc,
   selectMaxColumnVersionHlcForRow,
   updateColumnVersionsColumnName,

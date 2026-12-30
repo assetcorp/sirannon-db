@@ -109,17 +109,28 @@ export async function selectMaxNodeChangeSeqThrough(
 }
 
 /**
- * Returns whether the log holds a change that a replication node stamped with its ID.
+ * Returns whether the log holds a change with the ID of a node other than the database itself, such as a replication
+ * engine that uses the file at other times.
  *
  * @param conn - The connection to read the change log through.
  * @param tableName - The change log table, which has to be a safe identifier.
+ * @param databaseNodeId - The ID with which the database stamps the writes that it takes without an engine, or the
+ * empty string when it has none.
  * @returns `true` when the log holds such a change.
  * @internal
  */
-export async function selectStampedChangeExists(conn: SQLiteConnection, tableName: string): Promise<boolean> {
+export async function selectOtherNodeChangeExists(
+  conn: SQLiteConnection,
+  tableName: string,
+  databaseNodeId: string,
+): Promise<boolean> {
   assertSafeIdentifier(tableName)
-  const stmt = await conn.prepare(`SELECT 1 AS present FROM "${tableName}" WHERE node_id > '' LIMIT 1`)
-  return (await stmt.get()) !== undefined
+  const stmt = await conn.prepare(
+    `SELECT EXISTS (SELECT 1 FROM "${tableName}" WHERE node_id > '' AND node_id < ?)
+       OR EXISTS (SELECT 1 FROM "${tableName}" WHERE node_id > ?) AS present`,
+  )
+  const row = await stmt.get<{ present: number | bigint }>(databaseNodeId, databaseNodeId)
+  return Number(row?.present ?? 0) === 1
 }
 
 /**

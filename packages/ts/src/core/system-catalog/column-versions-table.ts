@@ -151,7 +151,24 @@ export function prepareDeleteRowColumnVersionsUpToHlc(conn: SQLiteConnection): P
 }
 
 /**
- * Moves every column version of one table to the table's new name, after `ALTER TABLE ... RENAME TO`.
+ * Returns whether the table holds a version for any row of one table.
+ *
+ * @param conn - The connection to read the table through.
+ * @param table - The stored name of the table.
+ * @returns `true` when the table holds such a version.
+ * @internal
+ */
+export async function selectColumnVersionExists(conn: SQLiteConnection, table: string): Promise<boolean> {
+  const stmt = await trustedStatement(
+    conn,
+    `SELECT 1 AS present FROM ${COLUMN_VERSIONS_TABLE} WHERE table_name = ? LIMIT 1`,
+  )
+  return (await stmt.get(table)) !== undefined
+}
+
+/**
+ * Moves every column version of one table to the table's new name, after `ALTER TABLE ... RENAME TO`, in place of the
+ * versions that a dropped table leaves under that name.
  *
  * @param conn - The writer connection, inside the transaction that renames the table.
  * @param from - The table's name before the rename.
@@ -160,6 +177,8 @@ export function prepareDeleteRowColumnVersionsUpToHlc(conn: SQLiteConnection): P
  * @internal
  */
 export async function updateColumnVersionsTableName(conn: SQLiteConnection, from: string, to: string): Promise<void> {
+  if (from === to || !(await selectColumnVersionExists(conn, from))) return
+  await deleteColumnVersionsOfTable(conn, to)
   const stmt = await trustedStatement(conn, `UPDATE ${COLUMN_VERSIONS_TABLE} SET table_name = ? WHERE table_name = ?`)
   await stmt.run(to, from)
 }
@@ -180,6 +199,7 @@ export async function updateColumnVersionsColumnName(
   from: string,
   to: string,
 ): Promise<void> {
+  if (from.toLowerCase() !== to.toLowerCase()) await deleteColumnVersionsOfColumn(conn, table, to)
   const stmt = await trustedStatement(
     conn,
     `UPDATE ${COLUMN_VERSIONS_TABLE} SET column_name = ? WHERE table_name = ? AND column_name = ? COLLATE NOCASE`,

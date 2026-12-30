@@ -96,6 +96,7 @@ function groupEntries(
  * @param batch - The validated batch.
  * @param seqs - The sequences of each change, from `attributeChangeSeqs`.
  * @param lastApplied - The highest sequence that the applied-changes table records for the batch's source.
+ * @param fromDevice - Whether the source is a device, since only a device's changes are ever in the staging table.
  * @returns How many changes are left out, and the groups to apply in order.
  * @throws {@link BatchValidationError} when a batch whose transaction continues carries a schema change.
  * @internal
@@ -105,13 +106,14 @@ export async function planBatch(
   batch: ReplicationBatch,
   seqs: readonly bigint[][],
   lastApplied: bigint,
+  fromDevice: boolean,
 ): Promise<BatchPlan> {
   const source = batch.sourceNodeId
   const recorded =
     batch.fromSeq <= lastApplied
       ? await selectAppliedSourceSeqsInRange(conn, source, batch.fromSeq, lastApplied)
       : NO_SEQS
-  let tail = batch.changeSeqs === undefined ? null : await selectStagedPushTail(conn, source)
+  let tail = fromDevice && batch.changeSeqs !== undefined ? await selectStagedPushTail(conn, source) : null
   const staged =
     tail !== null && batch.fromSeq <= tail.maxSeq
       ? await selectStagedPushSeqsInRange(conn, source, batch.fromSeq, tail.maxSeq)

@@ -1,4 +1,5 @@
 import type { Database } from '../core/database.js'
+import type { SQLiteDriver } from '../core/driver/types.js'
 import { maxChangeBytes } from '../core/sync/change-bytes.js'
 import type { NodeHealthState } from '../core/types.js'
 import { DEFAULT_MAX_PENDING_WRITES, DEFAULT_RETRY_AFTER_MS } from '../core/worker/config.js'
@@ -19,7 +20,7 @@ import { controllerIsIncompatible } from './node/controller-compatibility.js'
 import { NodeSession } from './node/node-session.js'
 import type { ReplicationGroupConfig, ReplicationNodeOptions } from './node/options.js'
 import { pooledWriter } from './node/pooled-writer.js'
-import { assertHostsPages, nodeRegistration } from './node/registration.js'
+import { assertHostsPages, nodeRegistration, settleFeatureLevel } from './node/registration.js'
 import { PrimaryReplicaTopology } from './topology/primary-replica.js'
 
 export type { ReplicationGroupConfig, ReplicationNodeOptions } from './node/options.js'
@@ -132,10 +133,12 @@ export class ReplicationNode {
    * Connects requests for dormant groups to the pool on this node.
    *
    * @param activate - Opens a registered database for a group member.
+   * @param driver - The driver that opens the pool's databases, which settles the feature level that the node registers.
    * @returns The shared session and a function that disconnects the pool.
    * @internal
    */
-  acceptGroups(activate: (id: string) => void) {
+  async acceptGroups(activate: (id: string) => void, driver: SQLiteDriver) {
+    if (this.session) await settleFeatureLevel(this.session, this.options.driver ?? driver)
     const network = this.network
     if (!network || !this.session || network.activate || this.closed)
       throw new TopologyError('A pool needs a started node without another pool')
@@ -172,8 +175,10 @@ export class ReplicationNode {
    * @param db - The writable database to replicate.
    * @param config - The group's identity, role, and replication settings.
    * @returns The engine for this database.
-   * @throws ReplicationError with `REPLICATION_ERROR` when the node's driver supports page replication and the
-   * database's driver lacks Sirannon SQLite.
+   * @throws ReplicationError with `REPLICATION_ERROR` when the database's driver lacks Sirannon SQLite, and either the
+   * driver in the node's options has it or the node hosts a group with page replication.
+   * @throws ProtocolVersionMismatchError with `PROTOCOL_VERSION_MISMATCH` when the group's feature level is higher than
+   * the level that the node supports.
    * @public
    */
   attach(db: Database, config: ReplicationGroupConfig): Promise<ReplicationEngine> {
@@ -196,6 +201,10 @@ export class ReplicationNode {
     this.attaching.set(config.groupId, opening)
     return opening
   }
+  private hosted() {
+    const { nodeId, driver } = this.options
+    return { nodeId, driver, attached: (id: string) => this.groups.has(id) || this.attaching.has(id) }
+  }
   private async open(db: Database, group: ReplicationGroupConfig): Promise<ReplicationEngine> {
     await this.start()
     const session = this.session,
@@ -203,7 +212,7 @@ export class ReplicationNode {
     if (this.closed || !session || !network)
       throw new TopologyError('The replication node closed while attaching its database')
     const config = this.options
-    await assertHostsPages(db, config)
+    await assertHostsPages(db, session, this.hosted())
     const size = maxChangeBytes(group.maxChangeBytes ?? config.maxChangeBytes)
     if (size > maxChangeBytes(config.maxChangeBytes)) throw new RangeError('The group exceeds the node maxChangeBytes')
     const { GroupTransport } = await import('../transport/grpc/group-transport.js')

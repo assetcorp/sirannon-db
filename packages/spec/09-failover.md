@@ -30,7 +30,11 @@ Each node session includes the node's client address and its replication address
 
 From feature level 4, a process that hosts several groups must register one node session for all of them, and those groups must share that session and one stream to each other node (see [Shared Streams](04-transport.md#shared-streams)).
 
-- A node must create a hosted group at level 5 unless the operator selects level 6 at creation.
+- When the operator selects no level, a node must create a hosted group at the lowest level that any live shared session in the cluster registers, or at level 5 when that level is lower or when the database has no file on disk.
+- When a node creates a group below level 6 without an operator's choice, it must log a warning that contains the ID of each node whose shared session registers a level below 6.
+- When the operator selects level 6 or higher, the coordinator must refuse the creation while a live shared session registers a lower level.
+- When the operator selects no level, a node must refuse to create a group from a database that holds the page history of a group that the coordinator has no record of.
+- When a database holds a first page commit from a creation that the coordinator never recorded, a node must remove that commit before the database starts or joins the same group.
 - A hosted node must refuse to start a group below level 4.
 - A group must record the session lease under which each in-sync node joined the set, and a recorded node counts towards a majority only while its live session holds that lease.
 - A node with a new session must prove its position before the primary admits that session.
@@ -141,8 +145,8 @@ Each group records a `featureLevel`, which is 1 in a group state written without
 ### Page Replication
 
 - The coordinator must restrict [page replication](03-replication.md#page-replication) to hosted groups at level 6 or higher.
-- Before creating a group at level 6, the primary must durably record the first snapshot's commit ID and highest assigned change-log sequence in the database.
-- The coordinator must verify that the primary's live session supports level 6 in the same transaction that creates the group and records the snapshot as its durability point.
+- Before creating a group at level 6 or higher, the primary must durably record the first snapshot's commit ID and highest assigned change-log sequence in the database.
+- The coordinator must check the level of every live shared session in the transaction that creates the group and records the snapshot as its durability point.
 - The coordinator must admit only the first primary to the in-sync set at creation.
 - An existing group must follow the [upgrade rules](#recovery-and-rolling-upgrades) to reach level 6.
 
@@ -165,7 +169,14 @@ Each group records a `featureLevel`, which is 1 in a group state written without
 
 - Each node must recover the last complete commit ID and sequence together.
 - Each voter must include both values in [restart and takeover reports](#replication-group-and-node-identity), even for an empty change log.
-- A candidate must count a report only if its history includes the reported commit at the reported sequence.
+- A restarted primary or a takeover candidate must hold the group's durability commit before it counts a report.
+- It must count a report as no higher than its history when that history includes the reported commit at the reported sequence, or when the reported sequence is lower than the group's durability point.
+- It must treat every other report as higher.
+- A voter that lacks the durability commit must record its takeover report, and it must not ask the coordinator to admit it.
+- A promoted voter that holds its recorded in-sync lease must start its term even when it lacks the durability commit, and it must record its latest commit as the new durability point.
+- The coordinator must accept a durability point with a lower sequence only in the write that records the start of a term.
+- Before it confirms a write, a primary that lowered the durability point must raise its highest assigned change-log sequence to at least that of the previous durability point.
+- When every voter that is neither repairing nor faulted holds a live session and a takeover report, and none of them can count enough reports, each of those voters must report `NO_SAFE_PRIMARY` as a replication error once for each version of the group's state.
 - The primary must record the commit ID with the durability point at the start of each term.
 - The primary must count only acknowledgements from the current group opening that prove the required commit or a verified successor.
 - For admission, the primary must verify both the durability point and the latest commit that it confirmed.

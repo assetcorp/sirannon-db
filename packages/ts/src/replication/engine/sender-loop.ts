@@ -134,16 +134,14 @@ export class SenderLoop {
     if (engine.coordinatorAuthority) await ensurePrimaryTermStart(engine)
     const state = engine.coordinatorState
     const origins = engine.isCoordinatorMode() ? historyOrigins(engine) : undefined
+    const splitsTransactions = engine.isCoordinatorMode()
+      ? (state?.featureLevel ?? 0) >= 4
+      : !engine.config.topology.requiresConflictResolution()
     let latest: ReplicationBatch | undefined
     const read = async (afterSeq: bigint) => {
       if (latest?.afterSeq === afterSeq && latest.toSeq === engine.lastLocalSeq && state === engine.coordinatorState)
         return latest
-      const batch = await engine.log.readBatch(
-        afterSeq,
-        engine.batchSize,
-        origins,
-        (engine.coordinatorState?.featureLevel ?? 0) >= 4,
-      )
+      const batch = await engine.log.readBatch(afterSeq, engine.batchSize, origins, splitsTransactions)
       if (engine.host && batch?.toSeq === engine.lastLocalSeq && state === engine.coordinatorState)
         latest = { ...batch, afterSeq }
       return batch
@@ -163,14 +161,14 @@ export class SenderLoop {
       if (deadline !== undefined && nowMs < deadline) continue
       this.awaitingPosition.delete(peerId)
       if (!peerState) {
-        await this.sendNextBatch(peerId, undefined, read, nowMs)
+        await this.sendNextBatch(peerId, undefined, read)
         continue
       }
       engine.peerTracker.expireTimedOutBatches(peerId, nowMs, engine.ackTimeoutMs)
       const openSlots = engine.maxPendingBatches - peerState.pendingBatches
       for (let sent = 0; sent < openSlots; sent++) {
-        if (engine.host && peerState.inFlightBatches.some(batch => batch.sentAt === Number.POSITIVE_INFINITY)) break
-        if (!(await this.sendNextBatch(peerId, peerState, read, nowMs))) break
+        if (peerState.inFlightBatches.some(batch => batch.sentAt === Number.POSITIVE_INFINITY)) break
+        if (!(await this.sendNextBatch(peerId, peerState, read))) break
       }
     }
   }
@@ -179,7 +177,6 @@ export class SenderLoop {
     peerId: string,
     peerState: PeerState | undefined,
     read: (afterSeq: bigint) => Promise<ReplicationBatch | null>,
-    nowMs: number,
   ): Promise<boolean> {
     const engine = this.engine
     const fromSeq = peerState?.lastSentSeq ?? engine.lastSentSeq
@@ -208,7 +205,7 @@ export class SenderLoop {
       batchId: batch.batchId,
       fromSeq: batch.fromSeq,
       toSeq: batch.toSeq,
-      sentAt: engine.host ? Number.POSITIVE_INFINITY : nowMs,
+      sentAt: Number.POSITIVE_INFINITY,
     }
     if (peerState) {
       peerState.pendingBatches += 1
@@ -219,7 +216,6 @@ export class SenderLoop {
     engine.config.transport
       .send(peerId, batch)
       .then(() => {
-        if (!engine.host) return
         inFlight.sentAt = Date.now()
         if (
           peerState?.connected &&

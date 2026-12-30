@@ -3,7 +3,7 @@ import type { KeptLog } from '../core/backup/kept-log.js'
 import type { SQLiteDriver } from '../core/driver/types.js'
 import type { StorageHost, StoredDatabase } from '../core/storage/engine.js'
 import { StorageError } from '../core/storage/errors.js'
-import type { StorageMember } from '../core/storage/group.js'
+import type { StorageMember, UploadPlan } from '../core/storage/group.js'
 import { type ResolvedStorage, resolveStorageOptions } from '../core/storage/options.js'
 import type { ReplacementRequest, StoredReplacement } from '../core/storage/replacement.js'
 import type { StorageHold, StorageOptions, StorageStatus } from '../core/storage/types.js'
@@ -14,7 +14,7 @@ import { FileReplacement } from './file-replacement.js'
 import { removeLocalState } from './local-state.js'
 import type { NativePages } from './native-pages.js'
 import { phaseFrom } from './open-stored.js'
-import { PageFetcher } from './page-fetcher.js'
+import { PageFetcher, writerBasis } from './page-fetcher.js'
 import { fetchAbsentPages } from './page-return.js'
 import { removeStoredFiles } from './replacement-files.js'
 import { replaceWithOrdinaryFile } from './root-copy.js'
@@ -63,7 +63,7 @@ export class StoredFile implements StoredDatabase {
     this.fetcher = new PageFetcher(
       client,
       native,
-      () => state.index,
+      () => writerBasis(state.index),
       failure => this.noteFetch(failure),
     )
     this.trimmer = new CacheTrimmer(
@@ -333,12 +333,14 @@ export class StoredFile implements StoredDatabase {
     return this.uploads.finish(skipsLastUpload)
   }
 
-  async close(): Promise<void> {
-    if (this.hosted === null) return
+  async close(): Promise<UploadPlan | null> {
+    if (this.hosted === null) return null
     this.hosted = null
-    const holdsLog = await holdsBytes(`${this.parts.path}-wal`).catch(() => true)
-    if (!holdsLog && !this.discards && this.uploads.continueClosed()) return
+    const plan = this.discards ? null : this.uploads.uploadPlan
+    const hasLog = await holdsBytes(`${this.parts.path}-wal`).catch(() => true)
+    if (!this.discards && this.uploads.continueClosed(hasLog)) return null
     await this.release()
+    return plan
   }
 
   isSuperseded(): Promise<boolean> {

@@ -6,7 +6,7 @@ import type { WorkerHostOptions } from '../core/worker/host.js'
 import { watchNodeWriteAheadLog } from '../drivers/node-file-watch.js'
 import { PAGE_ABSENT_CODE, STORE_UNAVAILABLE_CODE, STORED_PAGE_CORRUPT_CODE } from './native-pages.js'
 import { RoamingReader } from './roaming-reader.js'
-import type { ThreadSet } from './worker-threads.js'
+import type { StorageThread, ThreadSet } from './worker-threads.js'
 
 type WriterHostStart = NonNullable<SQLiteDriver['startWriterHost']>
 type KeySource = () => Promise<Uint8Array>
@@ -27,12 +27,42 @@ export interface HostedDatabase {
   keepsJournalMode?: boolean
   /** Returns the last failure of a fetch, or `null` when the last fetch succeeds. */
   lastFailure: () => string | null
+  /** The files that another process can replace, or `undefined` when this process writes to them. */
+  replaceable?: ReplaceableFiles
 }
 
-function storageFailures(path: string, lastFailure: () => string | null): ErrorTranslation {
+/**
+ * The files of a database that another process writes to and can replace.
+ *
+ * @internal
+ */
+export interface ReplaceableFiles {
+  /**
+   * Opens a connection to the newest files.
+   *
+   * @param connect - Opens the connection.
+   * @returns What `connect` returns.
+   */
+  open<T>(connect: () => Promise<T>): Promise<T>
+  /**
+   * Returns whether a failure comes from a replacement of the files.
+   *
+   * @param error - The failure.
+   */
+  isReplaced(error: unknown): boolean
+}
+
+function storageFailures({ path, lastFailure, replaceable }: HostedDatabase): ErrorTranslation {
   return failure => {
     if (failure instanceof SirannonError || typeof failure !== 'object' || failure === null) return null
     const { code } = failure as { code?: unknown }
+    if (replaceable?.isReplaced(failure)) {
+      return new StorageError(
+        `Another process replaces the files at ${path} during the read, so send the read again`,
+        'STORAGE_UNAVAILABLE',
+        failure,
+      )
+    }
     if (code === PAGE_ABSENT_CODE) {
       return new StorageError(
         'The disk of this node lacks a page that the query needs, and the query reads only the pages on disk',
@@ -84,8 +114,8 @@ function durableLevel(level: SynchronousLevel | undefined): SynchronousLevel {
  * @internal
  */
 export function hostedDriver(database: HostedDatabase): SQLiteDriver {
-  const { base, startHost, path, readers, writers } = database
-  const translate = storageFailures(path, database.lastFailure)
+  const { base, startHost, path, readers, writers, replaceable } = database
+  const translate = storageFailures(database)
   const features = {
     limitsTime: base.capabilities.executionTimeouts === true,
     countsRows: base.capabilities.rowCounts,
@@ -128,11 +158,14 @@ export function hostedDriver(database: HostedDatabase): SQLiteDriver {
   }
 
   async function openReader(options: OpenOptions, hostOptions: WorkerHostOptions): Promise<SQLiteConnection> {
+    const openOn = (thread: StorageThread) =>
+      startHost(path, options, { ...hostOptions, pool: thread.pool, writeTimeoutMs: 0, maxRestarts: 0 })
     try {
       const reader = await RoamingReader.open(
         readers,
-        thread => startHost(path, options, { ...hostOptions, pool: thread.pool, writeTimeoutMs: 0, maxRestarts: 0 }),
+        replaceable === undefined ? openOn : thread => replaceable.open(() => openOn(thread)),
         features,
+        replaceable?.isReplaced,
       )
       return mapConnectionErrors(reader, translate)
     } catch (err) {

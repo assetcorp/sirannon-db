@@ -3,6 +3,11 @@ namespace sirannon {
 static const uint8_t kMapMagic[8] = {'S', 'I', 'R', 'M', 'A', 'P', '0', '1'};
 static const uint32_t kMapVersion = 1;
 static const uint32_t kLoadPages = 1u << 20;
+static const uint32_t kHeaderFieldBytes = 64;
+static const uint32_t kCleanOffset = 32;
+static const uint32_t kReplacedOffset = 33;
+static const uint32_t kRemovalsOffset = 40;
+static const uint32_t kRemovalsPerMillisecondBits = 20;
 
 static void PutInteger(uint8_t* out, uint32_t value) {
   out[0] = value >> 24;
@@ -13,6 +18,20 @@ static void PutInteger(uint8_t* out, uint32_t value) {
 
 static uint32_t GetInteger(const uint8_t* in) {
   return (uint32_t(in[0]) << 24) | (uint32_t(in[1]) << 16) | (uint32_t(in[2]) << 8) | in[3];
+}
+
+int ReadMapHeader(sqlite3_file* file, MapHeader* header) {
+  uint8_t bytes[kHeaderFieldBytes];
+  int rc = file->pMethods->xRead(file, bytes, sizeof(bytes), 0);
+  if (rc == SQLITE_IOERR_SHORT_READ) return SQLITE_CORRUPT;
+  if (rc != SQLITE_OK) return rc;
+  if (memcmp(bytes, kMapMagic, sizeof(kMapMagic)) != 0 || GetInteger(bytes + 8) != kMapVersion) return SQLITE_CORRUPT;
+  header->page_size = GetInteger(bytes + 12);
+  memcpy(header->file_start, bytes + 16, kFileStartBytes);
+  header->clean = bytes[kCleanOffset] == 1;
+  header->replaced = bytes[kReplacedOffset] == 1;
+  header->removals = (uint64_t(GetInteger(bytes + kRemovalsOffset)) << 32) | GetInteger(bytes + kRemovalsOffset + 4);
+  return SQLITE_OK;
 }
 
 static uint8_t RecordedValue(uint8_t value) {
@@ -58,7 +77,12 @@ int PageMap::Open(const std::string& path, bool create) {
   if (rc == SQLITE_OK && (opened & SQLITE_OPEN_READONLY)) rc = SQLITE_READONLY;
   if (rc == SQLITE_OK) rc = file->pMethods->xLock(file, SQLITE_LOCK_SHARED);
   if (rc == SQLITE_OK) rc = file->pMethods->xLock(file, SQLITE_LOCK_EXCLUSIVE);
-  if (rc == SQLITE_OK && create) rc = file->pMethods->xTruncate(file, 0);
+  if (rc == SQLITE_OK && create) {
+    auto now = std::chrono::system_clock::now().time_since_epoch();
+    uint64_t milliseconds = uint64_t(std::chrono::duration_cast<std::chrono::milliseconds>(now).count());
+    removals.store(milliseconds << kRemovalsPerMillisecondBits, std::memory_order_seq_cst);
+    rc = file->pMethods->xTruncate(file, 0);
+  }
   return rc;
 }
 
@@ -184,16 +208,15 @@ int PageMap::Resize(uint32_t pages, uint8_t value) {
 }
 
 int PageMap::Load(uint32_t pages) {
-  uint8_t header[64];
-  int rc = file->pMethods->xRead(file, header, sizeof(header), 0);
-  if (rc == SQLITE_IOERR_SHORT_READ || (rc == SQLITE_OK && (memcmp(header, kMapMagic, sizeof(kMapMagic)) != 0 ||
-                                                            GetInteger(header + 8) != kMapVersion))) {
-    return SQLITE_CORRUPT;
-  }
+  MapHeader header;
+  int rc = ReadMapHeader(file, &header);
   if (rc != SQLITE_OK) return rc;
-  SetPageSize(GetInteger(header + 12));
-  memcpy(file_start, header + 16, kFileStartBytes);
-  loaded_clean = header[32] == 1;
+  SetPageSize(header.page_size);
+  memcpy(file_start, header.file_start, kFileStartBytes);
+  loaded_clean = header.clean;
+  removals.store(header.removals + 1, std::memory_order_seq_cst);
+  if (header.replaced) rc = WriteHeader(header.clean);
+  if (rc != SQLITE_OK) return rc;
   rc = Resize(pages, kUnrecorded);
   if (rc != SQLITE_OK) return rc;
   sqlite3_int64 size = 0;
@@ -210,7 +233,8 @@ int PageMap::Load(uint32_t pages) {
       uint8_t value = values[i];
       uint8_t state = value & kStateMask;
       if (state > kPending) return SQLITE_CORRUPT;
-      if (state == kStored && !loaded_clean && start + i + 1 != LockPage()) value |= kUnverified;
+      if (start + i + 1 == LockPage()) value = kStored;
+      else if (state == kStored && !loaded_clean) value |= kUnverified;
       Count(Slot(start + i + 1)->exchange(value, std::memory_order_seq_cst), value);
     }
   }
@@ -233,15 +257,21 @@ PageCounts PageMap::Counts() const {
   return result;
 }
 
-void PageMap::TakeChanges(MapBlocks* blocks) {
+bool PageMap::TakeChanges(MapBlocks* blocks) {
   uint32_t pages = PageCount();
+  bool removing = false;
   for (uint32_t start = 0; start < pages; start += kMapBlockPages) {
     if (ChangedBlock(start).exchange(0, std::memory_order_seq_cst) == 0) continue;
     uint32_t length = pages - start < kMapBlockPages ? pages - start : kMapBlockPages;
     std::vector<uint8_t> values(length);
-    for (uint32_t i = 0; i < length; i++) values[i] = RecordedValue(Get(start + i + 1));
+    for (uint32_t i = 0; i < length; i++) {
+      uint8_t value = Get(start + i + 1);
+      removing = removing || (value & kStateMask) == kRemoving;
+      values[i] = RecordedValue(value);
+    }
     blocks->emplace_back(start, std::move(values));
   }
+  return removing;
 }
 
 void PageMap::KeepChanges(const MapBlocks& blocks) {
@@ -249,7 +279,12 @@ void PageMap::KeepChanges(const MapBlocks& blocks) {
 }
 
 int PageMap::WriteChanges(const MapBlocks& blocks) {
-  for (const auto& [start, values] : blocks) {
+  for (const auto& [start, taken] : blocks) {
+    std::vector<uint8_t> values = taken;
+    std::lock_guard<std::mutex> lock(values_mutex);
+    for (uint32_t i = 0; i < values.size(); i++) {
+      if ((values[i] & kStateMask) == kAbsent && IsPending(Get(start + i + 1))) values[i] = kPending;
+    }
     int rc = file->pMethods->xWrite(file, values.data(), int(values.size()), sqlite3_int64(kMapHeaderBytes) + start);
     if (rc != SQLITE_OK) {
       KeepChanges(blocks);
@@ -259,13 +294,49 @@ int PageMap::WriteChanges(const MapBlocks& blocks) {
   return SQLITE_OK;
 }
 
-int PageMap::WriteHeader(bool clean) {
-  uint8_t header[64] = {0};
+int PageMap::NoteWritten(uint32_t first, uint32_t last) {
+  std::lock_guard<std::mutex> lock(values_mutex);
+  uint32_t unrecorded = last > PageCount() ? PageCount() + 1 : last + 1;
+  for (uint32_t page = first; page < unrecorded; page++) {
+    uint8_t value = Get(page);
+    bool recorded = IsPresent(value) && ((value & kStateMask) != kStored || !(value & kStoredSinceRecord));
+    if (!recorded) unrecorded = page;
+  }
+  if (unrecorded <= last) {
+    const std::vector<uint8_t> values(last - unrecorded + 1, kPending);
+    int rc = file->pMethods->xWrite(file, values.data(), int(values.size()),
+                                    sqlite3_int64(kMapHeaderBytes) + unrecorded - 1);
+    if (rc != SQLITE_OK) return rc;
+  }
+  if (last > PageCount()) {
+    int rc = Resize(last, kPending);
+    if (rc != SQLITE_OK) return rc;
+  }
+  for (uint32_t page = first; page <= last; page++) Set(page, kPending | kReferenced);
+  return SQLITE_OK;
+}
+
+int PageMap::ShareRemoval() {
+  std::lock_guard<std::mutex> lock(header_mutex);
+  uint8_t bytes[8];
+  uint64_t value = removals.fetch_add(1, std::memory_order_seq_cst) + 1;
+  PutInteger(bytes, uint32_t(value >> 32));
+  PutInteger(bytes + 4, uint32_t(value));
+  return file->pMethods->xWrite(file, bytes, sizeof(bytes), kRemovalsOffset);
+}
+
+int PageMap::WriteHeader(bool clean, bool replaced) {
+  std::lock_guard<std::mutex> lock(header_mutex);
+  uint8_t header[kHeaderFieldBytes] = {0};
+  uint64_t removed = Removals();
   memcpy(header, kMapMagic, sizeof(kMapMagic));
   PutInteger(header + 8, kMapVersion);
   PutInteger(header + 12, PageSize());
   memcpy(header + 16, file_start, kFileStartBytes);
-  header[32] = clean ? 1 : 0;
+  header[kCleanOffset] = clean ? 1 : 0;
+  header[kReplacedOffset] = replaced ? 1 : 0;
+  PutInteger(header + kRemovalsOffset, uint32_t(removed >> 32));
+  PutInteger(header + kRemovalsOffset + 4, uint32_t(removed));
   return file->pMethods->xWrite(file, header, sizeof(header), 0);
 }
 

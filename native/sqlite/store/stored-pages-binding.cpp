@@ -1,57 +1,5 @@
 namespace sirannon {
 
-static Napi::Error StoredFileError(Napi::Env env, int code) {
-  Napi::Error error = Napi::Error::New(env, sqlite3_errstr(code));
-  error.Set("sqliteCode", Napi::Number::New(env, code));
-  return error;
-}
-
-template <typename Result>
-class StoredFileTask : public Napi::AsyncWorker {
-public:
-  using Work = std::function<int(StoredFile&, Result&)>;
-  using Convert = std::function<Napi::Value(Napi::Env, Result&)>;
-
-  StoredFileTask(Napi::Env env, std::shared_ptr<StoredFile> store, Work work, Convert convert)
-      : Napi::AsyncWorker(env), deferred(Napi::Promise::Deferred::New(env)), store(std::move(store)),
-        work(std::move(work)), convert(std::move(convert)) {}
-
-  void Keep(Napi::Value value) { kept.push_back(Napi::Persistent(value.As<Napi::Object>())); }
-  Napi::Promise Start() {
-    Napi::Promise promise = deferred.Promise();
-    Queue();
-    return promise;
-  }
-
-protected:
-  void Execute() override { code = work(*store, result); }
-  void OnOK() override {
-    if (code != SQLITE_OK) deferred.Reject(StoredFileError(Env(), code).Value());
-    else deferred.Resolve(convert(Env(), result));
-  }
-
-private:
-  Napi::Promise::Deferred deferred;
-  std::shared_ptr<StoredFile> store;
-  std::vector<Napi::ObjectReference> kept;
-  Work work;
-  Convert convert;
-  Result result{};
-  int code = SQLITE_OK;
-};
-
-static Napi::Uint32Array ToPages(Napi::Env env, const std::vector<uint32_t>& pages) {
-  Napi::Uint32Array array = Napi::Uint32Array::New(env, pages.size());
-  if (!pages.empty()) memcpy(array.Data(), pages.data(), pages.size() * sizeof(uint32_t));
-  return array;
-}
-
-static Napi::Value ToBuffer(Napi::Env env, std::vector<uint8_t>& bytes) {
-  std::vector<uint8_t>* held = new std::vector<uint8_t>(std::move(bytes));
-  return Napi::Buffer<uint8_t>::NewOrCopy(
-      env, held->data(), held->size(), [](Napi::Env, uint8_t*, std::vector<uint8_t>* owned) { delete owned; }, held);
-}
-
 class StoredPages : public Napi::ObjectWrap<StoredPages> {
 public:
   static Napi::Function Init(Napi::Env env);
@@ -67,6 +15,9 @@ private:
 
   Napi::Value TakeRequests(const Napi::CallbackInfo& info);
   Napi::Value Install(const Napi::CallbackInfo& info);
+  Napi::Value KeepUnchanged(const Napi::CallbackInfo& info);
+  Napi::Value ReadRemovals(const Napi::CallbackInfo& info);
+  Napi::Value Recheck(const Napi::CallbackInfo& info);
   Napi::Value Fail(const Napi::CallbackInfo& info);
   Napi::Value Collect(const Napi::CallbackInfo& info);
   Napi::Value Describe(const Napi::CallbackInfo& info);
@@ -78,6 +29,7 @@ private:
   Napi::Value HoldCheckpoints(const Napi::CallbackInfo& info);
   Napi::Value ReleaseCheckpoints(const Napi::CallbackInfo& info);
   Napi::Value LimitPending(const Napi::CallbackInfo& info);
+  Napi::Value LimitCache(const Napi::CallbackInfo& info);
   Napi::Value RestoreLocalFile(const Napi::CallbackInfo& info);
   Napi::Value Status(const Napi::CallbackInfo& info);
   Napi::Value Abandon(const Napi::CallbackInfo& info);
@@ -93,6 +45,9 @@ Napi::Function StoredPages::Init(Napi::Env env) {
     StaticMethod<&StoredPages::IsStored>("isStored"),
     InstanceMethod<&StoredPages::TakeRequests>("takeRequests"),
     InstanceMethod<&StoredPages::Install>("install"),
+    InstanceMethod<&StoredPages::KeepUnchanged>("keepUnchanged"),
+    InstanceMethod<&StoredPages::ReadRemovals>("readRemovals"),
+    InstanceMethod<&StoredPages::Recheck>("recheck"),
     InstanceMethod<&StoredPages::Fail>("fail"),
     InstanceMethod<&StoredPages::Collect>("collect"),
     InstanceMethod<&StoredPages::Describe>("describe"),
@@ -104,6 +59,7 @@ Napi::Function StoredPages::Init(Napi::Env env) {
     InstanceMethod<&StoredPages::HoldCheckpoints>("holdCheckpoints"),
     InstanceMethod<&StoredPages::ReleaseCheckpoints>("releaseCheckpoints"),
     InstanceMethod<&StoredPages::LimitPending>("limitPending"),
+    InstanceMethod<&StoredPages::LimitCache>("limitCache"),
     InstanceMethod<&StoredPages::RestoreLocalFile>("restoreLocalFile"),
     InstanceMethod<&StoredPages::Status>("status"),
     InstanceMethod<&StoredPages::Abandon>("abandon"),
@@ -127,13 +83,15 @@ StoredPages::StoredPages(const Napi::CallbackInfo& info) : Napi::ObjectWrap<Stor
     StoredFileError(env, rc).ThrowAsJavaScriptException();
     return;
   }
-  std::shared_ptr<StoredFile> file = std::make_shared<StoredFile>(vfs, path);
+  OpenMode mode = OpenMode(info[1].As<Napi::Number>().Int32Value());
+  std::shared_ptr<StoredFile> file;
+  if (mode == kOpenReadOnly) file = std::make_shared<ReadOnlyFile>(vfs, path);
+  else file = std::make_shared<StoredFile>(vfs, path);
   if (FindStoredFile(path.c_str())) {
     StoredFileError(env, SQLITE_BUSY).ThrowAsJavaScriptException();
     return;
   }
-  rc = file->Open(OpenMode(info[1].As<Napi::Number>().Int32Value()), info[2].As<Napi::Number>().Uint32Value(),
-                  info[3].As<Napi::Number>().Uint32Value());
+  rc = file->Open(mode, info[2].As<Napi::Number>().Uint32Value(), info[3].As<Napi::Number>().Uint32Value());
   if (rc == SQLITE_OK && !RegisterStoredFile(file)) rc = SQLITE_BUSY;
   if (rc != SQLITE_OK) {
     StoredFileError(env, rc).ThrowAsJavaScriptException();
@@ -190,7 +148,7 @@ Napi::Value StoredPages::Install(const Napi::CallbackInfo& info) {
   if (!PagesAt(info, 0, &pages)) return info.Env().Undefined();
   size_t count = pages.ElementLength();
   size_t page_size = store->Status().page_size;
-  if (info.Length() != 4 || !info[1].IsBuffer() || !info[2].IsBuffer() ||
+  if (info.Length() != 5 || !info[1].IsBuffer() || !info[2].IsBuffer() || !info[4].IsBigInt() ||
       info[1].As<Napi::Buffer<uint8_t>>().Length() != count * page_size ||
       info[2].As<Napi::Buffer<uint8_t>>().Length() != count * SIRANNON_DIGEST_BYTES) {
     Napi::TypeError::New(info.Env(), "Expected the bytes and the digest of each page").ThrowAsJavaScriptException();
@@ -200,15 +158,39 @@ Napi::Value StoredPages::Install(const Napi::CallbackInfo& info) {
   const uint8_t* data = info[1].As<Napi::Buffer<uint8_t>>().Data();
   const uint8_t* digests = info[2].As<Napi::Buffer<uint8_t>>().Data();
   bool all_interior = info[3].ToBoolean();
+  uint64_t removals = ToRemovals(info[4]);
   auto* task = new StoredFileTask<std::vector<uint8_t>>(
       info.Env(), store,
-      [numbers, count, data, digests, all_interior](StoredFile& file, std::vector<uint8_t>& failed) {
+      [numbers, count, data, digests, all_interior, removals](StoredFile& file, std::vector<uint8_t>& failed) {
         failed.resize(count);
-        return file.Install(numbers, count, data, digests, all_interior, failed.data());
+        return file.Install(numbers, count, data, digests, all_interior, removals, failed.data());
       },
       [](Napi::Env env, std::vector<uint8_t>& failed) { return ToBuffer(env, failed); });
   for (size_t i = 0; i < 3; i++) task->Keep(info[i]);
   return task->Start();
+}
+
+Napi::Value StoredPages::KeepUnchanged(const Napi::CallbackInfo& info) {
+  Napi::Uint32Array pages;
+  if (!PagesAt(info, 0, &pages)) return info.Env().Undefined();
+  size_t count = pages.ElementLength();
+  if (info.Length() != 3 || !info[1].IsBuffer() || !info[2].IsBigInt() ||
+      info[1].As<Napi::Buffer<uint8_t>>().Length() != count * SIRANNON_DIGEST_BYTES) {
+    Napi::TypeError::New(info.Env(), "Expected one digest for each page").ThrowAsJavaScriptException();
+    return info.Env().Undefined();
+  }
+  std::vector<uint8_t> kept(count);
+  store->KeepUnchanged(pages.Data(), count, info[1].As<Napi::Buffer<uint8_t>>().Data(), ToRemovals(info[2]),
+                       kept.data());
+  return ToBuffer(info.Env(), kept);
+}
+
+Napi::Value StoredPages::ReadRemovals(const Napi::CallbackInfo& info) {
+  if (!Ready(info)) return info.Env().Undefined();
+  uint64_t removals = 0;
+  int rc = store->ReadRemovals(&removals);
+  if (rc != SQLITE_OK) StoredFileError(info.Env(), rc).ThrowAsJavaScriptException();
+  return Napi::BigInt::New(info.Env(), removals);
 }
 
 Napi::Value StoredPages::IsStored(const Napi::CallbackInfo& info) {
@@ -222,9 +204,15 @@ Napi::Value StoredPages::IsStored(const Napi::CallbackInfo& info) {
   return Napi::Boolean::New(info.Env(), stored);
 }
 
+Napi::Value StoredPages::Recheck(const Napi::CallbackInfo& info) {
+  Napi::Uint32Array pages;
+  if (running && PagesAt(info, 0, &pages)) store->Arrived(pages.Data(), pages.ElementLength());
+  return info.Env().Undefined();
+}
+
 Napi::Value StoredPages::Fail(const Napi::CallbackInfo& info) {
   Napi::Uint32Array pages;
-  if (!PagesAt(info, 0, &pages)) return info.Env().Undefined();
+  if (!running || !PagesAt(info, 0, &pages)) return info.Env().Undefined();
   store->Fail(pages.Data(), pages.ElementLength(), info[1].As<Napi::Number>().Int32Value());
   return info.Env().Undefined();
 }
@@ -331,6 +319,11 @@ Napi::Value StoredPages::ReleaseCheckpoints(const Napi::CallbackInfo& info) {
 
 Napi::Value StoredPages::LimitPending(const Napi::CallbackInfo& info) {
   if (Ready(info)) store->LimitPending(info[0].As<Napi::Number>().Int64Value());
+  return info.Env().Undefined();
+}
+
+Napi::Value StoredPages::LimitCache(const Napi::CallbackInfo& info) {
+  if (Ready(info)) store->LimitCache(info[0].As<Napi::Number>().Int64Value());
   return info.Env().Undefined();
 }
 

@@ -6,11 +6,12 @@ const char kStoredFileMagic[kFileStartBytes + 1] = "SIRANNON STORED\n";
 const int kPageAbsentLocally = SQLITE_IOERR_VNODE;
 const int kStoreUnavailable = SQLITE_IOERR_AUTH;
 const int kSpaceNotFreed = SQLITE_IOERR_CORRUPTFS;
+const int kFilesReplaced = SQLITE_IOERR_DELETE_NOENT;
 const uint32_t kLogFramesOffset = 16;
 const uint32_t kLogBackfillOffset = 96;
 const int kCheckpointLock = 1;
 
-enum OpenMode { kOpenRecorded = 0, kOpenLocalFile = 1, kOpenRoot = 2, kOpenEmpty = 3 };
+enum OpenMode { kOpenRecorded = 0, kOpenLocalFile = 1, kOpenRoot = 2, kOpenEmpty = 3, kOpenReadOnly = 4 };
 
 struct CollectedPages {
   std::vector<uint32_t> pages;
@@ -41,19 +42,26 @@ struct StoredConnection {
 class StoredFile {
 public:
   StoredFile(sqlite3_vfs* vfs, std::string path) : vfs(vfs), path(std::move(path)), map(vfs) {}
-  ~StoredFile();
+  virtual ~StoredFile();
   StoredFile(const StoredFile&) = delete;
   StoredFile& operator=(const StoredFile&) = delete;
 
-  int Open(OpenMode mode, uint32_t page_size, uint32_t pages);
-  int Close();
+  virtual int Open(OpenMode mode, uint32_t page_size, uint32_t pages);
+  virtual int Close();
   int RestoreLocalFile();
   void Abandon();
 
   std::vector<uint32_t> TakeRequests();
-  int Install(const uint32_t* pages, size_t count, const uint8_t* data, const uint8_t* digests, bool all_interior,
-              uint8_t* failed);
+  virtual int Install(const uint32_t* pages, size_t count, const uint8_t* data, const uint8_t* digests,
+                      bool all_interior, uint64_t removals, uint8_t* failed);
+  void Arrived(const uint32_t* pages, size_t count);
   void Fail(const uint32_t* pages, size_t count, int code);
+  virtual void KeepUnchanged(const uint32_t* pages, size_t count, const uint8_t* digests, uint64_t removals,
+                             uint8_t* kept) {}
+  virtual int ReadRemovals(uint64_t* removals);
+  virtual void LimitCache(int64_t bytes) {}
+  virtual bool IsReplaced() { return false; }
+  virtual int Admit(sqlite3_file* file) { return SQLITE_OK; }
   int Collect(uint32_t limit, bool with_data, bool with_backlog, CollectedPages* result);
   void Describe(const uint32_t* pages, size_t count, const uint8_t* data, CollectedPages* result);
   void Settle(const uint32_t* pages, size_t count, bool stored);
@@ -66,19 +74,30 @@ public:
   void ReleaseCheckpoints();
   void LimitPending(int64_t pages);
   int BindCodec(sqlite3* db);
-  StoredFileStatus Status();
+  virtual StoredFileStatus Status();
   uint8_t StateOf(uint32_t page) const { return map.Get(page); }
   const std::string& Path() const { return path; }
 
-  int Read(StoredConnection* connection, void* buffer, int size, sqlite3_int64 offset);
-  int Write(StoredConnection* connection, const void* buffer, int size, sqlite3_int64 offset);
-  int Truncate(StoredConnection* connection, sqlite3_int64 size);
-  int LockLog(StoredConnection* connection, int offset, int count, int flags);
+  virtual int Read(StoredConnection* connection, void* buffer, int size, sqlite3_int64 offset);
+  virtual int Write(StoredConnection* connection, const void* buffer, int size, sqlite3_int64 offset);
+  virtual int Truncate(StoredConnection* connection, sqlite3_int64 size);
+  virtual int Sync(int flags) { return Flush(flags); }
+  virtual int LockLog(StoredConnection* connection, int offset, int count, int flags);
   void ShareLog(StoredConnection* connection, volatile void* region);
   void LeaveLog(StoredConnection* connection);
-  bool ReadIfPresent(sqlite3_file* file, uint32_t page, uint8_t* buffer, int size);
+  virtual bool ReadIfPresent(sqlite3_file* file, uint32_t page, uint8_t* buffer, int size);
 
   std::function<void()> wake;
+
+protected:
+  using PresenceCheck = std::function<bool(uint32_t)>;
+
+  int Await(StoredConnection* connection, const std::vector<uint32_t>& wanted, const PresenceCheck& is_present);
+
+  sqlite3_vfs* vfs;
+  std::string path;
+  std::thread::id owner;
+  std::mutex wait_mutex;
 
 private:
   struct Miss {
@@ -88,34 +107,28 @@ private:
   };
 
   int OpenMain(bool create);
+  int LockAlone();
   int CreateMap(uint32_t page_size, uint32_t pages, uint8_t value);
   int WriteMagic();
-  int Await(StoredConnection* connection, uint32_t first, uint32_t last);
   int AwaitRoom(StoredConnection* connection);
   bool Rescue(uint32_t page);
   int ReadFile(sqlite3_file* file, void* buffer, int size, sqlite3_int64 offset);
   int WriteFile(sqlite3_file* file, const void* buffer, int size, sqlite3_int64 offset);
   int MarkUnclean();
   bool IsInteriorPage(uint32_t page, const uint8_t* data, std::vector<uint8_t>* scratch);
-  void Arrived(const uint32_t* pages, size_t count);
   bool Awaited(uint32_t page);
   int FreeRemoved(const std::vector<uint32_t>& pages, uint32_t* removed);
 
-  sqlite3_vfs* vfs;
-  std::string path;
   sqlite3_filename name = nullptr;
   sqlite3_file* main = nullptr;
   PageMap map;
-  std::thread::id owner;
   std::atomic<bool> opened{false};
   std::atomic<bool> plain{false};
   std::atomic<bool> unclean{false};
-  std::atomic<uint64_t> removals{0};
   std::mutex content_mutex;
   std::mutex record_mutex;
   std::mutex codec_mutex;
   void* codec = nullptr;
-  std::mutex wait_mutex;
   std::condition_variable arrived;
   std::condition_variable room;
   std::atomic<int64_t> most_pending{0};

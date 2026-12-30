@@ -307,13 +307,12 @@ export class DatabaseUploads implements StorageMember {
 
   async adopt(root: GroupRoot): Promise<boolean> {
     if (this.role !== 'follower') return false
-    const { onSettled } = this.parts
     try {
       const adopted = await this.adoption.adopt(root, () => this.role === 'follower')
-      onSettled(null)
+      this.parts.onSettled(null)
       return adopted
     } catch (err) {
-      onSettled(err)
+      this.parts.onSettled(err)
       throw err
     }
   }
@@ -363,10 +362,11 @@ export class DatabaseUploads implements StorageMember {
   /**
    * Keeps uploading the closed database until the store holds every write.
    *
+   * @param hasLog - Whether SQLite leaves the write-ahead log on disk.
    * @returns `false` when the closed file has no commit that an upload can describe.
    */
-  continueClosed(): boolean {
-    if (!this.hasWork || this.leader !== null || !this.commits.continueClosed()) return false
+  continueClosed(hasLog: boolean): boolean {
+    if (!this.hasWork || this.leader !== null || !this.commits.continueClosed(hasLog)) return false
     this.start()
     return true
   }

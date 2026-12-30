@@ -1,6 +1,6 @@
 import { rename, rm } from 'node:fs/promises'
 import { localStatePath, syncDirectory } from './local-state.js'
-import { pageMapPath, sizeOf } from './stored-paths.js'
+import { pageMapPath, retirePageMap, sizeOf } from './stored-paths.js'
 
 const REPLACEMENT_SUFFIX = '.sirannon-replacement'
 const SOURCE_SUFFIX = '.sirannon-source'
@@ -74,6 +74,7 @@ export async function discardReplacement(path: string): Promise<void> {
  */
 export async function removeStoredFiles(path: string): Promise<boolean> {
   if ((await sizeOf(pageMapPath(path))) === null && !(await hasReplacement(path))) return false
+  await retirePageMap(path)
   await rm(localStatePath(replacementPath(path)), { force: true })
   await discardReplacement(path)
   for (const suffix of LOG_SUFFIXES) await rm(`${path}${suffix}`, { force: true })
@@ -110,6 +111,7 @@ async function renameWhenPresent(from: string, to: string): Promise<void> {
 export async function finishReplacement(path: string, moveStoreCopy: () => Promise<void>): Promise<void> {
   if (!(await hasReplacement(path))) return
   const replacement = replacementPath(path)
+  await retirePageMap(path)
   for (const suffix of LOG_SUFFIXES) await rm(`${path}${suffix}`, { force: true })
   if ((await sizeOf(replacement)) !== null) {
     if ((await sizeOf(pageMapPath(replacement))) === null) await rm(pageMapPath(path), { force: true })

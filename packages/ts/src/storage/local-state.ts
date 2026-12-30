@@ -71,13 +71,36 @@ function isMissing(err: unknown): boolean {
  * @internal
  */
 export async function readLocalState(path: string): Promise<LocalState | null> {
-  let text: string
+  const text = await readLocalStateText(path)
+  return text === null ? null : parseLocalState(path, text)
+}
+
+/**
+ * Returns the text of the file that records the state of a stored database.
+ *
+ * @param path - The path of the database file.
+ * @returns The text, or `null` when the node has no such file.
+ * @internal
+ */
+export async function readLocalStateText(path: string): Promise<string | null> {
   try {
-    text = await readFile(localStatePath(path), 'utf8')
+    return await readFile(localStatePath(path), 'utf8')
   } catch (err) {
     if (isMissing(err)) return null
     throw err
   }
+}
+
+/**
+ * Returns the state that a state file describes.
+ *
+ * @param path - The path of the database file.
+ * @param text - The text of the state file.
+ * @returns The state.
+ * @throws A `StorageError` with `STORAGE_CORRUPT` when the text is damaged.
+ * @internal
+ */
+export function parseLocalState(path: string, text: string): LocalState {
   let parsed: unknown
   try {
     parsed = JSON.parse(text)

@@ -1,4 +1,6 @@
-import { stat } from 'node:fs/promises'
+import { open, stat } from 'node:fs/promises'
+
+const REPLACED_FLAG_OFFSET = 33
 
 /**
  * Returns the path of the file that records which pages of a stored database are on disk.
@@ -9,6 +11,23 @@ import { stat } from 'node:fs/promises'
  */
 export function pageMapPath(path: string): string {
   return `${path}-pages`
+}
+
+/**
+ * Marks the page map of a stored database, so that every process that reads the files opens the ones that take their
+ * place. The caller closes the native layer of the files first, and then replaces or deletes them.
+ *
+ * @param path - The path of the database file.
+ * @internal
+ */
+export async function retirePageMap(path: string): Promise<void> {
+  if (((await sizeOf(pageMapPath(path))) ?? 0) <= REPLACED_FLAG_OFFSET) return
+  const file = await open(pageMapPath(path), 'r+')
+  try {
+    await file.write(Uint8Array.of(1), 0, 1, REPLACED_FLAG_OFFSET)
+  } finally {
+    await file.close()
+  }
 }
 
 /**

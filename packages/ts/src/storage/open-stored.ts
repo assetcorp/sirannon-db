@@ -10,7 +10,7 @@ import { discardReplacement, finishReplacement } from './replacement-files.js'
 import { createFirstRoot, emptyRoot, type FoundRoot, takeOverNewestRoot } from './root-discovery.js'
 import { RootState } from './root-state.js'
 import type { StoreClient } from './store-client.js'
-import { holdsBytes, pageMapPath, sizeOf } from './stored-paths.js'
+import { holdsBytes, pageMapPath, retirePageMap, sizeOf } from './stored-paths.js'
 
 const FIRST_TERM = 1n
 const FILE_START_BYTES = 16
@@ -103,6 +103,7 @@ export async function openStoredFiles(request: StoredFilesRequest): Promise<Stor
  * @internal
  */
 export async function discardStorageFiles(path: string): Promise<void> {
+  await retirePageMap(path)
   await rm(pageMapPath(path), { force: true })
   await removeLocalState(path)
 }

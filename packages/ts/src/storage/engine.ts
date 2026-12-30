@@ -1,6 +1,6 @@
 import { dirname, resolve } from 'node:path'
 import type { SQLiteDriver } from '../core/driver/types.js'
-import type { StorageEngine, StoredDatabase, StoredDatabaseRequest } from '../core/storage/engine.js'
+import type { StorageEngine, StorageReader, StoredDatabase, StoredDatabaseRequest } from '../core/storage/engine.js'
 import { StorageError } from '../core/storage/errors.js'
 import type { GroupCopy, GroupEntry, GroupRoot } from '../core/storage/group.js'
 import {
@@ -22,6 +22,7 @@ import { RootCopy } from './root-copy.js'
 import { SharedStorage } from './shared-storage.js'
 import { StoreClient } from './store-client.js'
 import { StoredFile } from './stored-database.js'
+import { StoredReader } from './stored-reader.js'
 
 const KEPT_SHARE = 0.9
 const PARALLEL_CLOSES = 16
@@ -37,6 +38,7 @@ type Checked<Request extends EngineRequest> = Omit<Request, 'options'> & {
 class RegistryStorage implements StorageEngine {
   private readonly shared: SharedStorage
   private readonly databases = new Map<string, StoredFile>()
+  private readonly readers = new Map<string, StoredReader>()
   private readonly sideFiles = new Set<{ interrupt(): void }>()
   private readonly closedCaches: ClosedCaches
   private readonly turns = new Map<string, Promise<void>>()
@@ -49,12 +51,12 @@ class RegistryStorage implements StorageEngine {
     writerThreads: number,
   ) {
     this.shared = new SharedStorage(limits, writerThreads, () => this.trimToLimit())
-    this.closedCaches = new ClosedCaches(layer.Native, path => this.databases.has(path))
+    this.closedCaches = new ClosedCaches(layer.Native, path => this.databases.has(path) || this.readers.has(path))
     process.on('exit', this.abandonAll)
   }
 
   private readonly abandonAll = (): void => {
-    for (const database of this.databases.values()) database.abandon()
+    for (const database of [...this.databases.values(), ...this.readers.values()]) database.abandon()
     for (const file of this.sideFiles) file.interrupt()
   }
 
@@ -138,9 +140,27 @@ class RegistryStorage implements StorageEngine {
     }
   }
 
+  async openReader(request: StoredDatabaseRequest): Promise<StorageReader> {
+    const checked = this.check(request)
+    const { driver: base, startHost, path, encryptionKey, options } = checked
+    return this.inTurn(path, async () => {
+      await this.assertClosed(path)?.release()
+      const { shared } = this
+      const reader = new StoredReader({
+        ...{ base, startHost, path, encryptionKey, options, shared },
+        Native: this.layer.Native,
+        client: new StoreClient(options.store, options.name, options.requestTimeoutMs, shared.limiter),
+        onClosed: () => this.readers.delete(path),
+      })
+      await reader.prepare()
+      this.readers.set(path, reader)
+      return reader
+    })
+  }
+
   private assertClosed(path: string): StoredFile | undefined {
     const held = this.databases.get(path)
-    if (!held?.isOpen) return held
+    if (!held?.isOpen && !this.readers.has(path)) return held
     throw new StorageError(`This registry has the database at ${path} open`, 'STORAGE_CONFLICT')
   }
 
@@ -254,12 +274,15 @@ class RegistryStorage implements StorageEngine {
       const excess = this.cachedBytes - keptBytes
       if (excess <= 0 || this.ended) return
       if (database instanceof StoredFile) await database.shrinkBy(excess).catch(() => undefined)
+      if (database instanceof StoredReader) await database.clearCache()
     }
   }
 
   clearCache(databasePath: string): Promise<number> {
     const path = resolve(databasePath)
     return this.inTurn(path, async () => {
+      const reader = this.readers.get(path)
+      if (reader !== undefined) return reader.clearCache()
       const held = this.databases.get(path)
       if (held?.released) await held.released.catch(() => undefined)
       return this.databases.get(path)?.clearCache() ?? this.closedCaches.clear(path)
@@ -270,6 +293,7 @@ class RegistryStorage implements StorageEngine {
     if (this.ended) return
     this.ended = true
     await Promise.all(this.turns.values())
+    await Promise.all([...this.readers.values()].map(reader => reader.close()))
     const databases = [...this.databases.values()]
     for (let at = 0; at < databases.length; at += PARALLEL_CLOSES) {
       await Promise.allSettled(databases.slice(at, at + PARALLEL_CLOSES).map(database => database.end()))

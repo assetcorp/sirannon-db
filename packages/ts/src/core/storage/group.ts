@@ -203,6 +203,11 @@ export interface GroupStorage {
   /** The stored database, or `null` while the local disk holds an ordinary database file. */
   readonly member: StorageMember | null
   /**
+   * The upload that the writes on disk need while the database is closed, or `null` when they need none. An open
+   * database has a plan while a write waits, and a closed one has the plan that its close leaves.
+   */
+  readonly uploadPlan: UploadPlan | null
+  /**
    * Moves an ordinary database file into the store. Reads and writes wait only while the connections open again.
    *
    * @param entry - The root to start from. Omit it for a group without page replication, whose nodes each store a

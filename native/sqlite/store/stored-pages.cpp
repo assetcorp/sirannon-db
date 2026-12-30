@@ -19,26 +19,24 @@ static int ReadLocalPage(void* context, unsigned int page, unsigned char* buffer
 bool StoredFile::Rescue(uint32_t page) {
   uint8_t value = map.Get(page);
   while ((value & kStateMask) == kRemoving) {
-    if (map.Change(page, value, uint8_t((value & ~kStateMask) | kStored | kReferenced))) return true;
+    if (map.Change(page, value, uint8_t((value & ~kStateMask) | kStored | kReferenced | kStoredSinceRecord))) {
+      return true;
+    }
     value = map.Get(page);
   }
   return IsPresent(value);
 }
 
-int StoredFile::Await(StoredConnection* connection, uint32_t first, uint32_t last) {
-  std::vector<uint32_t> wanted;
-  for (uint32_t page = first; page <= last; page++) {
-    if (!Rescue(page)) wanted.push_back(page);
-  }
-  if (wanted.empty()) return SQLITE_OK;
+int StoredFile::Await(StoredConnection* connection, const std::vector<uint32_t>& wanted,
+                      const PresenceCheck& is_present) {
   if (connection->local_only) return kPageAbsentLocally;
   if (std::this_thread::get_id() == owner) return SQLITE_IOERR_BLOCKED;
 
   uint32_t ahead[SIRANNON_AHEAD_MAX_PAGES];
   int ahead_count = 0;
-  if (first == last && connection->db) {
+  if (wanted.size() == 1 && connection->db) {
     LocalReadContext local = {this, connection->real};
-    ahead_count = sirannon_store_ahead(connection->db, first, connection->ahead, ReadLocalPage, &local, ahead);
+    ahead_count = sirannon_store_ahead(connection->db, wanted[0], connection->ahead, ReadLocalPage, &local, ahead);
   }
 
   std::unique_lock<std::mutex> lock(wait_mutex);
@@ -49,7 +47,7 @@ int StoredFile::Await(StoredConnection* connection, uint32_t first, uint32_t las
     std::vector<uint32_t> group;
     bool waiting = false;
     for (uint32_t page : wanted) {
-      if (IsPresent(map.Get(page))) continue;
+      if (is_present(page)) continue;
       waiting = true;
       Miss& miss = misses[page];
       if (miss.error != SQLITE_OK) error = miss.error;
@@ -59,7 +57,7 @@ int StoredFile::Await(StoredConnection* connection, uint32_t first, uint32_t las
     }
     if (!waiting || error != SQLITE_OK) break;
     if (closed) {
-      error = kStoreUnavailable;
+      error = IsReplaced() ? kFilesReplaced : kStoreUnavailable;
       break;
     }
     if (connection->db && sirannon_store_interrupted(connection->db)) {
@@ -68,7 +66,7 @@ int StoredFile::Await(StoredConnection* connection, uint32_t first, uint32_t las
     }
     uint32_t wanted_count = uint32_t(group.size());
     for (int i = 0; first_pass && i < ahead_count; i++) {
-      if (!IsPresent(map.Get(ahead[i])) && misses.find(ahead[i]) == misses.end()) group.push_back(ahead[i]);
+      if (misses.find(ahead[i]) == misses.end() && !is_present(ahead[i])) group.push_back(ahead[i]);
     }
     first_pass = false;
     if (!group.empty()) {
@@ -140,7 +138,7 @@ bool StoredFile::Awaited(uint32_t page) {
 }
 
 int StoredFile::Install(const uint32_t* pages, size_t count, const uint8_t* data, const uint8_t* digests,
-                        bool all_interior, uint8_t* failed) {
+                        bool all_interior, uint64_t, uint8_t* failed) {
   uint32_t page_size = map.PageSize();
   std::vector<uint8_t> scratch;
   std::vector<uint8_t> interior(count);
@@ -167,13 +165,18 @@ int StoredFile::Install(const uint32_t* pages, size_t count, const uint8_t* data
       }
       rc = WriteFile(main, data + i * page_size, int(run * page_size), sqlite3_int64(pages[i] - 1) * page_size);
       for (size_t j = 0; j < run && rc == SQLITE_OK; j++) {
-        map.Set(pages[i + j], kStored | kUntouched | (interior[i + j] ? kInterior : 0));
+        map.Set(pages[i + j], kStored | kStoredSinceRecord | kUntouched | (interior[i + j] ? kInterior : 0));
       }
       i += run;
     }
   }
   if (rc == SQLITE_OK) Arrived(pages, count);
   return rc;
+}
+
+int StoredFile::ReadRemovals(uint64_t* removals) {
+  *removals = map.Removals();
+  return SQLITE_OK;
 }
 
 bool StoredFile::IsInteriorPage(uint32_t page, const uint8_t* data, std::vector<uint8_t>* scratch) {
@@ -304,6 +307,11 @@ int StoredFile::Remove(const uint32_t* pages, size_t count, const uint8_t* diges
 int StoredFile::FreeRemoved(const std::vector<uint32_t>& pages, uint32_t* removed) {
   uint32_t page_size = map.PageSize();
   std::lock_guard<std::mutex> lock(content_mutex);
+  int shared = map.ShareRemoval();
+  if (shared != SQLITE_OK) {
+    for (uint32_t page : pages) Rescue(page);
+    return shared;
+  }
   for (size_t i = 0; i < pages.size();) {
     size_t run = 0;
     while (i + run < pages.size() && pages[i + run] == pages[i] + run) {
@@ -316,7 +324,7 @@ int StoredFile::FreeRemoved(const std::vector<uint32_t>& pages, uint32_t* remove
       i++;
       continue;
     }
-    removals.fetch_add(1, std::memory_order_seq_cst);
+    map.NoteRemoval();
     int rc = sirannon_store_free_space(main, sqlite3_int64(pages[i] - 1) * page_size, sqlite3_int64(run) * page_size);
     if (rc != SQLITE_OK) return rc;
     *removed += uint32_t(run);

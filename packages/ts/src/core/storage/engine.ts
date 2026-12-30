@@ -1,7 +1,7 @@
 import type { DatabaseSnapshot } from '../backup/database-snapshot.js'
 import type { KeptLog } from '../backup/kept-log.js'
 import type { SQLiteConnection, SQLiteDriver } from '../driver/types.js'
-import type { GroupCopy, GroupEntry, GroupRoot, StorageMember } from './group.js'
+import type { GroupCopy, GroupEntry, GroupRoot, StorageMember, UploadPlan } from './group.js'
 import type { ReplacementRequest, StoredReplacement } from './replacement.js'
 import type { StoredRestore, StoredRestoreRequest } from './restore.js'
 import type { StorageHold, StorageLimits, StorageOptions, StorageStatus } from './types.js'
@@ -170,6 +170,38 @@ export interface StoredDatabase {
    * @param skipsLastUpload - Whether to leave out the last upload that the options ask for.
    */
   finish(skipsLastUpload?: boolean): Promise<void>
+  /**
+   * Releases the files once every connection is closed.
+   *
+   * @returns The upload that the writes on disk need while the database is closed, or `null` when the store holds every
+   * write and when this object continues to upload them.
+   */
+  close(): Promise<UploadPlan | null>
+}
+
+/**
+ * A database that this process reads while another process writes to it.
+ *
+ * @internal
+ */
+export interface StorageReader {
+  /** The absolute path of the database file, which the connections open. */
+  readonly path: string
+  /** The driver whose connections fetch absent pages from the store. */
+  readonly driver: SQLiteDriver
+  /** Whether the database is in object storage mode, which the other process can change at any time. */
+  readonly isStored: boolean
+  /**
+   * Returns the bytes of the pages that this process fetches and keeps on disk, or `null` while the database is an
+   * ordinary file.
+   */
+  status(): StorageStatus | null
+  /**
+   * Removes the pages that this process fetches from disk.
+   *
+   * @returns The number of bytes that the removal frees.
+   */
+  clearCache(): Promise<number>
   /** Releases the files once every connection is closed. */
   close(): Promise<void>
 }
@@ -187,6 +219,14 @@ export interface StorageEngine {
    * @returns The database.
    */
   open(request: StoredDatabaseRequest): Promise<StoredDatabase>
+  /**
+   * Prepares a database file for reads while another process writes to it. The call leaves the files unchanged.
+   *
+   * @param request - The settings of the database.
+   * @returns The reader.
+   * @throws A `StorageError` with `STORAGE_UNAVAILABLE` when the disk holds no database at the path.
+   */
+  openReader(request: StoredDatabaseRequest): Promise<StorageReader>
   /**
    * Sends every request that a move into the store needs before {@link StorageEngine.open}, so that the open of an
    * ordinary file needs none. The file and its connections stay as they are.

@@ -7,6 +7,33 @@ import type { StoreClient } from './store-client.js'
 const LONGEST_GAP_BYTES = 64 * 1024
 const MOST_RANGE_BYTES = 4 * 1024 * 1024
 
+const NEWER_ROOT_TRIES = 5
+
+/**
+ * The root through which a fetch finds its pages.
+ *
+ * @internal
+ */
+export interface FetchBasis {
+  /** The index of the newest root, or `null` before the first one. */
+  index: PageIndex | null
+  /** What {@link NativePages.readRemovals} returns before the root is read. */
+  removals: bigint
+  /** Whether the native layer keeps fetched pages that a newer root can confirm without another request. */
+  keepsFetched: boolean
+}
+
+/**
+ * Returns the basis of a fetch in the process that writes to the database, whose newest root describes every absent page.
+ *
+ * @param index - The index of the newest root, or `null` before the first one.
+ * @returns The basis.
+ * @internal
+ */
+export function writerBasis(index: PageIndex | null): FetchBasis {
+  return { index, removals: 0n, keepsFetched: false }
+}
+
 interface LocatedPage {
   page: number
   piece: number
@@ -99,13 +126,13 @@ export class PageFetcher {
   /**
    * @param client - The client of the database.
    * @param native - The native layer that receives the pages.
-   * @param index - Returns the index of the newest root.
+   * @param basis - Returns the newest root.
    * @param onSettled - Receives the failure of each fetch, or `null` when it succeeds.
    */
   constructor(
     private readonly client: StoreClient,
     private readonly native: NativePages,
-    private readonly index: () => PageIndex | null,
+    private readonly basis: () => FetchBasis | Promise<FetchBasis>,
     private readonly onSettled: (failure: unknown) => void,
   ) {}
 
@@ -117,9 +144,11 @@ export class PageFetcher {
       const total = requests[at + 1] ?? 0
       const first = at + 2
       const pages = requests.subarray(first, first + total)
-      this.start(pages.subarray(0, wanted)).catch(error => {
-        this.native.fail(pages.slice(0, wanted), fetchFailureNumber(error))
-      })
+      const awaited = pages.slice(0, wanted)
+      this.start(awaited).then(
+        () => this.native.recheck(awaited),
+        error => this.native.fail(awaited, fetchFailureNumber(error)),
+      )
       if (total > wanted) this.start(pages.subarray(wanted)).catch(() => undefined)
       at = first + total
     }
@@ -155,8 +184,7 @@ export class PageFetcher {
   }
 
   private fetch(pages: readonly number[], allInterior: boolean): Promise<void> {
-    const index = this.index()
-    const fetching = this.load(index, pages, allInterior)
+    const fetching = this.loadNewest(this.basis(), pages, allInterior)
       .then(
         () => this.onSettled(null),
         error => {
@@ -173,7 +201,26 @@ export class PageFetcher {
     return fetching
   }
 
-  private async load(index: PageIndex | null, pages: readonly number[], allInterior: boolean): Promise<void> {
+  private async loadNewest(
+    first: FetchBasis | Promise<FetchBasis>,
+    pages: readonly number[],
+    allInterior: boolean,
+  ): Promise<void> {
+    let basis = await first
+    for (let attempt = 1; ; attempt++) {
+      try {
+        await this.load(basis, pages, allInterior)
+        return
+      } catch (err) {
+        const newer = await this.basis()
+        if (attempt === NEWER_ROOT_TRIES || newer.index === basis.index) throw err
+        basis = newer
+      }
+    }
+  }
+
+  private async load(basis: FetchBasis, pages: readonly number[], allInterior: boolean): Promise<void> {
+    const { index } = basis
     if (index === null)
       throw new StorageError(`The object store holds no root of '${this.client.name}'`, 'STORAGE_CORRUPT')
     const located = await Promise.all(
@@ -187,20 +234,39 @@ export class PageFetcher {
       }),
     )
     const pageSize = index.root.pageSize
-    await Promise.all(groupByRange(located, pageSize).map(range => this.installRange(range, pageSize, allInterior)))
+    const missing = basis.keepsFetched ? this.withoutKept(located, basis.removals) : located
+    await Promise.all(
+      groupByRange(missing, pageSize).map(range => this.installRange(range, pageSize, allInterior, basis.removals)),
+    )
   }
 
-  private async installRange(range: readonly LocatedPage[], pageSize: number, allInterior: boolean): Promise<void> {
+  private withoutKept(located: readonly LocatedPage[], removals: bigint): LocatedPage[] {
+    const pages = Uint32Array.from(located, ({ page }) => page)
+    const kept = this.native.keepUnchanged(pages, Buffer.concat(located.map(({ digest }) => digest)), removals)
+    return located.filter((_, i) => kept[i] !== 1)
+  }
+
+  private async installRange(
+    range: readonly LocatedPage[],
+    pageSize: number,
+    allInterior: boolean,
+    removals: bigint,
+  ): Promise<void> {
     let remaining = range
     for (let attempt = 0; remaining.length > 0; attempt++) {
       const bytes = await readRange(this.client, remaining, pageSize)
-      const failed = await this.install(remaining, bytes, allInterior)
+      const failed = await this.install(remaining, bytes, allInterior, removals)
       remaining = remaining.filter((_, i) => failed[i] !== 0)
       if (attempt > 0 && remaining[0]) throw corruptPage(this.client.name, remaining[0].page)
     }
   }
 
-  private install(range: readonly LocatedPage[], bytes: Buffer, allInterior: boolean): Promise<Buffer> {
+  private install(
+    range: readonly LocatedPage[],
+    bytes: Buffer,
+    allInterior: boolean,
+    removals: bigint,
+  ): Promise<Buffer> {
     const pageSize = bytes.length / range.length
     const ordered = range.map((located, at) => ({ ...located, at })).sort((a, b) => a.page - b.page)
     const inOrder = ordered.every(({ at }, i) => at === i)
@@ -217,6 +283,7 @@ export class PageFetcher {
         data,
         digests,
         allInterior,
+        removals,
       )
       .then(failed => {
         if (inOrder) return failed
@@ -233,7 +300,7 @@ export class PageFetcher {
    * need them.
    */
   async fetchInteriorPages(maxBytes: number): Promise<void> {
-    const index = this.index()
+    const { index } = await this.basis()
     if (index === null || index.root.interiorCount * index.root.pageSize > maxBytes) return
     const entries = await index.interiorEntries()
     const pages: number[] = []

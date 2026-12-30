@@ -46,7 +46,14 @@ export async function readCommitPosition(conn: SQLiteConnection): Promise<Commit
   }
 }
 
-async function copyLog(writer: SQLiteConnection): Promise<boolean> {
+/**
+ * Copies the write-ahead log into the database file as far as the open reads allow it.
+ *
+ * @param writer - The writer, while the caller holds it.
+ * @returns Whether the file holds every commit.
+ * @internal
+ */
+export async function copyLog(writer: SQLiteConnection): Promise<boolean> {
   const row = await (await writer.prepare('PRAGMA wal_checkpoint(PASSIVE)')).get<
     Record<'busy' | 'log' | 'checkpointed', number | bigint>
   >()

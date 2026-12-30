@@ -95,7 +95,7 @@ export class DatabaseStorage extends DatabaseColumnQueries {
    */
   async clearStorageCache(): Promise<number> {
     this.ensureNotClosed()
-    return this.runtime.storage.requireStored().clearCache()
+    return this.runtime.storage.clearCache()
   }
 
   /**
@@ -121,6 +121,9 @@ export class DatabaseStorage extends DatabaseColumnQueries {
       },
       get member() {
         return storage.member
+      },
+      get uploadPlan() {
+        return storage.uploadPlan
       },
       enter: entry => storageMover.enterGroup(entry),
       openCopy: root => storage.openCopy(root),

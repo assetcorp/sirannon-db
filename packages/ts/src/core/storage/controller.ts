@@ -2,40 +2,18 @@ import type { DatabaseSnapshot, StoredCopySource } from '../backup/database-snap
 import { type KeptLog, movingKeptLog } from '../backup/kept-log.js'
 import type { ConnectionPool } from '../connection-pool.js'
 import type { SQLiteDriver, SynchronousLevel } from '../driver/types.js'
-import { moveLocalStoreCopy } from '../encryption/key-change-store.js'
-import type { EncryptionKeyring } from '../encryption/keyring.js'
 import type { WriteAdmission } from '../worker/gate.js'
-import type { StorageHost, StoredDatabase, StoredDatabaseRequest } from './engine.js'
+import type { StorageHost, StorageReader, StoredDatabase } from './engine.js'
 import { StorageError } from './errors.js'
 import { assertStorableFile, assertWholeFile } from './file-checks.js'
-import type { GroupCopy, GroupEntry, GroupRoot, StorageMember } from './group.js'
+import type { GroupCopy, GroupEntry, GroupRoot, StorageMember, UploadPlan } from './group.js'
 import { Listeners } from './listeners.js'
 import { LocalPageReaders } from './local-readers.js'
 import { resolveStorageOptions } from './options.js'
-import type { StorageRegistry } from './registry.js'
+import { type DatabaseStorageRequest, storedRequestFor } from './request.js'
 import { StoredWrites } from './stored-writes.js'
 import { switchableDriver } from './switchable-driver.js'
 import type { StorageOptions, StorageStatus } from './types.js'
-
-/**
- * What {@link DatabaseStorageController} needs to open one database.
- *
- * @internal
- */
-export interface DatabaseStorageRequest {
-  id: string
-  path: string
-  /** The driver of the registry. */
-  driver: SQLiteDriver
-  registry: StorageRegistry
-  keyring: EncryptionKeyring
-  /** Whether the controller closes the registry with the database. */
-  ownsRegistry: boolean
-  /** Whether the database uses the write-ahead log. */
-  walMode: boolean
-  /** Whether the database belongs to a replication group, which chooses the node that uploads it. */
-  replicated: boolean
-}
 
 /**
  * Connects one database to the storage engine while the database is in object storage mode, and leaves an ordinary
@@ -47,8 +25,10 @@ export class DatabaseStorageController implements StoredCopySource {
   /** The driver that opens the connections of the database in either mode. */
   readonly driver: SQLiteDriver
   private current: StoredDatabase | null = null
+  private reader: StorageReader | null = null
   private options: StorageOptions | null = null
   private awaited: StorageOptions | null = null
+  private planAfterClose: UploadPlan | null = null
   private readonly changes = new Listeners()
   private readonly writes = new Listeners()
   /** The readers that use only the pages on disk. */
@@ -62,7 +42,7 @@ export class DatabaseStorageController implements StoredCopySource {
     this.driver =
       driver.createStorageEngine === undefined
         ? driver
-        : switchableDriver(driver, path => (path === request.path ? this.current : null))
+        : switchableDriver(driver, path => (path === request.path ? (this.current ?? this.reader) : null))
   }
 
   /** Whether the database is in object storage mode. */
@@ -92,6 +72,14 @@ export class DatabaseStorageController implements StoredCopySource {
   /** The database as a member of a replication group, or `null` for an ordinary file. */
   get member(): StorageMember | null {
     return this.current?.member ?? null
+  }
+
+  /**
+   * The upload that the writes on disk need while the database is closed, or `null` when they need none. An open
+   * database has a plan while a write waits, and a closed one has the plan that its close leaves.
+   */
+  get uploadPlan(): UploadPlan | null {
+    return this.current === null ? this.planAfterClose : this.current.member.uploadPlan
   }
 
   /**
@@ -133,39 +121,23 @@ export class DatabaseStorageController implements StoredCopySource {
    * Prepares the files of the database before its first connection opens.
    *
    * @param options - The storage options, or `undefined` for an ordinary database.
-   * @param refusesWrites - Whether the caller asks for a read-only database.
+   * @param refusesWrites - Whether the caller asks for a read-only database, whose files another process can write to.
    * @throws A `StorageError` with `STORAGE_REQUIRED` when the file lacks pages and `options` is `undefined`, and with
    * the code of the failure when the database cannot open in the mode.
    */
   async open(options: StorageOptions | undefined, refusesWrites: boolean): Promise<void> {
     if (options === undefined) return assertWholeFile(this.request)
+    assertStorableFile(this.request)
     if (refusesWrites) {
-      throw new StorageError(
-        `Database '${this.request.id}' is read-only, and object storage mode opens a database for writes`,
-        'STORAGE_UNSUPPORTED',
-      )
+      const engine = await this.request.registry.get()
+      this.reader = await engine.openReader(storedRequestFor(this.request, options))
+      return
     }
     if (this.request.replicated) {
-      assertStorableFile(this.request)
       const engine = await this.request.registry.get()
       if (!(await engine.holdsStoredFiles(this.request.path))) return this.awaitGroup(options)
     }
     await this.install(options)
-  }
-
-  private storedRequest(options: StorageOptions): StoredDatabaseRequest {
-    const { id, path, driver, keyring, replicated } = this.request
-    return {
-      id,
-      path,
-      options,
-      driver,
-      waitsForGroup: replicated,
-      ...(keyring.encrypted ? { encryptionKey: () => keyring.freshKeyBytes() } : {}),
-      moveStoreCopy: async () => {
-        if (driver.files !== undefined) await moveLocalStoreCopy(driver.files, path)
-      },
-    }
   }
 
   /**
@@ -177,7 +149,7 @@ export class DatabaseStorageController implements StoredCopySource {
   async prepareMove(options: StorageOptions, group?: GroupEntry): Promise<void> {
     assertStorableFile(this.request)
     const engine = await this.request.registry.get()
-    await engine.prepareMove(this.storedRequest(options), group)
+    await engine.prepareMove(storedRequestFor(this.request, options), group)
   }
 
   /**
@@ -189,7 +161,7 @@ export class DatabaseStorageController implements StoredCopySource {
   async install(options: StorageOptions): Promise<void> {
     assertStorableFile(this.request)
     const engine = await this.request.registry.get()
-    this.current = await engine.open(this.storedRequest(options))
+    this.current = await engine.open(storedRequestFor(this.request, options))
     this.options = options
     this.awaited = null
     this.changes.notify()
@@ -216,7 +188,7 @@ export class DatabaseStorageController implements StoredCopySource {
     const options = this.options ?? this.awaited
     if (options === null) throw this.ordinaryError()
     const engine = await this.request.registry.get()
-    const copy = await engine.openRootCopy(this.storedRequest(options), root)
+    const copy = await engine.openRootCopy(storedRequestFor(this.request, options), root)
     return {
       databaseBytes: copy.databaseBytes,
       open: () => copy.open(),
@@ -237,15 +209,29 @@ export class DatabaseStorageController implements StoredCopySource {
   }
 
   /**
-   * Returns whether a failure comes from a page that the store holds only in a newer state of a replica's database.
+   * Returns whether a failure comes from a page that the store holds only in a newer state of the database.
    *
    * @param error - The failure.
    */
   async isSupersededAt(error: unknown): Promise<boolean> {
-    const { current, request } = this
-    if (current === null || !request.replicated) return false
     if (!(error instanceof StorageError) || error.code !== 'STORAGE_UNAVAILABLE') return false
-    return current.isSuperseded().catch(() => false)
+    return this.current?.isSuperseded().catch(() => false) ?? false
+  }
+
+  /**
+   * Closes the files after an open fails. The close deletes the files of a replica when the store holds a page of them
+   * only in a newer state of the database, so that the replica can join its group from the store.
+   *
+   * @param error - The failure of the open.
+   * @returns Whether the replica can open again without files.
+   */
+  async closeAfter(error: unknown): Promise<boolean> {
+    const startsOver = this.request.replicated && (await this.isSupersededAt(error))
+    if (startsOver) this.current?.discardOnClose()
+    return this.close().then(
+      () => startsOver,
+      () => false,
+    )
   }
 
   private async replaceFiles(options: StorageOptions, replace: () => Promise<void>): Promise<void> {
@@ -316,12 +302,21 @@ export class DatabaseStorageController implements StoredCopySource {
    * uploads end.
    */
   localPageReaders(open: () => Promise<ConnectionPool>): Promise<ConnectionPool> | null {
-    return this.current === null ? null : this.localReaders.get(open)
+    return this.current === null && !this.reader?.isStored ? null : this.localReaders.get(open)
+  }
+
+  /**
+   * Removes the pages that the store holds from disk.
+   *
+   * @returns The number of bytes that the removal frees.
+   */
+  clearCache(): Promise<number> {
+    return (this.reader ?? this.requireStored()).clearCache()
   }
 
   /** Returns how much of the database is in the store and on disk, or `null` for an ordinary database. */
   status(): StorageStatus | null {
-    return this.current?.status() ?? null
+    return (this.current ?? this.reader)?.status() ?? null
   }
 
   /**
@@ -379,11 +374,13 @@ export class DatabaseStorageController implements StoredCopySource {
 
   /** Releases the files after the last connection closes. */
   async close(): Promise<void> {
-    const { current, request } = this
+    const { current, reader, request } = this
     try {
-      await current?.close()
+      await reader?.close()
+      this.planAfterClose = (await current?.close()) ?? null
     } finally {
       this.current = null
+      this.reader = null
       if (request.ownsRegistry) await request.registry.close()
     }
   }

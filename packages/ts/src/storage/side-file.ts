@@ -3,7 +3,7 @@ import { CacheTrimmer } from './cache-limits.js'
 import { describeFailure } from './failure-log.js'
 import { type HostedDatabase, hostedDriver } from './hosted-driver.js'
 import { type NativePages, type NativePagesConstructor, withNativeFailures } from './native-pages.js'
-import { PageFetcher } from './page-fetcher.js'
+import { PageFetcher, writerBasis } from './page-fetcher.js'
 import type { PageIndex } from './page-index.js'
 import type { SharedStorage } from './shared-storage.js'
 import type { StoreClient } from './store-client.js'
@@ -49,10 +49,15 @@ export class SideFile {
     readonly native: NativePages,
   ) {
     const { base, startHost, path, threads, encryptionKey, client, index } = parts
-    this.fetcher = new PageFetcher(client, native, index, failure => {
-      this.noteFailure(failure)
-      this.noteCache()
-    })
+    this.fetcher = new PageFetcher(
+      client,
+      native,
+      () => writerBasis(index()),
+      failure => {
+        this.noteFailure(failure)
+        this.noteCache()
+      },
+    )
     this.trimmer = new CacheTrimmer(native, index, page => this.fetcher.isFetching(page))
     this.driver = hostedDriver({
       base,

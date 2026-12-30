@@ -182,7 +182,7 @@ export async function createDatabaseRuntime(
       admitReader: (reader, add) => extensions.admit(reader, add),
     })
   } catch (err) {
-    await storage.close().catch(() => undefined)
+    if (await storage.closeAfter(err)) return createDatabaseRuntime(id, path, baseDriver, options, internals)
     throw interrupted === null ? err : explainKeyAfterInterruptedChange(err, interrupted)
   }
   try {
@@ -384,13 +384,10 @@ export async function createDatabaseRuntime(
     }
   } catch (error) {
     retention?.stop()
-    const startsOver = await storage.isSupersededAt(error)
-    if (startsOver) storage.requireStored().discardOnClose()
     await backups.stopCycle().catch(() => undefined)
     await storage.finish().catch(() => undefined)
     await pool.close().catch(() => undefined)
-    await storage.close().catch(() => undefined)
-    if (startsOver) return createDatabaseRuntime(id, path, baseDriver, options, internals)
+    if (await storage.closeAfter(error)) return createDatabaseRuntime(id, path, baseDriver, options, internals)
     throw error
   }
 }

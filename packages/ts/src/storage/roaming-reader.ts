@@ -42,6 +42,7 @@ export class RoamingReader {
   private constructor(
     private readonly threads: ThreadSet,
     private readonly openOn: (thread: StorageThread) => Promise<SQLiteConnection>,
+    private readonly isReplaced: (err: unknown) => boolean,
     limitsTime: boolean,
     countsRows: boolean,
   ) {
@@ -54,14 +55,17 @@ export class RoamingReader {
    * @param threads - The threads that readers share.
    * @param openOn - Opens a connection on a thread.
    * @param features - What the statements of the connection support.
+   * @param isReplaced - Returns whether a failure comes from a replacement of the files, after which the reader opens
+   * the new ones.
    * @returns The connection.
    */
   static async open(
     threads: ThreadSet,
     openOn: (thread: StorageThread) => Promise<SQLiteConnection>,
     features: { limitsTime: boolean; countsRows: boolean },
+    isReplaced: (err: unknown) => boolean = () => false,
   ): Promise<SQLiteConnection> {
-    const reader = new RoamingReader(threads, openOn, features.limitsTime, features.countsRows)
+    const reader = new RoamingReader(threads, openOn, isReplaced, features.limitsTime, features.countsRows)
     await reader.request(async () => undefined)
     return reader.connection
   }
@@ -123,10 +127,10 @@ export class RoamingReader {
     this.current = null
     this.retire(placement)
     if (!this.transactionOpen && !this.keepsThread) return
-    this.lostState = new SirannonError(
-      `The thread of this read transaction stops before the transaction ends: ${err instanceof Error ? err.message : String(err)}`,
-      'TRANSACTION_ERROR',
-    )
+    const reason = this.isReplaced(err)
+      ? 'Another process replaces the files of the database before this read transaction ends, so start it again'
+      : `The thread of this read transaction stops before the transaction ends: ${err instanceof Error ? err.message : String(err)}`
+    this.lostState = new SirannonError(reason, 'TRANSACTION_ERROR')
   }
 
   private async request<T>(operation: (conn: SQLiteConnection) => Promise<T>, tries = 2): Promise<T> {
@@ -144,8 +148,10 @@ export class RoamingReader {
         })
         return await operation(conn)
       } catch (err) {
-        if (!losesThread(err)) throw err
+        const isReplaced = this.isReplaced(err)
+        if (!losesThread(err) && !isReplaced) throw err
         this.drop(placement, err)
+        if (isReplaced && this.lostState !== null) throw this.lostState
         if (attempt === tries || this.lostState !== null) throw err
       } finally {
         placement.active--

@@ -9,6 +9,7 @@ extern "C" {
 
 #define SIRANNON_DIGEST_BYTES 16
 #define SIRANNON_AHEAD_MAX_PAGES 256
+#define SIRANNON_FCNTL_COPIES_WHOLE_COMMITS 0x5352434d
 
 typedef struct SirannonAheadState {
   unsigned int scanRoot;

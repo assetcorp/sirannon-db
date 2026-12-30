@@ -15,6 +15,7 @@ const uint8_t kStateMask = 0x07;
 const uint8_t kReferenced = 0x08;
 const uint8_t kInterior = 0x10;
 const uint8_t kBacklog = 0x20;
+const uint8_t kStoredSinceRecord = kBacklog;
 const uint8_t kUntouched = 0x40;
 const uint8_t kUnverified = 0x80;
 
@@ -34,6 +35,16 @@ inline bool IsPending(uint8_t value) {
   uint8_t state = value & kStateMask;
   return state == kPending || state == kUploading || state == kUnrecorded;
 }
+
+struct MapHeader {
+  uint32_t page_size;
+  uint8_t file_start[kFileStartBytes];
+  bool clean;
+  bool replaced;
+  uint64_t removals;
+};
+
+int ReadMapHeader(sqlite3_file* file, MapHeader* header);
 
 struct PageCounts {
   int64_t pages;
@@ -73,11 +84,15 @@ public:
   int SetFileStart(const uint8_t* bytes);
   PageCounts Counts() const;
 
-  void TakeChanges(MapBlocks* blocks);
+  bool TakeChanges(MapBlocks* blocks);
   void KeepChanges(const MapBlocks& blocks);
   int WriteChanges(const MapBlocks& blocks);
-  int WriteHeader(bool clean);
+  int WriteHeader(bool clean, bool replaced = false);
   int Sync();
+  uint64_t Removals() const { return removals.load(std::memory_order_seq_cst); }
+  void NoteRemoval() { removals.fetch_add(1, std::memory_order_seq_cst); }
+  int ShareRemoval();
+  int NoteWritten(uint32_t first, uint32_t last);
 
 private:
   struct Place {
@@ -105,6 +120,9 @@ private:
   std::atomic<uint8_t>* changed[kChunks] = {};
   std::atomic<int64_t> counts[8] = {};
   std::atomic<int64_t> backlog{0};
+  std::atomic<uint64_t> removals{0};
+  std::mutex values_mutex;
+  std::mutex header_mutex;
 };
 
 }  // namespace sirannon

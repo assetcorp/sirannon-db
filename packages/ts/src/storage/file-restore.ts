@@ -163,7 +163,7 @@ export class FileRestore implements StoredRestore {
     })
     try {
       const firstPage = this.head.subarray(0, pageSize)
-      await file.native.install(Uint32Array.of(1), firstPage, pageDigest(1, firstPage), true)
+      await file.native.install(Uint32Array.of(1), firstPage, pageDigest(1, firstPage), true, 0n)
       const key = await encryptionKey?.()
       if (key !== undefined) {
         try {

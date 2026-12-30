@@ -2,7 +2,7 @@ import { setTimeout as delay } from 'node:timers/promises'
 import type { KeptLog } from '../core/backup/kept-log.js'
 import type { StorageHost } from '../core/storage/engine.js'
 import { CommitUnavailable } from '../core/storage/errors.js'
-import { CheckpointHold, CommitSource, pauseBeforeRetry, readCommitPosition } from './commit-source.js'
+import { CheckpointHold, CommitSource, copyLog, pauseBeforeRetry, readCommitPosition } from './commit-source.js'
 import { LogGuard } from './log-guard.js'
 import type { NativePages } from './native-pages.js'
 import type { CommitListener } from './root-pins.js'
@@ -24,6 +24,7 @@ export class DatabaseCommits {
   private guard: LogGuard | null = null
   private closedAt: CommitPosition | null = null
   private canFixClosed = false
+  private logCopied = false
   private readonly fixing = new Set<Promise<unknown>>()
   private ending = new AbortController()
 
@@ -126,16 +127,25 @@ export class DatabaseCommits {
     this.guard = null
     await guard?.release()
     this.host = null
-    if (host !== null && continues()) this.closedAt = await host.withWriter(readCommitPosition).catch(() => null)
+    this.logCopied = false
+    if (host === null || !continues()) return
+    await host
+      .withWriter(async writer => {
+        const isCopied = await copyLog(writer)
+        this.closedAt = await readCommitPosition(writer)
+        this.logCopied = isCopied
+      })
+      .catch(() => undefined)
   }
 
   /**
    * Lets an upload read the closed file.
    *
+   * @param hasLog - Whether SQLite leaves the write-ahead log on disk, as it does while another process reads the file.
    * @returns `false` when the closed file has no commit that an upload can describe.
    */
-  continueClosed(): boolean {
-    if (this.closedAt === null) return false
+  continueClosed(hasLog: boolean): boolean {
+    if (this.closedAt === null || (hasLog && !this.logCopied)) return false
     this.canFixClosed = true
     return true
   }

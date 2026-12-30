@@ -38,7 +38,7 @@ static int TruncateConnection(sqlite3_file* file, sqlite3_int64 size) {
 }
 
 static int SyncConnection(sqlite3_file* file, int flags) {
-  return Store(file)->Flush(flags & ~SQLITE_SYNC_DATAONLY);
+  return Store(file)->Sync(flags & ~SQLITE_SYNC_DATAONLY);
 }
 
 static int SizeConnection(sqlite3_file* file, sqlite3_int64* size) {
@@ -55,6 +55,10 @@ static int CheckConnection(sqlite3_file* file, int* held) {
 
 static int ControlConnection(sqlite3_file* file, int operation, void* argument) {
   if (operation == SQLITE_FCNTL_PDB) Connection(file)->db = *static_cast<sqlite3**>(argument);
+  if (operation == SIRANNON_FCNTL_COPIES_WHOLE_COMMITS) {
+    *static_cast<int*>(argument) = 1;
+    return SQLITE_OK;
+  }
   return Real(file)->pMethods->xFileControl(Real(file), operation, argument);
 }
 
@@ -96,6 +100,11 @@ static int OpenConnection(sqlite3_vfs*, const char* name, sqlite3_file* file, in
   memset(connection->real, 0, wrapped_vfs->szOsFile);
   int rc = wrapped_vfs->xOpen(wrapped_vfs, name, connection->real, flags, opened);
   if (rc != SQLITE_OK) return rc;
+  rc = store->Admit(connection->real);
+  if (rc != SQLITE_OK) {
+    connection->real->pMethods->xClose(connection->real);
+    return rc;
+  }
   connection->ahead = new SirannonAheadState();
   connection->store = new std::shared_ptr<StoredFile>(std::move(store));
   connection->base.pMethods = &kStoredMethods;

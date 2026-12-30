@@ -7,6 +7,8 @@ import { loadSirannonSqlite } from '../drivers/better-sqlite3/sirannon-sqlite.js
 export const PAGE_ABSENT_CODE = 'SQLITE_IOERR_VNODE'
 export const STORE_UNAVAILABLE_CODE = 'SQLITE_IOERR_AUTH'
 export const STORED_PAGE_CORRUPT_CODE = 'SQLITE_IOERR_DATA'
+export const FILES_REPLACED_CODE = 'SQLITE_IOERR_DELETE_NOENT'
+export const FILES_REPLACED_NUMBER = 5898
 
 const STORE_UNAVAILABLE_NUMBER = 7178
 const STORED_PAGE_CORRUPT_NUMBER = 8202
@@ -43,11 +45,11 @@ export interface NativePagesStatus {
 
 /**
  * How the native layer opens a database file: from its page map, from an ordinary SQLite file whose pages all wait for
- * an upload, from a root with every page absent, or as an empty file.
+ * an upload, from a root with every page absent, as an empty file, or for reads while another process writes to it.
  *
  * @internal
  */
-export const NATIVE_OPEN = { recorded: 0, localFile: 1, root: 2, empty: 3 } as const
+export const NATIVE_OPEN = { recorded: 0, localFile: 1, root: 2, empty: 3, readOnly: 4 } as const
 
 /**
  * The native layer under SQLite that serves the pages of one stored database and asks for the ones that the disk lacks.
@@ -56,7 +58,13 @@ export const NATIVE_OPEN = { recorded: 0, localFile: 1, root: 2, empty: 3 } as c
  */
 export interface NativePages {
   takeRequests(): Uint32Array
-  install(pages: Uint32Array, data: Buffer, digests: Buffer, allInterior: boolean): Promise<Buffer>
+  install(pages: Uint32Array, data: Buffer, digests: Buffer, allInterior: boolean, removals: bigint): Promise<Buffer>
+  /** Keeps each fetched page whose digest is the same in a newer root, and returns 1 for it and 0 for any other page. */
+  keepUnchanged(pages: Uint32Array, digests: Buffer, removals: bigint): Buffer
+  /** Returns a count that grows before any page leaves the disk, and throws once other files replace these. */
+  readRemovals(): bigint
+  /** Makes each statement that waits for one of the pages look for it again, and ask for it when it is absent. */
+  recheck(pages: Uint32Array): void
   fail(pages: Uint32Array, code: number): void
   collect(limit: number, withData: boolean, withBacklog: boolean): Promise<CollectedPages>
   describe(pages: Uint32Array, data: Buffer): Promise<Pick<CollectedPages, 'digests' | 'interior'>>
@@ -68,6 +76,8 @@ export interface NativePages {
   holdCheckpoints(): boolean
   releaseCheckpoints(): void
   limitPending(pages: number): void
+  /** Limits the fetched pages of a file that another process writes to, and removes all of them for zero bytes. */
+  limitCache(bytes: number): void
   restoreLocalFile(): Promise<void>
   status(): NativePagesStatus
   abandon(): void
@@ -128,6 +138,18 @@ export async function loadNativeLayer(bindingPath: string | undefined): Promise<
 }
 
 /**
+ * Returns the SQLite result code of a failure of the native layer.
+ *
+ * @param error - The failure.
+ * @returns The extended result code, or `null` for any other error.
+ * @internal
+ */
+export function sqliteNumberOf(error: unknown): number | null {
+  const { sqliteCode } = (error ?? {}) as { sqliteCode?: unknown }
+  return typeof sqliteCode === 'number' ? sqliteCode : null
+}
+
+/**
  * Returns the SQLite result code that a statement fails with when Sirannon cannot fetch its pages.
  *
  * @param error - The failure of the fetch.
@@ -135,6 +157,7 @@ export async function loadNativeLayer(bindingPath: string | undefined): Promise<
  * @internal
  */
 export function fetchFailureNumber(error: unknown): number {
+  if (sqliteNumberOf(error) === FILES_REPLACED_NUMBER) return FILES_REPLACED_NUMBER
   return error instanceof StorageError && error.code === 'STORAGE_CORRUPT'
     ? STORED_PAGE_CORRUPT_NUMBER
     : STORE_UNAVAILABLE_NUMBER
@@ -154,7 +177,7 @@ export async function withNativeFailures<T>(path: string, call: () => T | Promis
   try {
     return await call()
   } catch (err) {
-    const { sqliteCode } = (err ?? {}) as { sqliteCode?: unknown }
+    const sqliteCode = sqliteNumberOf(err)
     if (sqliteCode === SPACE_NOT_FREED_NUMBER) {
       throw new StorageError(
         `The file system that holds ${path} cannot free the space of single pages, so object storage mode cannot use it`,

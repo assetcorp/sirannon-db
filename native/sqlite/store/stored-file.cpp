@@ -44,6 +44,11 @@ int StoredFile::WriteMagic() {
   return rc == SQLITE_OK ? main->pMethods->xSync(main, SQLITE_SYNC_NORMAL) : rc;
 }
 
+int StoredFile::LockAlone() {
+  int rc = main->pMethods->xLock(main, SQLITE_LOCK_SHARED);
+  return rc == SQLITE_OK ? main->pMethods->xLock(main, SQLITE_LOCK_EXCLUSIVE) : rc;
+}
+
 int StoredFile::Open(OpenMode mode, uint32_t page_size, uint32_t pages) {
   owner = std::this_thread::get_id();
   int rc = OpenMain(mode != kOpenRecorded && mode != kOpenLocalFile);
@@ -70,9 +75,11 @@ int StoredFile::Open(OpenMode mode, uint32_t page_size, uint32_t pages) {
   } else {
     if (page_size == 0) return SQLITE_MISUSE;
     pages = uint32_t(size / page_size);
-    rc = CreateMap(page_size, pages, kPending | kBacklog);
+    rc = LockAlone();
+    if (rc == SQLITE_OK) rc = CreateMap(page_size, pages, kPending | kBacklog);
   }
   if (rc == SQLITE_OK && (size > 0 || mode == kOpenRoot)) rc = WriteMagic();
+  if (rc == SQLITE_OK && mode == kOpenLocalFile) rc = main->pMethods->xUnlock(main, SQLITE_LOCK_NONE);
   opened = rc == SQLITE_OK;
   return rc;
 }
@@ -115,7 +122,8 @@ int StoredFile::RestoreLocalFile() {
   }
   plain = true;
   std::lock_guard<std::mutex> records(record_mutex);
-  return map.Delete();
+  int rc = map.WriteHeader(map.LoadedClean(), true);
+  return rc == SQLITE_OK ? map.Delete() : rc;
 }
 
 int StoredFile::MarkUnclean() {
@@ -131,8 +139,9 @@ int StoredFile::Flush(int flags) {
   if (!opened) return SQLITE_IOERR_FSYNC;
   if (plain) return main->pMethods->xSync(main, flags);
   MapBlocks blocks;
-  map.TakeChanges(&blocks);
+  bool removing = map.TakeChanges(&blocks);
   int rc = main->pMethods->xSync(main, flags);
+  if (rc == SQLITE_OK && removing) rc = map.ShareRemoval();
   if (rc != SQLITE_OK) {
     map.KeepChanges(blocks);
     return rc;
@@ -166,16 +175,18 @@ int StoredFile::Read(StoredConnection* connection, void* buffer, int size, sqlit
   uint32_t first = uint32_t(offset / page_size) + 1;
   uint32_t last = uint32_t((offset + size - 1) / page_size) + 1;
   for (;;) {
-    uint64_t before = removals.load(std::memory_order_seq_cst);
-    bool present = true;
-    for (uint32_t page = first; page <= last && present; page++) present = IsPresent(map.Get(page));
-    if (!present) {
-      int rc = Await(connection, first, last);
+    uint64_t before = map.Removals();
+    std::vector<uint32_t> absent;
+    for (uint32_t page = first; page <= last; page++) {
+      if (!IsPresent(map.Get(page)) && !Rescue(page)) absent.push_back(page);
+    }
+    if (!absent.empty()) {
+      int rc = Await(connection, absent, [this](uint32_t page) { return IsPresent(map.Get(page)); });
       if (rc != SQLITE_OK) return rc;
       continue;
     }
     int rc = ReadFile(connection->real, buffer, size, offset);
-    if (removals.load(std::memory_order_seq_cst) != before) continue;
+    if (map.Removals() != before) continue;
     if (rc == SQLITE_OK) {
       for (uint32_t page = first; page <= last; page++) map.Touch(page);
     }
@@ -185,10 +196,10 @@ int StoredFile::Read(StoredConnection* connection, void* buffer, int size, sqlit
 
 bool StoredFile::ReadIfPresent(sqlite3_file* file, uint32_t page, uint8_t* buffer, int size) {
   if (page > map.PageCount() || uint32_t(size) != map.PageSize()) return false;
-  uint64_t before = removals.load(std::memory_order_seq_cst);
+  uint64_t before = map.Removals();
   if (!IsPresent(map.Get(page))) return false;
   if (ReadFile(file, buffer, size, sqlite3_int64(page - 1) * size) != SQLITE_OK) return false;
-  return removals.load(std::memory_order_seq_cst) == before;
+  return map.Removals() == before;
 }
 
 int StoredFile::Write(StoredConnection* connection, const void* buffer, int size, sqlite3_int64 offset) {
@@ -212,11 +223,8 @@ int StoredFile::Write(StoredConnection* connection, const void* buffer, int size
   }
   rc = WriteFile(connection->real, buffer, size, offset);
   if (rc != SQLITE_OK) return rc;
-  if (last > map.PageCount()) {
-    rc = map.Resize(last, kPending);
-    if (rc != SQLITE_OK) return rc;
-  }
-  for (uint32_t page = first; page <= last; page++) map.Set(page, kPending | kReferenced);
+  rc = map.NoteWritten(first, last);
+  if (rc != SQLITE_OK) return rc;
   lock.unlock();
   if (!awaited.empty()) Arrived(awaited.data(), awaited.size());
   return SQLITE_OK;

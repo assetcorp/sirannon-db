@@ -120,8 +120,7 @@ it.skipIf(!builtSirannonSqliteBindingPath()).each([
           await saveAtMajority(cluster, 'after')
           await everyCopyInSync(cluster)
           const oracle = new EtcdOracle(hosts, keyPrefix, clusterId, groupId)
-          const record = await oracle.groupRecord(groupId)
-          expect(Number(record?.commitVersionFloor)).toBeGreaterThan(0)
+          await cluster.until(async () => Number((await oracle.groupRecord(groupId))?.commitVersionFloor) > 0)
           const primaries = (await oracle.primaryHistory()).map(({ nodeId }) => nodeId)
           expect(primaries.slice(0, 3)).toEqual([ids[0], ids[promoted], ids[promoted]])
         } finally {

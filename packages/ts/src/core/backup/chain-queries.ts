@@ -56,12 +56,27 @@ function newestWrites({ base, changes }: UsableChain, moment: number): number {
   )
 }
 
+function changesUpTo({ changes }: UsableChain, moment: number): BackupChainChange[] {
+  return changes.filter(({ capturedAt }) => capturedAt <= moment)
+}
+
+function hasGapUpTo(chain: UsableChain, moment: number): boolean {
+  return firstMissingSequence(changesUpTo(chain, moment)) !== undefined
+}
+
+function isWholeAtEveryMoment(chain: UsableChain): boolean {
+  const { changes } = chain
+  const isInOrder = changes.every(({ capturedAt }, i) => capturedAt >= (changes[i - 1]?.capturedAt ?? capturedAt))
+  return isInOrder && firstMissingSequence(changes) === undefined
+}
+
 function chainFor(chains: readonly UsableChain[], moment: number): UsableChain | undefined {
   return chains
     .filter(({ base }) => base.finishedAt <= moment)
     .sort(
       (left, right) =>
         (right.base.term ?? 0) - (left.base.term ?? 0) ||
+        Number(hasGapUpTo(left, moment)) - Number(hasGapUpTo(right, moment)) ||
         newestWrites(right, moment) - newestWrites(left, moment) ||
         right.base.finishedAt - left.base.finishedAt,
     )[0]
@@ -72,9 +87,10 @@ function chainFor(chains: readonly UsableChain[], moment: number): UsableChain |
  * every change piece of its chain that Sirannon captured up to that moment.
  * Among the full copies that finished at or before that moment, Sirannon takes
  * the one with the highest term, and a full copy without a term ranks below
- * every full copy with one. Where several share that term, Sirannon takes the
- * chain with the newest record up to that moment, because two nodes of a group
- * can each start a chain while the backups move from one node to the other.
+ * every full copy with one. Several chains can share that term, because two
+ * nodes of a group can each start a chain while the backups move from one node
+ * to the other. Among those chains, Sirannon prefers the ones without a gap up
+ * to that moment, and takes the chain with the newest record up to it.
  *
  * The plan also states the moment that the restored database reflects, which
  * is the capture time of its last piece. Each change piece holds every write
@@ -82,9 +98,9 @@ function chainFor(chains: readonly UsableChain[], moment: number): UsableChain |
  * fall before the exact millisecond that you name.
  *
  * This throws `BACKUP_CHAIN_BROKEN` where no full copy finished at or before
- * the moment. It throws the same code, naming the missing piece, where the
- * chain has a gap before that moment, since a restore that stopped at the gap
- * would lose every write after it.
+ * the moment. It throws the same code, with the sequence number of the missing
+ * piece, where every chain of that term has a gap before that moment, since a
+ * restore that stops at the gap loses every write after it.
  *
  * @param chains - The chains at a destination, as {@link readBackupChains} returns them.
  * @param moment - The moment to restore to, in epoch milliseconds.
@@ -104,7 +120,7 @@ export function planBackupRestore(chains: readonly BackupChain[], moment: number
     )
   }
 
-  const changes = chain.changes.filter(change => change.capturedAt <= moment)
+  const changes = changesUpTo(chain, moment)
   const missing = firstMissingSequence(changes)
   if (missing !== undefined) {
     throw chainError(
@@ -130,7 +146,10 @@ export function planBackupRestore(chains: readonly BackupChain[], moment: number
  * replay nothing past the gap. When you pass `restorableFrom`, the list also
  * includes every chain that no restore to that moment or a later one can read,
  * which is each chain of a lower term than the one that a restore to that
- * moment reads, and each chain of the same term without a newer record.
+ * moment selects, and each chain of the same term without a newer record. When
+ * the selected chain has a gap after that moment, the list leaves out each
+ * other chain of the same term that is whole, because a restore to a later
+ * moment can read it.
  *
  * @param chains - The chains at a destination, as {@link readBackupChains} returns them.
  * @param options - The earliest moment that a restore must still reach.
@@ -148,6 +167,7 @@ export function backupPiecesSafeToDelete(
     if (kept === undefined || restorableFrom === undefined || chain === kept) return false
     const termsAhead = (kept.base.term ?? 0) - (chain.base.term ?? 0)
     if (termsAhead !== 0) return termsAhead > 0
+    if (!isWholeAtEveryMoment(kept) && !hasGapUpTo(chain, restorableFrom)) return false
     return newestWrites(chain, Number.POSITIVE_INFINITY) <= newestWrites(kept, restorableFrom)
   }
 

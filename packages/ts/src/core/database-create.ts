@@ -2,6 +2,7 @@ import { assertChangeLogCaptureSupported } from './backup/capture-support.js'
 import { toError } from './caller-callbacks.js'
 import { ChangeLogRetention } from './cdc/change-log-retention.js'
 import { DatabaseChangeSignal } from './cdc/change-signal.js'
+import { renewCdcEpoch } from './cdc/epoch.js'
 import { ServerChangeRetention } from './cdc/server-retention.js'
 import { ConnectionPool } from './connection-pool.js'
 import { configuredDriver, connectionPolicy } from './connection-settings.js'
@@ -185,6 +186,8 @@ export async function createDatabaseRuntime(
   }
   try {
     if (keyring.encrypted && !readOnly) await writeKeyId(pool.acquireWriter(), keyring.keyId)
+    if (storage.isStored && !storage.isReplicated)
+      await storage.requireStored().renewEpoch(() => renewCdcEpoch(pool.acquireWriter()))
 
     const writeGate = new WriteGate(
       writerWorker.enabled ? writerWorker.maxPendingWrites : 0,

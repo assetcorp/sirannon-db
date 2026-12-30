@@ -77,6 +77,14 @@ export interface StoredDatabase {
   /** Returns a number that grows each time that uploaded pages leave the disk. */
   countRemovals(): number
   /**
+   * Calls a function that replaces the epoch of the change log, when this node starts from the store without the files of
+   * the node that writes to the database before it. The store can lack the last writes of that node. After a crash, the
+   * next open calls the function again unless the disk records its success.
+   *
+   * @param renew - Commits the new epoch.
+   */
+  renewEpoch(renew: () => Promise<void>): Promise<void>
+  /**
    * Starts the uploads of the database.
    *
    * @param host - The open database.

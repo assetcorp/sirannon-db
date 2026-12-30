@@ -137,6 +137,17 @@ export class RootState {
   }
 
   /**
+   * Calls a function that replaces the epoch of the change log, when this node starts from a root of another disk.
+   *
+   * @param renew - Commits the new epoch. The next open calls it again unless the disk records its success.
+   */
+  async renewEpoch(renew: () => Promise<void>): Promise<void> {
+    if (!this.local.needsNewEpoch) return
+    await renew()
+    await this.inTurn(() => this.save({ needsNewEpoch: false }))
+  }
+
+  /**
    * Records a new phase or a new term durably.
    *
    * @param change - The fields to replace.

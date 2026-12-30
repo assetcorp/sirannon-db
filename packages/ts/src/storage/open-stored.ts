@@ -210,7 +210,7 @@ async function openWithoutState(request: StoredFilesRequest, hasMap: boolean): P
     }
   }
   const found = await findOrCreate(request)
-  const local = activeState(client.name, found, writerId)
+  const local = { ...activeState(client.name, found, writerId), needsNewEpoch: found.root.pages > 0 }
   await writeLocalState(path, local)
   return openFromRoot(request, local)
 }

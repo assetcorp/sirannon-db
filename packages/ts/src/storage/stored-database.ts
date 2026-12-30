@@ -149,6 +149,8 @@ export class StoredFile implements StoredDatabase {
     this.options = options
   }
 
+  readonly renewEpoch = (renew: () => Promise<void>): Promise<void> => this.state.renewEpoch(renew)
+
   attach(host: StorageHost): void {
     this.uploads.attach(host)
     this.cache.note()

@@ -80,6 +80,8 @@ You can close that gap in two ways. In a [replication group](#replication-groups
 
 `await orders.uploadToStorage()` uploads the waiting writes at once and resolves when the store holds all of them.
 
+After a single server loses its disk, a subscriber can hold changes that the store lacks. A server that opens the database from the store therefore starts a new epoch, and it answers a cursor from the earlier epoch with [`resync: true`](server.md#websocket-messages) so that the client reads its tables again.
+
 Outside a replication group, let one server at a time write to a database. When a second server with an empty disk opens the same name, it takes over the database, and the next upload of the first server fails with `STORAGE_CONFLICT`. With `confirmWrites: 'disk'`, the first server can confirm writes until that upload, and the store will never hold them. Close the database on the first server before you open it on another one.
 
 ### During an outage of the store

@@ -22,6 +22,7 @@ const STATE = v.object({
   nextPiece: pieceIndex,
   rootPiece: v.nullable(pieceIndex),
   root: v.nullable(v.string()),
+  needsNewEpoch: v.optional(v.boolean()),
 })
 
 /**
@@ -58,6 +59,8 @@ export interface LocalState {
   rootPiece: number | null
   /** The encoded root that every absent page on disk belongs to, or `null` before the first one. */
   root: Buffer | null
+  /** Whether this node starts from a root of another disk and has yet to replace the epoch of the change log. */
+  needsNewEpoch?: boolean
 }
 
 /**

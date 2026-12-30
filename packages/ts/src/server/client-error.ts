@@ -37,6 +37,13 @@ const FIXED_CLIENT_MESSAGES: ReadonlyMap<string, string> = new Map([
   ['COMPACTION_ABORTED', 'The compaction stopped and left the database file unchanged'],
   ['BACKUP_ERROR', 'The backup failed on the server'],
   ['BACKUP_DESTINATION_ERROR', 'The backup destination failed the request'],
+  ['INVALID_STORAGE', 'The object storage settings of this database are not valid'],
+  ['STORAGE_UNSUPPORTED', "The server's SQLite driver cannot keep this database in an object store"],
+  ['STORAGE_REQUIRED', 'This database is in an object store, and the server has no storage settings for it'],
+  ['STORAGE_UNAVAILABLE', 'The object store that holds this database is out of reach of the server'],
+  ['STORAGE_PENDING_LIMIT', 'This database accepts no write until the server uploads its waiting writes'],
+  ['STORAGE_CORRUPT', 'The object store holds data of this database that fails its integrity check'],
+  ['STORAGE_CONFLICT', 'Another database or another server uses the place of this database in the object store'],
 ])
 
 /**

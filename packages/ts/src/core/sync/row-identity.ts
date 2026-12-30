@@ -169,15 +169,26 @@ export async function previousRowId(
 }
 
 /**
- * Returns the values that identify the row before a change.
+ * Returns the values that identify the row before a change. A delete without `oldData` identifies its row by
+ * `primaryKey`.
  *
  * @param change - The incoming row change.
  * @param key - The table's key.
  * @returns The lookup image, including a signed 64-bit rowid for a keyless table.
+ * @throws {@link BatchValidationError} when a delete has no `oldData` and its `primaryKey` lacks a key column, or when
+ * the `rowId` of a keyless table's row is no signed 64-bit integer.
  * @internal
  */
 export function lookupData(change: ReplicationChange, key: RowKey): Row {
-  if (!key.aliases.length) return change.oldData ?? change.newData ?? {}
+  if (!key.aliases.length) {
+    if (change.operation !== 'delete' || change.oldData) return change.oldData ?? change.newData ?? {}
+    const missing = key.columns.find(column => !Object.hasOwn(change.primaryKey, column))
+    if (missing !== undefined)
+      throw new BatchValidationError(
+        `A delete from table '${change.table}' has no old row, and its primaryKey lacks the key column '${missing}'`,
+      )
+    return change.primaryKey
+  }
   if (!/^-?(?:0|[1-9]\d{0,18})$/.test(change.rowId)) throw new BatchValidationError('Invalid SQLite rowid')
   const rowid = BigInt(change.rowId)
   if (BigInt.asIntN(64, rowid) !== rowid)

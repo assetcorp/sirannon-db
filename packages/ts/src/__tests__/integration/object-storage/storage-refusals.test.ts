@@ -196,6 +196,46 @@ describe.skipIf(binding === null)('refusals of object storage mode', () => {
     }
   }, 60_000)
 
+  it('keeps every write when uploads of a stopped server reach the store after its restart', async () => {
+    const orders = new ExpectedOrders()
+    const disk = scene.emptyDisk()
+    const { store } = scene
+    const options = scene.options(KEY, { requestTimeoutMs: 300, uploadOnClose: false })
+    const { writePieceIfAbsent } = store
+    const late: (() => Promise<unknown>)[] = []
+    for (let restart = 0; restart < 3; restart++) {
+      const registry = scene.registry()
+      const db = await registry.open('shop', disk, options)
+      if (restart === 0) await orders.create(db)
+      await orders.add(db, 300)
+      await db.uploadToStorage()
+      orders.expectInStore(store.piecesOf('shop'), KEY)
+
+      store.writePieceIfAbsent = (name, index, bytes) => {
+        const kept = new Uint8Array(bytes)
+        late.push(() => writePieceIfAbsent(name, index, kept))
+        return new Promise(() => {})
+      }
+      await orders.add(db, 40)
+      await expect.poll(() => late.length, { timeout: 5000 }).toBeGreaterThan(0)
+      expect(await codeOf(db.uploadToStorage())).toBe('STORAGE_UNAVAILABLE')
+      store.outage = true
+      await registry.shutdown()
+      store.outage = false
+      store.writePieceIfAbsent = writePieceIfAbsent
+
+      const reopened = scene.registry()
+      const next = await reopened.open('shop', disk, options)
+      await orders.add(next, 40)
+      for (const arrive of late.splice(0)) await arrive()
+      await orders.add(next, 40)
+      await next.uploadToStorage()
+      await orders.expectIn(next)
+      orders.expectInStore(store.piecesOf('shop'), KEY)
+      await reopened.shutdown()
+    }
+  }, 60_000)
+
   it('fails a request that the store never answers once the time limit passes', async () => {
     const orders = new ExpectedOrders()
     const store = memoryPageStore()

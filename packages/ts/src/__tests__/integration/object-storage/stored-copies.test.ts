@@ -6,7 +6,7 @@ import { restoreBackup } from '../../../backup/index.js'
 import type { Database } from '../../../core/database.js'
 import { readWithIndependentAegis } from '../../helpers/independent-aegis.js'
 import { readFromPieces } from '../../helpers/independent-piece-reader.js'
-import { memoryPageStore } from '../../helpers/page-stores.js'
+import { memoryPageStore, type Pieces } from '../../helpers/page-stores.js'
 import {
   binding,
   codeOf,
@@ -20,6 +20,7 @@ import {
 } from './harness.js'
 
 const KEY = randomBytes(32)
+const OTHER_KEY = randomBytes(32)
 const LONG_READ = `
   WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < 400000)
   SELECT (SELECT count(*) FROM stock) AS products, count(*) AS steps FROM n`
@@ -233,5 +234,98 @@ describe.skipIf(binding === null)('copies of a stored database', () => {
     await backedUp.add(restored, 50)
     await restored.uploadToStorage()
     backedUp.expectInStore(scene.store.piecesOf('shop'), null)
+  }, 90_000)
+
+  it('keeps the pieces of a hold through a restore under another key', async () => {
+    const orders = new ExpectedOrders()
+    const destination = memoryPageStore()
+    const plain = await scene.registry().open('source', scene.emptyDisk(), {
+      encryption: { key: () => Uint8Array.from(OTHER_KEY) },
+      backups: { destination, intervalMs: 60_000 },
+    })
+    await orders.create(plain)
+    await orders.add(plain, 1000)
+    await plain.captureBackupChanges()
+
+    const earlier = new ExpectedOrders()
+    const first = scene.registry()
+    const db = await first.open('shop', scene.emptyDisk(), scene.options(KEY))
+    await earlier.create(db)
+    await earlier.add(db, 1000)
+    const hold = await db.holdStorage({ expiresInMs: 60 * 60_000 })
+    await first.shutdown()
+
+    const disk = scene.emptyDisk()
+    await restoreBackup({
+      destination,
+      driver: storedDriver(),
+      destPath: disk,
+      encryption: { key: () => Uint8Array.from(OTHER_KEY) },
+      storage: { store: scene.store, name: 'shop', cacheBytes: MIB },
+      replaceExisting: true,
+    })
+    const restored = await scene.registry().open('shop', disk, scene.options(OTHER_KEY))
+    for (let batch = 0; batch < 4; batch++) {
+      await orders.add(restored, 300)
+      await restored.uploadToStorage()
+    }
+    await restored.compact()
+    await restored.uploadToStorage()
+    orders.expectInStore(scene.store.piecesOf('shop'), OTHER_KEY)
+    const held = new Map(hold.pieces.map(({ index }) => [index, scene.store.piecesOf('shop').get(index)]))
+    expect([...held.values()].every(piece => piece !== undefined)).toBe(true)
+    earlier.expectInStore(held as Pieces, KEY)
+  }, 90_000)
+
+  it('finishes a restore whose last answer from the store is lost, by a second restore and by an open', async () => {
+    const orders = new ExpectedOrders()
+    const destination = memoryPageStore()
+    const source = await scene
+      .registry()
+      .open('source', scene.emptyDisk(), { backups: { destination, intervalMs: 60_000 } })
+    await orders.create(source)
+    await orders.add(source, 1500)
+    await source.captureBackupChanges()
+    const restore = (destPath: string, name: string) =>
+      restoreBackup({
+        destination,
+        driver: storedDriver(),
+        destPath,
+        storage: { store: scene.store, name, cacheBytes: MIB },
+      })
+    const { writePieceIfAbsent } = scene.store
+    let writes = 0
+    scene.store.beforeCall = call => {
+      if (call === 'writePieceIfAbsent') writes++
+    }
+    await restore(scene.emptyDisk(), 'counted')
+    scene.store.beforeCall = null
+    const lastWrite = writes
+
+    for (const ending of ['restore', 'open']) {
+      const disk = scene.emptyDisk()
+      writes = 0
+      scene.store.writePieceIfAbsent = async (...piece) => {
+        const answer = await writePieceIfAbsent(...piece)
+        if (++writes >= lastWrite) {
+          scene.store.outage = true
+          throw new Error('socket hang up')
+        }
+        return answer
+      }
+      expect(await codeOf(restore(disk, ending))).toBe('STORAGE_UNAVAILABLE')
+      scene.store.outage = false
+      scene.store.writePieceIfAbsent = writePieceIfAbsent
+      orders.expectInStore(scene.store.piecesOf(ending), null)
+
+      if (ending === 'restore') await restore(disk, ending)
+      const db = await scene.registry().open(ending, disk, scene.options(null, { name: ending }))
+      await orders.expectIn(db)
+      await db.execute("INSERT INTO orders VALUES (900001, 'after the restore')")
+      await db.uploadToStorage()
+      expect(readFromPieces(scene.store.piecesOf(ending), null, 'SELECT note FROM orders WHERE id = 900001')).toEqual([
+        { note: 'after the restore' },
+      ])
+    }
   }, 90_000)
 })

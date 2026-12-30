@@ -1,4 +1,5 @@
 import { randomBytes } from 'node:crypto'
+import { readFileSync, writeFileSync } from 'node:fs'
 import { describe, expect, it } from 'vitest'
 import { readWithIndependentAegis } from '../../helpers/independent-aegis.js'
 import {
@@ -99,6 +100,41 @@ describe.skipIf(binding === null)('moves of an open database', () => {
     await orders.add(db, 10)
     await db.changeStorage(null)
     await orders.expectIn(db)
+  }, 90_000)
+
+  it('opens the ordinary file after a crash at the end of a move out, with every later write', async () => {
+    const orders = new ExpectedOrders()
+    const disk = scene.emptyDisk()
+    const first = scene.registry()
+    const db = await first.open('shop', disk, scene.options(KEY))
+    await orders.create(db)
+    await orders.add(db, 2000)
+    await db.uploadToStorage()
+    await db.clearStorageCache()
+
+    let releaseReads = () => {}
+    const reads = new Promise<void>(resolve => {
+      releaseReads = resolve
+    })
+    scene.store.beforeCall = call => (call === 'readPieceRange' ? reads : undefined)
+    const move = db.changeStorage(null)
+    await expect.poll(() => db.storageStatus()?.state, { timeout: 20_000 }).toBe('leaving')
+    const stateDuringMove = readFileSync(`${disk}-root`)
+    releaseReads()
+    expect(await move).toBeNull()
+    await orders.add(db, 100)
+    await first.shutdown()
+    writeFileSync(`${disk}-root`, stateDuringMove)
+
+    for (let turn = 0; turn < 2; turn++) {
+      const registry = scene.registry()
+      const reopened = await registry.open('shop', disk, scene.options(KEY))
+      expect(reopened.storageStatus()).toBeNull()
+      await orders.add(reopened, 10)
+      await orders.expectIn(reopened)
+      await registry.shutdown()
+    }
+    orders.expectSameAs(readWithIndependentAegis<OrderRow>(disk, KEY, EVERY_ORDER))
   }, 90_000)
 
   it('changes the key and compacts a stored database while it takes writes', async () => {

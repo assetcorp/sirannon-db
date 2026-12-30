@@ -272,6 +272,71 @@ describe.skipIf(binding === null)('replication groups in object storage', () => 
     })
   }, 180_000)
 
+  it('replaces the stored copy of a replica that loses its disk in a group that replicates rows', async () => {
+    await onStoredGroup(
+      async group => {
+        const open = (i: number) => group.open(i, { storage: group.storage(i) }, 5)
+        for (let i = 0; i < ids.length; i++) await open(i)
+        await group.createNotes()
+        await group.add(1500)
+        await group.expectInSync()
+        await group.expectInStore('the first rows')
+        const lost = (primaryOf(group) + 1) % ids.length
+        await group.stop(lost)
+        await group.loseDisk(lost)
+        await group.add(500)
+        await open(lost)
+        await group.expectInSync()
+        await group.expectInStore('the rows after a lost disk')
+        await group.readFromStore('the rows after a lost disk')
+        await group.expectSoundFiles()
+      },
+      i => ({ name: `${GROUP}-${ids[i]}` }),
+    )
+  }, 180_000)
+
+  it('deletes unused pieces while one replica fails to enter the mode', async () => {
+    await onStoredGroup(async (group, store) => {
+      for (let i = 0; i < ids.length; i++) await group.open(i, {})
+      await group.createNotes()
+      await group.add(3000)
+      await group.expectInSync()
+      const first = primaryOf(group)
+      const failing = (first + 1) % ids.length
+      let isBroken = true
+      const broken: MemoryPageStore = {
+        ...store,
+        readPieceRange: async (name, index, offset, length) => {
+          if (isBroken) throw new Error('403 Forbidden')
+          return store.readPieceRange(name, index, offset, length)
+        },
+      }
+      for (const i of ids.keys()) {
+        const options = i === failing ? { ...group.storage(i), store: broken } : group.storage(i)
+        void group
+          .databaseOf(i)
+          .changeStorage(options)
+          .catch(() => undefined)
+      }
+      const isPrimaryStored = () => group.databaseOf(first).storageStatus()?.state === 'active'
+      await eventually('the primary is in the mode', isPrimaryStored)
+      const before = [...store.piecesOf(GROUP).keys()]
+      for (let turn = 1; turn <= 6; turn++) {
+        await group.removeThrough(500 * turn)
+        await group.add(500)
+        await group.databaseOf(first).uploadToStorage()
+      }
+      await eventually('the primary deletes unused pieces', () =>
+        before.some(piece => !store.piecesOf(GROUP).has(piece)),
+      )
+      expect(group.databaseOf(failing).storageStatus()?.state).not.toBe('active')
+      isBroken = false
+      await group.expectInStore('every row')
+      await group.readFromStore('every row')
+      await group.expectSoundFiles()
+    })
+  }, 180_000)
+
   it('confirms a write only once the store has it, also after the loss of a primary', async () => {
     await onStoredGroup(
       async (group, store) => {

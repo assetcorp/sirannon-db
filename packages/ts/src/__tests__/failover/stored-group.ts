@@ -85,8 +85,8 @@ export function storedGroup(
     ...storageOf(i),
   })
 
-  async function open(i: number, options: DatabaseOptions = { storage: storage(i) }): Promise<void> {
-    await cluster.openNode(i, undefined, undefined, options)
+  async function open(i: number, options: DatabaseOptions = { storage: storage(i) }, level?: 5 | 6 | 7): Promise<void> {
+    await cluster.openNode(i, level, undefined, options)
     live.add(i)
   }
 
